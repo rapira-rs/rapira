@@ -97,8 +97,10 @@ while (true) {
             $csr = $key !== false ? openssl_csr_new(['commonName' => 'rapira-untrusted-test'], $key, $opts) : false;
             $cert = $csr !== false ? openssl_csr_sign($csr, null, $key, 1, $opts) : false;
             if ($cert === false || !openssl_x509_export_to_file($cert, $ca)) {
+                $msg = 'tls-fail: unable to generate untrusted CA';
+                error_log($msg);
                 $ex->writeHead(500, ['content-type' => ['text/plain']]);
-                $ex->writeBody('tls-fail: unable to generate untrusted CA');
+                $ex->writeBody($msg);
                 continue;
             }
         }
@@ -153,8 +155,10 @@ while (true) {
             $ex->writeHead(200, ['content-type' => ['text/plain']]);
             $ex->writeBody('tls-ok');
         } else {
+            $msg = 'tls-failed: ' . implode(',', $tlsFailed) . " (curl=$curlTrustedErr bad_errno=$curlBadErr)";
+            error_log($msg);
             $ex->writeHead(500, ['content-type' => ['text/plain']]);
-            $ex->writeBody('tls-failed: ' . implode(',', $tlsFailed) . " (curl=$curlTrustedErr bad_errno=$curlBadErr)");
+            $ex->writeBody($msg);
         }
         continue;
     }
@@ -245,7 +249,7 @@ if [ "$sendfile_body" != "static-ok" ]; then
     exit 1
 fi
 
-tls_body=$(curl -sS --retry 3 --retry-delay 1 --max-time 30 "http://$addr/tls")
+tls_body=$(curl -fsS --retry 3 --retry-all-errors --retry-delay 1 --max-time 30 "http://$addr/tls")
 if [ "$tls_body" != "tls-ok" ]; then
     echo "Expected tls 'tls-ok'; received '$tls_body'." >&2
     exit 1

@@ -22,11 +22,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let php = rapira_php_build::discover()?;
 
-    for dir in &php.lib_dirs {
-        println!("cargo:rustc-link-search=native={dir}");
-    }
-    println!("cargo:rustc-link-lib=dylib=php");
-
     if php.version < (PhpVersion { major: 8, minor: 5 }) {
         println!("cargo:rustc-cfg=php84");
     }
@@ -35,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     rapira_php_build::compile("rapira_sapi", C_FILES, &php);
+    php.emit_link_directives();
 
     let mut bindings = bindgen::Builder::default()
         .header("rapira_sapi.h")
