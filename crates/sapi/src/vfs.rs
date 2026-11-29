@@ -107,6 +107,28 @@ pub extern "C" fn rapira_rs_vfs_active() -> bool {
     rapira_bundle::active_vfs().is_some()
 }
 
+/// Returns the active bundle's manifest identity hash bytes (borrows static VFS memory).
+///
+/// # Safety
+/// `out_ptr` and `out_len` must be valid writable pointers or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rapira_rs_vfs_bundle_id(
+    out_ptr: *mut *const c_char,
+    out_len: *mut usize,
+) -> bool {
+    let Some(vfs) = rapira_bundle::active_vfs() else {
+        return false;
+    };
+    let id = vfs.bundle_id();
+    if !out_ptr.is_null() {
+        unsafe { *out_ptr = id.as_ptr().cast::<c_char>() };
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = id.len() };
+    }
+    true
+}
+
 /// Returns true when `(path, cwd)` resolves inside the virtual mount `/app`,
 /// regardless of whether the target entry exists (used to reject writes with `EROFS`).
 ///
@@ -485,6 +507,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_glob(
     let cwd_str = unsafe { slice_str(cwd, cwd_len) };
     match vfs.glob(raw, cwd_str, flags) {
         GlobLookup::Outside => RAPIRA_VFS_OUTSIDE,
+        GlobLookup::TooComplex => RAPIRA_VFS_TOO_LONG,
         GlobLookup::Matches(paths) => {
             if !out_list.is_null() {
                 let list = Box::new(VfsGlobList { paths, pos: 0 });

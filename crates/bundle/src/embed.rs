@@ -12,7 +12,19 @@ const ELF_NOTE_TYPE_SECTION_DATA: u32 = 0x5355_4901;
 const PT_NOTE: u32 = 4;
 const LC_SEGMENT_64: u32 = 0x19;
 const MACHO_CPU_TYPE_ARM64: u32 = 0x0100_000c;
-const INTEL_MAC_SENTINEL: &[u8; 16] = b"<~sui-data~>\xEF\xBE\xAD\xDE";
+
+/// Builds libsui's 16-byte Intel macOS trailer sentinel at runtime so it never appears
+/// as a contiguous literal inside an unbundled executable.
+fn intel_mac_sentinel() -> [u8; 16] {
+    let rev_prefix = std::hint::black_box(*b">~atad-ius~<");
+    let magic = std::hint::black_box(0xDEAD_BEEFu32);
+    let mut out = [0u8; 16];
+    for (i, &b) in rev_prefix.iter().rev().enumerate() {
+        out[i] = b;
+    }
+    out[12..16].copy_from_slice(&magic.to_le_bytes());
+    out
+}
 
 static EMBED_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -198,7 +210,10 @@ fn elf_has_section(bytes: &[u8], section_name: &str) -> bool {
         else {
             break;
         };
-        let Some(ph) = bytes.get(ph_off..ph_off + 56) else {
+        let Some(ph_end) = ph_off.checked_add(56) else {
+            break;
+        };
+        let Some(ph) = bytes.get(ph_off..ph_end) else {
             break;
         };
         if read_u32_le(ph, 0) != Some(PT_NOTE) {
@@ -264,21 +279,26 @@ fn macho_has_section(bytes: &[u8], section_name: &str) -> bool {
         return false;
     };
     if cputype != MACHO_CPU_TYPE_ARM64 {
-        // Intel macOS stores payload at EOF preceded by INTEL_MAC_SENTINEL and a u64 LE length.
+        // Intel macOS stores payload at EOF preceded by libsui's 16-byte sentinel and a u64 LE length.
+        let sentinel = intel_mac_sentinel();
         let Some(pos) = bytes
-            .windows(INTEL_MAC_SENTINEL.len())
-            .rposition(|w| w == INTEL_MAC_SENTINEL)
+            .windows(sentinel.len())
+            .rposition(|w| w == sentinel.as_slice())
         else {
             return false;
         };
-        let Some(len) = read_u64_le(bytes, pos + INTEL_MAC_SENTINEL.len())
-            .and_then(|v| usize::try_from(v).ok())
-        else {
+        let Some(len_off) = pos.checked_add(sentinel.len()) else {
+            return false;
+        };
+        let Some(len) = read_u64_le(bytes, len_off).and_then(|v| usize::try_from(v).ok()) else {
+            return false;
+        };
+        let Some(payload_off) = len_off.checked_add(8) else {
             return false;
         };
         return bytes
             .len()
-            .checked_sub(pos + INTEL_MAC_SENTINEL.len() + 8)
+            .checked_sub(payload_off)
             .is_some_and(|avail| len <= avail);
     }
 
@@ -313,12 +333,16 @@ fn macho_has_section(bytes: &[u8], section_name: &str) -> bool {
             let segname = trim_nul(&bytes[off + 8..off + 24]);
             if segname == b"__SUI" {
                 let nsects = read_u32_le(bytes, off + 64).unwrap_or(0) as usize;
+                let cmd_end = off + cmdsize;
                 for s in 0..nsects {
                     let Some(sec_off) = s.checked_mul(80).and_then(|d| (off + 72).checked_add(d))
                     else {
                         break;
                     };
-                    if sec_off + 80 > off + cmdsize {
+                    let Some(sec_end) = sec_off.checked_add(80) else {
+                        break;
+                    };
+                    if sec_end > cmd_end {
                         break;
                     }
                     let sectname = trim_nul(&bytes[sec_off..sec_off + 16]);
@@ -337,13 +361,24 @@ fn pe_has_resource(bytes: &[u8], section_name: &str) -> bool {
     let Some(pe_off) = read_u32_le(bytes, 0x3c).map(|v| v as usize) else {
         return false;
     };
-    if bytes.get(pe_off..pe_off + 4) != Some(b"PE\0\0") {
-        return false;
-    }
-    let Some(num_sections) = read_u16_le(bytes, pe_off + 6).map(usize::from) else {
+    let Some(sig_end) = pe_off.checked_add(4) else {
         return false;
     };
-    let Some(opt_size) = read_u16_le(bytes, pe_off + 20).map(usize::from) else {
+    if bytes.get(pe_off..sig_end) != Some(b"PE\0\0") {
+        return false;
+    }
+    let Some(num_sections) = pe_off
+        .checked_add(6)
+        .and_then(|o| read_u16_le(bytes, o))
+        .map(usize::from)
+    else {
+        return false;
+    };
+    let Some(opt_size) = pe_off
+        .checked_add(20)
+        .and_then(|o| read_u16_le(bytes, o))
+        .map(usize::from)
+    else {
         return false;
     };
     let Some(sec_table) = pe_off.checked_add(24).and_then(|v| v.checked_add(opt_size)) else {
@@ -363,7 +398,10 @@ fn pe_has_resource(bytes: &[u8], section_name: &str) -> bool {
         let Some(off) = i.checked_mul(40).and_then(|d| sec_table.checked_add(d)) else {
             break;
         };
-        let Some(hdr) = bytes.get(off..off + 40) else {
+        let Some(end) = off.checked_add(40) else {
+            break;
+        };
+        let Some(hdr) = bytes.get(off..end) else {
             break;
         };
         if trim_nul(&hdr[0..8]) != b".rsrc" {

@@ -2,10 +2,12 @@
 //! sendFile(), gRPC embedded descriptors/auth, and `--extract-dir` disk fallback.
 
 use std::fs::{self, File};
+use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::Method;
 use rapira_net::ListenAddr;
@@ -14,17 +16,31 @@ use tests::grpc::{Conn, ECHO_PATH, HI, Wire};
 use tests::{StatusBody, echo_descriptor_set, fixture, poll};
 
 use crate::harness::{
-    BOOT, EXIT_OK, STOP_BUDGET, http_get, logged_tcp_addr_in, php_extension, rapira_bin,
-    scratch_dir, signal,
+    BOOT, EXIT_OK, STOP_BUDGET, http_get, logged_tcp_addr_in, php_extension, rapira_bin, signal,
 };
 
 const REQ: Duration = Duration::from_secs(10);
+static WORKDIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct WorkDir(PathBuf);
 
 impl WorkDir {
     fn new() -> Self {
-        Self(scratch_dir())
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        loop {
+            let seq = WORKDIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("rapira-pack-e2e-{pid}-{nanos}-{seq}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create exclusive workspace {}: {e}", dir.display()),
+            }
+        }
     }
 
     fn path(&self) -> &Path {
@@ -474,14 +490,14 @@ while (true) {
         "OPcache must cache /app/src/helper.php: {v}"
     );
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        v["jit_supported"], true,
-        "OPcache JIT must be built on Linux: {v}"
-    );
-    if v["jit_supported"] == true {
+    {
+        assert_eq!(
+            v["jit_supported"], true,
+            "OPcache JIT must be built on Linux: {v}"
+        );
         assert_eq!(
             v["jit_enabled"], true,
-            "OPcache JIT must be active on JIT-capable builds: {v}"
+            "OPcache JIT must be active on Linux: {v}"
         );
     }
 

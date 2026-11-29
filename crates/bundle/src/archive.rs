@@ -19,6 +19,7 @@ const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_SYMLINK_DEPTH: usize = 40;
 const MARKER_FILE: &str = ".rapira-bundle.sha256";
+const OWNED_FILE: &str = ".rapira-bundle.owned";
 const LOCK_FILE: &str = ".rapira-bundle.lock";
 const RESERVED_PREFIX: &str = ".rapira-bundle.";
 
@@ -297,10 +298,22 @@ struct ExtractMarker {
     entries: Vec<MarkedEntry>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct MarkedEntry {
     path: String,
     is_dir: bool,
+}
+
+fn find_case_collision(entries: &[Entry]) -> Option<(&str, &str)> {
+    let mut seen: HashMap<String, &str> = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        let folded = entry.path.to_lowercase();
+        if let Some(&prev) = seen.get(&folded) {
+            return Some((prev, entry.path.as_str()));
+        }
+        seen.insert(folded, entry.path.as_str());
+    }
+    None
 }
 
 /// Extracts a verified bundle into `dest` and returns the path to its config file.
@@ -420,21 +433,29 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
         Err(err)
     }
 
-    fn read_marker_at(root: &OwnedFd) -> Option<ExtractMarker> {
-        let c_marker = CString::new(MARKER_FILE).ok()?;
-        // SAFETY: `root` is a valid directory fd and `c_marker` is NUL-terminated.
+    fn read_json_at<T: serde::de::DeserializeOwned>(root: &OwnedFd, filename: &str) -> Option<T> {
+        let c_name = CString::new(filename).ok()?;
+        // O_NONBLOCK prevents blocking on a FIFO placed at the metadata path while the lock is held.
+        // SAFETY: `root` is a valid directory fd and `c_name` is NUL-terminated.
         let fd = unsafe {
             libc::openat(
                 root.as_raw_fd(),
-                c_marker.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {
             return None;
         }
-        // SAFETY: `fd` is a newly opened regular file descriptor.
+        // SAFETY: `fd` is a newly opened descriptor owned here.
         let mut file = unsafe { fs::File::from_raw_fd(fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` holds a live descriptor and `st` is writable.
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0
+            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        {
+            return None;
+        }
         let mut text = String::new();
         file.read_to_string(&mut text).ok()?;
         serde_json::from_str(&text).ok()
@@ -457,13 +478,18 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
         }
     }
 
-    fn write_marker_at(root: &OwnedFd, marker: &ExtractMarker) -> anyhow::Result<()> {
-        let json = serde_json::to_vec(marker).context("serializing extraction marker")?;
+    fn write_json_at<T: Serialize>(
+        root: &OwnedFd,
+        filename: &str,
+        value: &T,
+        label: &str,
+    ) -> anyhow::Result<()> {
+        let json = serde_json::to_vec(value).with_context(|| format!("serializing {label}"))?;
         let pid = std::process::id();
         let (mut file, c_tmp) = loop {
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_name = format!("{MARKER_FILE}.tmp-{pid}-{seq}");
-            let c_tmp = CString::new(tmp_name).context("temp marker filename")?;
+            let tmp_name = format!("{filename}.tmp-{pid}-{seq}");
+            let c_tmp = CString::new(tmp_name).context("temp metadata filename")?;
             // SAFETY: `root` is a valid directory fd and `c_tmp` is NUL-terminated.
             let fd = unsafe {
                 libc::openat(
@@ -485,7 +511,7 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
             if err.kind() == io::ErrorKind::AlreadyExists {
                 continue;
             }
-            return Err(err).context("creating temporary bundle marker");
+            return Err(err).with_context(|| format!("creating temporary {label}"));
         };
 
         let mut guard = UnlinkAtGuard {
@@ -494,25 +520,125 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
             active: true,
         };
         file.write_all(&json)
-            .context("writing temporary bundle marker")?;
-        file.sync_all().context("syncing temporary bundle marker")?;
+            .with_context(|| format!("writing temporary {label}"))?;
+        file.sync_all()
+            .with_context(|| format!("syncing temporary {label}"))?;
         drop(file);
 
-        let c_marker = CString::new(MARKER_FILE).unwrap();
+        let c_target = CString::new(filename).unwrap();
         // SAFETY: both names are NUL-terminated single segments inside `root`.
         let rc = unsafe {
             libc::renameat(
                 root.as_raw_fd(),
                 c_tmp.as_ptr(),
                 root.as_raw_fd(),
-                c_marker.as_ptr(),
+                c_target.as_ptr(),
             )
         };
         if rc != 0 {
-            return Err(io::Error::last_os_error()).context("publishing bundle marker");
+            return Err(io::Error::last_os_error()).with_context(|| format!("publishing {label}"));
         }
         guard.active = false;
         Ok(())
+    }
+
+    fn is_case_insensitive_dir(root: &OwnedFd) -> anyhow::Result<bool> {
+        let pid = std::process::id();
+        let (c_lower, c_upper) = loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let lower = format!("{RESERVED_PREFIX}case-{pid}-{seq}-a");
+            let upper = format!("{RESERVED_PREFIX}case-{pid}-{seq}-A");
+            let c_lower = CString::new(lower).unwrap();
+            let c_upper = CString::new(upper).unwrap();
+            // SAFETY: `root` is a valid directory fd and `c_lower` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    root.as_raw_fd(),
+                    c_lower.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: `fd` is owned here and immediately closed after creation.
+                drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                break (c_lower, c_upper);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            return Err(err).context("probing extract directory case sensitivity");
+        };
+        let _guard = UnlinkAtGuard {
+            dir_fd: root.as_raw_fd(),
+            name: &c_lower,
+            active: true,
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `root` is a valid directory fd and `c_upper` is NUL-terminated.
+        let exists = unsafe {
+            libc::fstatat(
+                root.as_raw_fd(),
+                c_upper.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            ) == 0
+        };
+        Ok(exists)
+    }
+
+    fn open_lock_file(root: &OwnedFd) -> io::Result<OwnedFd> {
+        let c_lock = CString::new(LOCK_FILE).unwrap();
+        // Use O_CREAT|O_EXCL then fallback to O_RDWR|O_NOFOLLOW so concurrent creators
+        // do not hit the macOS APFS O_CREAT|O_NOFOLLOW race that returns ENOENT.
+        for _ in 0..16 {
+            // SAFETY: `root` is a valid directory fd and `c_lock` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    root.as_raw_fd(),
+                    c_lock.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: `fd` is a newly created descriptor owned here.
+                return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::AlreadyExists && err.kind() != io::ErrorKind::NotFound {
+                return Err(err);
+            }
+            // SAFETY: `root` is a valid directory fd and `c_lock` is NUL-terminated.
+            let fd2 = unsafe {
+                libc::openat(
+                    root.as_raw_fd(),
+                    c_lock.as_ptr(),
+                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd2 >= 0 {
+                // SAFETY: `fd2` is a newly opened descriptor owned here.
+                return Ok(unsafe { OwnedFd::from_raw_fd(fd2) });
+            }
+            let err2 = io::Error::last_os_error();
+            if err2.kind() != io::ErrorKind::NotFound {
+                return Err(err2);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "lock file could not be opened after retries",
+        ))
     }
 
     let c_dest = CString::new(dest.as_os_str().as_bytes())
@@ -532,22 +658,8 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
     let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
 
     // Serialize concurrent extractors targeting the same directory.
-    let c_lock = CString::new(LOCK_FILE).unwrap();
-    // SAFETY: `root_fd` is a valid directory fd and `c_lock` is NUL-terminated.
-    let lock_raw = unsafe {
-        libc::openat(
-            root_fd.as_raw_fd(),
-            c_lock.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if lock_raw < 0 {
-        return Err(io::Error::last_os_error())
-            .with_context(|| format!("opening extract lock in {}", dest.display()));
-    }
-    // SAFETY: `lock_raw` is a newly opened file descriptor kept alive until return.
-    let _lock_fd = unsafe { OwnedFd::from_raw_fd(lock_raw) };
+    let _lock_fd = open_lock_file(&root_fd)
+        .with_context(|| format!("opening extract lock in {}", dest.display()))?;
     loop {
         // SAFETY: `_lock_fd` is a valid open file descriptor.
         if unsafe { libc::flock(_lock_fd.as_raw_fd(), libc::LOCK_EX) } == 0 {
@@ -560,13 +672,55 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
         }
     }
 
-    let existing_marker = read_marker_at(&root_fd);
+    let existing_marker: Option<ExtractMarker> = read_json_at(&root_fd, MARKER_FILE);
     if let Some(ref existing) = existing_marker
         && existing.hash == marker_value
         && dest.join(&bundle.manifest.config).is_file()
     {
         return Ok(());
     }
+
+    // Reject bundles whose entries collide on a case-insensitive destination before mutating files.
+    if let Some((first, second)) = find_case_collision(&bundle.manifest.entries)
+        && is_case_insensitive_dir(&root_fd)?
+    {
+        bail!(
+            "bundle entries {first:?} and {second:?} collide on case-insensitive filesystem {}",
+            dest.display()
+        );
+    }
+
+    let new_entries: Vec<MarkedEntry> = bundle
+        .manifest
+        .entries
+        .iter()
+        .map(|e| MarkedEntry {
+            path: e.path.clone(),
+            is_dir: matches!(e.kind, EntryKind::Dir),
+        })
+        .collect();
+
+    // Combine any persisted ownership journal with the previous marker and incoming entries
+    // before mutating files so an interrupted upgrade can still retire partial writes on rollback.
+    let mut prev_owned: Vec<MarkedEntry> = read_json_at(&root_fd, OWNED_FILE).unwrap_or_default();
+    if let Some(ref prev_marker) = existing_marker {
+        let existing_paths: HashSet<String> = prev_owned.iter().map(|e| e.path.clone()).collect();
+        for entry in &prev_marker.entries {
+            if !existing_paths.contains(&entry.path) {
+                prev_owned.push(entry.clone());
+            }
+        }
+    }
+    let mut combined_owned = prev_owned.clone();
+    {
+        let mut known: HashSet<String> = combined_owned.iter().map(|e| e.path.clone()).collect();
+        for entry in &new_entries {
+            if known.insert(entry.path.clone()) {
+                combined_owned.push(entry.clone());
+            }
+        }
+    }
+    write_json_at(&root_fd, OWNED_FILE, &combined_owned, "ownership record")?;
 
     // Invalidate any previous marker before mutating files so an interrupted extraction
     // never leaves a stale marker matching an older bundle.
@@ -581,20 +735,20 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
         }
     }
 
-    // Retire previously extracted bundle entries that are absent or changed kind in the new bundle.
-    if let Some(mut prev) = existing_marker {
+    // Retire previously owned bundle entries that are absent or changed kind in the new bundle.
+    if !prev_owned.is_empty() {
         let new_is_dir: HashMap<&str, bool> = bundle
             .manifest
             .entries
             .iter()
             .map(|e| (e.path.as_str(), matches!(e.kind, EntryKind::Dir)))
             .collect();
-        prev.entries.sort_by(|a, b| {
+        prev_owned.sort_by(|a, b| {
             let da = a.path.bytes().filter(|&c| c == b'/').count();
             let db = b.path.bytes().filter(|&c| c == b'/').count();
             db.cmp(&da).then_with(|| b.path.cmp(&a.path))
         });
-        for old in &prev.entries {
+        for old in &prev_owned {
             if validate_relative_path(&old.path).is_err() || is_reserved_metadata_path(&old.path) {
                 continue;
             }
@@ -606,10 +760,49 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
                 continue;
             }
             let (parent, name) = split_parent_name(&old.path);
-            if let Ok(dir_fd) = open_existing_dir_at(&root_fd, parent)
-                && let Ok(c_name) = CString::new(name)
-            {
-                let _ = unlink_or_rmdir(dir_fd.as_raw_fd(), &c_name);
+            let dir_fd = match open_existing_dir_at(&root_fd, parent) {
+                Ok(fd) => fd,
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        || matches!(err.raw_os_error(), Some(libc::ENOTDIR)) =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("opening parent directory for stale entry {:?}", old.path)
+                    });
+                }
+            };
+            let c_name = CString::new(name)
+                .with_context(|| format!("invalid stale entry name {:?}", old.path))?;
+            if old.is_dir {
+                // SAFETY: `dir_fd` is a valid directory fd and `c_name` is NUL-terminated.
+                let rc = unsafe {
+                    libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR)
+                };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::NotFound
+                        && !matches!(
+                            err.raw_os_error(),
+                            Some(libc::ENOTEMPTY | libc::EEXIST | libc::ENOTDIR)
+                        )
+                    {
+                        return Err(err)
+                            .with_context(|| format!("removing stale directory {:?}", old.path));
+                    }
+                }
+            } else {
+                // SAFETY: `dir_fd` is a valid directory fd and `c_name` is NUL-terminated.
+                let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::NotFound {
+                        return Err(err)
+                            .with_context(|| format!("removing stale file {:?}", old.path));
+                    }
+                }
             }
         }
     }
@@ -686,17 +879,10 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
 
     let marker = ExtractMarker {
         hash: marker_value.to_string(),
-        entries: bundle
-            .manifest
-            .entries
-            .iter()
-            .map(|e| MarkedEntry {
-                path: e.path.clone(),
-                is_dir: matches!(e.kind, EntryKind::Dir),
-            })
-            .collect(),
+        entries: new_entries.clone(),
     };
-    write_marker_at(&root_fd, &marker)?;
+    write_json_at(&root_fd, MARKER_FILE, &marker, "bundle marker")?;
+    write_json_at(&root_fd, OWNED_FILE, &new_entries, "ownership record")?;
     Ok(())
 }
 
@@ -713,6 +899,20 @@ fn extract_to_dir_fallback(bundle: &Bundle, dest: &Path, marker_value: &str) -> 
         && dest.join(&bundle.manifest.config).is_file()
     {
         return Ok(());
+    }
+    if let Some((first, second)) = find_case_collision(&bundle.manifest.entries) {
+        let probe_lo = dest.join(format!("{RESERVED_PREFIX}case-{}-a", std::process::id()));
+        let probe_hi = dest.join(format!("{RESERVED_PREFIX}case-{}-A", std::process::id()));
+        let _ = fs::remove_file(&probe_lo);
+        let _ = fs::File::create(&probe_lo);
+        let collides = fs::symlink_metadata(&probe_hi).is_ok();
+        let _ = fs::remove_file(&probe_lo);
+        if collides {
+            bail!(
+                "bundle entries {first:?} and {second:?} collide on case-insensitive filesystem {}",
+                dest.display()
+            );
+        }
     }
     if fs::symlink_metadata(&marker_path).is_ok() {
         fs::remove_file(&marker_path)
@@ -779,7 +979,7 @@ fn extract_to_dir_fallback(bundle: &Bundle, dest: &Path, marker_value: &str) -> 
     Ok(())
 }
 
-fn bundle_identity_hash(manifest: &Manifest) -> anyhow::Result<String> {
+pub(crate) fn bundle_identity_hash(manifest: &Manifest) -> anyhow::Result<String> {
     let json = serde_json::to_vec(manifest).context("hashing bundle manifest")?;
     Ok(sha256_hex(&json))
 }
@@ -941,6 +1141,7 @@ fn ensure_resolves_to_file(manifest: &Manifest, rel: &str, label: &str) -> anyho
         .collect();
     let mut resolved: Vec<String> = Vec::new();
     let mut hops = 0usize;
+    let mut must_be_dir = false;
 
     while let Some(seg) = pending.pop_front() {
         match seg.as_str() {
@@ -960,7 +1161,7 @@ fn ensure_resolves_to_file(manifest: &Manifest, rel: &str, label: &str) -> anyho
         let is_last = pending.is_empty();
         match by_path.get(cur_rel.as_str()).copied() {
             Some(EntryKind::File { .. }) => {
-                if is_last {
+                if is_last && !must_be_dir {
                     return Ok(());
                 }
                 bail!("bundle {label} path {rel:?} traverses non-directory {cur_rel:?}");
@@ -980,6 +1181,9 @@ fn ensure_resolves_to_file(manifest: &Manifest, rel: &str, label: &str) -> anyho
                     !target.starts_with('/'),
                     "bundle {label} path {rel:?} follows absolute symlink"
                 );
+                if is_last && target.ends_with('/') {
+                    must_be_dir = true;
+                }
                 resolved.pop();
                 let parts: Vec<String> = target
                     .split('/')

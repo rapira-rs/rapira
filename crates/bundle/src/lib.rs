@@ -535,6 +535,20 @@ mod tests {
             vfs.lookup(vfs.config_path(), None, true),
             VfsLookup::Found { ref canonical, .. } if canonical == "/app/release/rapira.toml"
         ));
+
+        // Symlink config target with trailing slash requires a directory and must be rejected.
+        let mut bad_manifest = bundle.manifest.clone();
+        bad_manifest.entries.push(Entry {
+            path: "settings".to_string(),
+            kind: EntryKind::Symlink {
+                target: "release/rapira.toml/".to_string(),
+            },
+            mode: 0o777,
+            mtime: 1,
+        });
+        bad_manifest.config = "settings".to_string();
+        assert!(archive::validate_manifest(&bad_manifest).is_err());
+
         let _ = fs::remove_dir_all(&src);
     }
 
@@ -559,8 +573,17 @@ mod tests {
             "[http]\nlisten = \"127.0.0.1:0\"\n",
         )
         .unwrap();
+        fs::write(src_b.join("only_b.php"), "<?php echo 'b';").unwrap();
         fs::write(src_b.join("public/keep.php"), "<?php echo 'v2';").unwrap();
         let bundle_b = decode(&pack_dir(&src_b, &PackOptions::default()).unwrap()).unwrap();
+
+        let src_c = temp_dir("ext-c");
+        fs::write(
+            src_c.join("rapira.toml"),
+            "[http]\nlisten = \"127.0.0.1:0\"\n",
+        )
+        .unwrap();
+        let bundle_c = decode(&pack_dir(&src_c, &PackOptions::default()).unwrap()).unwrap();
 
         // 1. Upgrade retires removed files while preserving unrelated operator files.
         let dest = temp_dir("ext-upgrade");
@@ -579,7 +602,7 @@ mod tests {
             "keep-me"
         );
 
-        // 2. Existing symlink at marker path is replaced atomically without modifying its target.
+        // 2. Existing symlink or FIFO at marker path is replaced atomically without blocking or modifying target.
         let outside = temp_dir("ext-outside");
         let victim = outside.join("victim.txt");
         fs::write(&victim, "untouched").unwrap();
@@ -594,23 +617,58 @@ mod tests {
                 .is_symlink()
         );
 
+        let fifo_marker = dest.join(".rapira-bundle.sha256");
+        fs::remove_file(&fifo_marker).unwrap();
+        let c_fifo = std::ffi::CString::new(fifo_marker.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a NUL-terminated path inside our temp directory.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        extract_to_dir(&bundle_b, &dest).unwrap();
+        assert!(
+            fs::symlink_metadata(&fifo_marker)
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+
         // 3. Existing directory symlink in destination must be rejected and cannot redirect writes.
         let poisoned = temp_dir("ext-poisoned");
         std::os::unix::fs::symlink(&outside, poisoned.join("public")).unwrap();
         assert!(extract_to_dir(&bundle_b, &poisoned).is_err());
         assert!(!outside.join("keep.php").exists());
 
-        // 4. Failed upgrade after invalidation must not leave the old marker valid.
+        // 4. Failed upgrade invalidates marker, and rollback to A retires partial B-only writes.
         let fail_dir = temp_dir("ext-fail-invalidation");
         extract_to_dir(&bundle_a, &fail_dir).unwrap();
         assert!(fail_dir.join(".rapira-bundle.sha256").is_file());
-        // Replace public with a symlink so extracting B fails after marker invalidation.
+        // Replace public with a symlink so extracting B writes only_b.php then fails before publishing marker.
         fs::remove_dir_all(fail_dir.join("public")).unwrap();
         std::os::unix::fs::symlink(&outside, fail_dir.join("public")).unwrap();
         assert!(extract_to_dir(&bundle_b, &fail_dir).is_err());
         assert!(!fail_dir.join(".rapira-bundle.sha256").exists());
+        // Simulate partial B-only artifact left on disk, fix public, and roll back to A.
+        fs::write(fail_dir.join("only_b.php"), "partial").unwrap();
+        fs::remove_file(fail_dir.join("public")).unwrap();
+        extract_to_dir(&bundle_a, &fail_dir).unwrap();
+        assert!(!fail_dir.join("only_b.php").exists());
+        assert!(fail_dir.join("public/old.php").is_file());
 
-        // 5. Concurrent extractors on the same destination serialize and leave a consistent tree.
+        // 5. Stale-file retirement permission failure must abort upgrade before publishing marker.
+        // SAFETY: `geteuid` is always safe to call.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_dir = temp_dir("ext-perm-fail");
+            extract_to_dir(&bundle_a, &perm_dir).unwrap();
+            fs::set_permissions(perm_dir.join("public"), fs::Permissions::from_mode(0o555))
+                .unwrap();
+            assert!(extract_to_dir(&bundle_c, &perm_dir).is_err());
+            assert!(!perm_dir.join(".rapira-bundle.sha256").exists());
+            assert!(perm_dir.join("public/old.php").is_file());
+            fs::set_permissions(perm_dir.join("public"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let _ = fs::remove_dir_all(&perm_dir);
+        }
+
+        // 6. Concurrent extractors on the same destination serialize and leave a consistent tree.
         let conc_dir = temp_dir("ext-concurrent");
         let a_clone = bundle_a.clone();
         let b_clone = bundle_b.clone();
@@ -628,7 +686,9 @@ mod tests {
             assert!(conc_dir.join("public/old.php").is_file());
         }
 
-        for dir in [src_a, src_b, dest, outside, poisoned, fail_dir, conc_dir] {
+        for dir in [
+            src_a, src_b, src_c, dest, outside, poisoned, fail_dir, conc_dir,
+        ] {
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -719,6 +779,7 @@ mod tests {
             "[http]\nlisten = \"127.0.0.1:0\"\n",
         )
         .unwrap();
+        fs::write(src.join("worker.php"), "<?php").unwrap();
         fs::write(src.join("public/logo.png"), "png").unwrap();
         fs::write(src.join("release/main.php"), "<?php").unwrap();
         fs::write(
@@ -727,46 +788,85 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink("release", src.join("current")).unwrap();
+        std::os::unix::fs::symlink(".", src.join("home")).unwrap();
 
         let bundle = decode(&pack_dir(&src, &PackOptions::default()).unwrap()).unwrap();
         let vfs = Vfs::from_bundle(&bundle);
 
+        let hops_40 = format!("/app/{}release/main.php", "home/".repeat(40));
+        let hops_41 = format!("/app/{}release/main.php", "home/".repeat(41));
+        let huge_braces = format!("/app/{}.php", "{a,b}".repeat(14));
+
         struct Case {
             name: &'static str,
-            pattern: &'static str,
+            pattern: String,
             flags: u32,
             want: GlobLookup,
         }
         let cases = [
             Case {
                 name: "trailing slash matches directories only and preserves slash",
-                pattern: "/app/public/*/",
+                pattern: "/app/public/*/".to_string(),
                 flags: 0,
                 want: GlobLookup::Matches(vec!["/app/public/assets/".to_string()]),
             },
             Case {
                 name: "normalized escape above mount returns outside",
-                pattern: "/app/../app2/*.php",
+                pattern: "/app/../app2/*.php".to_string(),
                 flags: 0,
                 want: GlobLookup::Outside,
             },
             Case {
+                name: "leading dot before mount still targets virtual root",
+                pattern: "/./app/current/*.php".to_string(),
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/./app/current/main.php".to_string()]),
+            },
+            Case {
                 name: "directory symlink is traversed and alias name is preserved",
-                pattern: "/app/current/*.php",
+                pattern: "/app/current/*.php".to_string(),
                 flags: 0,
                 want: GlobLookup::Matches(vec!["/app/current/main.php".to_string()]),
             },
             Case {
-                name: "repeated separated wildcards non-match does not backtrack exponentially",
-                pattern: "/app/release/*a*a*a*a*a*a*a*a*a*a*a*a*b",
+                name: "valid branch matches survive when sibling symlink branch leaves mount",
+                pattern: "/app/*/../worker.php".to_string(),
+                flags: 0,
+                want: GlobLookup::Matches(vec![
+                    "/app/current/../worker.php".to_string(),
+                    "/app/public/../worker.php".to_string(),
+                    "/app/release/../worker.php".to_string(),
+                ]),
+            },
+            Case {
+                name: "40 cumulative symlink hops remain usable in glob",
+                pattern: hops_40.clone(),
+                flags: 0,
+                want: GlobLookup::Matches(vec![hops_40]),
+            },
+            Case {
+                name: "41 cumulative symlink hops stop at symlink depth limit",
+                pattern: hops_41,
                 flags: 0,
                 want: GlobLookup::Matches(vec![]),
+            },
+            Case {
+                name: "repeated separated wildcards non-match does not backtrack exponentially",
+                pattern: "/app/release/*a*a*a*a*a*a*a*a*a*a*a*a*b".to_string(),
+                flags: 0,
+                want: GlobLookup::Matches(vec![]),
+            },
+            Case {
+                name: "excessive brace expansion returns TooComplex",
+                pattern: huge_braces,
+                flags: vfs::GLOB_BRACE,
+                want: GlobLookup::TooComplex,
             },
         ];
 
         for case in cases {
             assert_eq!(
-                vfs.glob(case.pattern, None, case.flags),
+                vfs.glob(&case.pattern, None, case.flags),
                 case.want,
                 "{}",
                 case.name
@@ -777,6 +877,16 @@ mod tests {
 
     #[test]
     fn embed_into_current_exe_produces_valid_binary() {
+        // Malformed ELF64 with overflowing e_phoff must return false without panicking.
+        let mut bad_elf = vec![0u8; 64];
+        bad_elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bad_elf[4] = 2;
+        bad_elf[5] = 1;
+        bad_elf[32..40].copy_from_slice(&(u64::MAX - 10).to_le_bytes());
+        bad_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bad_elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        assert!(!binary_has_embedded_bundle(&bad_elf));
+
         let exe = std::env::current_exe().unwrap();
         let base_bytes = fs::read(&exe).unwrap();
         assert!(!binary_has_embedded_bundle(&base_bytes));
