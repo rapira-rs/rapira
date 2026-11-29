@@ -12,8 +12,8 @@ use crate::queue::{Intake, PoolQueue};
 use crate::worker::Worker;
 use crate::{
     RAPIRA_MODE_CLASSIC, RAPIRA_MODE_DISPATCHER, RAPIRA_MODE_WORKER, php_execute_script,
-    rapira_plugin, rapira_thread_end, rapira_thread_start, zend_destroy_file_handle,
-    zend_file_handle, zend_stream_init_filename,
+    rapira_plugin, rapira_thread_end, rapira_thread_start, rapira_vfs_set_cwd_from_script,
+    zend_destroy_file_handle, zend_file_handle, zend_stream_init_filename,
 };
 
 /// The jitter spreads the recycles across workers.
@@ -156,6 +156,7 @@ impl crate::Engine {
 /// Requires an active request. `php_execute_script` catches a bailout itself.
 pub(crate) unsafe fn run_script(script: &CStr) -> bool {
     unsafe {
+        rapira_vfs_set_cwd_from_script(script.as_ptr());
         let mut fh: zend_file_handle = std::mem::zeroed();
         zend_stream_init_filename(&mut fh, script.as_ptr());
         fh.primary_script = true;

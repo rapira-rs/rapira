@@ -278,7 +278,7 @@ pub extern "C" fn rapira_rs_http_server_port() -> zend_long {
 /// Resolves the configured entrypoint to its real path and gives that path to PHP: the script file, `SCRIPT_FILENAME`, `DOCUMENT_ROOT` and the boot argv. OPcache then keys the entrypoint by the path of the release, so a symlink deploy and a reload run the new release. A path that does not resolve stays as configured.
 /// Each app boot and each classic reload calls it. The same real path keeps the current paths, so only a deploy builds new permanent strings.
 pub(crate) fn resolve_script(configured: &Path) {
-    let real = std::fs::canonicalize(configured).unwrap_or_else(|e| {
+    let real = rapira_bundle::canonicalize(configured).unwrap_or_else(|e| {
         tracing::error!(target: "rapira", "resolving the entrypoint {}: {e}", configured.display());
         configured.to_path_buf()
     });

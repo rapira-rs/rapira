@@ -2,7 +2,6 @@ use anyhow::bail;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::File;
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -113,18 +112,16 @@ pub fn resolve_pool(section: PoolSection, table: &str, dir: &Path) -> anyhow::Re
 
 /// `table` is the pool table that names the entrypoint, for the error text.
 pub fn check_entrypoint(table: &str, entrypoint: &Path) -> anyhow::Result<()> {
-    // The entrypoint is fixed for the pool's lifetime, so one open at boot covers every request.
+    // The entrypoint is fixed for the pool's lifetime, so one check at boot covers every request.
     // The open proves read permission; the metadata check rejects a directory.
-    let meta = File::open(entrypoint)
-        .and_then(|f| f.metadata())
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "{table}.entrypoint {} is not readable: {e}",
-                entrypoint.display()
-            )
-        })?;
+    let is_file = rapira_bundle::check_regular_file(entrypoint).map_err(|e| {
+        anyhow::anyhow!(
+            "{table}.entrypoint {} is not readable: {e}",
+            entrypoint.display()
+        )
+    })?;
     anyhow::ensure!(
-        meta.is_file(),
+        is_file,
         "{table}.entrypoint {} is not a regular file",
         entrypoint.display()
     );

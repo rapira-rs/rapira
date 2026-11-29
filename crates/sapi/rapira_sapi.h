@@ -251,6 +251,13 @@ void rapira_unit_wire(zend_class_entry *ce);
 // hook for buffered request bodies.
 void rapira_register_post_reader(void);
 
+// In-memory VFS hooks (rapira_vfs.c). No-ops unless rapira_bundle installed a VFS.
+void rapira_vfs_minit(void);
+void rapira_vfs_post_startup(void);
+const char *rapira_vfs_get_cwd(size_t *len);
+void rapira_vfs_set_cwd_from_script(const char *script_path);
+zend_stat_t *rapira_vfs_get_stat(void);
+
 // The Dispatcher, DispatcherInfo and Work methods that every plugin shares, and
 // the private constructors of its host-created classes. The plugin stubs name
 // them with @implementation-alias, so the plugin arginfo points at them
