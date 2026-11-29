@@ -1,6 +1,8 @@
 #include "rapira_sapi.h"
 
+#if PHP_VERSION_ID < 80700
 #include <main/php_content_types.h>
+#endif
 #include <time.h>
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -958,6 +960,7 @@ static void rapira_post_reader(void) {
     rapira_install_body();
 }
 
+#if PHP_VERSION_ID < 80700
 // Like php_default_post_reader (main/php_content_types.c), reads the body only
 // for a POST with no entry.
 static void rapira_default_post_reader(void) {
@@ -966,6 +969,7 @@ static void rapira_default_post_reader(void) {
         rapira_post_reader();
     }
 }
+#endif
 
 // Every other request with a body gets the body here: PUT, PATCH, and a POST
 // without a content type. A multipart POST has an entry, and rfc1867 reads it
@@ -980,10 +984,13 @@ static int rapira_activate(void) {
     return SUCCESS;
 }
 
-// Register after PHP installs its default POST reader at startup.
-// https://github.com/php/php-src/blob/php-8.6.0/main/php_content_types.c#L39-L46
+// Registers the activation hook, the php:// wrapper, and on PHP < 8.7 the
+// default POST reader after php_module_startup().
 void rapira_register_post_reader(void) {
+#if PHP_VERSION_ID < 80700
+    // https://github.com/php/php-src/blob/php-8.6.0/main/php_content_types.c#L39-L46
     sapi_register_default_post_reader(rapira_default_post_reader);
+#endif
     sapi_module.activate = rapira_activate;
     php_stream_wrapper *orig = zend_hash_str_find_ptr(
         php_stream_get_url_stream_wrappers_hash_global(), "php", 3);
