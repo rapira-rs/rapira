@@ -1160,6 +1160,7 @@ dependencies = [
  "bytes",
  "libc",
  "libsui",
+ "object",
  "serde",
  "serde_json",
  "sha2",

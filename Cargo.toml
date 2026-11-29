@@ -57,6 +57,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 libsui = "0.16"
+object = { version = "0.36", default-features = false, features = ["read_core", "elf", "macho"] }
 toml = "1.1"
 tokio = { version = "1", features = ["sync", "io-uring"] }
 bytes = "1"

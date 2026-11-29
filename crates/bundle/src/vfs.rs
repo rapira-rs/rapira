@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
 
-use crate::archive::{Bundle, EntryKind, bundle_identity_hash};
+use crate::archive::{Bundle, EntryKind, Manifest, bundle_identity_hash};
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 const MAX_BRACE_EXPANSIONS: usize = 4096;
@@ -74,6 +75,13 @@ pub enum GlobLookup {
     TooComplex,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VfsDirError {
+    NotFound,
+    NotDir,
+    Loop,
+}
+
 /// Read-only in-memory virtual filesystem built from a verified `Bundle`.
 #[derive(Debug)]
 pub struct Vfs {
@@ -85,56 +93,65 @@ pub struct Vfs {
     children: HashMap<String, Vec<DirEntry>>,
 }
 
+fn dir_node(mode: u32, mtime: u64, ino: u64) -> VfsNode {
+    VfsNode::Dir {
+        meta: VfsMeta {
+            is_dir: true,
+            is_symlink: false,
+            size: 0,
+            mode,
+            mtime,
+            ino,
+        },
+    }
+}
+
 impl Vfs {
     /// Builds an indexed in-memory VFS from a decoded `Bundle`.
     pub fn from_bundle(bundle: &Bundle) -> Self {
-        let root = bundle.manifest.root.clone();
-        let mut nodes: HashMap<String, VfsNode> =
-            HashMap::with_capacity(bundle.manifest.entries.len() + 1);
+        Self::build(&bundle.manifest, Some(&bundle.payload))
+    }
+
+    /// Builds a topology-only VFS without payload bytes for manifest path validation.
+    pub(crate) fn from_manifest_only(manifest: &Manifest) -> Self {
+        Self::build(manifest, None)
+    }
+
+    fn build(manifest: &Manifest, payload: Option<&Bytes>) -> Self {
+        let root = manifest.root.clone();
+        let mut nodes = HashMap::with_capacity(manifest.entries.len() + 1);
         let mut child_maps: HashMap<String, BTreeMap<String, (bool, bool)>> = HashMap::new();
 
-        let root_mtime = bundle.manifest.created_at.max(1);
-        nodes.insert(
-            String::new(),
-            VfsNode::Dir {
-                meta: VfsMeta {
-                    is_dir: true,
-                    is_symlink: false,
-                    size: 0,
-                    mode: 0o755,
-                    mtime: root_mtime,
-                    ino: 1,
-                },
-            },
-        );
+        let root_mtime = manifest.created_at.max(1);
+        nodes.insert(String::new(), dir_node(0o755, root_mtime, 1));
         child_maps.entry(String::new()).or_default();
 
         let mut next_ino = 2u64;
-        for entry in &bundle.manifest.entries {
+        let mut alloc_ino = || {
+            let ino = next_ino;
+            next_ino += 1;
+            ino
+        };
+        for entry in &manifest.entries {
             let mtime = entry.mtime.max(1);
+            let ino = alloc_ino();
             let node = match &entry.kind {
-                EntryKind::Dir => VfsNode::Dir {
-                    meta: VfsMeta {
-                        is_dir: true,
-                        is_symlink: false,
-                        size: 0,
-                        mode: entry.mode,
-                        mtime,
-                        ino: next_ino,
-                    },
-                },
+                EntryKind::Dir => dir_node(entry.mode, mtime, ino),
                 EntryKind::File { offset, size, .. } => {
                     let start = *offset as usize;
                     let end = start + *size as usize;
+                    let data = payload
+                        .filter(|buf| end <= buf.len())
+                        .map_or_else(Bytes::new, |buf| buf.slice(start..end));
                     VfsNode::File {
-                        data: bundle.payload.slice(start..end),
+                        data,
                         meta: VfsMeta {
                             is_dir: false,
                             is_symlink: false,
                             size: *size,
                             mode: entry.mode,
                             mtime,
-                            ino: next_ino,
+                            ino,
                         },
                     }
                 }
@@ -146,59 +163,31 @@ impl Vfs {
                         size: target.len() as u64,
                         mode: 0o777,
                         mtime,
-                        ino: next_ino,
+                        ino,
                     },
                 },
             };
-            next_ino += 1;
 
-            // Ensure implicit parent directories exist.
+            // Register entry and synthesize any implicit parent directories.
             let mut cur = entry.path.as_str();
-            while let Some((parent, child_name)) = cur.rsplit_once('/') {
-                let (is_dir, is_symlink) = if cur == entry.path {
-                    (
-                        matches!(entry.kind, EntryKind::Dir),
-                        matches!(entry.kind, EntryKind::Symlink { .. }),
-                    )
-                } else {
-                    (true, false)
-                };
+            let mut flags = (
+                matches!(entry.kind, EntryKind::Dir),
+                matches!(entry.kind, EntryKind::Symlink { .. }),
+            );
+            loop {
+                let (parent, name) = cur.rsplit_once('/').unwrap_or(("", cur));
                 child_maps
                     .entry(parent.to_string())
                     .or_default()
-                    .insert(child_name.to_string(), (is_dir, is_symlink));
-
-                if !nodes.contains_key(parent) {
-                    nodes.insert(
-                        parent.to_string(),
-                        VfsNode::Dir {
-                            meta: VfsMeta {
-                                is_dir: true,
-                                is_symlink: false,
-                                size: 0,
-                                mode: 0o755,
-                                mtime: root_mtime,
-                                ino: next_ino,
-                            },
-                        },
-                    );
-                    next_ino += 1;
+                    .insert(name.to_string(), flags);
+                if parent.is_empty() {
+                    break;
                 }
+                nodes
+                    .entry(parent.to_string())
+                    .or_insert_with(|| dir_node(0o755, root_mtime, alloc_ino()));
                 cur = parent;
-            }
-            if !cur.is_empty() {
-                let (is_dir, is_symlink) = if cur == entry.path {
-                    (
-                        matches!(entry.kind, EntryKind::Dir),
-                        matches!(entry.kind, EntryKind::Symlink { .. }),
-                    )
-                } else {
-                    (true, false)
-                };
-                child_maps
-                    .entry(String::new())
-                    .or_default()
-                    .insert(cur.to_string(), (is_dir, is_symlink));
+                flags = (true, false);
             }
 
             if matches!(entry.kind, EntryKind::Dir) {
@@ -207,7 +196,7 @@ impl Vfs {
             nodes.insert(entry.path.clone(), node);
         }
 
-        let children: HashMap<String, Vec<DirEntry>> = child_maps
+        let children = child_maps
             .into_iter()
             .map(|(dir, map)| {
                 let list = map
@@ -222,14 +211,10 @@ impl Vfs {
             })
             .collect();
 
-        let config_path = format!("{root}/{}", bundle.manifest.config);
-        let php_ini_path = bundle
-            .manifest
-            .php_ini
-            .as_ref()
-            .map(|p| format!("{root}/{p}"));
-        let bundle_id = bundle_identity_hash(&bundle.manifest)
-            .unwrap_or_else(|_| bundle.manifest.payload_sha256.clone());
+        let config_path = format!("{root}/{}", manifest.config);
+        let php_ini_path = manifest.php_ini.as_ref().map(|p| format!("{root}/{p}"));
+        let bundle_id =
+            bundle_identity_hash(manifest).unwrap_or_else(|_| manifest.payload_sha256.clone());
 
         Self {
             root,
@@ -271,12 +256,49 @@ impl Vfs {
         }
     }
 
-    fn root_segments(&self) -> Vec<&str> {
-        self.root
-            .trim_matches('/')
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect()
+    fn root_seg(&self) -> &str {
+        self.root.trim_matches('/')
+    }
+
+    fn stack_in_mount(&self, stack: &[&str]) -> bool {
+        stack.first().copied() == Some(self.root_seg())
+    }
+
+    /// Checks whether `path` is allowed by PHP's `open_basedir` list purely inside
+    /// the virtual namespace (never consulting host disk paths such as `WORKDIR /app`).
+    pub fn check_open_basedir(&self, path: &str, open_basedir: &str, cwd: Option<&str>) -> bool {
+        if open_basedir.is_empty() {
+            return true;
+        }
+        let Some(target) = normalize_lexical(path, cwd) else {
+            return false;
+        };
+        for entry in open_basedir.split(':').filter(|s| !s.is_empty()) {
+            let (base, allow_subpath) = match self.lookup(entry, cwd, true) {
+                VfsLookup::Found { canonical, node } => (
+                    canonical,
+                    matches!(node, VfsNode::Dir { .. }) || entry.ends_with('/'),
+                ),
+                _ => {
+                    let Some(norm) = normalize_lexical(entry, cwd) else {
+                        continue;
+                    };
+                    (norm, true)
+                }
+            };
+            if base == "/" && target.starts_with('/') {
+                return true;
+            }
+            if target == base
+                || (allow_subpath
+                    && target
+                        .strip_prefix(&base)
+                        .is_some_and(|rest| rest.starts_with('/')))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Resolves `raw` component-by-component, following symlinks before applying `..`
@@ -301,35 +323,28 @@ impl Vfs {
             return (VfsLookup::Outside, initial_hops);
         }
         let mut must_be_dir = stripped.ends_with('/');
-        let full = if stripped.starts_with('/') {
-            stripped.to_string()
+        let full: Cow<'_, str> = if stripped.starts_with('/') {
+            Cow::Borrowed(stripped)
         } else {
-            let Some(base) = cwd else {
+            let Some(base) = cwd.filter(|b| strip_mount_prefix(b, &self.root).is_some()) else {
                 return (VfsLookup::Outside, initial_hops);
             };
-            if !is_under_root(base, &self.root) {
-                return (VfsLookup::Outside, initial_hops);
-            }
-            format!("{}/{stripped}", base.trim_end_matches('/'))
+            Cow::Owned(format!("{}/{stripped}", base.trim_end_matches('/')))
         };
 
-        let root_segs = self.root_segments();
-        let mut pending: VecDeque<(String, bool)> = full
+        let mut pending: VecDeque<(&str, bool)> = full
             .split('/')
             .filter(|s| !s.is_empty())
-            .map(|s| (s.to_string(), false))
+            .map(|s| (s, false))
             .collect();
-        let mut stack: Vec<String> = Vec::new();
+        let mut stack: Vec<&str> = Vec::new();
         let mut symlinks_followed = initial_hops;
 
         while let Some((segment, from_symlink)) = pending.pop_front() {
-            match segment.as_str() {
+            match segment {
                 "." => continue,
                 ".." => {
-                    if from_symlink
-                        && stack.len() == root_segs.len()
-                        && stack_in_mount(&stack, &root_segs)
-                    {
+                    if from_symlink && stack.len() == 1 && self.stack_in_mount(&stack) {
                         return (VfsLookup::NotFound, symlinks_followed);
                     }
                     stack.pop();
@@ -339,8 +354,8 @@ impl Vfs {
             }
 
             stack.push(segment);
-            if stack.len() > root_segs.len() && stack_in_mount(&stack, &root_segs) {
-                let cur_rel = stack[root_segs.len()..].join("/");
+            if stack.len() > 1 && self.stack_in_mount(&stack) {
+                let cur_rel = stack[1..].join("/");
                 let Some(node) = self.nodes.get(&cur_rel) else {
                     return (VfsLookup::NotFound, symlinks_followed);
                 };
@@ -358,12 +373,7 @@ impl Vfs {
                             must_be_dir = true;
                         }
                         stack.pop();
-                        let target_parts: Vec<String> = target
-                            .split('/')
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned)
-                            .collect();
-                        for part in target_parts.into_iter().rev() {
+                        for part in target.rsplit('/').filter(|s| !s.is_empty()) {
                             pending.push_front((part, true));
                         }
                     }
@@ -375,10 +385,10 @@ impl Vfs {
             }
         }
 
-        if !stack_in_mount(&stack, &root_segs) {
+        if !self.stack_in_mount(&stack) {
             return (VfsLookup::Outside, symlinks_followed);
         }
-        let final_rel = stack[root_segs.len()..].join("/");
+        let final_rel = stack[1..].join("/");
         let res = match self.nodes.get(&final_rel) {
             Some(node) => VfsLookup::Found {
                 canonical: self.canonical_from_rel(&final_rel),
@@ -413,10 +423,7 @@ impl Vfs {
                 canonical,
                 node: VfsNode::Dir { .. },
             } => {
-                let rel = canonical
-                    .strip_prefix(&self.root)
-                    .unwrap_or("")
-                    .trim_start_matches('/');
+                let rel = strip_mount_prefix(&canonical, &self.root).unwrap_or("");
                 let entries = self.children.get(rel).map(Vec::as_slice).unwrap_or(&[]);
                 Ok(Some((canonical, entries)))
             }
@@ -436,16 +443,15 @@ impl Vfs {
         }
         let is_relative = !stripped.starts_with('/');
         let base_cwd = if is_relative {
-            match cwd {
-                Some(c) if is_under_root(c, &self.root) => Some(c),
-                _ => return GlobLookup::Outside,
+            match cwd.filter(|c| strip_mount_prefix(c, &self.root).is_some()) {
+                Some(c) => Some(c),
+                None => return GlobLookup::Outside,
             }
         } else {
             None
         };
 
-        let root_segs = self.root_segments();
-        if !is_relative && !pattern_may_target_mount(stripped, &root_segs) {
+        if !is_relative && !pattern_may_target_mount(stripped, self.root_seg()) {
             return GlobLookup::Outside;
         }
 
@@ -458,12 +464,16 @@ impl Vfs {
             vec![stripped.to_string()]
         };
 
-        let noescape = flags & GLOB_NOESCAPE != 0;
+        let mut walker = GlobWalker {
+            vfs: self,
+            noescape: flags & GLOB_NOESCAPE != 0,
+            require_dir: false,
+            append_slash: false,
+            stayed_in_mount: false,
+            out: Vec::new(),
+        };
         let only_dir = flags & GLOB_ONLYDIR != 0;
         let mark = flags & GLOB_MARK != 0;
-
-        let mut matches = Vec::new();
-        let mut any_targeted_mount = false;
 
         for pat in &expanded {
             let trailing_slash = pat.ends_with('/');
@@ -476,12 +486,12 @@ impl Vfs {
                     else {
                         continue;
                     };
-                    let segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+                    let segs = pat.split('/').filter(|s| !s.is_empty()).collect();
                     (canonical, String::new(), segs)
                 } else {
                     let raw_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
                     let Some((consumed, display_prefix)) =
-                        match_mount_prefix(&raw_segs, &root_segs)
+                        match_mount_prefix(&raw_segs, self.root_seg())
                     else {
                         continue;
                     };
@@ -492,141 +502,89 @@ impl Vfs {
                     )
                 };
 
-            let mut stayed_in_mount = false;
-            self.walk_glob(
-                &start_canon,
-                &start_display,
-                &pat_segs,
-                0,
-                noescape,
-                only_dir || trailing_slash,
-                mark || trailing_slash,
-                &mut stayed_in_mount,
-                &mut matches,
-            );
-            if stayed_in_mount {
-                any_targeted_mount = true;
-            }
+            walker.require_dir = only_dir || trailing_slash;
+            walker.append_slash = mark || trailing_slash;
+            walker.walk(&start_canon, &start_display, &pat_segs, 0);
         }
 
-        if !any_targeted_mount {
+        if !walker.stayed_in_mount {
             return GlobLookup::Outside;
         }
 
+        let mut matches = walker.out;
         if flags & GLOB_NOSORT == 0 {
             matches.sort();
         }
         // Preserve unique matches when brace expansion overlaps.
-        let mut deduped = Vec::with_capacity(matches.len());
         let mut seen = HashSet::with_capacity(matches.len());
-        for m in matches {
-            if seen.insert(m.clone()) {
-                deduped.push(m);
-            }
-        }
+        matches.retain(|m| seen.insert(m.clone()));
 
-        if deduped.is_empty() && flags & GLOB_NOCHECK != 0 {
-            deduped.push(stripped.to_string());
+        if matches.is_empty() && flags & GLOB_NOCHECK != 0 {
+            matches.push(stripped.to_string());
         }
-        GlobLookup::Matches(deduped)
+        GlobLookup::Matches(matches)
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk_glob(
-        &self,
-        cur_canon: &str,
-        cur_display: &str,
-        pat_segs: &[&str],
-        hops: usize,
-        noescape: bool,
-        require_dir: bool,
-        append_slash: bool,
-        stayed_in_mount: &mut bool,
-        out: &mut Vec<String>,
-    ) {
+struct GlobWalker<'a> {
+    vfs: &'a Vfs,
+    noescape: bool,
+    require_dir: bool,
+    append_slash: bool,
+    stayed_in_mount: bool,
+    out: Vec<String>,
+}
+
+impl GlobWalker<'_> {
+    fn walk(&mut self, cur_canon: &str, cur_display: &str, pat_segs: &[&str], hops: usize) {
         let Some((&seg, rest)) = pat_segs.split_first() else {
-            *stayed_in_mount = true;
+            self.stayed_in_mount = true;
             let mut result = cur_display.to_string();
-            if append_slash && !result.ends_with('/') {
+            if self.append_slash && !result.ends_with('/') {
                 result.push('/');
             }
-            out.push(result);
+            self.out.push(result);
             return;
-        };
-
-        let join_display = |base: &str, part: &str| -> String {
-            if base.is_empty() {
-                part.to_string()
-            } else {
-                format!("{base}/{part}")
-            }
         };
 
         match seg {
             "." => {
                 let next_display = join_display(cur_display, ".");
-                self.walk_glob(
-                    cur_canon,
-                    &next_display,
-                    rest,
-                    hops,
-                    noescape,
-                    require_dir,
-                    append_slash,
-                    stayed_in_mount,
-                    out,
-                );
+                self.walk(cur_canon, &next_display, rest, hops);
             }
             ".." => {
-                let Some(rel) = strip_mount_prefix(cur_canon, &self.root) else {
+                let Some(rel) = strip_mount_prefix(cur_canon, &self.vfs.root) else {
                     return;
                 };
                 if rel.is_empty() {
                     return;
                 }
-                let parent_rel = match rel.rsplit_once('/') {
-                    Some((p, _)) => p,
-                    None => "",
-                };
-                let parent_canon = self.canonical_from_rel(parent_rel);
+                let parent_rel = rel.rsplit_once('/').map_or("", |(p, _)| p);
+                let parent_canon = self.vfs.canonical_from_rel(parent_rel);
                 let next_display = join_display(cur_display, "..");
-                self.walk_glob(
-                    &parent_canon,
-                    &next_display,
-                    rest,
-                    hops,
-                    noescape,
-                    require_dir,
-                    append_slash,
-                    stayed_in_mount,
-                    out,
-                );
+                self.walk(&parent_canon, &next_display, rest, hops);
             }
             _ => {
-                let Some(rel) = strip_mount_prefix(cur_canon, &self.root) else {
+                let Some(rel) = strip_mount_prefix(cur_canon, &self.vfs.root) else {
                     return;
                 };
-                let Some(children) = self.children.get(rel) else {
-                    *stayed_in_mount = true;
+                let Some(children) = self.vfs.children.get(rel) else {
+                    self.stayed_in_mount = true;
                     return;
                 };
                 let mut matched_any = false;
                 for child in children {
-                    if !match_segment(seg, &child.name, noescape) {
+                    if !match_segment(seg, &child.name, self.noescape) {
                         continue;
                     }
                     matched_any = true;
-                    let child_canon = if cur_canon == self.root {
-                        format!("{}/{}", self.root, child.name)
-                    } else {
-                        format!("{cur_canon}/{}", child.name)
-                    };
+                    let child_canon = format!("{cur_canon}/{}", child.name);
                     let child_display = join_display(cur_display, &child.name);
 
                     if rest.is_empty() {
-                        *stayed_in_mount = true;
+                        self.stayed_in_mount = true;
                         let effective_dir = if child.is_symlink {
-                            match self.lookup_with_hops(&child_canon, None, true, hops).0 {
+                            match self.vfs.lookup_with_hops(&child_canon, None, true, hops).0 {
                                 VfsLookup::Found {
                                     node: VfsNode::Dir { .. },
                                     ..
@@ -637,139 +595,113 @@ impl Vfs {
                         } else {
                             child.is_dir
                         };
-                        if require_dir && !effective_dir {
+                        if self.require_dir && !effective_dir {
                             continue;
                         }
                         let mut result = child_display;
-                        if append_slash && effective_dir && !result.ends_with('/') {
+                        if self.append_slash && effective_dir && !result.ends_with('/') {
                             result.push('/');
                         }
-                        out.push(result);
+                        self.out.push(result);
                     } else if child.is_dir {
-                        self.walk_glob(
-                            &child_canon,
-                            &child_display,
-                            rest,
-                            hops,
-                            noescape,
-                            require_dir,
-                            append_slash,
-                            stayed_in_mount,
-                            out,
-                        );
+                        self.walk(&child_canon, &child_display, rest, hops);
                     } else if child.is_symlink {
-                        match self.lookup_with_hops(&child_canon, None, true, hops) {
+                        match self.vfs.lookup_with_hops(&child_canon, None, true, hops) {
                             (
                                 VfsLookup::Found {
                                     canonical: target_canon,
                                     node: VfsNode::Dir { .. },
                                 },
                                 next_hops,
-                            ) => {
-                                self.walk_glob(
-                                    &target_canon,
-                                    &child_display,
-                                    rest,
-                                    next_hops,
-                                    noescape,
-                                    require_dir,
-                                    append_slash,
-                                    stayed_in_mount,
-                                    out,
-                                );
-                            }
-                            _ => {
-                                *stayed_in_mount = true;
-                            }
+                            ) => self.walk(&target_canon, &child_display, rest, next_hops),
+                            _ => self.stayed_in_mount = true,
                         }
                     } else {
-                        *stayed_in_mount = true;
+                        self.stayed_in_mount = true;
                     }
                 }
                 if !matched_any {
-                    *stayed_in_mount = true;
+                    self.stayed_in_mount = true;
                 }
             }
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VfsDirError {
-    NotFound,
-    NotDir,
-    Loop,
-}
-
-fn stack_in_mount(stack: &[String], root_segs: &[&str]) -> bool {
-    stack.len() >= root_segs.len() && stack.iter().zip(root_segs.iter()).all(|(a, b)| a == b)
-}
-
-/// Recognizes the virtual mount prefix in `raw_segs` while skipping `.` components
-/// (so `/./app/*.php` matches `/app` while `/app2/*.php` returns `None`).
-fn match_mount_prefix(raw_segs: &[&str], root_segs: &[&str]) -> Option<(usize, String)> {
-    let mut matched = 0usize;
-    let mut display_parts = Vec::new();
-    for (idx, &seg) in raw_segs.iter().enumerate() {
-        if seg == "." {
-            display_parts.push(seg);
-            continue;
-        }
-        if seg == root_segs[matched] {
-            display_parts.push(seg);
-            matched += 1;
-            if matched == root_segs.len() {
-                return Some((idx + 1, format!("/{}", display_parts.join("/"))));
-            }
-        } else {
-            return None;
-        }
+fn join_display(base: &str, part: &str) -> String {
+    if base.is_empty() {
+        part.to_string()
+    } else {
+        format!("{base}/{part}")
     }
-    None
 }
 
 fn strip_mount_prefix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
     let root = root.trim_end_matches('/');
-    if path == root {
-        Some("")
-    } else {
-        path.strip_prefix(root)?.strip_prefix('/')
-    }
-}
-
-fn is_under_root(path: &str, root: &str) -> bool {
-    let clean = path.trim_end_matches('/');
-    clean == root || clean.starts_with(&format!("{root}/"))
-}
-
-/// Quickly rejects absolute patterns whose literal prefix before any `{` cannot match `root_segs`
-/// (so host patterns like `/tmp/{a,b}...` delegate as `Outside` before VFS brace limits run).
-fn pattern_may_target_mount(pattern: &str, root_segs: &[&str]) -> bool {
-    let mut matched = 0usize;
-    for seg in pattern.split('/').filter(|s| !s.is_empty()) {
-        if seg.contains('{') || seg.contains('}') {
-            return true;
+    path.strip_prefix(root).and_then(|rest| {
+        if rest.is_empty() {
+            Some("")
+        } else {
+            rest.strip_prefix('/')
         }
+    })
+}
+
+fn normalize_lexical(raw: &str, cwd: Option<&str>) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let full: Cow<'_, str> = if raw.starts_with('/') {
+        Cow::Borrowed(raw)
+    } else {
+        let base = cwd.filter(|c| !c.is_empty())?;
+        Cow::Owned(format!("{}/{raw}", base.trim_end_matches('/')))
+    };
+    let mut stack = Vec::new();
+    for seg in full.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    Some(if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    })
+}
+
+/// Recognizes the virtual mount prefix in `raw_segs` while skipping `.` components
+/// (so `/./app/*.php` matches `/app` while `/app2/*.php` returns `None`).
+fn match_mount_prefix(raw_segs: &[&str], root_seg: &str) -> Option<(usize, String)> {
+    let mut display_parts = Vec::new();
+    for (idx, &seg) in raw_segs.iter().enumerate() {
+        display_parts.push(seg);
         if seg == "." {
             continue;
         }
-        if matched < root_segs.len() {
-            if seg == root_segs[matched] {
-                matched += 1;
-                if matched == root_segs.len() {
-                    return true;
-                }
-            } else {
-                return false;
-            }
-        }
+        return (seg == root_seg).then(|| (idx + 1, format!("/{}", display_parts.join("/"))));
     }
-    matched == root_segs.len()
+    None
+}
+
+/// Quickly rejects absolute patterns whose literal prefix before any `{` cannot match `root_seg`
+/// (so host patterns like `/tmp/{a,b}...` delegate as `Outside` before VFS brace limits run).
+fn pattern_may_target_mount(pattern: &str, root_seg: &str) -> bool {
+    for seg in pattern.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." {
+            continue;
+        }
+        return seg == root_seg || seg.contains('{') || seg.contains('}');
+    }
+    false
 }
 
 fn expand_braces(pattern: &str, max_outputs: usize, max_steps: usize) -> Option<Vec<String>> {
-    let mut work: VecDeque<String> = VecDeque::new();
-    work.push_back(pattern.to_string());
+    let mut work = VecDeque::from([pattern.to_string()]);
     let mut out = Vec::new();
     let mut steps = 0usize;
 
@@ -778,14 +710,13 @@ fn expand_braces(pattern: &str, max_outputs: usize, max_steps: usize) -> Option<
         if steps > max_steps {
             return None;
         }
-        let bytes = cur.as_bytes();
         let mut depth = 0usize;
         let mut open = None;
         let mut parts = Vec::new();
         let mut part_start = 0usize;
         let mut close = None;
 
-        for (i, &b) in bytes.iter().enumerate() {
+        for (i, b) in cur.bytes().enumerate() {
             match b {
                 b'{' => {
                     if depth == 0 {
@@ -871,8 +802,7 @@ fn match_segment(pattern: &str, text: &str, noescape: bool) -> bool {
 }
 
 fn match_single_token(p: &[char], pi: usize, ch: char, noescape: bool) -> Option<usize> {
-    let &tok = p.get(pi)?;
-    match tok {
+    match *p.get(pi)? {
         '?' => Some(pi + 1),
         '[' => {
             let mut j = pi + 1;
@@ -884,19 +814,14 @@ fn match_single_token(p: &[char], pi: usize, ch: char, noescape: bool) -> Option
             let start = j;
             while j < p.len() && (p[j] != ']' || j == start) {
                 if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
-                    if ch >= p[j] && ch <= p[j + 2] {
-                        matched = true;
-                    }
+                    matched |= ch >= p[j] && ch <= p[j + 2];
                     j += 3;
                 } else {
-                    if ch == p[j] {
-                        matched = true;
-                    }
+                    matched |= ch == p[j];
                     j += 1;
                 }
             }
             if j >= p.len() || p[j] != ']' {
-                // Unclosed '[' matches literally.
                 (ch == '[').then_some(pi + 1)
             } else {
                 (matched != negate).then_some(j + 1)

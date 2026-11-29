@@ -2,12 +2,10 @@
 //! sendFile(), gRPC embedded descriptors/auth, and `--extract-dir` disk fallback.
 
 use std::fs::{self, File};
-use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use http::Method;
 use rapira_net::ListenAddr;
@@ -16,31 +14,17 @@ use tests::grpc::{Conn, ECHO_PATH, HI, Wire};
 use tests::{StatusBody, echo_descriptor_set, fixture, poll};
 
 use crate::harness::{
-    BOOT, EXIT_OK, STOP_BUDGET, http_get, logged_tcp_addr_in, php_extension, rapira_bin, signal,
+    BOOT, EXIT_OK, STOP_BUDGET, http_get, logged_tcp_addr_in, php_extension, rapira_bin,
+    scratch_dir, signal,
 };
 
 const REQ: Duration = Duration::from_secs(10);
-static WORKDIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct WorkDir(PathBuf);
 
 impl WorkDir {
     fn new() -> Self {
-        let base = std::env::temp_dir();
-        let pid = std::process::id();
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        loop {
-            let seq = WORKDIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("rapira-pack-e2e-{pid}-{nanos}-{seq}"));
-            match fs::create_dir(&dir) {
-                Ok(()) => return Self(dir),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("create exclusive workspace {}: {e}", dir.display()),
-            }
-        }
+        Self(scratch_dir())
     }
 
     fn path(&self) -> &Path {
@@ -266,13 +250,26 @@ while (true) {
     $relReadFromConfig = trim((string) file_get_contents('settings.ini'));
     $chdirBackOk = chdir('/app');
 
-    // Read-only seek beyond EOF (matches disk stream semantics).
+    // Read-only seek beyond EOF and failed-seek position preservation.
     $fh = fopen('/app/config/settings.ini', 'rb');
     $seekBeyondOk = fseek($fh, 100, SEEK_SET) === 0;
     $seekBeyondPos = ftell($fh);
     $readBeyondEof = fread($fh, 10);
     $seekNegRejected = fseek($fh, -1, SEEK_SET) === -1;
+    $seekPosAfterNeg = ftell($fh);
+    $seekCurAfterNeg = fseek($fh, 0, SEEK_CUR) === 0;
     fclose($fh);
+
+    // USE_PATH fopen from VFS CWD falls back to host include_path entries.
+    $hostIncFile = $tmpDir . '/host-inc.txt';
+    file_put_contents($hostIncFile, 'host-inc-ok');
+    $prevIncPath = get_include_path();
+    set_include_path('.' . PATH_SEPARATOR . $tmpDir);
+    $incFh = fopen('host-inc.txt', 'rb', true);
+    $hostIncRead = is_resource($incFh) ? stream_get_contents($incFh) : false;
+    if (is_resource($incFh)) { fclose($incFh); }
+    set_include_path($prevIncPath);
+    unlink($hostIncFile);
 
     // GlobIterator checks.
     $git = new GlobIterator('/app/config/packages/*.yaml');
@@ -354,6 +351,9 @@ while (true) {
         'seek_beyond_pos' => $seekBeyondPos,
         'read_beyond_eof' => $readBeyondEof,
         'seek_neg_rejected' => $seekNegRejected,
+        'seek_pos_after_neg' => $seekPosAfterNeg,
+        'seek_cur_after_neg' => $seekCurAfterNeg,
+        'host_inc_read' => $hostIncRead,
         'precision' => ini_get('precision'),
         'opcache_validate_timestamps' => ini_get('opcache.validate_timestamps'),
         'op_enabled' => $opEnabled,
@@ -478,6 +478,9 @@ while (true) {
     assert_eq!(v["seek_beyond_pos"], 100);
     assert_eq!(v["read_beyond_eof"], "");
     assert_eq!(v["seek_neg_rejected"], true);
+    assert_eq!(v["seek_pos_after_neg"], 100);
+    assert_eq!(v["seek_cur_after_neg"], true);
+    assert_eq!(v["host_inc_read"], "host-inc-ok");
     assert_eq!(v["precision"], "7");
     assert_eq!(
         v["opcache_validate_timestamps"], "0",
@@ -581,9 +584,10 @@ while (true) {
     fs::remove_dir_all(&app).unwrap();
 
     let extract_dir = work.path().join("extracted");
-    let expected_dir = fs::canonicalize(work.path())
+    let expected_parent = fs::canonicalize(work.path())
         .unwrap_or_else(|_| work.path().to_path_buf())
         .join("extracted");
+    let mut first_dir: Option<PathBuf> = None;
 
     // Run twice against the same --extract-dir to confirm idempotent reuse without rewriting files.
     for run in 0..2 {
@@ -597,23 +601,29 @@ while (true) {
         let StatusBody { status, body } = http_get(srv.addr, "/", REQ).expect("GET /");
         assert_eq!(status, 200, "run {run}: {}", srv.log());
         let v: Value = serde_json::from_slice(&body).unwrap();
+        let dir = PathBuf::from(v["dir"].as_str().unwrap());
         assert_eq!(
-            Path::new(v["dir"].as_str().unwrap()),
-            expected_dir,
+            dir.parent(),
+            Some(expected_parent.as_path()),
             "run {run}: {v}"
         );
         assert_eq!(v["writable"], true, "run {run}");
         assert_eq!(v["precision"], "6", "run {run}");
-        assert!(extract_dir.join(".rapira-bundle.sha256").is_file());
         srv.stop();
 
         if run == 0 {
-            fs::write(extract_dir.join("unused.txt"), "sentinel").unwrap();
+            fs::write(dir.join("unused.txt"), "sentinel").unwrap();
+            first_dir = Some(dir);
         } else {
             assert_eq!(
-                fs::read_to_string(extract_dir.join("unused.txt")).unwrap(),
+                Some(&dir),
+                first_dir.as_ref(),
+                "second launch must reuse the same content-addressed directory"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("unused.txt")).unwrap(),
                 "sentinel",
-                "second launch must reuse marker without rewriting extracted files"
+                "second launch must reuse extracted files without rewriting them"
             );
         }
     }

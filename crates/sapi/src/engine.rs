@@ -19,6 +19,8 @@ pub enum PhpIni {
     /// Use PHP's standard INI discovery (`PHPRC` and compiled-in path).
     #[default]
     Default,
+    /// Ignore host `php.ini` and scan directories unless `PHPRC` is set.
+    Isolated,
     /// Inline `php.ini` content loaded from an embedded bundle.
     Inline(String),
     /// Explicit `php.ini` file path (for `--extract-dir` bundles).
@@ -172,9 +174,9 @@ impl Engine {
 
         let mut ini_entries_buf = String::new();
         match php_ini {
-            PhpIni::Default => {
-                if vfs_active && !has_phprc {
-                    // Isolate standalone VFS runs from host /etc/php.ini and scan dirs unless PHPRC is set.
+            PhpIni::Default => {}
+            PhpIni::Isolated => {
+                if !has_phprc {
                     module.php_ini_ignore = 1;
                 }
             }

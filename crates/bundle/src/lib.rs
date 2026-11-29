@@ -12,7 +12,8 @@ use anyhow::ensure;
 use bytes::Bytes;
 
 pub use archive::{
-    Bundle, Entry, EntryKind, Manifest, PackOptions, decode, extract_to_dir, pack_dir,
+    Bundle, Entry, EntryKind, ExtractedBundle, Manifest, PackOptions, decode, extract_to_dir,
+    pack_dir,
 };
 pub use embed::{
     binary_has_embedded_bundle, embed_into_binary, has_embedded_bundle, load_embedded,
@@ -41,38 +42,31 @@ pub fn active_vfs() -> Option<&'static Arc<Vfs>> {
     ACTIVE_VFS.get()
 }
 
-/// Returns `Some(Ok(meta))` if `path` resolves inside the active VFS, `Some(Err(_))` on a VFS error,
-/// or `None` when no VFS is active or `path` is outside `/app`.
-pub fn vfs_stat(path: &Path) -> Option<io::Result<VfsMeta>> {
+fn vfs_lookup(path: &Path) -> Option<io::Result<(String, &'static vfs::VfsNode)>> {
     let vfs = active_vfs()?;
     let raw = path.to_str()?;
     match vfs.lookup(raw, None, true) {
         VfsLookup::Outside => None,
         VfsLookup::NotFound => Some(Err(io::Error::from(io::ErrorKind::NotFound))),
         VfsLookup::Loop => Some(Err(io::Error::from_raw_os_error(libc::ELOOP))),
-        VfsLookup::Found { node, .. } => Some(Ok(node.meta())),
+        VfsLookup::Found { canonical, node } => Some(Ok((canonical, node))),
     }
+}
+
+/// Returns `Some(Ok(meta))` if `path` resolves inside the active VFS, `Some(Err(_))` on a VFS error,
+/// or `None` when no VFS is active or `path` is outside `/app`.
+pub fn vfs_stat(path: &Path) -> Option<io::Result<VfsMeta>> {
+    Some(vfs_lookup(path)?.map(|(_, node)| node.meta()))
 }
 
 /// Returns `Some(Ok((bytes, meta)))` for a regular file in the active VFS, `Some(Err(_))` on a VFS error
 /// (including `IsADirectory` for directories), or `None` when no VFS is active or `path` is outside `/app`.
 pub fn vfs_open_file(path: &Path) -> Option<io::Result<(Bytes, VfsMeta)>> {
-    let vfs = active_vfs()?;
-    let raw = path.to_str()?;
-    match vfs.lookup(raw, None, true) {
-        VfsLookup::Outside => None,
-        VfsLookup::NotFound => Some(Err(io::Error::from(io::ErrorKind::NotFound))),
-        VfsLookup::Loop => Some(Err(io::Error::from_raw_os_error(libc::ELOOP))),
-        VfsLookup::Found {
-            node: vfs::VfsNode::File { data, meta },
-            ..
-        } => Some(Ok((data.clone(), *meta))),
-        VfsLookup::Found {
-            node: vfs::VfsNode::Dir { .. },
-            ..
-        } => Some(Err(io::Error::from(io::ErrorKind::IsADirectory))),
-        VfsLookup::Found { .. } => Some(Err(io::Error::from(io::ErrorKind::NotFound))),
-    }
+    Some(vfs_lookup(path)?.and_then(|(_, node)| match node {
+        vfs::VfsNode::File { data, meta } => Ok((data.clone(), *meta)),
+        vfs::VfsNode::Dir { .. } => Err(io::Error::from(io::ErrorKind::IsADirectory)),
+        vfs::VfsNode::Symlink { .. } => Err(io::Error::from(io::ErrorKind::NotFound)),
+    }))
 }
 
 /// Reads a file from the active VFS when `path` is under `/app`, otherwise from `std::fs`.
@@ -91,15 +85,8 @@ pub fn read_to_string(path: &Path) -> io::Result<String> {
 
 /// Resolves the canonical path through the active VFS when under `/app`, otherwise `std::fs::canonicalize`.
 pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
-    if let Some(vfs) = active_vfs()
-        && let Some(raw) = path.to_str()
-    {
-        match vfs.lookup(raw, None, true) {
-            VfsLookup::Found { canonical, .. } => return Ok(PathBuf::from(canonical)),
-            VfsLookup::NotFound => return Err(io::Error::from(io::ErrorKind::NotFound)),
-            VfsLookup::Loop => return Err(io::Error::from_raw_os_error(libc::ELOOP)),
-            VfsLookup::Outside => {}
-        }
+    if let Some(res) = vfs_lookup(path) {
+        return res.map(|(canonical, _)| PathBuf::from(canonical));
     }
     std::fs::canonicalize(path)
 }
@@ -427,58 +414,41 @@ mod tests {
             GlobLookup::Matches(vec!["/app/no-match-*.php".to_string()])
         );
 
-        // Extract to directory and verify idempotency.
+        // Extract to directory and verify content-addressed idempotency.
         let out = temp_dir("extract");
-        let cfg_path = extract_to_dir(&bundle, &out).unwrap();
-        assert_eq!(cfg_path, out.join("rapira.toml"));
+        let extracted = extract_to_dir(&bundle, &out).unwrap();
+        assert_eq!(extracted.root.parent(), Some(out.as_ref()));
+        assert_eq!(extracted.config, extracted.root.join("rapira.toml"));
+        assert_eq!(extracted.php_ini, Some(extracted.root.join("php.ini")));
         assert_eq!(
-            fs::read_to_string(out.join("public/hello.txt")).unwrap(),
+            fs::read_to_string(extracted.root.join("public/hello.txt")).unwrap(),
             "hello-vfs"
         );
         #[cfg(unix)]
         assert_eq!(
-            fs::read_to_string(out.join("public/sub/link.txt")).unwrap(),
+            fs::read_to_string(extracted.root.join("public/sub/link.txt")).unwrap(),
             "hello-vfs"
         );
-        // Second call hits marker fast path without rewriting extracted files.
+        // Second call reuses the published hash directory without rewriting files.
         let known_mtime = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-        let probe_file = out.join("public/hello.txt");
+        let probe_file = extracted.root.join("public/hello.txt");
         fs::OpenOptions::new()
             .write(true)
             .open(&probe_file)
             .unwrap()
             .set_modified(known_mtime)
             .unwrap();
-        let cfg_path2 = extract_to_dir(&bundle, &out).unwrap();
-        assert_eq!(cfg_path2, cfg_path);
+        let extracted2 = extract_to_dir(&bundle, &out).unwrap();
+        assert_eq!(extracted2, extracted);
         assert_eq!(
             fs::metadata(&probe_file).unwrap().modified().unwrap(),
             known_mtime
         );
-
-        let _ = fs::remove_dir_all(&src);
-        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]
-    fn manifest_rejects_reserved_metadata_and_oversized_payload() {
-        // 1. Packing a directory containing the reserved marker filename (any case) must fail.
-        for reserved in [".rapira-bundle.sha256", ".RAPIRA-BUNDLE.lock"] {
-            let src = temp_dir("reserved");
-            fs::write(
-                src.join("rapira.toml"),
-                "[http]\nlisten = \"127.0.0.1:8000\"\n",
-            )
-            .unwrap();
-            fs::write(src.join(reserved), "user-file").unwrap();
-            let err = pack_dir(&src, &PackOptions::default()).unwrap_err();
-            assert!(
-                err.to_string().contains("reserved extraction metadata"),
-                "{reserved}: unexpected error: {err}"
-            );
-        }
-
-        // 2. Oversized declared payload_size in manifest must fail validation before decompression.
+    fn manifest_rejects_oversized_payload_and_zstd_bomb() {
+        // 1. Oversized declared payload_size in manifest must fail validation before decompression.
         let oversized = Manifest {
             root: VIRTUAL_ROOT.to_string(),
             config: "rapira.toml".to_string(),
@@ -503,7 +473,7 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // 3. Decompression stops when compressed stream expands past manifest.payload_size.
+        // 2. Decompression stops when compressed stream expands past manifest.payload_size.
         let small_payload = b"[http]\n";
         let big_payload = vec![b'A'; 256 * 1024];
         let big_compressed = zstd::stream::encode_all(&big_payload[..], 3).unwrap();
@@ -541,35 +511,73 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    fn mem_manifest(
+        config: &str,
+        php_ini: Option<&str>,
+        files: &[&str],
+        dirs: &[&str],
+        symlinks: &[(&str, &str)],
+    ) -> Manifest {
+        let mut entries = Vec::new();
+        for &d in dirs {
+            entries.push(Entry {
+                path: d.to_string(),
+                kind: EntryKind::Dir,
+                mode: 0o755,
+                mtime: 1,
+            });
+        }
+        for &f in files {
+            entries.push(Entry {
+                path: f.to_string(),
+                kind: EntryKind::File {
+                    offset: 0,
+                    size: 0,
+                    sha256: archive::sha256_hex(b""),
+                },
+                mode: 0o644,
+                mtime: 1,
+            });
+        }
+        for &(path, target) in symlinks {
+            entries.push(Entry {
+                path: path.to_string(),
+                kind: EntryKind::Symlink {
+                    target: target.to_string(),
+                },
+                mode: 0o777,
+                mtime: 1,
+            });
+        }
+        Manifest {
+            root: VIRTUAL_ROOT.to_string(),
+            config: config.to_string(),
+            php_ini: php_ini.map(str::to_string),
+            created_at: 1,
+            payload_sha256: archive::sha256_hex(b""),
+            payload_size: 0,
+            entries,
+        }
+    }
+
     #[test]
     fn manifest_resolves_config_and_ini_through_directory_symlink() {
-        let src = temp_dir("dir-symlink-config");
-        fs::create_dir_all(src.join("release")).unwrap();
-        fs::write(
-            src.join("release/rapira.toml"),
-            "[http]\nlisten = \"127.0.0.1:0\"\n",
-        )
-        .unwrap();
-        fs::write(src.join("release/php.ini"), "precision = 8\n").unwrap();
-        std::os::unix::fs::symlink("release", src.join("current")).unwrap();
-
-        let opts = PackOptions {
-            config: "current/rapira.toml".to_string(),
-            php_ini: Some("current/php.ini".to_string()),
-            compression_level: 3,
-            skip_output: None,
-        };
-        let encoded = pack_dir(&src, &opts).unwrap();
-        let bundle = decode(&encoded).unwrap();
-        let vfs = Vfs::from_bundle(&bundle);
+        let manifest = mem_manifest(
+            "current/rapira.toml",
+            Some("current/php.ini"),
+            &["release/rapira.toml", "release/php.ini"],
+            &["release"],
+            &[("current", "release")],
+        );
+        archive::validate_manifest(&manifest).unwrap();
+        let vfs = Vfs::from_manifest_only(&manifest);
         assert!(matches!(
             vfs.lookup(vfs.config_path(), None, true),
             VfsLookup::Found { ref canonical, .. } if canonical == "/app/release/rapira.toml"
         ));
 
         // Symlink config target with trailing slash requires a directory and must be rejected.
-        let mut bad_manifest = bundle.manifest.clone();
+        let mut bad_manifest = manifest;
         bad_manifest.entries.push(Entry {
             path: "settings".to_string(),
             kind: EntryKind::Symlink {
@@ -580,13 +588,10 @@ mod tests {
         });
         bad_manifest.config = "settings".to_string();
         assert!(archive::validate_manifest(&bad_manifest).is_err());
-
-        let _ = fs::remove_dir_all(&src);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn extract_to_dir_retires_stale_entries_and_enforces_containment() {
+    fn extract_to_dir_isolates_versions_and_handles_concurrency() {
         let src_a = temp_dir("ext-a");
         fs::create_dir_all(src_a.join("public")).unwrap();
         fs::write(
@@ -605,162 +610,53 @@ mod tests {
             "[http]\nlisten = \"127.0.0.1:0\"\n",
         )
         .unwrap();
-        fs::write(src_b.join("only_b.php"), "<?php echo 'b';").unwrap();
         fs::write(src_b.join("public/keep.php"), "<?php echo 'v2';").unwrap();
         let bundle_b = decode(&pack_dir(&src_b, &PackOptions::default()).unwrap()).unwrap();
 
-        let src_c = temp_dir("ext-c");
-        fs::write(
-            src_c.join("rapira.toml"),
-            "[http]\nlisten = \"127.0.0.1:0\"\n",
-        )
-        .unwrap();
-        let bundle_c = decode(&pack_dir(&src_c, &PackOptions::default()).unwrap()).unwrap();
-
-        // 1. Upgrade retires removed files while preserving unrelated operator files.
+        // Upgrades land in distinct content-addressed subdirectories without stale files.
         let dest = temp_dir("ext-upgrade");
-        extract_to_dir(&bundle_a, &dest).unwrap();
-        fs::create_dir_all(dest.join("var")).unwrap();
-        fs::write(dest.join("var/operator.log"), "keep-me").unwrap();
-
-        extract_to_dir(&bundle_b, &dest).unwrap();
-        assert!(!dest.join("public/old.php").exists());
+        let ext_a = extract_to_dir(&bundle_a, &dest).unwrap();
+        let ext_b = extract_to_dir(&bundle_b, &dest).unwrap();
+        assert_ne!(ext_a.root, ext_b.root);
+        assert!(ext_a.root.join("public/old.php").is_file());
+        assert!(!ext_b.root.join("public/old.php").exists());
         assert_eq!(
-            fs::read_to_string(dest.join("public/keep.php")).unwrap(),
+            fs::read_to_string(ext_b.root.join("public/keep.php")).unwrap(),
             "<?php echo 'v2';"
         );
-        assert_eq!(
-            fs::read_to_string(dest.join("var/operator.log")).unwrap(),
-            "keep-me"
-        );
 
-        // 2. Existing symlink or FIFO at marker path is replaced atomically without blocking or modifying target.
-        let outside = temp_dir("ext-outside");
-        let victim = outside.join("victim.txt");
-        fs::write(&victim, "untouched").unwrap();
-        fs::remove_file(dest.join(".rapira-bundle.sha256")).unwrap();
-        std::os::unix::fs::symlink(&victim, dest.join(".rapira-bundle.sha256")).unwrap();
-        extract_to_dir(&bundle_b, &dest).unwrap();
-        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
-        assert!(
-            !fs::symlink_metadata(dest.join(".rapira-bundle.sha256"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-
-        let fifo_marker = dest.join(".rapira-bundle.sha256");
-        fs::remove_file(&fifo_marker).unwrap();
-        let c_fifo = std::ffi::CString::new(fifo_marker.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: `c_fifo` is a NUL-terminated path inside our temp directory.
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-        extract_to_dir(&bundle_b, &dest).unwrap();
-        assert!(
-            fs::symlink_metadata(&fifo_marker)
-                .unwrap()
-                .file_type()
-                .is_file()
-        );
-
-        // 3. Existing directory symlink in destination must be rejected and cannot redirect writes.
-        let poisoned = temp_dir("ext-poisoned");
-        std::os::unix::fs::symlink(&outside, poisoned.join("public")).unwrap();
-        assert!(extract_to_dir(&bundle_b, &poisoned).is_err());
-        assert!(!outside.join("keep.php").exists());
-
-        // 4. Failed upgrade invalidates marker, and rollback to A retires partial B-only writes.
-        let fail_dir = temp_dir("ext-fail-invalidation");
-        extract_to_dir(&bundle_a, &fail_dir).unwrap();
-        assert!(fail_dir.join(".rapira-bundle.sha256").is_file());
-        // Replace public with a symlink so extracting B writes only_b.php then fails before publishing marker.
-        fs::remove_dir_all(fail_dir.join("public")).unwrap();
-        std::os::unix::fs::symlink(&outside, fail_dir.join("public")).unwrap();
-        assert!(extract_to_dir(&bundle_b, &fail_dir).is_err());
-        assert!(!fail_dir.join(".rapira-bundle.sha256").exists());
-        // Simulate partial B-only artifact left on disk, fix public, and roll back to A.
-        fs::write(fail_dir.join("only_b.php"), "partial").unwrap();
-        fs::remove_file(fail_dir.join("public")).unwrap();
-        extract_to_dir(&bundle_a, &fail_dir).unwrap();
-        assert!(!fail_dir.join("only_b.php").exists());
-        assert!(fail_dir.join("public/old.php").is_file());
-
-        // 5. Stale-file retirement permission failure must abort upgrade before publishing marker.
-        // SAFETY: `geteuid` is always safe to call.
-        if unsafe { libc::geteuid() } != 0 {
-            use std::os::unix::fs::PermissionsExt;
-            struct ModeRestore(PathBuf);
-            impl Drop for ModeRestore {
-                fn drop(&mut self) {
-                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
-                }
-            }
-            let perm_dir = temp_dir("ext-perm-fail");
-            extract_to_dir(&bundle_a, &perm_dir).unwrap();
-            let public_dir = perm_dir.join("public");
-            fs::set_permissions(&public_dir, fs::Permissions::from_mode(0o555)).unwrap();
-            let _restore = ModeRestore(public_dir);
-            assert!(extract_to_dir(&bundle_c, &perm_dir).is_err());
-            assert!(!perm_dir.join(".rapira-bundle.sha256").exists());
-            assert!(perm_dir.join("public/old.php").is_file());
-        }
-
-        // 6. Concurrent extractors on the same destination serialize and keep files and marker consistent.
+        // Concurrent extractors publishing the same bundle race safely on atomic rename.
         let conc_dir = temp_dir("ext-concurrent");
-        let a_clone = bundle_a.clone();
-        let b_clone = bundle_b.clone();
-        let d1 = conc_dir.to_path_buf();
-        let d2 = conc_dir.to_path_buf();
-        let t1 = std::thread::spawn(move || extract_to_dir(&a_clone, &d1).unwrap());
-        let t2 = std::thread::spawn(move || extract_to_dir(&b_clone, &d2).unwrap());
-        t1.join().unwrap();
-        t2.join().unwrap();
-        let marker_json: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(conc_dir.join(".rapira-bundle.sha256")).unwrap(),
-        )
-        .unwrap();
-        let keep_text = fs::read_to_string(conc_dir.join("public/keep.php")).unwrap();
-        if keep_text == "<?php echo 'v2';" {
-            assert!(!conc_dir.join("public/old.php").exists());
-            assert_eq!(
-                marker_json["hash"].as_str(),
-                Some(
-                    archive::bundle_identity_hash(&bundle_b.manifest)
-                        .unwrap()
-                        .as_str()
-                )
-            );
-        } else {
-            assert_eq!(keep_text, "<?php echo 'v1';");
-            assert!(conc_dir.join("public/old.php").is_file());
-            assert_eq!(
-                marker_json["hash"].as_str(),
-                Some(
-                    archive::bundle_identity_hash(&bundle_a.manifest)
-                        .unwrap()
-                        .as_str()
-                )
-            );
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let b = bundle_a.clone();
+                let d = conc_dir.to_path_buf();
+                std::thread::spawn(move || extract_to_dir(&b, &d).unwrap())
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for res in &results[1..] {
+            assert_eq!(res, &results[0]);
         }
+        assert!(results[0].root.join("public/old.php").is_file());
+        // No staging temp directories remain after publish.
+        let entries: Vec<_> = fs::read_dir(&conc_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn vfs_lookup_resolves_components_before_parent_traversal() {
-        let src = temp_dir("vfs-dotdot");
-        fs::create_dir_all(src.join("sub/deep")).unwrap();
-        fs::write(
-            src.join("rapira.toml"),
-            "[http]\nlisten = \"127.0.0.1:0\"\n",
-        )
-        .unwrap();
-        fs::write(src.join("note.txt"), "root-note").unwrap();
-        fs::write(src.join("sub/note.txt"), "sub-note").unwrap();
-        fs::write(src.join("worker.php"), "<?php").unwrap();
-        std::os::unix::fs::symlink("sub/deep", src.join("link")).unwrap();
-        std::os::unix::fs::symlink("link/../note.txt", src.join("via-target.txt")).unwrap();
-
-        let bundle = decode(&pack_dir(&src, &PackOptions::default()).unwrap()).unwrap();
-        let vfs = Vfs::from_bundle(&bundle);
+        let manifest = mem_manifest(
+            "rapira.toml",
+            None,
+            &["rapira.toml", "note.txt", "sub/note.txt", "worker.php"],
+            &["sub/deep"],
+            &[("link", "sub/deep"), ("via-target.txt", "link/../note.txt")],
+        );
+        let vfs = Vfs::from_manifest_only(&manifest);
 
         enum Want {
             Found(&'static str),
@@ -815,33 +711,116 @@ mod tests {
                 (got, _) => panic!("{}: unexpected lookup result {got:?}", case.name),
             }
         }
-        let _ = fs::remove_dir_all(&src);
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn vfs_open_basedir_cases() {
+        let manifest = mem_manifest(
+            "rapira.toml",
+            None,
+            &[
+                "rapira.toml",
+                "public/asset.txt",
+                "public2/other.txt",
+                "config/secret.txt",
+            ],
+            &["public", "public2", "config"],
+            &[("publink", "public")],
+        );
+        let vfs = Vfs::from_manifest_only(&manifest);
+
+        struct Case {
+            name: &'static str,
+            path: &'static str,
+            open_basedir: &'static str,
+            cwd: Option<&'static str>,
+            want: bool,
+        }
+        let cases = [
+            Case {
+                name: "root ancestor allows virtual paths",
+                path: "/app/public/asset.txt",
+                open_basedir: "/",
+                cwd: Some("/app"),
+                want: true,
+            },
+            Case {
+                name: "matching virtual dir allows child",
+                path: "/app/public/asset.txt",
+                open_basedir: "/app/public",
+                cwd: Some("/app"),
+                want: true,
+            },
+            Case {
+                name: "sibling prefix without separator boundary is denied",
+                path: "/app/public2/other.txt",
+                open_basedir: "/app/public",
+                cwd: Some("/app"),
+                want: false,
+            },
+            Case {
+                name: "different virtual dir is denied",
+                path: "/app/config/secret.txt",
+                open_basedir: "/app/public",
+                cwd: Some("/app"),
+                want: false,
+            },
+            Case {
+                name: "symlink entry in open_basedir resolves inside VFS",
+                path: "/app/public/asset.txt",
+                open_basedir: "/app/publink",
+                cwd: Some("/app"),
+                want: true,
+            },
+            Case {
+                name: "relative dot entry uses virtual CWD",
+                path: "/app/public/asset.txt",
+                open_basedir: ".",
+                cwd: Some("/app/public"),
+                want: true,
+            },
+            Case {
+                name: "file entry allows exact file only",
+                path: "/app/public/asset.txt",
+                open_basedir: "/app/public/asset.txt",
+                cwd: Some("/app"),
+                want: true,
+            },
+            Case {
+                name: "unmatched traversal pattern cannot escape open_basedir",
+                path: "/app/public/../config/secret.txt",
+                open_basedir: "/app/public",
+                cwd: Some("/app"),
+                want: false,
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                vfs.check_open_basedir(case.path, case.open_basedir, case.cwd),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
     #[test]
     fn vfs_glob_handles_trailing_slash_mount_boundary_dir_symlinks_and_wildcards() {
-        let src = temp_dir("vfs-glob-edge");
-        fs::create_dir_all(src.join("public/assets")).unwrap();
-        fs::create_dir_all(src.join("release")).unwrap();
-        fs::write(
-            src.join("rapira.toml"),
-            "[http]\nlisten = \"127.0.0.1:0\"\n",
-        )
-        .unwrap();
-        fs::write(src.join("worker.php"), "<?php").unwrap();
-        fs::write(src.join("public/logo.png"), "png").unwrap();
-        fs::write(src.join("release/main.php"), "<?php").unwrap();
-        fs::write(
-            src.join("release/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt"),
-            "x",
-        )
-        .unwrap();
-        std::os::unix::fs::symlink("release", src.join("current")).unwrap();
-        std::os::unix::fs::symlink(".", src.join("home")).unwrap();
-
-        let bundle = decode(&pack_dir(&src, &PackOptions::default()).unwrap()).unwrap();
-        let vfs = Vfs::from_bundle(&bundle);
+        let manifest = mem_manifest(
+            "rapira.toml",
+            None,
+            &[
+                "rapira.toml",
+                "worker.php",
+                "public/logo.png",
+                "release/main.php",
+                "release/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt",
+            ],
+            &["public/assets", "release"],
+            &[("current", "release"), ("home", ".")],
+        );
+        let vfs = Vfs::from_manifest_only(&manifest);
 
         let hops_40 = format!("/app/{}release/main.php", "home/".repeat(40));
         let hops_41 = format!("/app/{}release/main.php", "home/".repeat(41));
@@ -934,7 +913,6 @@ mod tests {
                 case.name
             );
         }
-        let _ = fs::remove_dir_all(&src);
     }
 
     #[test]
