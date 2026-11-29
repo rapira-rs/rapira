@@ -16,6 +16,12 @@ pub(crate) struct FileConfig {
     log: LogSettings,
 }
 
+impl FileConfig {
+    pub(crate) fn has_plugin(&self) -> bool {
+        self.http.is_some() || self.grpc.is_some()
+    }
+}
+
 #[derive(Debug)]
 pub struct Settings {
     pub http: Option<rapira_http::config::Settings>,
@@ -26,7 +32,7 @@ pub struct Settings {
 }
 
 pub fn resolve(path: &Path) -> anyhow::Result<Settings> {
-    let text = std::fs::read_to_string(path)
+    let text = rapira_bundle::read_to_string(path)
         .with_context(|| format!("reading config file {}", path.display()))?;
     let file: FileConfig =
         toml::from_str(&text).with_context(|| format!("parsing config file {}", path.display()))?;

@@ -83,7 +83,7 @@ impl Drop for Server {
 }
 
 /// The root package builds the binary. Use `RAPIRA_BIN`, or find `rapira` in a directory above the test binary. Make a relative path absolute because the server starts in the scratch directory.
-fn rapira_bin() -> PathBuf {
+pub fn rapira_bin() -> PathBuf {
     if let Ok(p) = std::env::var("RAPIRA_BIN") {
         if !p.contains('/') {
             return PathBuf::from(p);
