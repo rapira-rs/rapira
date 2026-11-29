@@ -150,7 +150,7 @@ fn packed_binary_serves_http_opcache_static_and_sendfile() {
     )
     .unwrap();
 
-    let opcache_load = php_extension("opcache")
+    let opcache_load = php_extension("opcache.so")
         .map(|p| format!("zend_extension = \"{}\"\n", p.display()))
         .unwrap_or_default();
     fs::write(
