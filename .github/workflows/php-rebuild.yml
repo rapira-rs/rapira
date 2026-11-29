@@ -46,17 +46,21 @@ jobs:
                   TAG=$(gh release view --json tagName --jq .tagName)
                   SELECTED=""
                   for MINOR in $PHP_MINORS; do
-                      # A release moves php<minor> last. A php<minor> tag without a base annotation comes from a root Dockerfile without the PHP_IMAGE argument.
-                      INDEX=$(docker buildx imagetools inspect --raw "$IMAGE:php$MINOR" || true)
-                      HAVE=$(jq -r '.annotations["org.opencontainers.image.base.digest"] // empty' <<< "$INDEX")
-                      BASE=$(jq -r '.annotations["org.opencontainers.image.base.name"] // empty' <<< "$INDEX")
-                      if [ -z "$HAVE" ] || [ -z "$BASE" ]; then
-                          echo "PHP $MINOR: php$MINOR has no base annotation, skip"
-                          continue
-                      fi
-                      CURRENT=$(docker buildx imagetools inspect "$BASE" --format '{{json .Manifest}}' | jq -er .digest)
-                      echo "PHP $MINOR: php$MINOR is built on $HAVE; $BASE is $CURRENT"
-                      [ "$HAVE" = "$CURRENT" ] || SELECTED="$SELECTED $MINOR"
+                      REBUILD=0
+                      # A release moves php<minor> last. Tags without a base annotation come from an older release.
+                      for TAG_NAME in "$IMAGE:php$MINOR" "$IMAGE:php$MINOR-distroless"; do
+                          INDEX=$(docker buildx imagetools inspect --raw "$TAG_NAME" || true)
+                          HAVE=$(jq -r '.annotations["org.opencontainers.image.base.digest"] // empty' <<< "$INDEX")
+                          BASE=$(jq -r '.annotations["org.opencontainers.image.base.name"] // empty' <<< "$INDEX")
+                          if [ -z "$HAVE" ] || [ -z "$BASE" ]; then
+                              echo "PHP $MINOR ($TAG_NAME): no base annotation, skip"
+                              continue
+                          fi
+                          CURRENT=$(docker buildx imagetools inspect "$BASE" --format '{{json .Manifest}}' | jq -er .digest)
+                          echo "PHP $MINOR ($TAG_NAME): built on $HAVE; $BASE is $CURRENT"
+                          [ "$HAVE" = "$CURRENT" ] || REBUILD=1
+                      done
+                      [ "$REBUILD" = 0 ] || SELECTED="$SELECTED $MINOR"
                   done
                   {
                       echo "tag=$TAG"

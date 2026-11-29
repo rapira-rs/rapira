@@ -55,6 +55,8 @@ jobs:
         outputs:
             matrix: ${{ steps.base.outputs.matrix }}
             php: ${{ steps.base.outputs.php }}
+            distroless_name: ${{ steps.base.outputs.distroless_name }}
+            distroless_digest: ${{ steps.base.outputs.distroless_digest }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -97,6 +99,15 @@ jobs:
                       echo "matrix=$(jq -cs . images.json)"
                       echo "php=$(jq -rs 'map(.php) | join(" ")' images.json)"
                   } >> "$GITHUB_OUTPUT"
+                  DISTROLESS=$(sed -n 's/^ARG DISTROLESS_IMAGE=//p' Dockerfile)
+                  if [ -n "$DISTROLESS" ] && grep -q '^FROM .* AS runtime-distroless$' Dockerfile; then
+                      DISTROLESS_DIGEST=$(docker buildx imagetools inspect "$DISTROLESS" --format '{{json .Manifest}}' | jq -er .digest)
+                      echo "distroless: $DISTROLESS@$DISTROLESS_DIGEST"
+                      {
+                          echo "distroless_name=$DISTROLESS"
+                          echo "distroless_digest=$DISTROLESS_DIGEST"
+                      } >> "$GITHUB_OUTPUT"
+                  fi
 
     build:
         needs: resolve
@@ -133,6 +144,33 @@ jobs:
                   tags: ${{ env.IMAGE }}:${{ inputs.version }}-php${{ matrix.image.php }}-${{ matrix.arch }}
                   cache-from: type=gha,scope=${{ matrix.image.php }}-${{ matrix.arch }}
                   cache-to: type=gha,mode=max,scope=${{ matrix.image.php }}-${{ matrix.arch }}
+            - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+              if: needs.resolve.outputs.distroless_digest != ''
+              with:
+                  context: .
+                  target: runtime-distroless
+                  build-args: |
+                      PHP_IMAGE=${{ matrix.image.name }}@${{ matrix.image.digest }}
+                      DISTROLESS_IMAGE=${{ needs.resolve.outputs.distroless_name }}@${{ needs.resolve.outputs.distroless_digest }}
+                  load: true
+                  push: false
+                  tags: rapira-distroless-test:php${{ matrix.image.php }}
+                  cache-from: type=gha,scope=${{ matrix.image.php }}-${{ matrix.arch }}
+            - name: Test Distroless image
+              if: needs.resolve.outputs.distroless_digest != ''
+              shell: bash
+              run: sh .github/test-distroless.sh "rapira-distroless-test:php${{ matrix.image.php }}" "${{ matrix.image.php }}"
+            - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+              if: needs.resolve.outputs.distroless_digest != ''
+              with:
+                  context: .
+                  target: runtime-distroless
+                  build-args: |
+                      PHP_IMAGE=${{ matrix.image.name }}@${{ matrix.image.digest }}
+                      DISTROLESS_IMAGE=${{ needs.resolve.outputs.distroless_name }}@${{ needs.resolve.outputs.distroless_digest }}
+                  push: true
+                  tags: ${{ env.IMAGE }}:${{ inputs.version }}-php${{ matrix.image.php }}-distroless-${{ matrix.arch }}
+                  cache-from: type=gha,scope=${{ matrix.image.php }}-${{ matrix.arch }}
 
     merge:
         needs: [resolve, build]
@@ -157,6 +195,8 @@ jobs:
                   PHP: ${{ matrix.image.php }}
                   BASE_NAME: ${{ matrix.image.name }}
                   BASE_DIGEST: ${{ matrix.image.digest }}
+                  DISTROLESS_NAME: ${{ needs.resolve.outputs.distroless_name }}
+                  DISTROLESS_DIGEST: ${{ needs.resolve.outputs.distroless_digest }}
                   V: ${{ inputs.version }}
                   ALIAS: ${{ inputs.alias }}
               run: |
@@ -168,3 +208,12 @@ jobs:
                     --annotation "index:org.opencontainers.image.base.name=$BASE_NAME" \
                     --annotation "index:org.opencontainers.image.base.digest=$BASE_DIGEST" \
                     "$IMAGE:$V-php$PHP-amd64" "$IMAGE:$V-php$PHP-arm64"
+                  if [ -n "$DISTROLESS_DIGEST" ]; then
+                      DTAGS=(-t "$IMAGE:$V-php$PHP-distroless")
+                      [ -z "$ALIAS" ] || DTAGS+=(-t "$IMAGE:$ALIAS-php$PHP-distroless")
+                      # php-rebuild.yml compares this base digest with the current Distroless image.
+                      docker buildx imagetools create "${DTAGS[@]}" \
+                        --annotation "index:org.opencontainers.image.base.name=$DISTROLESS_NAME" \
+                        --annotation "index:org.opencontainers.image.base.digest=$DISTROLESS_DIGEST" \
+                        "$IMAGE:$V-php$PHP-distroless-amd64" "$IMAGE:$V-php$PHP-distroless-arm64"
+                  fi
