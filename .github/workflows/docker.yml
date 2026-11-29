@@ -211,9 +211,11 @@ jobs:
                   if [ -n "$DISTROLESS_DIGEST" ]; then
                       DTAGS=(-t "$IMAGE:$V-php$PHP-distroless")
                       [ -z "$ALIAS" ] || DTAGS+=(-t "$IMAGE:$ALIAS-php$PHP-distroless")
-                      # php-rebuild.yml compares this base digest with the current Distroless image.
+                      # php-rebuild.yml compares both the Distroless base digest and the PHP base digest.
                       docker buildx imagetools create "${DTAGS[@]}" \
                         --annotation "index:org.opencontainers.image.base.name=$DISTROLESS_NAME" \
                         --annotation "index:org.opencontainers.image.base.digest=$DISTROLESS_DIGEST" \
+                        --annotation "index:rs.rapira.php.base.name=$BASE_NAME" \
+                        --annotation "index:rs.rapira.php.base.digest=$BASE_DIGEST" \
                         "$IMAGE:$V-php$PHP-distroless-amd64" "$IMAGE:$V-php$PHP-distroless-arm64"
                   fi

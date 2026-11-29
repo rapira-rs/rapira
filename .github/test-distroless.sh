@@ -25,7 +25,7 @@ dir=$(mktemp -d)
 cid=
 cleanup() {
     if [ -n "$cid" ]; then
-        "$ctr" logs "$cid" >&2 2>/dev/null || :
+        "$ctr" logs "$cid" >&2 || :
         "$ctr" rm -f "$cid" >/dev/null 2>&1 || :
     fi
     rm -rf "$dir"
@@ -80,6 +80,82 @@ while (true) {
     if ($req->target === '/sendfile') {
         $ex->writeHead(200, ['content-type' => ['text/plain']]);
         $ex->sendFile('/app/public/hello.txt');
+        continue;
+    }
+    if ($req->target === '/tls') {
+        $url = 'https://github.com/robots.txt';
+        $cnf = '/tmp/untrusted-openssl.cnf';
+        $ca = '/tmp/untrusted-ca.pem';
+        $capath = '/tmp/empty-capath';
+        if (!is_dir($capath)) {
+            mkdir($capath, 0700);
+        }
+        if (!is_file($ca)) {
+            file_put_contents($cnf, "[req]\ndistinguished_name=dn\n[dn]\n");
+            $opts = ['config' => $cnf, 'private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1'];
+            $key = openssl_pkey_new($opts);
+            $csr = $key !== false ? openssl_csr_new(['commonName' => 'rapira-untrusted-test'], $key, $opts) : false;
+            $cert = $csr !== false ? openssl_csr_sign($csr, null, $key, 1, $opts) : false;
+            if ($cert === false || !openssl_x509_export_to_file($cert, $ca)) {
+                $ex->writeHead(500, ['content-type' => ['text/plain']]);
+                $ex->writeBody('tls-fail: unable to generate untrusted CA');
+                continue;
+            }
+        }
+
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_TIMEOUT => 10,
+            CURLOPT_USERAGENT => 'rapira-distroless-test',
+        ]);
+        $curlTrustedOk = curl_exec($ch) !== false && curl_getinfo($ch, CURLINFO_RESPONSE_CODE) === 200;
+        $curlTrustedErr = curl_errno($ch) . ':' . curl_error($ch);
+
+        $streamTrusted = @file_get_contents($url, false, stream_context_create([
+            'http' => ['timeout' => 10, 'user_agent' => 'rapira-distroless-test'],
+            'ssl' => ['verify_peer' => true, 'verify_peer_name' => true],
+        ]));
+        $streamTrustedOk = $streamTrusted !== false;
+
+        $chBad = curl_init($url);
+        curl_setopt_array($chBad, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_CAINFO => $ca,
+            CURLOPT_CAPATH => $capath,
+            CURLOPT_CONNECTTIMEOUT => 5,
+            CURLOPT_TIMEOUT => 10,
+            CURLOPT_USERAGENT => 'rapira-distroless-test',
+        ]);
+        $curlBadRes = curl_exec($chBad);
+        $curlBadErr = curl_errno($chBad);
+        $curlUntrustedRejected = $curlBadRes === false && $curlBadErr === CURLE_SSL_CACERT;
+
+        $streamBad = @file_get_contents($url, false, stream_context_create([
+            'http' => ['timeout' => 10, 'user_agent' => 'rapira-distroless-test'],
+            'ssl' => ['verify_peer' => true, 'verify_peer_name' => true, 'cafile' => $ca, 'capath' => $capath],
+        ]));
+        $streamUntrustedRejected = $streamBad === false;
+
+        $tlsChecks = [
+            'curl_trusted' => $curlTrustedOk,
+            'stream_trusted' => $streamTrustedOk,
+            'curl_untrusted_rejected' => $curlUntrustedRejected,
+            'stream_untrusted_rejected' => $streamUntrustedRejected,
+        ];
+        $tlsFailed = array_keys(array_filter($tlsChecks, static fn (bool $v): bool => !$v));
+        if ($tlsFailed === []) {
+            $ex->writeHead(200, ['content-type' => ['text/plain']]);
+            $ex->writeBody('tls-ok');
+        } else {
+            $ex->writeHead(500, ['content-type' => ['text/plain']]);
+            $ex->writeBody('tls-failed: ' . implode(',', $tlsFailed) . " (curl=$curlTrustedErr bad_errno=$curlBadErr)");
+        }
         continue;
     }
 
@@ -166,6 +242,12 @@ fi
 sendfile_body=$(curl -fsS --max-time 5 "http://$addr/sendfile")
 if [ "$sendfile_body" != "static-ok" ]; then
     echo "Expected sendfile 'static-ok'; received '$sendfile_body'." >&2
+    exit 1
+fi
+
+tls_body=$(curl -sS --retry 3 --retry-delay 1 --max-time 30 "http://$addr/tls")
+if [ "$tls_body" != "tls-ok" ]; then
+    echo "Expected tls 'tls-ok'; received '$tls_body'." >&2
     exit 1
 fi
 

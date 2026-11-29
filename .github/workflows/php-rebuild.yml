@@ -1,5 +1,5 @@
-# Rebuilds the newest release when its PHP base image changes.
-# The images hold the state, in the base annotations of the rapira tag php<minor>.
+# Rebuilds the newest release when its PHP or Distroless base image changes.
+# The images hold the state, in the base annotations of php<minor> and php<minor>-distroless.
 name: PHP rebuild
 on:
     schedule:
@@ -50,15 +50,19 @@ jobs:
                       # A release moves php<minor> last. Tags without a base annotation come from an older release.
                       for TAG_NAME in "$IMAGE:php$MINOR" "$IMAGE:php$MINOR-distroless"; do
                           INDEX=$(docker buildx imagetools inspect --raw "$TAG_NAME" || true)
-                          HAVE=$(jq -r '.annotations["org.opencontainers.image.base.digest"] // empty' <<< "$INDEX")
-                          BASE=$(jq -r '.annotations["org.opencontainers.image.base.name"] // empty' <<< "$INDEX")
-                          if [ -z "$HAVE" ] || [ -z "$BASE" ]; then
-                              echo "PHP $MINOR ($TAG_NAME): no base annotation, skip"
-                              continue
-                          fi
-                          CURRENT=$(docker buildx imagetools inspect "$BASE" --format '{{json .Manifest}}' | jq -er .digest)
-                          echo "PHP $MINOR ($TAG_NAME): built on $HAVE; $BASE is $CURRENT"
-                          [ "$HAVE" = "$CURRENT" ] || REBUILD=1
+                          for PREFIX in "org.opencontainers.image.base" "rs.rapira.php.base"; do
+                              HAVE=$(jq -r --arg k "$PREFIX.digest" '.annotations[$k] // empty' <<< "$INDEX")
+                              BASE=$(jq -r --arg k "$PREFIX.name" '.annotations[$k] // empty' <<< "$INDEX")
+                              if [ -z "$HAVE" ] || [ -z "$BASE" ]; then
+                                  if [ "$PREFIX" = "org.opencontainers.image.base" ]; then
+                                      echo "PHP $MINOR ($TAG_NAME): no base annotation, skip"
+                                  fi
+                                  continue
+                              fi
+                              CURRENT=$(docker buildx imagetools inspect "$BASE" --format '{{json .Manifest}}' | jq -er .digest)
+                              echo "PHP $MINOR ($TAG_NAME, $PREFIX): built on $HAVE; $BASE is $CURRENT"
+                              [ "$HAVE" = "$CURRENT" ] || REBUILD=1
+                          done
                       done
                       [ "$REBUILD" = 0 ] || SELECTED="$SELECTED $MINOR"
                   done
