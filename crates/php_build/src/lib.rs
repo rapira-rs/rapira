@@ -18,8 +18,7 @@ pub enum LinkDirective {
     SearchNative(String),
     SearchFramework(String),
     Lib(String),
-    StaticVerbatim(String),
-    DylibVerbatim(String),
+    Verbatim(String),
     Framework(String),
 }
 
@@ -96,45 +95,76 @@ impl Php {
     /// Emits `cargo:rustc-link-search` and `cargo:rustc-link-lib` directives for `libphp` and its transitive static dependencies.
     /// Call after `compile()` so `librapira_sapi.a` precedes `libphp.a` on the linker command line.
     pub fn emit_link_directives(&self) {
+        let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| env::consts::OS.into());
+        for line in self.format_link_directives(&target_os) {
+            println!("{line}");
+        }
+    }
+
+    /// Formats the Cargo link directives for `target_os`.
+    pub fn format_link_directives(&self, target_os: &str) -> Vec<String> {
+        let mut lines = Vec::new();
         let mut seen_native = HashSet::new();
         for dir in &self.lib_dirs {
             if seen_native.insert(dir.as_str()) {
-                println!("cargo:rustc-link-search=native={dir}");
+                lines.push(format!("cargo:rustc-link-search=native={dir}"));
             }
         }
         for directive in &self.link_directives {
             match directive {
                 LinkDirective::SearchNative(dir) => {
                     if seen_native.insert(dir.as_str()) {
-                        println!("cargo:rustc-link-search=native={dir}");
+                        lines.push(format!("cargo:rustc-link-search=native={dir}"));
                     }
                 }
                 LinkDirective::SearchFramework(dir) => {
-                    println!("cargo:rustc-link-search=framework={dir}");
+                    lines.push(format!("cargo:rustc-link-search=framework={dir}"));
                 }
                 _ => {}
             }
         }
 
         match self.link_kind {
-            LinkKind::Dynamic => println!("cargo:rustc-link-lib=dylib=php"),
+            LinkKind::Dynamic => lines.push("cargo:rustc-link-lib=dylib=php".to_string()),
             // -bundle avoids unpacking libphp.a into librapira_sapi.rlib and keeps link order after librapira_sapi.
-            LinkKind::Static => println!("cargo:rustc-link-lib=static:-bundle=php"),
+            LinkKind::Static => lines.push("cargo:rustc-link-lib=static:-bundle=php".to_string()),
         }
 
         for directive in &self.link_directives {
             match directive {
                 LinkDirective::SearchNative(_) | LinkDirective::SearchFramework(_) => {}
-                LinkDirective::Lib(name) => println!("cargo:rustc-link-lib={name}"),
-                LinkDirective::StaticVerbatim(file) => {
-                    println!("cargo:rustc-link-lib=static:+verbatim={file}");
+                LinkDirective::Lib(name) => lines.push(format!("cargo:rustc-link-lib={name}")),
+                LinkDirective::Verbatim(file) => {
+                    if target_os == "macos" {
+                        // ld64 does not accept GNU -l:filename verbatim flags; strip lib*.a so -l preserves order with -L search paths.
+                        if let Some(name) = file
+                            .strip_prefix("lib")
+                            .and_then(|s| s.strip_suffix(".a"))
+                            .filter(|s| !s.is_empty())
+                        {
+                            lines.push(format!("cargo:rustc-link-lib={name}"));
+                        } else if let Some(name) = file
+                            .strip_prefix("lib")
+                            .and_then(|s| s.strip_suffix(".dylib"))
+                            .filter(|s| !s.is_empty())
+                        {
+                            lines.push(format!("cargo:rustc-link-lib=dylib={name}"));
+                        } else {
+                            lines.push(format!(
+                                "cargo:rustc-link-lib=static:-bundle,+verbatim={file}"
+                            ));
+                        }
+                    } else {
+                        // dylib:+verbatim emits -l:filename in the same pass as -l flags so mixed -l and .a inputs keep single-pass GNU ld order.
+                        lines.push(format!("cargo:rustc-link-lib=dylib:+verbatim={file}"));
+                    }
                 }
-                LinkDirective::DylibVerbatim(file) => {
-                    println!("cargo:rustc-link-lib=dylib:+verbatim={file}");
+                LinkDirective::Framework(name) => {
+                    lines.push(format!("cargo:rustc-link-lib=framework={name}"));
                 }
-                LinkDirective::Framework(name) => println!("cargo:rustc-link-lib=framework={name}"),
             }
         }
+        lines
     }
 }
 
@@ -276,7 +306,7 @@ fn parse_flag_stream(
             {
                 searches.push(LinkDirective::SearchNative(parent.to_string()));
             }
-            libs.push(LinkDirective::StaticVerbatim(file.to_string()));
+            libs.push(LinkDirective::Verbatim(file.to_string()));
         } else if strict {
             bail!("unsupported token in RAPIRA_PHP_EXTRA_LIBS: {tok:?}");
         }
@@ -292,11 +322,7 @@ fn push_lib_spec(spec: &str, libs: &mut Vec<LinkDirective>) -> anyhow::Result<()
         if verbatim == "libphp.a" {
             return Ok(());
         }
-        if verbatim.ends_with(".a") {
-            libs.push(LinkDirective::StaticVerbatim(verbatim.to_string()));
-        } else {
-            libs.push(LinkDirective::DylibVerbatim(verbatim.to_string()));
-        }
+        libs.push(LinkDirective::Verbatim(verbatim.to_string()));
         return Ok(());
     }
     if spec.is_empty() {
@@ -547,10 +573,10 @@ mod tests {
                     Lib("m".into()),
                     Lib("pthread".into()),
                     Framework("CoreFoundation".into()),
-                    StaticVerbatim("libicuuc.a".into()),
-                    DylibVerbatim("libfoo.so".into()),
-                    StaticVerbatim("libnghttp2.a".into()),
-                    StaticVerbatim("libz.a".into()),
+                    Verbatim("libicuuc.a".into()),
+                    Verbatim("libfoo.so".into()),
+                    Verbatim("libnghttp2.a".into()),
+                    Verbatim("libz.a".into()),
                 ]),
             },
             Case {
@@ -608,6 +634,95 @@ mod tests {
                 ),
                 (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
             }
+        }
+    }
+
+    #[test]
+    fn format_link_directives_cases() {
+        use LinkDirective::*;
+
+        struct Case {
+            name: &'static str,
+            target_os: &'static str,
+            link_kind: LinkKind,
+            lib_dirs: &'static [&'static str],
+            directives: Vec<LinkDirective>,
+            want: &'static [&'static str],
+        }
+
+        let cases = [
+            Case {
+                name: "dynamic mode emits deduplicated search dirs and dylib php",
+                target_os: "linux",
+                link_kind: LinkKind::Dynamic,
+                lib_dirs: &["/opt/php/lib", "/opt/php/lib64", "/opt/php/lib"],
+                directives: Vec::new(),
+                want: &[
+                    "cargo:rustc-link-search=native=/opt/php/lib",
+                    "cargo:rustc-link-search=native=/opt/php/lib64",
+                    "cargo:rustc-link-lib=dylib=php",
+                ],
+            },
+            Case {
+                name: "linux static mode keeps mixed -l and explicit .a archives in one ordered pass",
+                target_os: "linux",
+                link_kind: LinkKind::Static,
+                lib_dirs: &["/opt/php/lib"],
+                directives: vec![
+                    SearchNative("/opt/php/lib".into()),
+                    SearchNative("/opt/static".into()),
+                    Lib("xml2".into()),
+                    Verbatim("liblzma.a".into()),
+                    Lib("m".into()),
+                ],
+                want: &[
+                    "cargo:rustc-link-search=native=/opt/php/lib",
+                    "cargo:rustc-link-search=native=/opt/static",
+                    "cargo:rustc-link-lib=static:-bundle=php",
+                    "cargo:rustc-link-lib=xml2",
+                    "cargo:rustc-link-lib=dylib:+verbatim=liblzma.a",
+                    "cargo:rustc-link-lib=m",
+                ],
+            },
+            Case {
+                name: "macos static mode strips lib*.a and lib*.dylib for ld64 and preserves order",
+                target_os: "macos",
+                link_kind: LinkKind::Static,
+                lib_dirs: &["/opt/php/lib"],
+                directives: vec![
+                    SearchNative("/opt/homebrew/lib".into()),
+                    SearchFramework("/Library/Frameworks".into()),
+                    Lib("xml2".into()),
+                    Verbatim("liblzma.a".into()),
+                    Verbatim("libssl.dylib".into()),
+                    Verbatim("custom.a".into()),
+                    Framework("CoreFoundation".into()),
+                ],
+                want: &[
+                    "cargo:rustc-link-search=native=/opt/php/lib",
+                    "cargo:rustc-link-search=native=/opt/homebrew/lib",
+                    "cargo:rustc-link-search=framework=/Library/Frameworks",
+                    "cargo:rustc-link-lib=static:-bundle=php",
+                    "cargo:rustc-link-lib=xml2",
+                    "cargo:rustc-link-lib=lzma",
+                    "cargo:rustc-link-lib=dylib=ssl",
+                    "cargo:rustc-link-lib=static:-bundle,+verbatim=custom.a",
+                    "cargo:rustc-link-lib=framework=CoreFoundation",
+                ],
+            },
+        ];
+
+        for case in cases {
+            let php = Php {
+                includes: Vec::new(),
+                lib_dirs: case.lib_dirs.iter().map(|s| (*s).to_string()).collect(),
+                version: PhpVersion { major: 8, minor: 6 },
+                link_kind: case.link_kind,
+                link_directives: case.directives,
+            };
+            let got = php.format_link_directives(case.target_os);
+            let want: Vec<String> = case.want.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(got, want, "{}", case.name);
         }
     }
 }
