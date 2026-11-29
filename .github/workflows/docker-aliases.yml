@@ -46,6 +46,11 @@ jobs:
                   fi
                   V=${TAG#v}
                   for PHP in $MINORS; do
+                      if docker buildx imagetools inspect "$IMAGE:$V-php$PHP-distroless" >/dev/null 2>&1; then
+                          docker buildx imagetools create \
+                            -t "$IMAGE:${V%.*}-php$PHP-distroless" -t "$IMAGE:php$PHP-distroless" \
+                            "$IMAGE:$V-php$PHP-distroless"
+                      fi
                       docker buildx imagetools create \
                         -t "$IMAGE:${V%.*}-php$PHP" -t "$IMAGE:php$PHP" \
                         "$IMAGE:$V-php$PHP"

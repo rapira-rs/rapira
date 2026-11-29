@@ -4,6 +4,9 @@
 # The workflows pass the PHP image of each minor by digest.
 ARG PHP_IMAGE=docker.io/library/php:8.6-cli-trixie
 
+# Distroless Debian 13 matches the Debian 13 PHP stage ABI and provides libc6, libgcc_s, libstdc++, OpenSSL 3.5, zlib, zstd, ca-certificates, and tzdata. https://github.com/GoogleContainerTools/distroless
+ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian13:nonroot
+
 # The tag moves to each stable Rust release, as rust-toolchain.toml and the CI workflows do.
 FROM rust:1-trixie AS rust
 
@@ -23,7 +26,7 @@ RUN set -eux; \
 WORKDIR /src
 COPY . .
 
-ENV RUSTFLAGS="--cfg tokio_unstable -C link-arg=-Wl,-rpath,/usr/local/lib"
+ENV RUSTFLAGS="--cfg tokio_unstable -C link-arg=-Wl,-rpath,/usr/local/lib -C link-arg=-Wl,--enable-new-dtags"
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     set -eux; \
@@ -68,6 +71,51 @@ RUN set -eux; \
         | xargs -r apt-mark manual; \
     apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false; \
     apt-get dist-clean
+
+FROM php AS distroless-stage
+COPY --from=builder /usr/local/bin/rapira /usr/local/bin/rapira
+# Copy shared libraries outside /usr/local that cc-debian13 does not provide. Normalize /lib to /usr/lib so COPY keeps the /lib -> usr/lib symlink in Distroless.
+RUN set -eux; \
+    ext_dir="$(php-config --extension-dir)"; \
+    mkdir -p /rootfs/app /rootfs/usr/local/bin /rootfs/usr/local/lib "/rootfs${ext_dir}" /rootfs/usr/local/etc/php; \
+    chmod 0755 /rootfs/app; \
+    cp /usr/local/bin/rapira /rootfs/usr/local/bin/rapira; \
+    cp /usr/local/lib/libphp.so /rootfs/usr/local/lib/libphp.so; \
+    cp -a "${ext_dir}"/*.so "/rootfs${ext_dir}/"; \
+    cp -a /usr/local/etc/php/conf.d /rootfs/usr/local/etc/php/conf.d; \
+    ldd_out="$(ldd /usr/local/bin/rapira /usr/local/lib/libphp.so "${ext_dir}"/*.so)"; \
+    if printf '%s\n' "$ldd_out" | grep -q 'not found'; then \
+        printf '%s\n' "$ldd_out" >&2; \
+        exit 1; \
+    fi; \
+    printf '%s\n' "$ldd_out" \
+        | awk '$2 == "=>" && $3 ~ /^\// && $3 !~ /^\/usr\/local\// && $1 !~ /^(libc|libm|libmvec|libdl|libpthread|librt|libutil|libresolv|libnsl|libanl|libnss_|ld-linux|libgcc_s|libstdc\+\+|libgomp|libssl|libcrypto|libz|libzstd)\.so/ { print $1 " " $3 }' \
+        | sort -u \
+        | while read -r soname path; do \
+            case "$path" in \
+                /lib/*) dst="/rootfs/usr${path}" ;; \
+                *) dst="/rootfs${path}" ;; \
+            esac; \
+            dir="$(dirname "$dst")"; \
+            mkdir -p "$dir"; \
+            cp -L "$path" "${dir}/${soname}"; \
+            chmod 0644 "${dir}/${soname}"; \
+          done; \
+    chmod 0755 /rootfs/usr/local/bin/rapira; \
+    chmod 0644 /rootfs/usr/local/lib/libphp.so "/rootfs${ext_dir}"/*.so /rootfs/usr/local/etc/php/conf.d/*.ini
+
+FROM ${DISTROLESS_IMAGE} AS runtime-distroless
+
+LABEL org.opencontainers.image.title="Rapira" \
+      org.opencontainers.image.description="Distroless Rapira with ZTS PHP and PHP extensions" \
+      org.opencontainers.image.url="https://rapira.rs" \
+      org.opencontainers.image.source="https://github.com/rapira-rs/rapira" \
+      org.opencontainers.image.licenses="MIT"
+
+COPY --from=distroless-stage /rootfs/ /
+WORKDIR /app
+
+CMD ["rapira", "serve", "/app/rapira.toml"]
 
 FROM php AS runtime
 
