@@ -536,6 +536,97 @@ typedef struct {
     size_t cwd_len;
 } rapira_vfs_obd_ctx;
 
+static bool rapira_vfs_path_within(const char *canon, size_t canon_len,
+                                   const char *base, size_t base_len,
+                                   bool allow_subpath) {
+    if (base_len == 1 && base[0] == '/') {
+        return canon_len >= 1 && canon[0] == '/';
+    }
+    if (canon_len == base_len && memcmp(canon, base, base_len) == 0) {
+        return true;
+    }
+    return allow_subpath && canon_len > base_len &&
+           memcmp(canon, base, base_len) == 0 && canon[base_len] == '/';
+}
+
+// Lexically normalizes an absolute POSIX path (or relative path joined with
+// cwd) without consulting host filesystem symlinks.
+static bool rapira_vfs_normalize_lexical(const char *raw, size_t raw_len,
+                                         const char *cwd, size_t cwd_len,
+                                         char *out, size_t out_cap,
+                                         size_t *out_len) {
+    char joined[MAXPATHLEN];
+    const char *src = raw;
+    size_t src_len = raw_len;
+    if (raw_len == 0) {
+        return false;
+    }
+    if (raw[0] != '/') {
+        if (cwd == NULL || cwd_len == 0 ||
+            cwd_len + 1 + raw_len >= sizeof(joined)) {
+            return false;
+        }
+        memcpy(joined, cwd, cwd_len);
+        joined[cwd_len] = '/';
+        memcpy(joined + cwd_len + 1, raw, raw_len);
+        src = joined;
+        src_len = cwd_len + 1 + raw_len;
+    }
+
+    size_t seg_starts[256];
+    size_t seg_lens[256];
+    size_t depth = 0;
+    size_t i = 0;
+    while (i < src_len) {
+        while (i < src_len && src[i] == '/') {
+            i++;
+        }
+        size_t start = i;
+        while (i < src_len && src[i] != '/') {
+            i++;
+        }
+        size_t len = i - start;
+        if (len == 0 || (len == 1 && src[start] == '.')) {
+            continue;
+        }
+        if (len == 2 && src[start] == '.' && src[start + 1] == '.') {
+            if (depth > 0) {
+                depth--;
+            }
+            continue;
+        }
+        if (depth >= 256) {
+            return false;
+        }
+        seg_starts[depth] = start;
+        seg_lens[depth] = len;
+        depth++;
+    }
+
+    if (depth == 0) {
+        if (out_cap < 2) {
+            return false;
+        }
+        out[0] = '/';
+        out[1] = '\0';
+        *out_len = 1;
+        return true;
+    }
+
+    size_t pos = 0;
+    for (size_t d = 0; d < depth; d++) {
+        if (pos + 1 + seg_lens[d] >= out_cap) {
+            return false;
+        }
+        out[pos++] = '/';
+        memcpy(out + pos, src + seg_starts[d], seg_lens[d]);
+        pos += seg_lens[d];
+    }
+    out[pos] = '\0';
+    *out_len = pos;
+    return true;
+}
+
 // Checks a canonical VFS path against PG(open_basedir) purely within the VFS
 // namespace so host filesystem symlinks cannot bypass or break containment.
 // Returns 0 when allowed, -1 when restricted.
@@ -560,29 +651,22 @@ static int rapira_vfs_check_open_basedir(const char *canon, size_t canon_len,
                 rapira_rs_vfs_stat(ptr, entry_len, cwd, cwd_len, true, &st,
                                    base_canon, sizeof(base_canon), &base_len);
             if (rc == RAPIRA_VFS_FOUND) {
-                if (canon_len == base_len &&
-                    memcmp(canon, base_canon, base_len) == 0) {
+                if (rapira_vfs_path_within(canon, canon_len, base_canon,
+                                           base_len,
+                                           st.is_dir || entry_trailing_slash)) {
                     return 0;
                 }
-                if ((st.is_dir || entry_trailing_slash) &&
-                    canon_len > base_len &&
-                    memcmp(canon, base_canon, base_len) == 0 &&
-                    canon[base_len] == '/') {
-                    return 0;
-                }
-            } else if (rc == RAPIRA_VFS_NOT_FOUND) {
-                size_t norm_len = entry_len;
-                while (norm_len > 1 && ptr[norm_len - 1] == '/') {
-                    norm_len--;
-                }
-                if (entry_trailing_slash) {
-                    if (canon_len > norm_len &&
-                        memcmp(canon, ptr, norm_len) == 0 &&
-                        canon[norm_len] == '/') {
-                        return 0;
-                    }
-                } else if (canon_len >= norm_len &&
-                           memcmp(canon, ptr, norm_len) == 0) {
+            } else {
+                // Covers configured ancestors of /app (such as "/") and missing
+                // virtual prefixes, requiring a separator boundary without
+                // consulting host symlinks.
+                char norm[MAXPATHLEN];
+                size_t norm_len = 0;
+                if (rapira_vfs_normalize_lexical(ptr, entry_len, cwd, cwd_len,
+                                                 norm, sizeof(norm),
+                                                 &norm_len) &&
+                    rapira_vfs_path_within(canon, canon_len, norm, norm_len,
+                                           true)) {
                     return 0;
                 }
             }

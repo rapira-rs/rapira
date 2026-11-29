@@ -6,6 +6,7 @@ use crate::archive::{Bundle, EntryKind, bundle_identity_hash};
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 const MAX_BRACE_EXPANSIONS: usize = 4096;
+const MAX_BRACE_STEPS: usize = 8192;
 
 // POSIX glob flag bitmask constants matching PHP's GLOB_* constants.
 pub const GLOB_MARK: u32 = 1 << 0;
@@ -443,11 +444,15 @@ impl Vfs {
             None
         };
 
+        let root_segs = self.root_segments();
+        if !is_relative && !pattern_may_target_mount(stripped, &root_segs) {
+            return GlobLookup::Outside;
+        }
+
         let expanded = if flags & GLOB_BRACE != 0 {
-            let mut out = Vec::new();
-            if !expand_braces(stripped, &mut out, MAX_BRACE_EXPANSIONS) {
+            let Some(out) = expand_braces(stripped, MAX_BRACE_EXPANSIONS, MAX_BRACE_STEPS) else {
                 return GlobLookup::TooComplex;
-            }
+            };
             out
         } else {
             vec![stripped.to_string()]
@@ -456,7 +461,6 @@ impl Vfs {
         let noescape = flags & GLOB_NOESCAPE != 0;
         let only_dir = flags & GLOB_ONLYDIR != 0;
         let mark = flags & GLOB_MARK != 0;
-        let root_segs = self.root_segments();
 
         let mut matches = Vec::new();
         let mut any_targeted_mount = false;
@@ -738,58 +742,92 @@ fn is_under_root(path: &str, root: &str) -> bool {
     clean == root || clean.starts_with(&format!("{root}/"))
 }
 
-fn expand_braces(pattern: &str, out: &mut Vec<String>, limit: usize) -> bool {
-    if out.len() >= limit {
-        return false;
+/// Quickly rejects absolute patterns whose literal prefix before any `{` cannot match `root_segs`
+/// (so host patterns like `/tmp/{a,b}...` delegate as `Outside` before VFS brace limits run).
+fn pattern_may_target_mount(pattern: &str, root_segs: &[&str]) -> bool {
+    let mut matched = 0usize;
+    for seg in pattern.split('/').filter(|s| !s.is_empty()) {
+        if seg.contains('{') || seg.contains('}') {
+            return true;
+        }
+        if seg == "." {
+            continue;
+        }
+        if matched < root_segs.len() {
+            if seg == root_segs[matched] {
+                matched += 1;
+                if matched == root_segs.len() {
+                    return true;
+                }
+            } else {
+                return false;
+            }
+        }
     }
-    let bytes = pattern.as_bytes();
-    let mut depth = 0usize;
-    let mut open = None;
-    let mut parts = Vec::new();
-    let mut part_start = 0usize;
-    let mut close = None;
+    matched == root_segs.len()
+}
 
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'{' => {
-                if depth == 0 {
-                    open = Some(i);
+fn expand_braces(pattern: &str, max_outputs: usize, max_steps: usize) -> Option<Vec<String>> {
+    let mut work: VecDeque<String> = VecDeque::new();
+    work.push_back(pattern.to_string());
+    let mut out = Vec::new();
+    let mut steps = 0usize;
+
+    while let Some(cur) = work.pop_front() {
+        steps += 1;
+        if steps > max_steps {
+            return None;
+        }
+        let bytes = cur.as_bytes();
+        let mut depth = 0usize;
+        let mut open = None;
+        let mut parts = Vec::new();
+        let mut part_start = 0usize;
+        let mut close = None;
+
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'{' => {
+                    if depth == 0 {
+                        open = Some(i);
+                        part_start = i + 1;
+                    }
+                    depth += 1;
+                }
+                b',' if depth == 1 => {
+                    parts.push(&cur[part_start..i]);
                     part_start = i + 1;
                 }
-                depth += 1;
-            }
-            b',' if depth == 1 => {
-                parts.push(&pattern[part_start..i]);
-                part_start = i + 1;
-            }
-            b'}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    parts.push(&pattern[part_start..i]);
-                    close = Some(i);
-                    break;
+                b'}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        parts.push(&cur[part_start..i]);
+                        close = Some(i);
+                        break;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
 
-    let (Some(open_idx), Some(close_idx)) = (open, close) else {
-        if out.len() >= limit {
-            return false;
+        let (Some(open_idx), Some(close_idx)) = (open, close) else {
+            if out.len() >= max_outputs {
+                return None;
+            }
+            out.push(cur);
+            continue;
+        };
+
+        let prefix = &cur[..open_idx];
+        let suffix = &cur[close_idx + 1..];
+        if out.len() + work.len() + parts.len() > max_outputs {
+            return None;
         }
-        out.push(pattern.to_string());
-        return true;
-    };
-    let prefix = &pattern[..open_idx];
-    let suffix = &pattern[close_idx + 1..];
-    for part in parts {
-        let combined = format!("{prefix}{part}{suffix}");
-        if !expand_braces(&combined, out, limit) {
-            return false;
+        for part in parts {
+            work.push_back(format!("{prefix}{part}{suffix}"));
         }
     }
-    true
+    Some(out)
 }
 
 fn match_segment(pattern: &str, text: &str, noescape: bool) -> bool {

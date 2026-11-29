@@ -433,8 +433,12 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
         Err(err)
     }
 
-    fn read_json_at<T: serde::de::DeserializeOwned>(root: &OwnedFd, filename: &str) -> Option<T> {
-        let c_name = CString::new(filename).ok()?;
+    fn read_json_at<T: serde::de::DeserializeOwned>(
+        root: &OwnedFd,
+        filename: &str,
+        label: &str,
+    ) -> anyhow::Result<Option<T>> {
+        let c_name = CString::new(filename).context("invalid metadata filename")?;
         // O_NONBLOCK prevents blocking on a FIFO placed at the metadata path while the lock is held.
         // SAFETY: `root` is a valid directory fd and `c_name` is NUL-terminated.
         let fd = unsafe {
@@ -445,20 +449,48 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
             )
         };
         if fd < 0 {
-            return None;
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound
+                || matches!(err.raw_os_error(), Some(libc::ELOOP))
+            {
+                return Ok(None);
+            }
+            return Err(err).with_context(|| format!("opening {label}"));
         }
         // SAFETY: `fd` is a newly opened descriptor owned here.
         let mut file = unsafe { fs::File::from_raw_fd(fd) };
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `file` holds a live descriptor and `st` is writable.
-        if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0
-            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-        {
-            return None;
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+            return Err(io::Error::last_os_error()).with_context(|| format!("stating {label}"));
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Ok(None);
         }
         let mut text = String::new();
-        file.read_to_string(&mut text).ok()?;
-        serde_json::from_str(&text).ok()
+        file.read_to_string(&mut text)
+            .with_context(|| format!("reading {label}"))?;
+        Ok(serde_json::from_str(&text).ok())
+    }
+
+    fn entry_exists_at(root: &OwnedFd, rel: &str) -> bool {
+        let (parent, name) = split_parent_name(rel);
+        let Ok(dir_fd) = open_existing_dir_at(root, parent) else {
+            return false;
+        };
+        let Ok(c_name) = CString::new(name) else {
+            return false;
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` is a valid directory fd and `c_name` is NUL-terminated.
+        unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                c_name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            ) == 0
+        }
     }
 
     struct UnlinkAtGuard<'a> {
@@ -672,7 +704,8 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
         }
     }
 
-    let existing_marker: Option<ExtractMarker> = read_json_at(&root_fd, MARKER_FILE);
+    let existing_marker: Option<ExtractMarker> =
+        read_json_at(&root_fd, MARKER_FILE, "bundle marker")?;
     if let Some(ref existing) = existing_marker
         && existing.hash == marker_value
         && dest.join(&bundle.manifest.config).is_file()
@@ -700,9 +733,11 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
         })
         .collect();
 
-    // Combine any persisted ownership journal with the previous marker and incoming entries
-    // before mutating files so an interrupted upgrade can still retire partial writes on rollback.
-    let mut prev_owned: Vec<MarkedEntry> = read_json_at(&root_fd, OWNED_FILE).unwrap_or_default();
+    // Combine any persisted ownership journal with the previous marker before mutating files.
+    // Only add newly planned entries that do not already exist on disk outside prior bundle
+    // ownership, so a failed upgrade never claims untouched pre-existing operator files.
+    let mut prev_owned: Vec<MarkedEntry> =
+        read_json_at(&root_fd, OWNED_FILE, "ownership record")?.unwrap_or_default();
     if let Some(ref prev_marker) = existing_marker {
         let existing_paths: HashSet<String> = prev_owned.iter().map(|e| e.path.clone()).collect();
         for entry in &prev_marker.entries {
@@ -715,7 +750,8 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
     {
         let mut known: HashSet<String> = combined_owned.iter().map(|e| e.path.clone()).collect();
         for entry in &new_entries {
-            if known.insert(entry.path.clone()) {
+            if !known.contains(&entry.path) && !entry_exists_at(&root_fd, &entry.path) {
+                known.insert(entry.path.clone());
                 combined_owned.push(entry.clone());
             }
         }
@@ -776,7 +812,26 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
             };
             let c_name = CString::new(name)
                 .with_context(|| format!("invalid stale entry name {:?}", old.path))?;
-            if old.is_dir {
+            // Inspect actual on-disk kind without following symlinks so interrupted dir<->file
+            // replacements still retire cleanly while preserving nonempty operator directories.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `dir_fd` is a valid directory fd and `c_name` is NUL-terminated.
+            if unsafe {
+                libc::fstatat(
+                    dir_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(err).with_context(|| format!("stating stale entry {:?}", old.path));
+            }
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
                 // SAFETY: `dir_fd` is a valid directory fd and `c_name` is NUL-terminated.
                 let rc = unsafe {
                     libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR)
@@ -784,10 +839,7 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
                 if rc != 0 {
                     let err = io::Error::last_os_error();
                     if err.kind() != io::ErrorKind::NotFound
-                        && !matches!(
-                            err.raw_os_error(),
-                            Some(libc::ENOTEMPTY | libc::EEXIST | libc::ENOTDIR)
-                        )
+                        && !matches!(err.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST))
                     {
                         return Err(err)
                             .with_context(|| format!("removing stale directory {:?}", old.path));
@@ -877,12 +929,14 @@ fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyh
         }
     }
 
+    // Publish final ownership before the success marker so an interrupted run retries and
+    // repairs the ownership record instead of taking the marker fast path with stale claims.
+    write_json_at(&root_fd, OWNED_FILE, &new_entries, "ownership record")?;
     let marker = ExtractMarker {
         hash: marker_value.to_string(),
-        entries: new_entries.clone(),
+        entries: new_entries,
     };
     write_json_at(&root_fd, MARKER_FILE, &marker, "bundle marker")?;
-    write_json_at(&root_fd, OWNED_FILE, &new_entries, "ownership record")?;
     Ok(())
 }
 
@@ -990,7 +1044,7 @@ fn has_windows_drive_prefix(raw: &str) -> bool {
 }
 
 fn is_reserved_metadata_path(rel: &str) -> bool {
-    let first = rel.split('/').next().unwrap_or("");
+    let first = rel.split('/').next().unwrap_or("").to_ascii_lowercase();
     first == MARKER_FILE || first == LOCK_FILE || first.starts_with(RESERVED_PREFIX)
 }
 

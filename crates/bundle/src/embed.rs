@@ -381,19 +381,37 @@ fn pe_has_resource(bytes: &[u8], section_name: &str) -> bool {
     else {
         return false;
     };
-    let Some(sec_table) = pe_off.checked_add(24).and_then(|v| v.checked_add(opt_size)) else {
+    let Some(opt_off) = pe_off.checked_add(24) else {
         return false;
     };
-
-    // Resource directory stores uppercased UTF-16LE name prefixed by u16 character count.
-    let upper = section_name.to_uppercase();
-    let utf16: Vec<u16> = upper.encode_utf16().collect();
-    let mut needle = Vec::with_capacity(2 + utf16.len() * 2);
-    needle.extend_from_slice(&(utf16.len() as u16).to_le_bytes());
-    for unit in utf16 {
-        needle.extend_from_slice(&unit.to_le_bytes());
+    let Some(sec_table) = opt_off.checked_add(opt_size) else {
+        return false;
+    };
+    // Optional header magic: 0x10b = PE32 (data dirs at +96), 0x20b = PE32+ (data dirs at +112).
+    // Resource table is DataDirectory[2] (+16 bytes from data dirs start).
+    let dd_rel = match read_u16_le(bytes, opt_off) {
+        Some(0x10b) => 96usize,
+        Some(0x20b) => 112usize,
+        _ => return false,
+    };
+    if opt_size < dd_rel + 24 {
+        return false;
+    }
+    let Some(res_dd_off) = opt_off.checked_add(dd_rel + 16) else {
+        return false;
+    };
+    let Some(res_rva) = read_u32_le(bytes, res_dd_off) else {
+        return false;
+    };
+    let Some(res_size) = read_u32_le(bytes, res_dd_off + 4) else {
+        return false;
+    };
+    if res_rva == 0 || res_size < 16 {
+        return false;
     }
 
+    // Locate the section containing res_rva (handles both `.rsrc` and libsui's `.pedata`).
+    let mut rsrc_bytes: Option<&[u8]> = None;
     for i in 0..num_sections {
         let Some(off) = i.checked_mul(40).and_then(|d| sec_table.checked_add(d)) else {
             break;
@@ -404,22 +422,110 @@ fn pe_has_resource(bytes: &[u8], section_name: &str) -> bool {
         let Some(hdr) = bytes.get(off..end) else {
             break;
         };
-        if trim_nul(&hdr[0..8]) != b".rsrc" {
+        let Some(vsize) = read_u32_le(hdr, 8) else {
             continue;
-        }
-        let Some(raw_size) = read_u32_le(hdr, 16).map(|v| v as usize) else {
+        };
+        let Some(vaddr) = read_u32_le(hdr, 12) else {
+            continue;
+        };
+        let Some(raw_size) = read_u32_le(hdr, 16) else {
             continue;
         };
         let Some(raw_ptr) = read_u32_le(hdr, 20).map(|v| v as usize) else {
             continue;
         };
-        let Some(rsrc) = raw_ptr
-            .checked_add(raw_size)
-            .and_then(|end| bytes.get(raw_ptr..end))
+        let span = vsize.max(raw_size);
+        let Some(sec_end_rva) = vaddr.checked_add(span) else {
+            continue;
+        };
+        if res_rva >= vaddr && res_rva < sec_end_rva {
+            let delta = (res_rva - vaddr) as usize;
+            let Some(start) = raw_ptr.checked_add(delta) else {
+                return false;
+            };
+            let avail = (raw_size as usize).saturating_sub(delta);
+            let len = (res_size as usize).min(avail);
+            rsrc_bytes = start.checked_add(len).and_then(|e| bytes.get(start..e));
+            break;
+        }
+    }
+    let Some(rsrc) = rsrc_bytes else {
+        return false;
+    };
+
+    // Walk IMAGE_RESOURCE_DIRECTORY level 1 for RT_RCDATA (type ID 10), then level 2 by name.
+    let Some(l1_named) = read_u16_le(rsrc, 12).map(usize::from) else {
+        return false;
+    };
+    let Some(l1_ids) = read_u16_le(rsrc, 14).map(usize::from) else {
+        return false;
+    };
+    let mut rcdata_dir_off: Option<usize> = None;
+    for idx in l1_named..l1_named.saturating_add(l1_ids) {
+        let Some(ent_off) = idx.checked_mul(8).and_then(|d| 16usize.checked_add(d)) else {
+            break;
+        };
+        let Some(id) = read_u32_le(rsrc, ent_off) else {
+            break;
+        };
+        let Some(val) = read_u32_le(rsrc, ent_off + 4) else {
+            break;
+        };
+        if id == 10 && (val & 0x8000_0000) != 0 {
+            rcdata_dir_off = Some((val & 0x7fff_ffff) as usize);
+            break;
+        }
+    }
+    let Some(l2_off) = rcdata_dir_off else {
+        return false;
+    };
+    let Some(l2_named) = l2_off
+        .checked_add(12)
+        .and_then(|o| read_u16_le(rsrc, o))
+        .map(usize::from)
+    else {
+        return false;
+    };
+    let target_utf16: Vec<u16> = section_name.to_uppercase().encode_utf16().collect();
+    for idx in 0..l2_named {
+        let Some(ent_off) = idx
+            .checked_mul(8)
+            .and_then(|d| l2_off.checked_add(16).and_then(|b| b.checked_add(d)))
+        else {
+            break;
+        };
+        let Some(name_field) = read_u32_le(rsrc, ent_off) else {
+            break;
+        };
+        if (name_field & 0x8000_0000) == 0 {
+            continue;
+        }
+        let name_off = (name_field & 0x7fff_ffff) as usize;
+        let Some(char_len) = read_u16_le(rsrc, name_off).map(usize::from) else {
+            continue;
+        };
+        if char_len != target_utf16.len() {
+            continue;
+        }
+        let Some(str_start) = name_off.checked_add(2) else {
+            continue;
+        };
+        let Some(str_end) = char_len
+            .checked_mul(2)
+            .and_then(|n| str_start.checked_add(n))
         else {
             continue;
         };
-        if rsrc.windows(needle.len()).any(|w| w == needle.as_slice()) {
+        let Some(raw_units) = rsrc.get(str_start..str_end) else {
+            continue;
+        };
+        let matches = raw_units
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(target_utf16.iter())
+            .all(|(&c, &want)| u16::from_le_bytes(c) == want);
+        if matches {
             return true;
         }
     }

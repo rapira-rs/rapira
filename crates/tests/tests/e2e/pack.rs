@@ -229,6 +229,8 @@ while (true) {
         continue;
     }
     if ($path === '/open-basedir') {
+        ini_set('open_basedir', '/');
+        $rootAllowsVfs = is_array(@scandir('/app/public')) && file_exists('/app/worker.php');
         ini_set('open_basedir', '/app/public');
         $blockedScandir = @scandir('/app/config') === false;
         $allowedScandir = is_array(@scandir('/app/public'));
@@ -238,6 +240,7 @@ while (true) {
         $allowedGlobIter = (new GlobIterator('/app/public/*.txt'))->count();
         $ex->writeHead(200, ['content-type' => ['application/json']]);
         $ex->writeBody(json_encode([
+            'root_allows_vfs' => $rootAllowsVfs,
             'blocked_scandir' => $blockedScandir,
             'allowed_scandir' => $allowedScandir,
             'blocked_glob' => $blockedGlob,
@@ -517,6 +520,7 @@ while (true) {
     assert_eq!(status, 200, "{}", srv.log());
     let obd: Value = serde_json::from_slice(&body)
         .unwrap_or_else(|e| panic!("invalid JSON {e}: {}", String::from_utf8_lossy(&body)));
+    assert_eq!(obd["root_allows_vfs"], true, "{obd}");
     assert_eq!(obd["blocked_scandir"], true, "{obd}");
     assert_eq!(obd["allowed_scandir"], true, "{obd}");
     assert_eq!(obd["blocked_glob"], true, "{obd}");

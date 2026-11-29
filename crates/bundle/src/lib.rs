@@ -129,21 +129,52 @@ pub fn check_dir(path: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::ops::Deref;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
-    fn temp_dir(label: &str) -> PathBuf {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(PathBuf);
+
+    impl Deref for TempDirGuard {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(label: &str) -> TempDirGuard {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "rapira-bundle-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        loop {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("rapira-bundle-{label}-{pid}-{nanos}-{seq}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return TempDirGuard(dir),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create temp dir {}: {e}", dir.display()),
+            }
+        }
     }
 
     #[test]
@@ -431,20 +462,21 @@ mod tests {
 
     #[test]
     fn manifest_rejects_reserved_metadata_and_oversized_payload() {
-        // 1. Packing a directory containing the reserved marker filename must fail.
-        let src = temp_dir("reserved");
-        fs::write(
-            src.join("rapira.toml"),
-            "[http]\nlisten = \"127.0.0.1:8000\"\n",
-        )
-        .unwrap();
-        fs::write(src.join(".rapira-bundle.sha256"), "user-file").unwrap();
-        let err = pack_dir(&src, &PackOptions::default()).unwrap_err();
-        assert!(
-            err.to_string().contains("reserved extraction metadata"),
-            "unexpected error: {err}"
-        );
-        let _ = fs::remove_dir_all(&src);
+        // 1. Packing a directory containing the reserved marker filename (any case) must fail.
+        for reserved in [".rapira-bundle.sha256", ".RAPIRA-BUNDLE.lock"] {
+            let src = temp_dir("reserved");
+            fs::write(
+                src.join("rapira.toml"),
+                "[http]\nlisten = \"127.0.0.1:8000\"\n",
+            )
+            .unwrap();
+            fs::write(src.join(reserved), "user-file").unwrap();
+            let err = pack_dir(&src, &PackOptions::default()).unwrap_err();
+            assert!(
+                err.to_string().contains("reserved extraction metadata"),
+                "{reserved}: unexpected error: {err}"
+            );
+        }
 
         // 2. Oversized declared payload_size in manifest must fail validation before decompression.
         let oversized = Manifest {
@@ -656,40 +688,58 @@ mod tests {
         // SAFETY: `geteuid` is always safe to call.
         if unsafe { libc::geteuid() } != 0 {
             use std::os::unix::fs::PermissionsExt;
+            struct ModeRestore(PathBuf);
+            impl Drop for ModeRestore {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
             let perm_dir = temp_dir("ext-perm-fail");
             extract_to_dir(&bundle_a, &perm_dir).unwrap();
-            fs::set_permissions(perm_dir.join("public"), fs::Permissions::from_mode(0o555))
-                .unwrap();
+            let public_dir = perm_dir.join("public");
+            fs::set_permissions(&public_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let _restore = ModeRestore(public_dir);
             assert!(extract_to_dir(&bundle_c, &perm_dir).is_err());
             assert!(!perm_dir.join(".rapira-bundle.sha256").exists());
             assert!(perm_dir.join("public/old.php").is_file());
-            fs::set_permissions(perm_dir.join("public"), fs::Permissions::from_mode(0o755))
-                .unwrap();
-            let _ = fs::remove_dir_all(&perm_dir);
         }
 
-        // 6. Concurrent extractors on the same destination serialize and leave a consistent tree.
+        // 6. Concurrent extractors on the same destination serialize and keep files and marker consistent.
         let conc_dir = temp_dir("ext-concurrent");
         let a_clone = bundle_a.clone();
         let b_clone = bundle_b.clone();
-        let d1 = conc_dir.clone();
-        let d2 = conc_dir.clone();
+        let d1 = conc_dir.to_path_buf();
+        let d2 = conc_dir.to_path_buf();
         let t1 = std::thread::spawn(move || extract_to_dir(&a_clone, &d1).unwrap());
         let t2 = std::thread::spawn(move || extract_to_dir(&b_clone, &d2).unwrap());
         t1.join().unwrap();
         t2.join().unwrap();
+        let marker_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(conc_dir.join(".rapira-bundle.sha256")).unwrap(),
+        )
+        .unwrap();
         let keep_text = fs::read_to_string(conc_dir.join("public/keep.php")).unwrap();
         if keep_text == "<?php echo 'v2';" {
             assert!(!conc_dir.join("public/old.php").exists());
+            assert_eq!(
+                marker_json["hash"].as_str(),
+                Some(
+                    archive::bundle_identity_hash(&bundle_b.manifest)
+                        .unwrap()
+                        .as_str()
+                )
+            );
         } else {
             assert_eq!(keep_text, "<?php echo 'v1';");
             assert!(conc_dir.join("public/old.php").is_file());
-        }
-
-        for dir in [
-            src_a, src_b, src_c, dest, outside, poisoned, fail_dir, conc_dir,
-        ] {
-            let _ = fs::remove_dir_all(dir);
+            assert_eq!(
+                marker_json["hash"].as_str(),
+                Some(
+                    archive::bundle_identity_hash(&bundle_a.manifest)
+                        .unwrap()
+                        .as_str()
+                )
+            );
         }
     }
 
@@ -859,6 +909,18 @@ mod tests {
             Case {
                 name: "excessive brace expansion returns TooComplex",
                 pattern: huge_braces,
+                flags: vfs::GLOB_BRACE,
+                want: GlobLookup::TooComplex,
+            },
+            Case {
+                name: "host-only excessive brace pattern delegates as Outside",
+                pattern: format!("/tmp/{}.php", "{a,b}".repeat(14)),
+                flags: vfs::GLOB_BRACE,
+                want: GlobLookup::Outside,
+            },
+            Case {
+                name: "single-alternative brace chain exceeding step budget returns TooComplex",
+                pattern: format!("/app/{}.php", "{a}".repeat(9000)),
                 flags: vfs::GLOB_BRACE,
                 want: GlobLookup::TooComplex,
             },
