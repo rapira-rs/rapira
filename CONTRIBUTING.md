@@ -41,6 +41,8 @@ CI builds PHP directly from `php-src` on Linux and macOS. The version jobs use t
 
 For a local release build, run `make php PHP_SRC=/path/to/php-src` with a dedicated PHP source checkout. The target builds the checked-out revision and installs it under `$HOME/.local/share/php-zts`. It uses ZTS, the shared embed library and the compiler and extension settings of the [official PHP CLI image](https://github.com/docker-library/php/blob/3b25f4162a9bd144d3f447d03cb8fe16c0d2c9cc/8.6/trixie/cli/Dockerfile#L141-L181), with native library paths. Install the PHP build dependencies and the Argon2 and readline development packages. The target enables sodium in the install prefix's `etc/php/conf.d`. Distribution NTS embed packages also work for one pool with one worker.
 
+For a local debug build, run `make php-debug PHP_SRC=/path/to/php-src`. The target enables `--enable-debug`, compiles with `-g3 -O0 -fno-omit-frame-pointer`, and installs under `$HOME/.local/share/php-zts-debug`.
+
 ## Build
 
 ```sh
@@ -53,6 +55,10 @@ cargo build --release
 The Tokio file reader uses io_uring on Linux when the kernel permits it. Keep `--cfg tokio_unstable` when you set custom Rust flags. The Makefile, CI, and release builds include it.
 
 Use the headers and library from the same PHP build. For a custom prefix on macOS, use `DYLD_LIBRARY_PATH` for its `lib` directory. The `make` test targets find `libphp.so` or `libphp.dylib` through `PHP_CONFIG`. A Linux package that only supplies `libphpX.Y.so` also needs a `libphp.so` symlink in the linker search path.
+
+- `make run` builds the release binary against `$HOME/.local/share/php-zts` in `target/zts` and runs `rapira serve rapira.toml`. Override the config path with `CONFIG=/path/to/rapira.toml`.
+- `make run-debug` builds the debug binary with frame pointers against `$HOME/.local/share/php-zts-debug` in `target/zts-debug` and runs `rapira serve rapira.toml` with `RUST_BACKTRACE=1`.
+- `make run-debug-gdb` builds the same debug binary and starts it under `rust-gdb` with PHP GDB script auto-loading and timer and watchdog signal passthrough. Pass `GDB_ARGS=` to stop at the debugger prompt before startup.
 
 ## Tests
 
