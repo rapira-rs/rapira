@@ -40,10 +40,13 @@ try {
         }
         if ($probe === 'discard') {
             \Rapira\log('discard-held'); // the app holds the unit, and the test may drop the receiver after this record
-            usleep(200_000);
+            for ($i = 0; $i < 1000 && !$ex->isCancelled(); $i++) {
+                usleep(10_000);
+            }
             try {
                 $ex->writeBody('into the void', eos: false);
                 \Rapira\log('discard', context: ['class' => 'none']);
+                $ex->writeBody('', eos: true);
             } catch (WorkDiscardedException $e) {
                 \Rapira\log('discard', context: [
                     'class' => $e::class,
