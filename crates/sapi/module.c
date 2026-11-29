@@ -1,6 +1,10 @@
 #include "rapira_sapi.h"
 
+#if PHP_VERSION_ID < 80700
 #include <main/php_content_types.h>
+#else
+#include <ctype.h>
+#endif
 #include <time.h>
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -958,6 +962,7 @@ static void rapira_post_reader(void) {
     rapira_install_body();
 }
 
+#if PHP_VERSION_ID < 80700
 // Like php_default_post_reader (main/php_content_types.c), reads the body only
 // for a POST with no entry.
 static void rapira_default_post_reader(void) {
@@ -966,11 +971,50 @@ static void rapira_default_post_reader(void) {
         rapira_post_reader();
     }
 }
+#else
+// Saved Content-Type for a POST with no entry in SG(known_post_content_types).
+// rapira_pre_request_init hides it from sapi_activate() so PHP skips
+// sapi_read_standard_form_data(), and rapira_activate() restores it.
+ZEND_TLS const char *rapira_deferred_content_type = NULL;
+
+// Matches the prefix lookup of sapi_read_post_data() (main/SAPI.c).
+static bool rapira_has_post_entry(const char *ct) {
+    char buf[256];
+    size_t len = 0;
+    for (const char *p = ct; *p && *p != ';' && *p != ',' && *p != ' '; p++) {
+        if (len >= sizeof(buf)) {
+            return false;
+        }
+        buf[len++] = (char)tolower((unsigned char)*p);
+    }
+    return zend_hash_str_find_ptr(&SG(known_post_content_types), buf, len) !=
+           NULL;
+}
+
+static int rapira_pre_request_init(void) {
+    rapira_deferred_content_type = NULL;
+    if (SG(server_context) && PG(enable_post_data_reading) &&
+        SG(request_info).content_type && SG(request_info).request_method &&
+        !strcmp(SG(request_info).request_method, "POST") &&
+        !rapira_has_post_entry(SG(request_info).content_type)) {
+        rapira_deferred_content_type = SG(request_info).content_type;
+        SG(request_info).content_type = NULL;
+    }
+    return SUCCESS;
+}
+#endif
 
 // Every other request with a body gets the body here: PUT, PATCH, and a POST
 // without a content type. A multipart POST has an entry, and rfc1867 reads it
 // through read_post.
 static int rapira_activate(void) {
+#if PHP_VERSION_ID >= 80700
+    if (rapira_deferred_content_type != NULL) {
+        SG(request_info).content_type = rapira_deferred_content_type;
+        rapira_deferred_content_type = NULL;
+        rapira_post_reader();
+    }
+#endif
     if (!SG(request_info).request_body && !SG(request_info).post_entry) {
         rapira_install_body();
     }
@@ -980,10 +1024,16 @@ static int rapira_activate(void) {
     return SUCCESS;
 }
 
-// Register after PHP installs its default POST reader at startup.
-// https://github.com/php/php-src/blob/php-8.6.0/main/php_content_types.c#L39-L46
+// Registers the activation hook, the php:// wrapper, and the POST reader hook
+// (default_post_reader on PHP < 8.7, pre_request_init on PHP >= 8.7) after
+// php_module_startup().
 void rapira_register_post_reader(void) {
+#if PHP_VERSION_ID < 80700
+    // https://github.com/php/php-src/blob/php-8.6.0/main/php_content_types.c#L39-L46
     sapi_register_default_post_reader(rapira_default_post_reader);
+#else
+    sapi_module.pre_request_init = rapira_pre_request_init;
+#endif
     sapi_module.activate = rapira_activate;
     php_stream_wrapper *orig = zend_hash_str_find_ptr(
         php_stream_get_url_stream_wrappers_hash_global(), "php", 3);

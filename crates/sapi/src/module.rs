@@ -39,7 +39,7 @@ pub(crate) fn build_sapi_module() -> sapi_module_struct {
         pretty_name: c"Rapira".as_ptr() as *mut c_char,
         startup: None,
         shutdown: None,
-        // rapira_register_post_reader (module.c) sets activate and default_post_reader after php_module_startup, which resets default_post_reader (main/main.c:2329).
+        // rapira_register_post_reader (module.c) sets activate, and default_post_reader (PHP < 8.7) or pre_request_init (PHP >= 8.7), after php_module_startup.
         activate: None,
         deactivate: None,
         ub_write: Some(rapira_ub_write),
@@ -57,6 +57,7 @@ pub(crate) fn build_sapi_module() -> sapi_module_struct {
         #[cfg(not(php87))]
         terminate_process: None,
         php_ini_path_override: null_mut(),
+        #[cfg(not(php87))]
         default_post_reader: Some(php_default_post_reader),
         treat_data: Some(php_default_treat_data),
         executable_location: null_mut(),
