@@ -1,7 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail, ensure};
@@ -14,8 +15,14 @@ use crate::VIRTUAL_ROOT;
 pub const MAGIC: &[u8; 16] = b"RAPIRA_BUNDLE\0\0\0";
 pub const FORMAT_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on uncompressed bundle payload size (1 GiB).
+pub const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_SYMLINK_DEPTH: usize = 40;
 const MARKER_FILE: &str = ".rapira-bundle.sha256";
+const LOCK_FILE: &str = ".rapira-bundle.lock";
+const RESERVED_PREFIX: &str = ".rapira-bundle.";
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Options for packing a directory into a Rapira bundle.
 #[derive(Debug, Clone)]
@@ -247,7 +254,8 @@ pub fn decode(data: &[u8]) -> anyhow::Result<Bundle> {
         .context("parsing bundle manifest")?;
     pos += manifest_len;
 
-    let payload_len = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap()) as usize;
+    let payload_len = usize::try_from(u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap()))
+        .context("bundle payload length overflow")?;
     pos += 8;
     ensure!(
         data.len().saturating_sub(pos) == payload_len,
@@ -256,7 +264,13 @@ pub fn decode(data: &[u8]) -> anyhow::Result<Bundle> {
 
     validate_manifest(&manifest)?;
 
-    let payload = zstd::stream::decode_all(&data[pos..pos + payload_len])
+    let limit = manifest.payload_size.min(MAX_PAYLOAD_BYTES);
+    let decoder = zstd::stream::read::Decoder::new(&data[pos..pos + payload_len])
+        .context("initializing bundle zstd decoder")?;
+    let mut payload = Vec::with_capacity(usize::try_from(limit).unwrap_or(0).min(16 * 1024 * 1024));
+    decoder
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut payload)
         .context("decompressing bundle payload")?;
     ensure!(
         payload.len() as u64 == manifest.payload_size,
@@ -277,23 +291,433 @@ pub fn decode(data: &[u8]) -> anyhow::Result<Bundle> {
     })
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct ExtractMarker {
+    hash: String,
+    entries: Vec<MarkedEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct MarkedEntry {
+    path: String,
+    is_dir: bool,
+}
+
 /// Extracts a verified bundle into `dest` and returns the path to its config file.
-/// Re-runs with the same bundle hash skip redundant writes.
+/// Concurrent extractors on the same destination serialize via a lock file; re-runs with the
+/// same bundle identity skip redundant writes, and upgrades retire stale bundled entries.
 pub fn extract_to_dir(bundle: &Bundle, dest: &Path) -> anyhow::Result<PathBuf> {
     validate_manifest(&bundle.manifest)?;
     fs::create_dir_all(dest)
         .with_context(|| format!("creating extract directory {}", dest.display()))?;
 
     let marker_value = bundle_identity_hash(&bundle.manifest)?;
-    let marker_path = dest.join(MARKER_FILE);
-    if let Ok(existing) = fs::read_to_string(&marker_path)
-        && existing.trim() == marker_value
-        && dest.join(&bundle.manifest.config).is_file()
+    #[cfg(unix)]
     {
-        return Ok(dest.join(&bundle.manifest.config));
+        extract_to_dir_unix(bundle, dest, &marker_value)?;
+    }
+    #[cfg(not(unix))]
+    {
+        extract_to_dir_fallback(bundle, dest, &marker_value)?;
     }
 
-    // Create directories first.
+    Ok(dest.join(&bundle.manifest.config))
+}
+
+#[cfg(unix)]
+fn extract_to_dir_unix(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyhow::Result<()> {
+    use std::ffi::{CStr, CString};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn open_dir_nofollow(parent: RawFd, name: &CStr) -> io::Result<OwnedFd> {
+        // SAFETY: `parent` is a valid directory fd and `name` is a NUL-terminated path segment.
+        let fd = unsafe {
+            libc::openat(
+                parent,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // SAFETY: `fd` is a newly opened descriptor owned by this function.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    }
+
+    fn ensure_dir_at(root: &OwnedFd, rel: &str) -> anyhow::Result<OwnedFd> {
+        let mut cur = root.try_clone().context("duplicating extract root fd")?;
+        if rel.is_empty() {
+            return Ok(cur);
+        }
+        for seg in rel.split('/') {
+            let c_seg = CString::new(seg).context("invalid path segment")?;
+            // SAFETY: `cur` is a valid directory fd and `c_seg` is a NUL-terminated single segment.
+            let rc = unsafe { libc::mkdirat(cur.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err).with_context(|| {
+                        format!("creating directory component {seg:?} in {rel:?}")
+                    });
+                }
+            }
+            cur = open_dir_nofollow(cur.as_raw_fd(), &c_seg).with_context(|| {
+                format!("opening directory component {seg:?} in {rel:?} without following symlinks")
+            })?;
+        }
+        Ok(cur)
+    }
+
+    fn open_existing_dir_at(root: &OwnedFd, rel: &str) -> io::Result<OwnedFd> {
+        let mut cur = root.try_clone()?;
+        if rel.is_empty() {
+            return Ok(cur);
+        }
+        for seg in rel.split('/') {
+            let c_seg = CString::new(seg)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in segment"))?;
+            cur = open_dir_nofollow(cur.as_raw_fd(), &c_seg)?;
+        }
+        Ok(cur)
+    }
+
+    fn split_parent_name(rel: &str) -> (&str, &str) {
+        match rel.rsplit_once('/') {
+            Some((parent, name)) => (parent, name),
+            None => ("", rel),
+        }
+    }
+
+    fn unlink_or_rmdir(dir_fd: RawFd, name: &CStr) -> io::Result<()> {
+        // SAFETY: `dir_fd` is a valid directory fd and `name` is a single segment.
+        let rc = unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        // On Linux unlinking a directory returns EISDIR; on macOS it returns EPERM.
+        if matches!(err.raw_os_error(), Some(libc::EISDIR | libc::EPERM)) {
+            // SAFETY: `dir_fd` is a valid directory fd and `name` is a single segment.
+            let rc2 = unsafe { libc::unlinkat(dir_fd, name.as_ptr(), libc::AT_REMOVEDIR) };
+            if rc2 == 0 {
+                return Ok(());
+            }
+            let err2 = io::Error::last_os_error();
+            if err2.kind() == io::ErrorKind::NotFound
+                || matches!(err2.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST))
+            {
+                return Ok(());
+            }
+            return Err(err2);
+        }
+        Err(err)
+    }
+
+    fn read_marker_at(root: &OwnedFd) -> Option<ExtractMarker> {
+        let c_marker = CString::new(MARKER_FILE).ok()?;
+        // SAFETY: `root` is a valid directory fd and `c_marker` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                root.as_raw_fd(),
+                c_marker.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `fd` is a newly opened regular file descriptor.
+        let mut file = unsafe { fs::File::from_raw_fd(fd) };
+        let mut text = String::new();
+        file.read_to_string(&mut text).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    struct UnlinkAtGuard<'a> {
+        dir_fd: RawFd,
+        name: &'a CStr,
+        active: bool,
+    }
+
+    impl Drop for UnlinkAtGuard<'_> {
+        fn drop(&mut self) {
+            if self.active {
+                // SAFETY: `dir_fd` outlives this guard and `name` is NUL-terminated.
+                unsafe {
+                    libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+                }
+            }
+        }
+    }
+
+    fn write_marker_at(root: &OwnedFd, marker: &ExtractMarker) -> anyhow::Result<()> {
+        let json = serde_json::to_vec(marker).context("serializing extraction marker")?;
+        let pid = std::process::id();
+        let (mut file, c_tmp) = loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!("{MARKER_FILE}.tmp-{pid}-{seq}");
+            let c_tmp = CString::new(tmp_name).context("temp marker filename")?;
+            // SAFETY: `root` is a valid directory fd and `c_tmp` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    root.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o644 as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: `fd` is a newly created descriptor owned here.
+                break (unsafe { fs::File::from_raw_fd(fd) }, c_tmp);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            return Err(err).context("creating temporary bundle marker");
+        };
+
+        let mut guard = UnlinkAtGuard {
+            dir_fd: root.as_raw_fd(),
+            name: &c_tmp,
+            active: true,
+        };
+        file.write_all(&json)
+            .context("writing temporary bundle marker")?;
+        file.sync_all().context("syncing temporary bundle marker")?;
+        drop(file);
+
+        let c_marker = CString::new(MARKER_FILE).unwrap();
+        // SAFETY: both names are NUL-terminated single segments inside `root`.
+        let rc = unsafe {
+            libc::renameat(
+                root.as_raw_fd(),
+                c_tmp.as_ptr(),
+                root.as_raw_fd(),
+                c_marker.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error()).context("publishing bundle marker");
+        }
+        guard.active = false;
+        Ok(())
+    }
+
+    let c_dest = CString::new(dest.as_os_str().as_bytes())
+        .with_context(|| format!("extract directory {} contains NUL", dest.display()))?;
+    // SAFETY: `c_dest` is a NUL-terminated filesystem path.
+    let root_raw = unsafe {
+        libc::open(
+            c_dest.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("opening extract directory {}", dest.display()));
+    }
+    // SAFETY: `root_raw` is a newly opened directory descriptor.
+    let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    // Serialize concurrent extractors targeting the same directory.
+    let c_lock = CString::new(LOCK_FILE).unwrap();
+    // SAFETY: `root_fd` is a valid directory fd and `c_lock` is NUL-terminated.
+    let lock_raw = unsafe {
+        libc::openat(
+            root_fd.as_raw_fd(),
+            c_lock.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if lock_raw < 0 {
+        return Err(io::Error::last_os_error())
+            .with_context(|| format!("opening extract lock in {}", dest.display()));
+    }
+    // SAFETY: `lock_raw` is a newly opened file descriptor kept alive until return.
+    let _lock_fd = unsafe { OwnedFd::from_raw_fd(lock_raw) };
+    loop {
+        // SAFETY: `_lock_fd` is a valid open file descriptor.
+        if unsafe { libc::flock(_lock_fd.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err)
+                .with_context(|| format!("locking extract directory {}", dest.display()));
+        }
+    }
+
+    let existing_marker = read_marker_at(&root_fd);
+    if let Some(ref existing) = existing_marker
+        && existing.hash == marker_value
+        && dest.join(&bundle.manifest.config).is_file()
+    {
+        return Ok(());
+    }
+
+    // Invalidate any previous marker before mutating files so an interrupted extraction
+    // never leaves a stale marker matching an older bundle.
+    let c_marker = CString::new(MARKER_FILE).unwrap();
+    // SAFETY: `root_fd` is a valid directory fd and `c_marker` is NUL-terminated.
+    let rm_rc = unsafe { libc::unlinkat(root_fd.as_raw_fd(), c_marker.as_ptr(), 0) };
+    if rm_rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(err)
+                .with_context(|| format!("invalidating bundle marker in {}", dest.display()));
+        }
+    }
+
+    // Retire previously extracted bundle entries that are absent or changed kind in the new bundle.
+    if let Some(mut prev) = existing_marker {
+        let new_is_dir: HashMap<&str, bool> = bundle
+            .manifest
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), matches!(e.kind, EntryKind::Dir)))
+            .collect();
+        prev.entries.sort_by(|a, b| {
+            let da = a.path.bytes().filter(|&c| c == b'/').count();
+            let db = b.path.bytes().filter(|&c| c == b'/').count();
+            db.cmp(&da).then_with(|| b.path.cmp(&a.path))
+        });
+        for old in &prev.entries {
+            if validate_relative_path(&old.path).is_err() || is_reserved_metadata_path(&old.path) {
+                continue;
+            }
+            let retire = match new_is_dir.get(old.path.as_str()) {
+                None => true,
+                Some(&wants_dir) => wants_dir != old.is_dir,
+            };
+            if !retire {
+                continue;
+            }
+            let (parent, name) = split_parent_name(&old.path);
+            if let Ok(dir_fd) = open_existing_dir_at(&root_fd, parent)
+                && let Ok(c_name) = CString::new(name)
+            {
+                let _ = unlink_or_rmdir(dir_fd.as_raw_fd(), &c_name);
+            }
+        }
+    }
+
+    // Create directories first without following symlinks in any ancestor component.
+    for entry in &bundle.manifest.entries {
+        if matches!(entry.kind, EntryKind::Dir) {
+            ensure_dir_at(&root_fd, &entry.path)?;
+        }
+    }
+
+    // Write files and symlinks relative to verified directory handles.
+    for entry in &bundle.manifest.entries {
+        if matches!(entry.kind, EntryKind::Dir) {
+            continue;
+        }
+        let (parent, name) = split_parent_name(&entry.path);
+        let parent_fd = ensure_dir_at(&root_fd, parent)?;
+        let c_name = CString::new(name)
+            .with_context(|| format!("invalid entry filename {:?}", entry.path))?;
+        unlink_or_rmdir(parent_fd.as_raw_fd(), &c_name)
+            .with_context(|| format!("replacing existing entry {:?}", entry.path))?;
+
+        match &entry.kind {
+            EntryKind::Dir => {}
+            EntryKind::File { offset, size, .. } => {
+                let start = *offset as usize;
+                let end = start + *size as usize;
+                let mode = (entry.mode & 0o777) as libc::mode_t;
+                // SAFETY: `parent_fd` is a valid directory fd and `c_name` is a NUL-terminated filename.
+                let fd = unsafe {
+                    libc::openat(
+                        parent_fd.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        mode as libc::c_uint,
+                    )
+                };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error())
+                        .with_context(|| format!("creating file {:?}", entry.path));
+                }
+                // SAFETY: `fd` is a newly created regular file descriptor.
+                let mut file = unsafe { fs::File::from_raw_fd(fd) };
+                file.write_all(&bundle.payload[start..end])
+                    .with_context(|| format!("writing file {:?}", entry.path))?;
+                // SAFETY: `file` holds an open file descriptor; apply exact mode independent of umask.
+                if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+                    return Err(io::Error::last_os_error())
+                        .with_context(|| format!("setting permissions on {:?}", entry.path));
+                }
+            }
+            EntryKind::Symlink {
+                target: link_target,
+            } => {
+                let c_target = CString::new(link_target.as_str())
+                    .with_context(|| format!("invalid symlink target {link_target:?}"))?;
+                // SAFETY: `parent_fd` is a valid directory fd and both strings are NUL-terminated.
+                let rc = unsafe {
+                    libc::symlinkat(c_target.as_ptr(), parent_fd.as_raw_fd(), c_name.as_ptr())
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error()).with_context(|| {
+                        format!("creating symlink {:?} -> {link_target}", entry.path)
+                    });
+                }
+            }
+        }
+    }
+
+    let marker = ExtractMarker {
+        hash: marker_value.to_string(),
+        entries: bundle
+            .manifest
+            .entries
+            .iter()
+            .map(|e| MarkedEntry {
+                path: e.path.clone(),
+                is_dir: matches!(e.kind, EntryKind::Dir),
+            })
+            .collect(),
+    };
+    write_marker_at(&root_fd, &marker)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn extract_to_dir_fallback(bundle: &Bundle, dest: &Path, marker_value: &str) -> anyhow::Result<()> {
+    let marker_path = dest.join(MARKER_FILE);
+    let existing = fs::symlink_metadata(&marker_path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .and_then(|_| fs::read_to_string(&marker_path).ok())
+        .and_then(|s| serde_json::from_str::<ExtractMarker>(&s).ok());
+    if let Some(ref m) = existing
+        && m.hash == marker_value
+        && dest.join(&bundle.manifest.config).is_file()
+    {
+        return Ok(());
+    }
+    if fs::symlink_metadata(&marker_path).is_ok() {
+        fs::remove_file(&marker_path)
+            .with_context(|| format!("invalidating bundle marker {}", marker_path.display()))?;
+    }
     for entry in &bundle.manifest.entries {
         if matches!(entry.kind, EntryKind::Dir) {
             let target = dest.join(&entry.path);
@@ -301,8 +725,6 @@ pub fn extract_to_dir(bundle: &Bundle, dest: &Path) -> anyhow::Result<PathBuf> {
                 .with_context(|| format!("creating directory {}", target.display()))?;
         }
     }
-
-    // Write files and symlinks.
     for entry in &bundle.manifest.entries {
         let target = dest.join(&entry.path);
         if let Some(parent) = target.parent() {
@@ -321,25 +743,8 @@ pub fn extract_to_dir(bundle: &Bundle, dest: &Path) -> anyhow::Result<PathBuf> {
                     .with_context(|| format!("creating file {}", target.display()))?;
                 file.write_all(&bundle.payload[start..end])
                     .with_context(|| format!("writing file {}", target.display()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perms = fs::Permissions::from_mode(entry.mode & 0o777);
-                    fs::set_permissions(&target, perms)
-                        .with_context(|| format!("setting permissions on {}", target.display()))?;
-                }
             }
-            EntryKind::Symlink {
-                target: link_target,
-            } => {
-                if fs::symlink_metadata(&target).is_ok() {
-                    let _ = fs::remove_file(&target);
-                }
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(link_target, &target).with_context(|| {
-                    format!("creating symlink {} -> {link_target}", target.display())
-                })?;
-                #[cfg(not(unix))]
+            EntryKind::Symlink { .. } => {
                 bail!(
                     "symlinks are not supported during extraction on this platform: {}",
                     entry.path
@@ -347,16 +752,46 @@ pub fn extract_to_dir(bundle: &Bundle, dest: &Path) -> anyhow::Result<PathBuf> {
             }
         }
     }
-
-    fs::write(&marker_path, format!("{marker_value}\n"))
-        .with_context(|| format!("writing bundle marker {}", marker_path.display()))?;
-
-    Ok(dest.join(&bundle.manifest.config))
+    let marker = ExtractMarker {
+        hash: marker_value.to_string(),
+        entries: bundle
+            .manifest
+            .entries
+            .iter()
+            .map(|e| MarkedEntry {
+                path: e.path.clone(),
+                is_dir: matches!(e.kind, EntryKind::Dir),
+            })
+            .collect(),
+    };
+    let json = serde_json::to_vec(&marker).context("serializing extraction marker")?;
+    let tmp_path = dest.join(format!("{MARKER_FILE}.tmp-{}", std::process::id()));
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .with_context(|| format!("creating temp marker {}", tmp_path.display()))?;
+    f.write_all(&json)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp_path, &marker_path)
+        .with_context(|| format!("publishing bundle marker {}", marker_path.display()))?;
+    Ok(())
 }
 
 fn bundle_identity_hash(manifest: &Manifest) -> anyhow::Result<String> {
     let json = serde_json::to_vec(manifest).context("hashing bundle manifest")?;
     Ok(sha256_hex(&json))
+}
+
+fn has_windows_drive_prefix(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_reserved_metadata_path(rel: &str) -> bool {
+    let first = rel.split('/').next().unwrap_or("");
+    first == MARKER_FILE || first == LOCK_FILE || first.starts_with(RESERVED_PREFIX)
 }
 
 /// Validates a relative bundle path and returns its normalized form without leading slash.
@@ -365,6 +800,10 @@ pub fn validate_relative_path(raw: &str) -> anyhow::Result<String> {
     ensure!(!raw.contains('\0'), "path must not contain NUL");
     ensure!(!raw.contains('\\'), "path must not contain backslashes");
     ensure!(!raw.starts_with('/'), "path must be relative: {raw:?}");
+    ensure!(
+        !has_windows_drive_prefix(raw),
+        "path must not contain a drive prefix: {raw:?}"
+    );
 
     let mut parts = Vec::new();
     for segment in raw.split('/') {
@@ -395,6 +834,10 @@ pub fn validate_symlink_target(link_rel_path: &str, target: &str) -> anyhow::Res
         !target.starts_with('/'),
         "symlink {link_rel_path:?} has absolute target {target:?}"
     );
+    ensure!(
+        !has_windows_drive_prefix(target),
+        "symlink {link_rel_path:?} has drive-prefixed target {target:?}"
+    );
 
     let mut stack: Vec<&str> = match link_rel_path.rsplit_once('/') {
         Some((parent, _)) => parent.split('/').collect(),
@@ -422,6 +865,11 @@ pub fn validate_manifest(manifest: &Manifest) -> anyhow::Result<()> {
         "unsupported virtual root {:?} (expected {VIRTUAL_ROOT:?})",
         manifest.root
     );
+    ensure!(
+        manifest.payload_size <= MAX_PAYLOAD_BYTES,
+        "bundle payload size {} exceeds limit {MAX_PAYLOAD_BYTES}",
+        manifest.payload_size
+    );
     validate_relative_path(&manifest.config)?;
     if let Some(ini) = &manifest.php_ini {
         validate_relative_path(ini)?;
@@ -433,6 +881,11 @@ pub fn validate_manifest(manifest: &Manifest) -> anyhow::Result<()> {
         ensure!(
             normalized == entry.path,
             "entry path {:?} is not normalized",
+            entry.path
+        );
+        ensure!(
+            !is_reserved_metadata_path(&entry.path),
+            "entry path {:?} uses reserved extraction metadata name",
             entry.path
         );
         ensure!(
@@ -468,38 +921,85 @@ pub fn validate_manifest(manifest: &Manifest) -> anyhow::Result<()> {
 }
 
 fn ensure_resolves_to_file(manifest: &Manifest, rel: &str, label: &str) -> anyhow::Result<()> {
-    let mut current = rel.to_string();
-    for _ in 0..MAX_SYMLINK_DEPTH {
-        let Some(entry) = manifest.entries.iter().find(|e| e.path == current) else {
-            bail!("bundle is missing {label} file {rel:?}");
-        };
-        match &entry.kind {
-            EntryKind::File { .. } => return Ok(()),
-            EntryKind::Dir => bail!("bundle {label} path {rel:?} is a directory"),
-            EntryKind::Symlink { target } => {
-                current = resolve_relative_link(&current, target)?;
+    let mut by_path: HashMap<&str, &EntryKind> = HashMap::with_capacity(manifest.entries.len());
+    let mut implicit_dirs: HashSet<&str> = HashSet::new();
+    for entry in &manifest.entries {
+        by_path.insert(entry.path.as_str(), &entry.kind);
+        let mut cur = entry.path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if !implicit_dirs.insert(parent) {
+                break;
             }
+            cur = parent;
         }
     }
-    bail!("bundle {label} path {rel:?} exceeded symlink depth limit")
-}
 
-pub(crate) fn resolve_relative_link(link_rel_path: &str, target: &str) -> anyhow::Result<String> {
-    validate_symlink_target(link_rel_path, target)?;
-    let mut stack: Vec<String> = match link_rel_path.rsplit_once('/') {
-        Some((parent, _)) => parent.split('/').map(ToOwned::to_owned).collect(),
-        None => Vec::new(),
-    };
-    for part in target.split('/') {
-        match part {
-            "" | "." => {}
+    let mut pending: VecDeque<String> = rel
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let mut resolved: Vec<String> = Vec::new();
+    let mut hops = 0usize;
+
+    while let Some(seg) = pending.pop_front() {
+        match seg.as_str() {
+            "" | "." => continue,
             ".." => {
-                stack.pop();
+                ensure!(
+                    resolved.pop().is_some(),
+                    "bundle {label} path {rel:?} escapes bundle root"
+                );
+                continue;
             }
-            seg => stack.push(seg.to_string()),
+            _ => {}
+        }
+
+        resolved.push(seg);
+        let cur_rel = resolved.join("/");
+        let is_last = pending.is_empty();
+        match by_path.get(cur_rel.as_str()).copied() {
+            Some(EntryKind::File { .. }) => {
+                if is_last {
+                    return Ok(());
+                }
+                bail!("bundle {label} path {rel:?} traverses non-directory {cur_rel:?}");
+            }
+            Some(EntryKind::Dir) => {
+                if is_last {
+                    bail!("bundle {label} path {rel:?} is a directory");
+                }
+            }
+            Some(EntryKind::Symlink { target }) => {
+                hops += 1;
+                ensure!(
+                    hops <= MAX_SYMLINK_DEPTH,
+                    "bundle {label} path {rel:?} exceeded symlink depth limit"
+                );
+                ensure!(
+                    !target.starts_with('/'),
+                    "bundle {label} path {rel:?} follows absolute symlink"
+                );
+                resolved.pop();
+                let parts: Vec<String> = target
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                for part in parts.into_iter().rev() {
+                    pending.push_front(part);
+                }
+            }
+            None => {
+                if !is_last && implicit_dirs.contains(cur_rel.as_str()) {
+                    continue;
+                }
+                bail!("bundle is missing {label} file {rel:?}");
+            }
         }
     }
-    Ok(stack.join("/"))
+
+    bail!("bundle {label} path {rel:?} is a directory")
 }
 
 struct RawEntry {

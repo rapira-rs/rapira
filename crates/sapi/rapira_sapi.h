@@ -18,6 +18,7 @@
 #include <ext/json/php_json.h>
 #include <ext/spl/spl_exceptions.h>
 #include <ext/standard/head.h>
+#include <main/php_ini.h>
 
 // rapira_php_build::compile defines it
 #ifndef RAPIRA_VERSION
@@ -108,6 +109,8 @@ typedef struct {
 
 bool rapira_zts(void);
 bool rapira_has_execution_timers(void);
+void rapira_set_startup_ini_entry(const char *name, size_t name_len,
+                                  const char *value, size_t value_len);
 void rapira_lock_timeouts(void);
 // Each PHP thread calls start before its first request and end after its last
 // request. The plugin and the name must live until the thread ends. The name
@@ -182,8 +185,7 @@ typedef struct {
 static_assert(offsetof(rapira_unit_obj, held) == 0,
               "the held word must be the first field of rapira_unit_obj");
 
-static zend_always_inline rapira_unit_obj *
-rapira_unit_from(zend_object *obj) {
+static zend_always_inline rapira_unit_obj *rapira_unit_from(zend_object *obj) {
     return (rapira_unit_obj *)((char *)obj - offsetof(rapira_unit_obj, std));
 }
 
@@ -251,7 +253,8 @@ void rapira_unit_wire(zend_class_entry *ce);
 // hook for buffered request bodies.
 void rapira_register_post_reader(void);
 
-// In-memory VFS hooks (rapira_vfs.c). No-ops unless rapira_bundle installed a VFS.
+// In-memory VFS hooks (rapira_vfs.c). No-ops unless rapira_bundle installed a
+// VFS.
 void rapira_vfs_minit(void);
 void rapira_vfs_post_startup(void);
 const char *rapira_vfs_get_cwd(size_t *len);

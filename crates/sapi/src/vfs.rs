@@ -126,7 +126,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_is_under_root(
         return false;
     };
     let cwd_str = unsafe { slice_str(cwd, cwd_len) };
-    vfs.normalize_rel(raw, cwd_str).is_some()
+    vfs.is_under_mount(raw, cwd_str)
 }
 
 /// Looks up a path in the VFS, writing optional stat metadata and canonical path.
@@ -316,7 +316,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_seek(
         _ => return -1,
     };
     let next = base + i128::from(offset);
-    if next < 0 || next > h.data.len() as i128 {
+    if next < 0 || next > i128::from(i64::MAX) || next > usize::MAX as i128 {
         return -1;
     }
     h.pos = next as usize;
@@ -364,6 +364,9 @@ pub unsafe extern "C" fn rapira_rs_vfs_opendir(
     cwd: *const c_char,
     cwd_len: usize,
     out_handle: *mut *mut VfsDirHandle,
+    canon_buf: *mut c_char,
+    canon_cap: usize,
+    canon_len: *mut usize,
 ) -> c_int {
     if !out_handle.is_null() {
         unsafe { *out_handle = null_mut() };
@@ -375,9 +378,12 @@ pub unsafe extern "C" fn rapira_rs_vfs_opendir(
         return RAPIRA_VFS_OUTSIDE;
     };
     let cwd_str = unsafe { slice_str(cwd, cwd_len) };
-    match vfs.list_dir(raw, cwd_str) {
+    match vfs.list_dir_with_canonical(raw, cwd_str) {
         Ok(None) => RAPIRA_VFS_OUTSIDE,
-        Ok(Some(entries)) => {
+        Ok(Some((canonical, entries))) => {
+            if !unsafe { write_c_str(&canonical, canon_buf, canon_cap, canon_len) } {
+                return RAPIRA_VFS_TOO_LONG;
+            }
             if !out_handle.is_null() {
                 let handle = Box::new(VfsDirHandle { entries, pos: 0 });
                 unsafe { *out_handle = Box::into_raw(handle) };
@@ -560,6 +566,30 @@ pub unsafe extern "C" fn rapira_rs_vfs_glob_rewind(list: *mut VfsGlobList) {
     if !list.is_null() {
         unsafe { (*list).pos = 0 };
     }
+}
+
+/// Filters a `VfsGlobList` in place using `allow`, resetting the cursor and returning the number of removed items.
+///
+/// # Safety
+/// `list` must come from `rapira_rs_vfs_glob`. `allow` must be safe to call with each path slice and `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rapira_rs_vfs_glob_filter(
+    list: *mut VfsGlobList,
+    allow: Option<unsafe extern "C" fn(*const c_char, usize, *mut std::ffi::c_void) -> bool>,
+    ctx: *mut std::ffi::c_void,
+) -> usize {
+    if list.is_null() {
+        return 0;
+    }
+    let Some(allow_fn) = allow else {
+        return 0;
+    };
+    let l = unsafe { &mut *list };
+    let before = l.paths.len();
+    l.paths
+        .retain(|item| unsafe { allow_fn(item.as_ptr().cast::<c_char>(), item.len(), ctx) });
+    l.pos = 0;
+    before - l.paths.len()
 }
 
 /// Frees a `VfsGlobList`.

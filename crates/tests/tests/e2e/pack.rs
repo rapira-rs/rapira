@@ -14,50 +14,75 @@ use tests::grpc::{Conn, ECHO_PATH, HI, Wire};
 use tests::{StatusBody, echo_descriptor_set, fixture, poll};
 
 use crate::harness::{
-    BOOT, EXIT_OK, STOP_BUDGET, free_port, http_get, php_extension, rapira_bin, scratch_dir, signal,
+    BOOT, EXIT_OK, STOP_BUDGET, http_get, logged_tcp_addr_in, php_extension, rapira_bin,
+    scratch_dir, signal,
 };
 
 const REQ: Duration = Duration::from_secs(10);
 
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn new() -> Self {
+        Self(scratch_dir())
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 struct PackedProc {
     child: Child,
     addr: SocketAddr,
-    work_dir: PathBuf,
     log_path: PathBuf,
 }
 
 impl PackedProc {
-    fn spawn(bin: &Path, args: &[&str], addr: SocketAddr, work_dir: PathBuf) -> Self {
-        fs::create_dir_all(&work_dir).expect("create packed work_dir");
-        let log_path = work_dir.join("packed-server.log");
+    fn spawn(bin: &Path, args: &[&str], pool: &str, run_dir: &Path, env: &[(&str, &str)]) -> Self {
+        fs::create_dir_all(run_dir).expect("create packed run_dir");
+        let log_path = run_dir.join("packed-server.log");
         let log = File::create(&log_path).expect("create packed-server.log");
         let mut cmd = Command::new(bin);
         cmd.args(args)
-            .current_dir(&work_dir)
+            .current_dir(run_dir)
             .env_remove("PHPRC")
             .env("RUST_LOG", "info")
             .stdout(Stdio::from(log.try_clone().expect("clone log fd")))
             .stderr(Stdio::from(log));
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         let mut child = cmd.spawn().expect("spawn packed binary");
 
+        let mut bound_addr: Option<SocketAddr> = None;
         let ready = poll(BOOT, || {
             if child.try_wait().expect("try_wait").is_some() {
                 return Some(false);
             }
+            if bound_addr.is_none() {
+                bound_addr = logged_tcp_addr_in(&log_path, pool);
+            }
+            let addr = bound_addr?;
             TcpStream::connect_timeout(&addr, Duration::from_millis(200))
                 .is_ok()
                 .then_some(true)
         });
-        if ready != Some(true) {
+        let Some(addr) = bound_addr.filter(|_| ready == Some(true)) else {
             let _ = child.kill();
             let _ = child.wait();
             let log_text = fs::read_to_string(&log_path).unwrap_or_default();
-            panic!("packed binary never listened on {addr}\n{log_text}");
-        }
+            panic!("packed binary never listened on {pool}\n{log_text}");
+        };
         Self {
             child,
             addr,
-            work_dir,
             log_path,
         }
     }
@@ -85,9 +110,7 @@ impl Drop for PackedProc {
         }
         if std::thread::panicking() {
             eprintln!("--- packed-server.log ---\n{}\n--- end ---", self.log());
-            return;
         }
-        let _ = fs::remove_dir_all(&self.work_dir);
     }
 }
 
@@ -101,21 +124,19 @@ fn run_pack(args: &[&str]) -> std::process::Output {
 
 #[test]
 fn packed_binary_serves_http_vfs_opcache_static_and_sendfile() {
-    let work = scratch_dir();
-    let app = work.join("app");
+    let work = WorkDir::new();
+    let app = work.path().join("app");
+    let host_tmp = work.path().join("host-tmp");
     fs::create_dir_all(app.join("public/sub")).unwrap();
     fs::create_dir_all(app.join("downloads/sub")).unwrap();
     fs::create_dir_all(app.join("config/packages")).unwrap();
     fs::create_dir_all(app.join("src")).unwrap();
-
-    let port = free_port();
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    fs::create_dir_all(&host_tmp).unwrap();
 
     fs::write(
         app.join("rapira.toml"),
-        format!(
-            r#"[http]
-listen = "127.0.0.1:{port}"
+        r#"[http]
+listen = "127.0.0.1:0"
 middleware = ["static"]
 
 [http.static]
@@ -128,18 +149,18 @@ root = "downloads"
 entrypoint = "worker.php"
 mode = "dispatcher"
 workers = 1
-"#
-        ),
+"#,
     )
     .unwrap();
 
     let opcache_ext = php_extension("opcache.so")
         .map(|p| format!("zend_extension = \"{}\"\n", p.display()))
         .unwrap_or_default();
+    // Trailing [PATH=...] section verifies mandatory global VFS overrides do not fall into it.
     fs::write(
         app.join("php.ini"),
         format!(
-            "{opcache_ext}precision = 7\nopcache.enable = 1\nopcache.memory_consumption = 64\nopcache.jit = tracing\nopcache.jit_buffer_size = 16M\n"
+            "{opcache_ext}precision = 7\nopcache.enable = 1\nopcache.validate_timestamps = 1\nopcache.memory_consumption = 64\nopcache.jit = tracing\nopcache.jit_buffer_size = 16M\n[PATH=/app/admin]\nprecision = 12\n"
         ),
     )
     .unwrap();
@@ -191,10 +212,29 @@ while (true) {
         $ex->writeBody('routed-to-php');
         continue;
     }
+    if ($path === '/open-basedir') {
+        ini_set('open_basedir', '/app/public');
+        $blockedScandir = @scandir('/app/config') === false;
+        $allowedScandir = is_array(@scandir('/app/public'));
+        $blockedGlob = @glob('/app/config/*') === false;
+        $allowedGlob = glob('/app/public/*.txt');
+        $blockedGlobIter = (new GlobIterator('/app/config/*'))->count();
+        $allowedGlobIter = (new GlobIterator('/app/public/*.txt'))->count();
+        $ex->writeHead(200, ['content-type' => ['application/json']]);
+        $ex->writeBody(json_encode([
+            'blocked_scandir' => $blockedScandir,
+            'allowed_scandir' => $allowedScandir,
+            'blocked_glob' => $blockedGlob,
+            'allowed_glob' => $allowedGlob,
+            'blocked_glob_iter' => $blockedGlobIter,
+            'allowed_glob_iter' => $allowedGlobIter,
+        ], JSON_THROW_ON_ERROR));
+        continue;
+    }
 
-    // Host /tmp write + chdir coexistence check.
-    $tmpDir = realpath(sys_get_temp_dir());
-    $tmpFile = $tmpDir . '/rapira-vfs-test-' . getmypid() . '.tmp';
+    // Isolated host workspace write + chdir coexistence check.
+    $tmpDir = realpath((string) getenv('RAPIRA_TEST_HOST_DIR'));
+    $tmpFile = $tmpDir . '/host-probe.tmp';
     $hostWriteOk = file_put_contents($tmpFile, 'host-ok') === 7;
     $hostRead = file_get_contents($tmpFile);
     unlink($tmpFile);
@@ -206,6 +246,14 @@ while (true) {
     $cwdAfterConfig = getcwd();
     $relReadFromConfig = trim((string) file_get_contents('settings.ini'));
     $chdirBackOk = chdir('/app');
+
+    // Read-only seek beyond EOF (matches disk stream semantics).
+    $fh = fopen('/app/config/settings.ini', 'rb');
+    $seekBeyondOk = fseek($fh, 100, SEEK_SET) === 0;
+    $seekBeyondPos = ftell($fh);
+    $readBeyondEof = fread($fh, 10);
+    $seekNegRejected = fseek($fh, -1, SEEK_SET) === -1;
+    fclose($fh);
 
     // GlobIterator checks.
     $git = new GlobIterator('/app/config/packages/*.yaml');
@@ -236,11 +284,13 @@ while (true) {
     $iniObj = new SplFileObject('/app/config/settings.ini', 'r');
     $firstIniLine = trim((string) $iniObj->fgets());
 
-    // OPcache status.
+    // OPcache & JIT status (tracked independently).
     $op = function_exists('opcache_get_status') ? opcache_get_status(true) : false;
     $opEnabled = is_array($op) && ($op['opcache_enabled'] ?? false) === true;
     $opScripts = is_array($op) && isset($op['scripts']) ? array_keys($op['scripts']) : [];
     $opHits = is_array($op) ? ($op['opcache_statistics']['hits'] ?? 0) : -1;
+    $jitSupported = is_array($op) && isset($op['jit']) && is_array($op['jit']);
+    $jitEnabled = $jitSupported && (($op['jit']['enabled'] ?? false) === true);
 
     $payload = [
         'cwd' => $origCwd,
@@ -281,11 +331,18 @@ while (true) {
         'cwd_after_config' => $cwdAfterConfig,
         'rel_read_from_config' => $relReadFromConfig,
         'chdir_back_ok' => $chdirBackOk,
+        'seek_beyond_ok' => $seekBeyondOk,
+        'seek_beyond_pos' => $seekBeyondPos,
+        'read_beyond_eof' => $readBeyondEof,
+        'seek_neg_rejected' => $seekNegRejected,
         'precision' => ini_get('precision'),
+        'opcache_validate_timestamps' => ini_get('opcache.validate_timestamps'),
         'op_enabled' => $opEnabled,
         'op_has_worker' => in_array('/app/worker.php', $opScripts, true),
         'op_has_helper' => in_array('/app/src/helper.php', $opScripts, true),
         'op_hits' => $opHits,
+        'jit_supported' => $jitSupported,
+        'jit_enabled' => $jitEnabled,
     ];
 
     $ex->writeHead(200, ['content-type' => ['application/json']]);
@@ -294,7 +351,7 @@ while (true) {
 "#;
     fs::write(app.join("worker.php"), worker_php).unwrap();
 
-    let packed_bin = work.join("my-app");
+    let packed_bin = work.path().join("my-app");
     let out = run_pack(&[
         app.to_str().unwrap(),
         "--output",
@@ -311,7 +368,13 @@ while (true) {
     // Delete source tree completely to prove zero runtime dependency on source files.
     fs::remove_dir_all(&app).unwrap();
 
-    let mut srv = PackedProc::spawn(&packed_bin, &[], addr, work);
+    let mut srv = PackedProc::spawn(
+        &packed_bin,
+        &[],
+        "http",
+        &work.path().join("run"),
+        &[("RAPIRA_TEST_HOST_DIR", host_tmp.to_str().unwrap())],
+    );
 
     // 1. Embedded static asset served directly by Rust StaticFiles middleware.
     let StatusBody { status, body } = http_get(srv.addr, "/asset.txt", REQ).expect("GET asset");
@@ -324,7 +387,7 @@ while (true) {
     assert_eq!(status, 200, "{}", srv.log());
     assert_eq!(body, b"routed-to-php");
 
-    // 3. Comprehensive VFS + SPL + OPcache + embedded php.ini checks.
+    // 3. Comprehensive VFS + SPL + OPcache + JIT + embedded php.ini checks.
     let StatusBody { status, body } = http_get(srv.addr, "/vfs", REQ).expect("GET /vfs");
     assert_eq!(status, 200, "{}", srv.log());
     let v: Value = serde_json::from_slice(&body)
@@ -392,7 +455,15 @@ while (true) {
     assert_eq!(v["cwd_after_config"], "/app/config");
     assert_eq!(v["rel_read_from_config"], "k = \"v\"");
     assert_eq!(v["chdir_back_ok"], true);
+    assert_eq!(v["seek_beyond_ok"], true);
+    assert_eq!(v["seek_beyond_pos"], 100);
+    assert_eq!(v["read_beyond_eof"], "");
+    assert_eq!(v["seek_neg_rejected"], true);
     assert_eq!(v["precision"], "7");
+    assert_eq!(
+        v["opcache_validate_timestamps"], "0",
+        "mandatory VFS override must apply globally even after trailing [PATH=...]: {v}"
+    );
     assert_eq!(v["op_enabled"], true, "OPcache must be enabled: {v}");
     assert_eq!(
         v["op_has_worker"], true,
@@ -402,6 +473,17 @@ while (true) {
         v["op_has_helper"], true,
         "OPcache must cache /app/src/helper.php: {v}"
     );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        v["jit_supported"], true,
+        "OPcache JIT must be built on Linux: {v}"
+    );
+    if v["jit_supported"] == true {
+        assert_eq!(
+            v["jit_enabled"], true,
+            "OPcache JIT must be active on JIT-capable builds: {v}"
+        );
+    }
 
     // 4. sendFile() slice + relative symlink from VFS.
     let StatusBody { status, body } = http_get(srv.addr, "/sendfile", REQ).expect("GET sendfile");
@@ -413,25 +495,39 @@ while (true) {
     assert_eq!(status, 200, "{}", srv.log());
     assert_eq!(body, b"0123456789abcdef");
 
+    // 5. open_basedir enforcement in VFS dir_opener, glob(), and GlobIterator.
+    let StatusBody { status, body } =
+        http_get(srv.addr, "/open-basedir", REQ).expect("GET /open-basedir");
+    assert_eq!(status, 200, "{}", srv.log());
+    let obd: Value = serde_json::from_slice(&body)
+        .unwrap_or_else(|e| panic!("invalid JSON {e}: {}", String::from_utf8_lossy(&body)));
+    assert_eq!(obd["blocked_scandir"], true, "{obd}");
+    assert_eq!(obd["allowed_scandir"], true, "{obd}");
+    assert_eq!(obd["blocked_glob"], true, "{obd}");
+    assert_eq!(
+        obd["allowed_glob"],
+        serde_json::json!(["/app/public/asset.txt"]),
+        "{obd}"
+    );
+    assert_eq!(obd["blocked_glob_iter"], 0, "{obd}");
+    assert_eq!(obd["allowed_glob_iter"], 1, "{obd}");
+
     srv.stop();
 }
 
 #[test]
 fn packed_binary_extract_dir_runs_from_disk_and_is_idempotent() {
-    let work = scratch_dir();
-    let app = work.join("app");
+    let work = WorkDir::new();
+    let app = work.path().join("app");
     fs::create_dir_all(&app).unwrap();
 
-    let port = free_port();
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     fs::write(
         app.join("rapira.toml"),
-        format!(
-            "[http]\nlisten = \"127.0.0.1:{port}\"\n[http.pool]\nentrypoint = \"worker.php\"\nmode = \"dispatcher\"\nworkers = 1\n"
-        ),
+        "[http]\nlisten = \"127.0.0.1:0\"\n[http.pool]\nentrypoint = \"worker.php\"\nmode = \"dispatcher\"\nworkers = 1\n",
     )
     .unwrap();
     fs::write(app.join("php.ini"), "precision = 6\nopcache.enable = 0\n").unwrap();
+    fs::write(app.join("unused.txt"), "original").unwrap();
     fs::write(
         app.join("worker.php"),
         r#"<?php
@@ -449,7 +545,7 @@ while (true) {
     )
     .unwrap();
 
-    let packed_bin = work.join("extract-app");
+    let packed_bin = work.path().join("extract-app");
     let out = run_pack(&[
         app.to_str().unwrap(),
         "--output",
@@ -464,18 +560,19 @@ while (true) {
     );
     fs::remove_dir_all(&app).unwrap();
 
-    let extract_dir = work.join("extracted");
-    let expected_dir = fs::canonicalize(&work)
-        .unwrap_or_else(|_| work.clone())
+    let extract_dir = work.path().join("extracted");
+    let expected_dir = fs::canonicalize(work.path())
+        .unwrap_or_else(|_| work.path().to_path_buf())
         .join("extracted");
 
-    // Run twice against the same --extract-dir to confirm idempotent reuse.
+    // Run twice against the same --extract-dir to confirm idempotent reuse without rewriting files.
     for run in 0..2 {
         let mut srv = PackedProc::spawn(
             &packed_bin,
             &["--extract-dir", extract_dir.to_str().unwrap()],
-            addr,
-            work.join(format!("run-{run}")),
+            "http",
+            &work.path().join(format!("run-{run}")),
+            &[],
         );
         let StatusBody { status, body } = http_get(srv.addr, "/", REQ).expect("GET /");
         assert_eq!(status, 200, "run {run}: {}", srv.log());
@@ -489,26 +586,32 @@ while (true) {
         assert_eq!(v["precision"], "6", "run {run}");
         assert!(extract_dir.join(".rapira-bundle.sha256").is_file());
         srv.stop();
+
+        if run == 0 {
+            fs::write(extract_dir.join("unused.txt"), "sentinel").unwrap();
+        } else {
+            assert_eq!(
+                fs::read_to_string(extract_dir.join("unused.txt")).unwrap(),
+                "sentinel",
+                "second launch must reuse marker without rewriting extracted files"
+            );
+        }
     }
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[tokio::test]
 async fn packed_binary_serves_grpc_with_embedded_descriptor_and_auth() {
-    let work = scratch_dir();
-    let app = work.join("app");
+    let work = WorkDir::new();
+    let app = work.path().join("app");
     fs::create_dir_all(&app).unwrap();
 
-    let port = free_port();
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     fs::copy(echo_descriptor_set(), app.join("echo.binpb")).unwrap();
     fs::copy(fixture("grpc/wire-worker.php"), app.join("worker.php")).unwrap();
     fs::write(app.join("tokens.txt"), "embedded-secret-token\n").unwrap();
     fs::write(
         app.join("rapira.toml"),
-        format!(
-            r#"[grpc]
-listen = "127.0.0.1:{port}"
+        r#"[grpc]
+listen = "127.0.0.1:0"
 descriptor_set = "echo.binpb"
 interceptors = ["auth"]
 
@@ -518,12 +621,11 @@ tokens_file = "tokens.txt"
 [grpc.pool]
 entrypoint = "worker.php"
 workers = 1
-"#
-        ),
+"#,
     )
     .unwrap();
 
-    let packed_bin = work.join("grpc-app");
+    let packed_bin = work.path().join("grpc-app");
     let out = run_pack(&[
         app.to_str().unwrap(),
         "--output",
@@ -536,24 +638,27 @@ workers = 1
     );
     fs::remove_dir_all(&app).unwrap();
 
-    let mut srv = PackedProc::spawn(&packed_bin, &[], addr, work);
+    let mut srv = PackedProc::spawn(&packed_bin, &[], "grpc", &work.path().join("run"), &[]);
     let listen = ListenAddr::Tcp(srv.addr);
 
-    let mut conn = Conn::open(&listen, Wire::Http1).await.expect("connect");
-    let unauth = conn
-        .send(
+    let unauth = tokio::time::timeout(REQ, async {
+        let mut conn = Conn::open(&listen, Wire::Http1).await.expect("connect");
+        conn.send(
             Method::POST,
             ECHO_PATH,
             &[("content-type", "application/proto")],
             HI,
         )
         .await
-        .expect("unauth request");
+        .expect("unauth request")
+    })
+    .await
+    .expect("unauth RPC timed out");
     assert_eq!(unauth.status, 401, "{unauth:?}");
 
-    let mut conn = Conn::open(&listen, Wire::Http1).await.expect("connect");
-    let ok = conn
-        .send(
+    let ok = tokio::time::timeout(REQ, async {
+        let mut conn = Conn::open(&listen, Wire::Http1).await.expect("connect");
+        conn.send(
             Method::POST,
             ECHO_PATH,
             &[
@@ -563,18 +668,22 @@ workers = 1
             HI,
         )
         .await
-        .expect("auth request");
+        .expect("auth request")
+    })
+    .await
+    .expect("auth RPC timed out");
     assert_eq!(ok.status, 200, "{ok:?}");
+    assert_eq!(ok.body.as_ref(), HI, "{ok:?}");
 
     srv.stop();
 }
 
 #[test]
 fn pack_cli_rejects_invalid_inputs_and_repacking() {
-    let work = scratch_dir();
+    let work = WorkDir::new();
 
     // Prepare a valid packed binary to test repacking rejection.
-    let valid_app = work.join("valid");
+    let valid_app = work.path().join("valid");
     fs::create_dir_all(&valid_app).unwrap();
     fs::write(
         valid_app.join("rapira.toml"),
@@ -582,7 +691,7 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
     )
     .unwrap();
     fs::write(valid_app.join("worker.php"), "<?php\n").unwrap();
-    let packed_bin = work.join("already-packed");
+    let packed_bin = work.path().join("already-packed");
     let out = run_pack(&[
         valid_app.to_str().unwrap(),
         "--output",
@@ -594,9 +703,9 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let empty_app = work.join("empty");
+    let empty_app = work.path().join("empty");
     fs::create_dir_all(&empty_app).unwrap();
-    let no_plugin_app = work.join("no-plugin");
+    let no_plugin_app = work.path().join("no-plugin");
     fs::create_dir_all(&no_plugin_app).unwrap();
     fs::write(
         no_plugin_app.join("rapira.toml"),
@@ -618,7 +727,7 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
                 "pack".into(),
                 empty_app.display().to_string(),
                 "--output".into(),
-                work.join("out1").display().to_string(),
+                work.path().join("out1").display().to_string(),
             ],
             want_err: "reading config file",
         },
@@ -629,7 +738,7 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
                 "pack".into(),
                 no_plugin_app.display().to_string(),
                 "--output".into(),
-                work.join("out2").display().to_string(),
+                work.path().join("out2").display().to_string(),
             ],
             want_err: "no plugin configured",
         },
@@ -640,7 +749,7 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
                 "pack".into(),
                 valid_app.display().to_string(),
                 "--output".into(),
-                work.join("out3").display().to_string(),
+                work.path().join("out3").display().to_string(),
                 "--php-ini".into(),
                 "absent.ini".into(),
             ],
@@ -651,18 +760,31 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
             bin: rapira_bin(),
             args: vec![
                 "--extract-dir".into(),
-                work.join("ext").display().to_string(),
+                work.path().join("ext").display().to_string(),
             ],
             want_err: "--extract-dir requires an embedded application bundle",
         },
         Case {
             name: "repacking an already packed binary without --base",
-            bin: packed_bin,
+            bin: packed_bin.clone(),
             args: vec![
                 "pack".into(),
                 valid_app.display().to_string(),
                 "--output".into(),
-                work.join("out4").display().to_string(),
+                work.path().join("out4").display().to_string(),
+            ],
+            want_err: "already contains an embedded bundle",
+        },
+        Case {
+            name: "repacking with --base pointing to an already packed binary",
+            bin: rapira_bin(),
+            args: vec![
+                "pack".into(),
+                valid_app.display().to_string(),
+                "--base".into(),
+                packed_bin.display().to_string(),
+                "--output".into(),
+                work.path().join("out5").display().to_string(),
             ],
             want_err: "already contains an embedded bundle",
         },
@@ -682,6 +804,4 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
             case.want_err
         );
     }
-
-    let _ = fs::remove_dir_all(&work);
 }

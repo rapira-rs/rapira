@@ -71,7 +71,7 @@ impl CachedMeta {
     fn from_vfs(meta: rapira_bundle::VfsMeta) -> Self {
         Self {
             is_dir: meta.is_dir,
-            modified: Some(UNIX_EPOCH + Duration::from_secs(meta.mtime)),
+            modified: UNIX_EPOCH.checked_add(Duration::from_secs(meta.mtime)),
             len: meta.size,
             dev: 0,
             ino: meta.ino,
@@ -599,6 +599,38 @@ mod tests {
                 ino: 0,
             };
             assert_eq!(meta.modified().ok(), case.served, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn from_vfs_handles_out_of_range_mtime() {
+        struct Case {
+            name: &'static str,
+            mtime: u64,
+            want: Option<SystemTime>,
+        }
+        let cases = [
+            Case {
+                name: "valid epoch timestamp",
+                mtime: 1_700_000_000,
+                want: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            },
+            Case {
+                name: "u64 max overflows SystemTime cleanly",
+                mtime: u64::MAX,
+                want: None,
+            },
+        ];
+        for case in cases {
+            let meta = CachedMeta::from_vfs(rapira_bundle::VfsMeta {
+                is_dir: false,
+                is_symlink: false,
+                size: 10,
+                mode: 0o644,
+                mtime: case.mtime,
+                ino: 2,
+            });
+            assert_eq!(meta.modified, case.want, "{}", case.name);
         }
     }
 }

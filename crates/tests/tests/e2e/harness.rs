@@ -592,8 +592,8 @@ fn stage_dir(dir: &Path, sub: &str, fixture: &Path) -> String {
 }
 
 /// Port zero takes its bound address from the listener log.
-fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
-    let log = std::fs::read_to_string(dir.join("server.log")).ok()?;
+pub fn logged_tcp_addr_in(log_path: &Path, pool: &str) -> Option<SocketAddr> {
+    let log = std::fs::read_to_string(log_path).ok()?;
     let prefix = format!("{pool}: listening on ");
     log.lines().find_map(|line| {
         if let Some((_, addr)) = line.split_once(&prefix) {
@@ -609,6 +609,11 @@ fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
             .parse()
             .ok()
     })
+}
+
+/// Port zero takes its bound address from the listener log.
+fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
+    logged_tcp_addr_in(&dir.join("server.log"), pool)
 }
 
 fn wait_for_listener(

@@ -80,11 +80,12 @@ fn main() -> anyhow::Result<()> {
         }
         None => {
             if let Some(bundle) = rapira_bundle::load_embedded()? {
+                let has_phprc = std::env::var_os("PHPRC").is_some_and(|v| !v.is_empty());
                 if let Some(extract_dir) = cli.extract_dir {
                     let config_path = rapira_bundle::extract_to_dir(&bundle, &extract_dir)?;
                     let php_ini = match &bundle.manifest.php_ini {
-                        Some(rel) => rapira_sapi::PhpIni::File(extract_dir.join(rel)),
-                        None => rapira_sapi::PhpIni::Default,
+                        Some(rel) if !has_phprc => rapira_sapi::PhpIni::File(extract_dir.join(rel)),
+                        _ => rapira_sapi::PhpIni::Default,
                     };
                     let settings = settings::resolve(&config_path)?;
                     logging::init(&settings.log);
@@ -96,12 +97,12 @@ fn main() -> anyhow::Result<()> {
                 let php_ini_path = vfs.php_ini_path().map(PathBuf::from);
                 rapira_bundle::install_vfs(vfs)?;
                 let php_ini = match php_ini_path {
-                    Some(path) => {
+                    Some(path) if !has_phprc => {
                         let text = rapira_bundle::read_to_string(&path)
                             .with_context(|| format!("reading embedded {}", path.display()))?;
                         rapira_sapi::PhpIni::Inline(text)
                     }
-                    None => rapira_sapi::PhpIni::Default,
+                    _ => rapira_sapi::PhpIni::Default,
                 };
                 let settings = settings::resolve(&config_path)?;
                 logging::init(&settings.log);

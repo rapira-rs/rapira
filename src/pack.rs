@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail, ensure};
 use clap::Args;
 use rapira_bundle::archive::validate_relative_path;
-use rapira_bundle::{PackOptions, embed_into_binary, has_embedded_bundle, pack_dir};
+use rapira_bundle::{
+    PackOptions, binary_has_embedded_bundle, embed_into_binary, has_embedded_bundle, pack_dir,
+};
 
 use crate::settings::FileConfig;
 
@@ -71,6 +73,11 @@ pub(crate) fn run(args: PackArgs) -> anyhow::Result<()> {
     };
     let base_bytes = fs::read(&base_path)
         .with_context(|| format!("reading base binary {}", base_path.display()))?;
+    ensure!(
+        !binary_has_embedded_bundle(&base_bytes),
+        "base binary {} already contains an embedded bundle; pass a clean rapira executable",
+        base_path.display()
+    );
 
     let abs_output = std::path::absolute(&args.output)
         .with_context(|| format!("resolving output path {}", args.output.display()))?;

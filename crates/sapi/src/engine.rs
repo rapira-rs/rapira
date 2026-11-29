@@ -197,14 +197,7 @@ impl Engine {
                 }
             }
         }
-        if vfs_active {
-            // Virtual entries are immutable in memory; disable mtime/permission revalidation so OPcache caches them.
-            ini_entries_buf.push_str(
-                "opcache.validate_timestamps=0\nopcache.validate_permission=0\nopcache.file_update_protection=0\n",
-            );
-        }
         if disable_timeouts {
-            ini_entries_buf.push_str("max_execution_time=0\nmax_input_time=-1\n");
             tracing::warn!(target: "rapira", "PHP has no per-thread execution timers; using max_execution_time=0 and max_input_time=-1 for {workers} workers");
         }
         let ini_entries_ptr = if ini_entries_buf.is_empty() {

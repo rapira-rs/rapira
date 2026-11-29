@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use bytes::Bytes;
 
-use crate::archive::{Bundle, EntryKind, resolve_relative_link};
+use crate::archive::{Bundle, EntryKind};
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 
@@ -78,7 +78,6 @@ pub struct Vfs {
     php_ini_path: Option<String>,
     nodes: HashMap<String, VfsNode>,
     children: HashMap<String, Vec<DirEntry>>,
-    all_paths: Vec<String>,
 }
 
 impl Vfs {
@@ -218,9 +217,6 @@ impl Vfs {
             })
             .collect();
 
-        let mut all_paths: Vec<String> = nodes.keys().cloned().collect();
-        all_paths.sort();
-
         let config_path = format!("{root}/{}", bundle.manifest.config);
         let php_ini_path = bundle
             .manifest
@@ -234,7 +230,6 @@ impl Vfs {
             php_ini_path,
             nodes,
             children,
-            all_paths,
         }
     }
 
@@ -250,46 +245,10 @@ impl Vfs {
         self.php_ini_path.as_deref()
     }
 
-    /// Normalizes a path against `cwd` (when relative) and strips `file://`.
-    /// Returns `Some(rel)` if inside `self.root`, or `None` if outside (including non-`file://` stream wrappers).
-    pub fn normalize_rel(&self, raw: &str, cwd: Option<&str>) -> Option<String> {
-        let stripped = match split_scheme(raw) {
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => rest,
-            Some(_) => return None,
-            None => raw,
-        };
-        if stripped.is_empty() {
-            return None;
-        }
-        let full = if stripped.starts_with('/') {
-            stripped.to_string()
-        } else {
-            let base = cwd?;
-            if !is_under_root(base, &self.root) {
-                return None;
-            }
-            format!("{}/{stripped}", base.trim_end_matches('/'))
-        };
-
-        let mut stack: Vec<&str> = Vec::new();
-        for part in full.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => {
-                    stack.pop();
-                }
-                seg => stack.push(seg),
-            }
-        }
-        let normalized = format!("/{}", stack.join("/"));
-        let root = self.root.trim_end_matches('/');
-        if normalized == root {
-            return Some(String::new());
-        }
-        normalized
-            .strip_prefix(root)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .map(ToOwned::to_owned)
+    /// Returns `true` when `(raw, cwd)` resolves inside the virtual mount `/app`,
+    /// regardless of whether the target entry exists (used to reject writes with `EROFS`).
+    pub fn is_under_mount(&self, raw: &str, cwd: Option<&str>) -> bool {
+        !matches!(self.lookup(raw, cwd, false), VfsLookup::Outside)
     }
 
     fn canonical_from_rel(&self, rel: &str) -> String {
@@ -300,70 +259,104 @@ impl Vfs {
         }
     }
 
-    /// Resolves `raw` (following symlinks on intermediate directories, and optionally the final entry).
-    pub fn lookup(&self, raw: &str, cwd: Option<&str>, follow_last: bool) -> VfsLookup<'_> {
-        let Some(rel) = self.normalize_rel(raw, cwd) else {
-            return VfsLookup::Outside;
-        };
-        if rel.is_empty() {
-            return match self.nodes.get("") {
-                Some(node) => VfsLookup::Found {
-                    canonical: self.root.clone(),
-                    node,
-                },
-                None => VfsLookup::NotFound,
-            };
-        }
+    fn root_segments(&self) -> Vec<&str> {
+        self.root
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
 
-        let mut pending: Vec<String> = rel.split('/').map(ToOwned::to_owned).collect();
-        let mut resolved: Vec<String> = Vec::new();
+    /// Resolves `raw` component-by-component, following symlinks before applying `..`
+    /// (both in the caller's path and inside symlink targets).
+    pub fn lookup(&self, raw: &str, cwd: Option<&str>, follow_last: bool) -> VfsLookup<'_> {
+        let stripped = match split_scheme(raw) {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => rest,
+            Some(_) => return VfsLookup::Outside,
+            None => raw,
+        };
+        if stripped.is_empty() {
+            return VfsLookup::Outside;
+        }
+        let mut must_be_dir = stripped.ends_with('/');
+        let full = if stripped.starts_with('/') {
+            stripped.to_string()
+        } else {
+            let Some(base) = cwd else {
+                return VfsLookup::Outside;
+            };
+            if !is_under_root(base, &self.root) {
+                return VfsLookup::Outside;
+            }
+            format!("{}/{stripped}", base.trim_end_matches('/'))
+        };
+
+        let root_segs = self.root_segments();
+        let mut pending: VecDeque<(String, bool)> = full
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.to_string(), false))
+            .collect();
+        let mut stack: Vec<String> = Vec::new();
         let mut symlinks_followed = 0usize;
 
-        while !pending.is_empty() {
-            let segment = pending.remove(0);
+        while let Some((segment, from_symlink)) = pending.pop_front() {
             match segment.as_str() {
-                "" | "." => continue,
+                "." => continue,
                 ".." => {
-                    if resolved.pop().is_none() {
-                        return VfsLookup::Outside;
+                    if from_symlink
+                        && stack.len() == root_segs.len()
+                        && stack_in_mount(&stack, &root_segs)
+                    {
+                        return VfsLookup::NotFound;
                     }
+                    stack.pop();
                     continue;
                 }
                 _ => {}
             }
 
-            let is_last = pending.is_empty();
-            resolved.push(segment);
-            let cur_rel = resolved.join("/");
-            let Some(node) = self.nodes.get(&cur_rel) else {
-                return VfsLookup::NotFound;
-            };
-
-            match node {
-                VfsNode::Symlink { target, .. } if !is_last || follow_last => {
-                    symlinks_followed += 1;
-                    if symlinks_followed > MAX_SYMLINK_DEPTH {
-                        return VfsLookup::Loop;
-                    }
-                    let Ok(next_rel) = resolve_relative_link(&cur_rel, target) else {
-                        return VfsLookup::NotFound;
-                    };
-                    resolved.clear();
-                    if !next_rel.is_empty() {
-                        let mut target_parts: Vec<String> =
-                            next_rel.split('/').map(ToOwned::to_owned).collect();
-                        target_parts.extend(pending);
-                        pending = target_parts;
-                    }
-                }
-                VfsNode::File { .. } if !is_last => {
+            stack.push(segment);
+            if stack.len() > root_segs.len() && stack_in_mount(&stack, &root_segs) {
+                let cur_rel = stack[root_segs.len()..].join("/");
+                let Some(node) = self.nodes.get(&cur_rel) else {
                     return VfsLookup::NotFound;
+                };
+                let is_last = pending.is_empty();
+                match node {
+                    VfsNode::Symlink { target, .. } if !is_last || follow_last || must_be_dir => {
+                        symlinks_followed += 1;
+                        if symlinks_followed > MAX_SYMLINK_DEPTH {
+                            return VfsLookup::Loop;
+                        }
+                        if target.starts_with('/') {
+                            return VfsLookup::NotFound;
+                        }
+                        if is_last && target.ends_with('/') {
+                            must_be_dir = true;
+                        }
+                        stack.pop();
+                        let target_parts: Vec<String> = target
+                            .split('/')
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        for part in target_parts.into_iter().rev() {
+                            pending.push_front((part, true));
+                        }
+                    }
+                    VfsNode::File { .. } if !is_last || must_be_dir => {
+                        return VfsLookup::NotFound;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
-        let final_rel = resolved.join("/");
+        if !stack_in_mount(&stack, &root_segs) {
+            return VfsLookup::Outside;
+        }
+        let final_rel = stack[root_segs.len()..].join("/");
         match self.nodes.get(&final_rel) {
             Some(node) => VfsLookup::Found {
                 canonical: self.canonical_from_rel(&final_rel),
@@ -379,6 +372,16 @@ impl Vfs {
         raw: &str,
         cwd: Option<&str>,
     ) -> Result<Option<&[DirEntry]>, VfsDirError> {
+        self.list_dir_with_canonical(raw, cwd)
+            .map(|opt| opt.map(|(_, entries)| entries))
+    }
+
+    /// Lists children of a directory (following symlinks) and returns its canonical path.
+    pub fn list_dir_with_canonical(
+        &self,
+        raw: &str,
+        cwd: Option<&str>,
+    ) -> Result<Option<(String, &[DirEntry])>, VfsDirError> {
         match self.lookup(raw, cwd, true) {
             VfsLookup::Outside => Ok(None),
             VfsLookup::NotFound => Err(VfsDirError::NotFound),
@@ -392,7 +395,7 @@ impl Vfs {
                     .unwrap_or("")
                     .trim_start_matches('/');
                 let entries = self.children.get(rel).map(Vec::as_slice).unwrap_or(&[]);
-                Ok(Some(entries))
+                Ok(Some((canonical, entries)))
             }
             VfsLookup::Found { .. } => Err(VfsDirError::NotDir),
         }
@@ -405,6 +408,9 @@ impl Vfs {
             Some(_) => return GlobLookup::Outside,
             None => pattern,
         };
+        if stripped.is_empty() {
+            return GlobLookup::Outside;
+        }
         let is_relative = !stripped.starts_with('/');
         let base_cwd = if is_relative {
             match cwd {
@@ -412,9 +418,6 @@ impl Vfs {
                 _ => return GlobLookup::Outside,
             }
         } else {
-            if !pattern_targets_root(stripped, &self.root) {
-                return GlobLookup::Outside;
-            }
             None
         };
 
@@ -427,79 +430,55 @@ impl Vfs {
         let noescape = flags & GLOB_NOESCAPE != 0;
         let only_dir = flags & GLOB_ONLYDIR != 0;
         let mark = flags & GLOB_MARK != 0;
+        let root_segs = self.root_segments();
 
         let mut matches = Vec::new();
-        for pat in &expanded {
-            let full_pat = match base_cwd {
-                Some(c) => format!("{}/{pat}", c.trim_end_matches('/')),
-                None => pat.clone(),
-            };
-            let normalized_pat = normalize_pattern_dots(&full_pat);
-            let Some(rel_pat) = normalized_pat
-                .strip_prefix(&self.root)
-                .map(|s| s.trim_start_matches('/'))
-            else {
-                continue;
-            };
-            let pat_segs: Vec<&str> = if rel_pat.is_empty() {
-                Vec::new()
-            } else {
-                rel_pat.split('/').collect()
-            };
+        let mut any_targeted_mount = false;
 
-            for rel in &self.all_paths {
-                let node = &self.nodes[rel];
-                let effective_dir = match node {
-                    VfsNode::Dir { .. } => true,
-                    VfsNode::File { .. } => false,
-                    VfsNode::Symlink { .. } => matches!(
-                        self.lookup(&self.canonical_from_rel(rel), None, true),
-                        VfsLookup::Found {
-                            node: VfsNode::Dir { .. },
-                            ..
-                        }
-                    ),
-                };
-                if only_dir && !effective_dir {
-                    continue;
-                }
-                let path_segs: Vec<&str> = if rel.is_empty() {
-                    Vec::new()
-                } else {
-                    rel.split('/').collect()
-                };
-                if path_segs.len() != pat_segs.len() {
-                    continue;
-                }
-                if path_segs
-                    .iter()
-                    .zip(pat_segs.iter())
-                    .all(|(seg, p)| match_segment(p, seg, noescape))
-                {
-                    let mut out_path = if is_relative {
-                        let cwd_rel = base_cwd
-                            .unwrap_or(&self.root)
-                            .strip_prefix(&self.root)
-                            .unwrap_or("")
-                            .trim_start_matches('/');
-                        if cwd_rel.is_empty() {
-                            rel.clone()
-                        } else if let Some(sub) =
-                            rel.strip_prefix(cwd_rel).and_then(|s| s.strip_prefix('/'))
-                        {
-                            sub.to_string()
-                        } else {
-                            self.canonical_from_rel(rel)
-                        }
-                    } else {
-                        self.canonical_from_rel(rel)
+        for pat in &expanded {
+            let trailing_slash = pat.ends_with('/');
+            let (start_canon, start_display, pat_segs): (String, String, Vec<&str>) =
+                if let Some(c) = base_cwd {
+                    let VfsLookup::Found {
+                        canonical,
+                        node: VfsNode::Dir { .. },
+                    } = self.lookup(c, None, true)
+                    else {
+                        continue;
                     };
-                    if mark && effective_dir && !out_path.ends_with('/') {
-                        out_path.push('/');
+                    let segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+                    (canonical, String::new(), segs)
+                } else {
+                    let raw_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+                    if raw_segs.len() < root_segs.len() || raw_segs[..root_segs.len()] != root_segs
+                    {
+                        continue;
                     }
-                    matches.push(out_path);
-                }
+                    (
+                        self.root.clone(),
+                        self.root.clone(),
+                        raw_segs[root_segs.len()..].to_vec(),
+                    )
+                };
+
+            let mut escaped_mount = false;
+            self.walk_glob(
+                &start_canon,
+                &start_display,
+                &pat_segs,
+                noescape,
+                only_dir || trailing_slash,
+                mark || trailing_slash,
+                &mut escaped_mount,
+                &mut matches,
+            );
+            if !escaped_mount {
+                any_targeted_mount = true;
             }
+        }
+
+        if !any_targeted_mount {
+            return GlobLookup::Outside;
         }
 
         if flags & GLOB_NOSORT == 0 {
@@ -507,7 +486,7 @@ impl Vfs {
         }
         // Preserve unique matches when brace expansion overlaps.
         let mut deduped = Vec::with_capacity(matches.len());
-        let mut seen = std::collections::HashSet::with_capacity(matches.len());
+        let mut seen = HashSet::with_capacity(matches.len());
         for m in matches {
             if seen.insert(m.clone()) {
                 deduped.push(m);
@@ -519,6 +498,147 @@ impl Vfs {
         }
         GlobLookup::Matches(deduped)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_glob(
+        &self,
+        cur_canon: &str,
+        cur_display: &str,
+        pat_segs: &[&str],
+        noescape: bool,
+        require_dir: bool,
+        append_slash: bool,
+        escaped_mount: &mut bool,
+        out: &mut Vec<String>,
+    ) {
+        let Some((&seg, rest)) = pat_segs.split_first() else {
+            let mut result = cur_display.to_string();
+            if append_slash && !result.ends_with('/') {
+                result.push('/');
+            }
+            out.push(result);
+            return;
+        };
+
+        let join_display = |base: &str, part: &str| -> String {
+            if base.is_empty() {
+                part.to_string()
+            } else {
+                format!("{base}/{part}")
+            }
+        };
+
+        match seg {
+            "." => {
+                let next_display = join_display(cur_display, ".");
+                self.walk_glob(
+                    cur_canon,
+                    &next_display,
+                    rest,
+                    noescape,
+                    require_dir,
+                    append_slash,
+                    escaped_mount,
+                    out,
+                );
+            }
+            ".." => {
+                let Some(rel) = strip_mount_prefix(cur_canon, &self.root) else {
+                    *escaped_mount = true;
+                    return;
+                };
+                if rel.is_empty() {
+                    *escaped_mount = true;
+                    return;
+                }
+                let parent_rel = match rel.rsplit_once('/') {
+                    Some((p, _)) => p,
+                    None => "",
+                };
+                let parent_canon = self.canonical_from_rel(parent_rel);
+                let next_display = join_display(cur_display, "..");
+                self.walk_glob(
+                    &parent_canon,
+                    &next_display,
+                    rest,
+                    noescape,
+                    require_dir,
+                    append_slash,
+                    escaped_mount,
+                    out,
+                );
+            }
+            _ => {
+                let Some(rel) = strip_mount_prefix(cur_canon, &self.root) else {
+                    *escaped_mount = true;
+                    return;
+                };
+                let Some(children) = self.children.get(rel) else {
+                    return;
+                };
+                for child in children {
+                    if !match_segment(seg, &child.name, noescape) {
+                        continue;
+                    }
+                    let child_canon = if cur_canon == self.root {
+                        format!("{}/{}", self.root, child.name)
+                    } else {
+                        format!("{cur_canon}/{}", child.name)
+                    };
+                    let child_display = join_display(cur_display, &child.name);
+
+                    if rest.is_empty() {
+                        let effective_dir = if child.is_symlink {
+                            matches!(
+                                self.lookup(&child_canon, None, true),
+                                VfsLookup::Found {
+                                    node: VfsNode::Dir { .. },
+                                    ..
+                                }
+                            )
+                        } else {
+                            child.is_dir
+                        };
+                        if require_dir && !effective_dir {
+                            continue;
+                        }
+                        let mut result = child_display;
+                        if append_slash && effective_dir && !result.ends_with('/') {
+                            result.push('/');
+                        }
+                        out.push(result);
+                    } else if child.is_dir {
+                        self.walk_glob(
+                            &child_canon,
+                            &child_display,
+                            rest,
+                            noescape,
+                            require_dir,
+                            append_slash,
+                            escaped_mount,
+                            out,
+                        );
+                    } else if child.is_symlink
+                        && let VfsLookup::Found {
+                            canonical: target_canon,
+                            node: VfsNode::Dir { .. },
+                        } = self.lookup(&child_canon, None, true)
+                    {
+                        self.walk_glob(
+                            &target_canon,
+                            &child_display,
+                            rest,
+                            noescape,
+                            require_dir,
+                            append_slash,
+                            escaped_mount,
+                            out,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -528,27 +648,22 @@ pub enum VfsDirError {
     Loop,
 }
 
+fn stack_in_mount(stack: &[String], root_segs: &[&str]) -> bool {
+    stack.len() >= root_segs.len() && stack.iter().zip(root_segs.iter()).all(|(a, b)| a == b)
+}
+
+fn strip_mount_prefix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let root = root.trim_end_matches('/');
+    if path == root {
+        Some("")
+    } else {
+        path.strip_prefix(root)?.strip_prefix('/')
+    }
+}
+
 fn is_under_root(path: &str, root: &str) -> bool {
     let clean = path.trim_end_matches('/');
     clean == root || clean.starts_with(&format!("{root}/"))
-}
-
-fn pattern_targets_root(pattern: &str, root: &str) -> bool {
-    pattern == root || pattern.starts_with(&format!("{root}/"))
-}
-
-fn normalize_pattern_dots(pat: &str) -> String {
-    let mut stack = Vec::new();
-    for seg in pat.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                stack.pop();
-            }
-            other => stack.push(other),
-        }
-    }
-    format!("/{}", stack.join("/"))
 }
 
 fn expand_braces(pattern: &str) -> Vec<String> {
@@ -602,94 +717,76 @@ fn match_segment(pattern: &str, text: &str, noescape: bool) -> bool {
     if text.starts_with('.') && !pattern.starts_with('.') {
         return false;
     }
-    fn inner(p: &[char], t: &[char], noescape: bool) -> bool {
-        let mut pi = 0;
-        let mut ti = 0;
-        while pi < p.len() {
-            match p[pi] {
-                '*' => {
-                    while pi < p.len() && p[pi] == '*' {
-                        pi += 1;
-                    }
-                    if pi == p.len() {
-                        return true;
-                    }
-                    for next_ti in ti..=t.len() {
-                        if inner(&p[pi..], &t[next_ti..], noescape) {
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-                '?' => {
-                    if ti >= t.len() {
-                        return false;
-                    }
-                    pi += 1;
-                    ti += 1;
-                }
-                '[' => {
-                    if ti >= t.len() {
-                        return false;
-                    }
-                    let mut j = pi + 1;
-                    let negate = j < p.len() && (p[j] == '!' || p[j] == '^');
-                    if negate {
-                        j += 1;
-                    }
-                    let mut matched = false;
-                    let start = j;
-                    while j < p.len() && (p[j] != ']' || j == start) {
-                        if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
-                            if t[ti] >= p[j] && t[ti] <= p[j + 2] {
-                                matched = true;
-                            }
-                            j += 3;
-                        } else {
-                            if t[ti] == p[j] {
-                                matched = true;
-                            }
-                            j += 1;
-                        }
-                    }
-                    if j >= p.len() || p[j] != ']' {
-                        // Unclosed '[' matches literally.
-                        if t[ti] != '[' {
-                            return false;
-                        }
-                        pi += 1;
-                        ti += 1;
-                    } else {
-                        if matched == negate {
-                            return false;
-                        }
-                        pi = j + 1;
-                        ti += 1;
-                    }
-                }
-                '\\' if !noescape && pi + 1 < p.len() => {
-                    pi += 1;
-                    if ti >= t.len() || t[ti] != p[pi] {
-                        return false;
-                    }
-                    pi += 1;
-                    ti += 1;
-                }
-                c => {
-                    if ti >= t.len() || t[ti] != c {
-                        return false;
-                    }
-                    pi += 1;
-                    ti += 1;
-                }
-            }
-        }
-        ti == t.len()
-    }
-
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    inner(&p, &t, noescape)
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == '*' {
+            while pi < p.len() && p[pi] == '*' {
+                pi += 1;
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+            continue;
+        }
+        if let Some(next_pi) = match_single_token(&p, pi, t[ti], noescape) {
+            pi = next_pi;
+            ti += 1;
+            continue;
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp;
+            continue;
+        }
+        return false;
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn match_single_token(p: &[char], pi: usize, ch: char, noescape: bool) -> Option<usize> {
+    let &tok = p.get(pi)?;
+    match tok {
+        '?' => Some(pi + 1),
+        '[' => {
+            let mut j = pi + 1;
+            let negate = j < p.len() && (p[j] == '!' || p[j] == '^');
+            if negate {
+                j += 1;
+            }
+            let mut matched = false;
+            let start = j;
+            while j < p.len() && (p[j] != ']' || j == start) {
+                if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+                    if ch >= p[j] && ch <= p[j + 2] {
+                        matched = true;
+                    }
+                    j += 3;
+                } else {
+                    if ch == p[j] {
+                        matched = true;
+                    }
+                    j += 1;
+                }
+            }
+            if j >= p.len() || p[j] != ']' {
+                // Unclosed '[' matches literally.
+                (ch == '[').then_some(pi + 1)
+            } else {
+                (matched != negate).then_some(j + 1)
+            }
+        }
+        '\\' if !noescape && pi + 1 < p.len() => (ch == p[pi + 1]).then_some(pi + 2),
+        c => (ch == c).then_some(pi + 1),
+    }
 }
 
 /// Splits a PHP stream wrapper prefix (`scheme://rest`) matching `php_stream_locate_url_wrapper`.
