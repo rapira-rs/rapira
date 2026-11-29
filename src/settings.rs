@@ -32,7 +32,7 @@ pub struct Settings {
 }
 
 pub fn resolve(path: &Path) -> anyhow::Result<Settings> {
-    let text = rapira_bundle::read_to_string(path)
+    let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading config file {}", path.display()))?;
     let file: FileConfig =
         toml::from_str(&text).with_context(|| format!("parsing config file {}", path.display()))?;
@@ -44,7 +44,7 @@ pub fn resolve(path: &Path) -> anyhow::Result<Settings> {
 }
 
 pub(crate) fn settings(file: FileConfig, dir: &Path) -> anyhow::Result<Settings> {
-    if file.http.is_none() && file.grpc.is_none() {
+    if !file.has_plugin() {
         bail!("no plugin configured: add an [http] or a [grpc] table");
     }
     let http = file

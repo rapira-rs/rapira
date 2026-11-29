@@ -599,44 +599,10 @@ bool rapira_has_execution_timers(void) {
 #endif
 }
 
-// Writes a permanent global INI override during MINIT: updates
-// configuration_hash (read by extensions initialized later, such as OPcache
-// in zend_startup_extensions) and any already-registered entry in
-// EG(ini_directives) (which ZTS workers copy in zend_copy_ini_directives).
-// https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_ini.c#L144-L171
-void rapira_set_startup_ini_entry(const char *name, size_t name_len,
-                                  const char *value, size_t value_len) {
-    zend_string *val = zend_string_init_interned(value, value_len, true);
-    HashTable *cfg = php_ini_get_configuration_hash();
-    if (cfg != NULL) {
-        zval v;
-        ZVAL_INTERNED_STR(&v, val);
-        zend_hash_str_update(cfg, name, name_len, &v);
-    }
-    zend_ini_entry *entry =
-        zend_hash_str_find_ptr(EG(ini_directives), name, name_len);
-    if (entry != NULL) {
-        if (entry->on_modify) {
-            entry->on_modify(entry, val, entry->mh_arg1, entry->mh_arg2,
-                             entry->mh_arg3, ZEND_INI_STAGE_STARTUP);
-        }
-        if (entry->value != NULL) {
-            zend_string_release_ex(entry->value, true);
-        }
-        entry->value = val;
-        entry->orig_value = NULL;
-        entry->modified = false;
-    }
-}
-
 // MINIT still owns the ini table that each worker copies.
 // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_ini.c#L144-L171
 void rapira_lock_timeouts(void) {
     if (rapira_timeouts_disabled) {
-        rapira_set_startup_ini_entry(ZEND_STRL("max_execution_time"),
-                                     ZEND_STRL("0"));
-        rapira_set_startup_ini_entry(ZEND_STRL("max_input_time"),
-                                     ZEND_STRL("-1"));
         // set_time_limit() uses PHP_INI_USER to change max_execution_time.
         // https://github.com/php/php-src/blob/php-8.6.0/main/main.c#L1603-L1616
         // ini_set() also uses PHP_INI_USER.

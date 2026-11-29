@@ -94,12 +94,9 @@ pub fn embed_into_binary(
         .with_context(|| format!("syncing packed binary {}", guard.path.display()))?;
     drop(file);
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&guard.path, fs::Permissions::from_mode(0o755))
-            .with_context(|| format!("setting executable bit on {}", guard.path.display()))?;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&guard.path, fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("setting executable bit on {}", guard.path.display()))?;
 
     fs::rename(&guard.path, output)
         .with_context(|| format!("moving packed binary to {}", output.display()))?;
@@ -166,4 +163,42 @@ fn macho_has_section(bytes: &[u8], section_name: &str) -> bool {
     macho
         .sections()
         .any(|s| s.segment_name() == Ok(Some("__SUI")) && s.name() == Ok(section_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_has_embedded_bundle_rejects_malformed_inputs() {
+        let mut bad_elf = vec![0u8; 64];
+        bad_elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bad_elf[4] = 2;
+        bad_elf[5] = 1;
+        bad_elf[32..40].copy_from_slice(&(u64::MAX - 10).to_le_bytes());
+        bad_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bad_elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+
+        struct Case {
+            name: &'static str,
+            bytes: Vec<u8>,
+        }
+        let cases = [
+            Case {
+                name: "empty buffer",
+                bytes: Vec::new(),
+            },
+            Case {
+                name: "non-executable bytes",
+                bytes: b"not an executable".to_vec(),
+            },
+            Case {
+                name: "malformed ELF64 with overflowing e_phoff",
+                bytes: bad_elf,
+            },
+        ];
+        for case in cases {
+            assert!(!binary_has_embedded_bundle(&case.bytes), "{}", case.name);
+        }
+    }
 }

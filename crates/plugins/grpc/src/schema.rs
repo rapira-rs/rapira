@@ -105,7 +105,7 @@ impl Schema {
     /// Loads the set at `source` and keeps the unary and server-streaming methods of `services` as routes. `None` serves the services of the files that no other file of the set imports.
     pub fn load(source: &Source, services: Option<&[String]>) -> anyhow::Result<Schema> {
         let bytes = match source {
-            Source::File(path) => rapira_bundle::read(path)
+            Source::File(path) => std::fs::read(path)
                 .map_err(|e| anyhow!("reading grpc.descriptor_set {source}: {e}"))?,
             Source::Url(url) => download(url)
                 .map_err(|e| anyhow!("downloading grpc.descriptor_set {source}: {e}"))?,

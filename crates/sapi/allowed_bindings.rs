@@ -16,7 +16,6 @@
     "zend_argument_type_error",
     "rapira_ce_work_discarded_exception",
     "rapira_zts", "rapira_has_execution_timers", "rapira_thread_start", "rapira_thread_end",
-    "rapira_vfs_post_startup", "rapira_vfs_set_cwd_from_script", "rapira_vfs_get_stat",
     // Each worker reads its dispatcher record. The engine writes the register functions before MINIT.
     "rapira_plugin", "rapira_current_plugin",
     "rapira_plugin_registers", "rapira_plugin_register_count",

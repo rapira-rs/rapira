@@ -1,23 +1,21 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail, ensure};
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::VIRTUAL_ROOT;
-use crate::vfs::{Vfs, VfsLookup, VfsNode};
-
-pub const MAGIC: &[u8; 16] = b"RAPIRA_BUNDLE\0\0\0";
-pub const FORMAT_VERSION: u32 = 1;
+const MAGIC: &[u8; 16] = b"RAPIRA_BUNDLE\0\0\0";
+const FORMAT_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SYMLINK_DEPTH: usize = 40;
 /// Upper bound on uncompressed bundle payload size (1 GiB).
-pub const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -34,20 +32,8 @@ pub struct PackOptions {
     pub skip_output: Option<PathBuf>,
 }
 
-impl Default for PackOptions {
-    fn default() -> Self {
-        Self {
-            config: "rapira.toml".to_string(),
-            php_ini: None,
-            compression_level: 3,
-            skip_output: None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
-    pub root: String,
     pub config: String,
     pub php_ini: Option<String>,
     pub created_at: u64,
@@ -68,22 +54,16 @@ pub struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum EntryKind {
-    File {
-        offset: u64,
-        size: u64,
-        sha256: String,
-    },
+    File { offset: u64, size: u64 },
     Dir,
-    Symlink {
-        target: String,
-    },
+    Symlink { target: String },
 }
 
 /// Decoded and SHA-256 verified application bundle backed by one contiguous payload buffer.
 #[derive(Debug, Clone)]
 pub struct Bundle {
     pub manifest: Manifest,
-    pub payload: Bytes,
+    pub payload: Vec<u8>,
 }
 
 /// Paths inside a published content-addressed extraction directory.
@@ -146,13 +126,8 @@ pub fn pack_dir(root_dir: &Path, opts: &PackOptions) -> anyhow::Result<Vec<u8>> 
                     .with_context(|| format!("reading file {}", fs_path.display()))?;
                 let offset = payload.len() as u64;
                 let size = bytes.len() as u64;
-                let sha256 = sha256_hex(&bytes);
                 payload.extend_from_slice(&bytes);
-                EntryKind::File {
-                    offset,
-                    size,
-                    sha256,
-                }
+                EntryKind::File { offset, size }
             }
         };
         entries.push(Entry {
@@ -164,7 +139,6 @@ pub fn pack_dir(root_dir: &Path, opts: &PackOptions) -> anyhow::Result<Vec<u8>> 
     }
 
     let manifest = Manifest {
-        root: VIRTUAL_ROOT.to_string(),
         config: config_rel,
         php_ini: php_ini_rel,
         created_at,
@@ -176,12 +150,7 @@ pub fn pack_dir(root_dir: &Path, opts: &PackOptions) -> anyhow::Result<Vec<u8>> 
     encode(&manifest, &payload, opts.compression_level)
 }
 
-/// Encodes a validated manifest and uncompressed payload into the binary bundle format.
-pub fn encode(
-    manifest: &Manifest,
-    payload: &[u8],
-    compression_level: i32,
-) -> anyhow::Result<Vec<u8>> {
+fn encode(manifest: &Manifest, payload: &[u8], compression_level: i32) -> anyhow::Result<Vec<u8>> {
     validate_manifest(manifest)?;
     ensure!(
         payload.len() as u64 == manifest.payload_size,
@@ -270,15 +239,11 @@ pub fn decode(data: &[u8]) -> anyhow::Result<Bundle> {
         manifest.payload_sha256
     );
 
-    Ok(Bundle {
-        manifest,
-        payload: Bytes::from(payload),
-    })
+    Ok(Bundle { manifest, payload })
 }
 
-/// Extracts a verified bundle into an immutable content-addressed directory `<dest>/<hash16>`.
-/// Staging happens in a private sibling temp directory and publishes via atomic rename, so
-/// concurrent runs serialize cleanly and upgrades never leave stale files from older bundles.
+/// Extracts a verified bundle into an immutable directory `<dest>/<hash16>`.
+/// Stages files in a sibling temp directory and publishes with an atomic rename.
 pub fn extract_to_dir(bundle: &Bundle, dest: &Path) -> anyhow::Result<ExtractedBundle> {
     validate_manifest(&bundle.manifest)?;
     fs::create_dir_all(dest)
@@ -324,14 +289,15 @@ pub fn extract_to_dir(bundle: &Bundle, dest: &Path) -> anyhow::Result<ExtractedB
 
     for entry in &bundle.manifest.entries {
         let target = stage_dir.join(&entry.path);
+        if !matches!(entry.kind, EntryKind::Dir)
+            && let Some(parent) = target.parent()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating parent directory for {:?}", entry.path))?;
+        }
         match &entry.kind {
-            EntryKind::Dir => continue,
-            EntryKind::File { offset, size, .. } => {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).with_context(|| {
-                        format!("creating parent directory for {:?}", entry.path)
-                    })?;
-                }
+            EntryKind::Dir => {}
+            EntryKind::File { offset, size } => {
                 let start = *offset as usize;
                 let end = start + *size as usize;
                 let slice = bundle.payload.get(start..end).ok_or_else(|| {
@@ -345,30 +311,18 @@ pub fn extract_to_dir(bundle: &Bundle, dest: &Path) -> anyhow::Result<ExtractedB
                     .with_context(|| format!("creating file {:?}", entry.path))?;
                 file.write_all(slice)
                     .with_context(|| format!("writing file {:?}", entry.path))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(fs::Permissions::from_mode(entry.mode & 0o777))
-                        .with_context(|| format!("setting permissions on {:?}", entry.path))?;
+                file.set_permissions(fs::Permissions::from_mode(entry.mode & 0o777))
+                    .with_context(|| format!("setting permissions on {:?}", entry.path))?;
+                if entry.mtime > 0 {
+                    let _ = file.set_modified(UNIX_EPOCH + Duration::from_secs(entry.mtime));
                 }
             }
             EntryKind::Symlink {
                 target: link_target,
             } => {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).with_context(|| {
-                        format!("creating parent directory for {:?}", entry.path)
-                    })?;
-                }
-                #[cfg(unix)]
                 std::os::unix::fs::symlink(link_target, &target).with_context(|| {
                     format!("creating symlink {:?} -> {link_target}", entry.path)
                 })?;
-                #[cfg(not(unix))]
-                bail!(
-                    "symlinks are not supported during extraction on this platform: {}",
-                    entry.path
-                );
             }
         }
     }
@@ -405,27 +359,22 @@ impl Drop for StageDirGuard {
     }
 }
 
-pub(crate) fn bundle_identity_hash(manifest: &Manifest) -> anyhow::Result<String> {
+fn bundle_identity_hash(manifest: &Manifest) -> anyhow::Result<String> {
     let json = serde_json::to_vec(manifest).context("hashing bundle manifest")?;
     Ok(sha256_hex(&json))
 }
 
-fn has_windows_drive_prefix(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+fn check_portable_relative(raw: &str, label: &str) -> anyhow::Result<()> {
+    ensure!(!raw.is_empty(), "{label} must not be empty");
+    ensure!(!raw.contains('\0'), "{label} must not contain NUL");
+    ensure!(!raw.contains('\\'), "{label} must not contain backslashes");
+    ensure!(!raw.starts_with('/'), "{label} must be relative: {raw:?}");
+    Ok(())
 }
 
-/// Validates a relative bundle path and returns its normalized form without leading slash.
+/// Validates a relative bundle path and returns its normalized form without a leading slash.
 pub fn validate_relative_path(raw: &str) -> anyhow::Result<String> {
-    ensure!(!raw.is_empty(), "path must not be empty");
-    ensure!(!raw.contains('\0'), "path must not contain NUL");
-    ensure!(!raw.contains('\\'), "path must not contain backslashes");
-    ensure!(!raw.starts_with('/'), "path must be relative: {raw:?}");
-    ensure!(
-        !has_windows_drive_prefix(raw),
-        "path must not contain a drive prefix: {raw:?}"
-    );
-
+    check_portable_relative(raw, "path")?;
     let mut parts = Vec::new();
     for segment in raw.split('/') {
         ensure!(
@@ -437,29 +386,8 @@ pub fn validate_relative_path(raw: &str) -> anyhow::Result<String> {
     Ok(parts.join("/"))
 }
 
-/// Validates that a symlink target is relative and resolves inside the bundle root.
-pub fn validate_symlink_target(link_rel_path: &str, target: &str) -> anyhow::Result<()> {
-    ensure!(
-        !target.is_empty(),
-        "symlink {link_rel_path:?} has empty target"
-    );
-    ensure!(
-        !target.contains('\0'),
-        "symlink {link_rel_path:?} target contains NUL"
-    );
-    ensure!(
-        !target.contains('\\'),
-        "symlink {link_rel_path:?} target contains backslash"
-    );
-    ensure!(
-        !target.starts_with('/'),
-        "symlink {link_rel_path:?} has absolute target {target:?}"
-    );
-    ensure!(
-        !has_windows_drive_prefix(target),
-        "symlink {link_rel_path:?} has drive-prefixed target {target:?}"
-    );
-
+fn validate_symlink_target(link_rel_path: &str, target: &str) -> anyhow::Result<()> {
+    check_portable_relative(target, &format!("symlink {link_rel_path:?} target"))?;
     let mut stack: Vec<&str> = match link_rel_path.rsplit_once('/') {
         Some((parent, _)) => parent.split('/').collect(),
         None => Vec::new(),
@@ -479,13 +407,7 @@ pub fn validate_symlink_target(link_rel_path: &str, target: &str) -> anyhow::Res
     Ok(())
 }
 
-/// Validates every entry, offset, symlink target, and required file in `manifest`.
-pub fn validate_manifest(manifest: &Manifest) -> anyhow::Result<()> {
-    ensure!(
-        manifest.root == VIRTUAL_ROOT,
-        "unsupported virtual root {:?} (expected {VIRTUAL_ROOT:?})",
-        manifest.root
-    );
+fn validate_manifest(manifest: &Manifest) -> anyhow::Result<()> {
     ensure!(
         manifest.payload_size <= MAX_PAYLOAD_BYTES,
         "bundle payload size {} exceeds limit {MAX_PAYLOAD_BYTES}",
@@ -496,7 +418,8 @@ pub fn validate_manifest(manifest: &Manifest) -> anyhow::Result<()> {
         validate_relative_path(ini)?;
     }
 
-    let mut seen = HashSet::with_capacity(manifest.entries.len());
+    let mut by_path: HashMap<&str, &EntryKind> = HashMap::with_capacity(manifest.entries.len());
+    let mut implicit_dirs: HashSet<&str> = HashSet::new();
     for entry in &manifest.entries {
         let normalized = validate_relative_path(&entry.path)?;
         ensure!(
@@ -505,13 +428,18 @@ pub fn validate_manifest(manifest: &Manifest) -> anyhow::Result<()> {
             entry.path
         );
         ensure!(
-            seen.insert(entry.path.as_str()),
+            by_path.insert(entry.path.as_str(), &entry.kind).is_none(),
             "duplicate entry path {:?}",
             entry.path
         );
+        let mut cur = entry.path.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            implicit_dirs.insert(parent);
+            cur = parent;
+        }
         match &entry.kind {
             EntryKind::Dir => {}
-            EntryKind::File { offset, size, .. } => {
+            EntryKind::File { offset, size } => {
                 let end = offset
                     .checked_add(*size)
                     .ok_or_else(|| anyhow::anyhow!("file {:?} offset overflow", entry.path))?;
@@ -528,27 +456,97 @@ pub fn validate_manifest(manifest: &Manifest) -> anyhow::Result<()> {
         }
     }
 
-    // Resolve config and optional php.ini through Vfs so pack-time validation uses the exact
-    // same symlink and directory traversal rules as runtime lookup.
-    let vfs = Vfs::from_manifest_only(manifest);
-    for (label, rel) in [
-        ("config", Some(manifest.config.as_str())),
-        ("php.ini", manifest.php_ini.as_deref()),
-    ] {
-        let Some(rel) = rel else { continue };
-        let full = format!("{VIRTUAL_ROOT}/{rel}");
-        match vfs.lookup(&full, None, true) {
-            VfsLookup::Found {
-                node: VfsNode::File { .. },
-                ..
-            } => {}
-            VfsLookup::Found {
-                node: VfsNode::Dir { .. },
-                ..
-            } => bail!("bundle {label} path {rel:?} is a directory"),
-            VfsLookup::Loop => bail!("bundle {label} path {rel:?} exceeded symlink depth limit"),
-            _ => bail!("bundle is missing {label} file {rel:?}"),
+    for &dir in &implicit_dirs {
+        ensure!(
+            !matches!(
+                by_path.get(dir),
+                Some(EntryKind::File { .. } | EntryKind::Symlink { .. })
+            ),
+            "path {dir:?} is both a parent directory and a non-directory entry"
+        );
+    }
+
+    for entry in &manifest.entries {
+        if matches!(entry.kind, EntryKind::Symlink { .. }) {
+            resolve_manifest_path(&by_path, &implicit_dirs, "symlink", &entry.path, false)?;
         }
+    }
+
+    resolve_manifest_path(&by_path, &implicit_dirs, "config", &manifest.config, true)?;
+    if let Some(ini) = &manifest.php_ini {
+        resolve_manifest_path(&by_path, &implicit_dirs, "php.ini", ini, true)?;
+    }
+    Ok(())
+}
+
+/// Resolves `rel` through relative symlinks inside the manifest.
+/// When `require_file` is true, confirms the final entry is a regular file.
+fn resolve_manifest_path(
+    by_path: &HashMap<&str, &EntryKind>,
+    implicit_dirs: &HashSet<&str>,
+    label: &str,
+    rel: &str,
+    require_file: bool,
+) -> anyhow::Result<()> {
+    let mut pending: VecDeque<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut hops = 0usize;
+    let mut must_be_dir = false;
+
+    while let Some(seg) = pending.pop_front() {
+        match seg {
+            "." => continue,
+            ".." => {
+                ensure!(
+                    stack.pop().is_some(),
+                    "bundle {label} path {rel:?} escapes bundle root"
+                );
+                continue;
+            }
+            _ => stack.push(seg),
+        }
+        let cur = stack.join("/");
+        let is_last = pending.is_empty();
+        match by_path.get(cur.as_str()) {
+            Some(EntryKind::Symlink { target }) => {
+                hops += 1;
+                ensure!(
+                    hops <= MAX_SYMLINK_DEPTH,
+                    "bundle {label} path {rel:?} exceeded symlink depth limit"
+                );
+                if is_last && target.ends_with('/') {
+                    must_be_dir = true;
+                }
+                stack.pop();
+                for part in target.rsplit('/').filter(|s| !s.is_empty()) {
+                    pending.push_front(part);
+                }
+            }
+            Some(EntryKind::File { .. }) => {
+                if require_file {
+                    ensure!(
+                        is_last && !must_be_dir,
+                        "bundle is missing {label} file {rel:?}"
+                    );
+                }
+                return Ok(());
+            }
+            Some(EntryKind::Dir) => {
+                if is_last && require_file {
+                    bail!("bundle {label} path {rel:?} is a directory");
+                }
+            }
+            None if implicit_dirs.contains(cur.as_str()) => {
+                if is_last && require_file {
+                    bail!("bundle {label} path {rel:?} is a directory");
+                }
+            }
+            None if require_file => bail!("bundle is missing {label} file {rel:?}"),
+            None => {}
+        }
+    }
+    if require_file {
+        bail!("bundle {label} path {rel:?} is a directory");
     }
     Ok(())
 }
@@ -633,14 +631,7 @@ fn collect_dir(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs().max(1))
             .unwrap_or(1);
-
-        #[cfg(unix)]
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o777
-        };
-        #[cfg(not(unix))]
-        let mode = if ft.is_dir() { 0o755 } else { 0o644 };
+        let mode = meta.permissions().mode() & 0o777;
 
         if ft.is_symlink() {
             let link_target = fs::read_link(&fs_path)
@@ -682,7 +673,7 @@ fn collect_dir(
     Ok(())
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -690,4 +681,311 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_manifest(
+        config: &str,
+        php_ini: Option<&str>,
+        files: &[&str],
+        dirs: &[&str],
+        symlinks: &[(&str, &str)],
+    ) -> Manifest {
+        let mut entries = Vec::new();
+        for &d in dirs {
+            entries.push(Entry {
+                path: d.to_string(),
+                kind: EntryKind::Dir,
+                mode: 0o755,
+                mtime: 1,
+            });
+        }
+        for &f in files {
+            entries.push(Entry {
+                path: f.to_string(),
+                kind: EntryKind::File { offset: 0, size: 0 },
+                mode: 0o644,
+                mtime: 1,
+            });
+        }
+        for &(path, target) in symlinks {
+            entries.push(Entry {
+                path: path.to_string(),
+                kind: EntryKind::Symlink {
+                    target: target.to_string(),
+                },
+                mode: 0o777,
+                mtime: 1,
+            });
+        }
+        Manifest {
+            config: config.to_string(),
+            php_ini: php_ini.map(str::to_string),
+            created_at: 1,
+            payload_sha256: sha256_hex(b""),
+            payload_size: 0,
+            entries,
+        }
+    }
+
+    #[test]
+    fn validate_relative_path_cases() {
+        struct Case {
+            name: &'static str,
+            input: &'static str,
+            want: Result<&'static str, &'static str>,
+        }
+        let cases = [
+            Case {
+                name: "simple file",
+                input: "rapira.toml",
+                want: Ok("rapira.toml"),
+            },
+            Case {
+                name: "nested file",
+                input: "vendor/autoload.php",
+                want: Ok("vendor/autoload.php"),
+            },
+            Case {
+                name: "empty rejected",
+                input: "",
+                want: Err("empty"),
+            },
+            Case {
+                name: "leading slash rejected",
+                input: "/app/worker.php",
+                want: Err("relative"),
+            },
+            Case {
+                name: "parent traversal rejected",
+                input: "a/../b.php",
+                want: Err("invalid segment"),
+            },
+            Case {
+                name: "dot segment rejected",
+                input: "./worker.php",
+                want: Err("invalid segment"),
+            },
+            Case {
+                name: "double slash rejected",
+                input: "a//b.php",
+                want: Err("invalid segment"),
+            },
+            Case {
+                name: "backslash rejected",
+                input: "a\\b.php",
+                want: Err("backslashes"),
+            },
+            Case {
+                name: "nul rejected",
+                input: "a\0b.php",
+                want: Err("NUL"),
+            },
+        ];
+        for case in cases {
+            let got = validate_relative_path(case.input);
+            match (got, case.want) {
+                (Ok(actual), Ok(expected)) => assert_eq!(actual, expected, "{}", case.name),
+                (Err(err), Err(needle)) => assert!(
+                    err.to_string().contains(needle),
+                    "{}: expected {needle:?}, got {err}",
+                    case.name
+                ),
+                (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
+            }
+        }
+    }
+
+    #[test]
+    fn validate_symlink_target_cases() {
+        struct Case {
+            name: &'static str,
+            link: &'static str,
+            target: &'static str,
+            want_err: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "sibling relative link",
+                link: "public/current.txt",
+                target: "hello.txt",
+                want_err: None,
+            },
+            Case {
+                name: "parent relative link within root",
+                link: "public/assets/logo.txt",
+                target: "../hello.txt",
+                want_err: None,
+            },
+            Case {
+                name: "absolute link rejected",
+                link: "public/bad",
+                target: "/etc/passwd",
+                want_err: Some("must be relative"),
+            },
+            Case {
+                name: "escaping relative link rejected",
+                link: "public/escape",
+                target: "../../etc/passwd",
+                want_err: Some("escapes bundle root"),
+            },
+            Case {
+                name: "root escape from top level rejected",
+                link: "escape",
+                target: "../secret",
+                want_err: Some("escapes bundle root"),
+            },
+        ];
+        for case in cases {
+            let got = validate_symlink_target(case.link, case.target);
+            match (got, case.want_err) {
+                (Ok(()), None) => {}
+                (Err(err), Some(needle)) => assert!(
+                    err.to_string().contains(needle),
+                    "{}: expected {needle:?}, got {err}",
+                    case.name
+                ),
+                (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
+            }
+        }
+    }
+
+    #[test]
+    fn validate_manifest_cases() {
+        struct Case {
+            name: &'static str,
+            manifest: Manifest,
+            want_err: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "config and php.ini through directory symlink",
+                manifest: mem_manifest(
+                    "current/rapira.toml",
+                    Some("current/php.ini"),
+                    &["release/rapira.toml", "release/php.ini"],
+                    &["release"],
+                    &[("current", "release")],
+                ),
+                want_err: None,
+            },
+            Case {
+                name: "config symlink with trailing slash rejected",
+                manifest: mem_manifest(
+                    "settings",
+                    None,
+                    &["release/rapira.toml"],
+                    &["release"],
+                    &[("settings", "release/rapira.toml/")],
+                ),
+                want_err: Some("missing config file"),
+            },
+            Case {
+                name: "symlink cycle on config rejected",
+                manifest: mem_manifest("a", None, &[], &[], &[("a", "b"), ("b", "a")]),
+                want_err: Some("symlink depth limit"),
+            },
+            Case {
+                name: "chained symlink escaping root rejected",
+                manifest: mem_manifest(
+                    "rapira.toml",
+                    None,
+                    &["rapira.toml"],
+                    &["a"],
+                    &[("a/b", ".."), ("a/escape", "b/../secret")],
+                ),
+                want_err: Some("escapes bundle root"),
+            },
+            Case {
+                name: "symlink colliding with parent directory rejected",
+                manifest: mem_manifest(
+                    "rapira.toml",
+                    None,
+                    &["rapira.toml", "link/child.txt"],
+                    &[],
+                    &[("link", "other")],
+                ),
+                want_err: Some("both a parent directory and a non-directory"),
+            },
+            Case {
+                name: "oversized declared payload_size rejected",
+                manifest: Manifest {
+                    config: "rapira.toml".to_string(),
+                    php_ini: None,
+                    created_at: 1,
+                    payload_sha256: "0".repeat(64),
+                    payload_size: MAX_PAYLOAD_BYTES + 1,
+                    entries: vec![Entry {
+                        path: "rapira.toml".to_string(),
+                        kind: EntryKind::File { offset: 0, size: 0 },
+                        mode: 0o644,
+                        mtime: 1,
+                    }],
+                },
+                want_err: Some("exceeds limit"),
+            },
+        ];
+        for case in cases {
+            let got = validate_manifest(&case.manifest);
+            match (got, case.want_err) {
+                (Ok(()), None) => {}
+                (Err(err), Some(needle)) => assert!(
+                    err.to_string().contains(needle),
+                    "{}: expected {needle:?}, got {err}",
+                    case.name
+                ),
+                (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
+            }
+        }
+    }
+
+    #[test]
+    fn decode_rejects_tampered_payload_and_zstd_bomb() {
+        let small_payload = b"[http]\n";
+        let manifest = Manifest {
+            config: "rapira.toml".to_string(),
+            php_ini: None,
+            created_at: 1,
+            payload_sha256: sha256_hex(small_payload),
+            payload_size: small_payload.len() as u64,
+            entries: vec![Entry {
+                path: "rapira.toml".to_string(),
+                kind: EntryKind::File {
+                    offset: 0,
+                    size: small_payload.len() as u64,
+                },
+                mode: 0o644,
+                mtime: 1,
+            }],
+        };
+
+        let mut encoded = encode(&manifest, small_payload, 3).unwrap();
+        let decoded = decode(&encoded).unwrap();
+        assert_eq!(decoded.payload, small_payload);
+
+        let last = encoded.len() - 1;
+        encoded[last] ^= 0xff;
+        assert!(decode(&encoded).is_err());
+
+        // Decompression stops when compressed stream expands past manifest.payload_size.
+        let big_payload = vec![b'A'; 256 * 1024];
+        let big_compressed = zstd::stream::encode_all(&big_payload[..], 3).unwrap();
+        let manifest_json = serde_json::to_vec(&manifest).unwrap();
+        let mut forged = Vec::new();
+        forged.extend_from_slice(MAGIC);
+        forged.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        forged.extend_from_slice(&0u32.to_le_bytes());
+        forged.extend_from_slice(&(manifest_json.len() as u32).to_le_bytes());
+        forged.extend_from_slice(&manifest_json);
+        forged.extend_from_slice(&(big_compressed.len() as u64).to_le_bytes());
+        forged.extend_from_slice(&big_compressed);
+        let err = decode(&forged).unwrap_err();
+        assert!(
+            err.to_string().contains("decompressed payload size"),
+            "unexpected error: {err}"
+        );
+    }
 }

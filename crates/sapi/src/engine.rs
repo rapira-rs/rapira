@@ -21,13 +21,10 @@ pub enum PhpIni {
     Default,
     /// Ignore host `php.ini` and scan directories unless `PHPRC` is set.
     Isolated,
-    /// Inline `php.ini` content loaded from an embedded bundle.
-    Inline(String),
-    /// Explicit `php.ini` file path (for `--extract-dir` bundles).
+    /// Explicit `php.ini` file path for extracted bundles (ignored when `PHPRC` is set).
     File(PathBuf),
 }
 
-static INI_ENTRIES: OnceLock<CString> = OnceLock::new();
 static INI_PATH_OVERRIDE: OnceLock<CString> = OnceLock::new();
 
 unsafe extern "C" {
@@ -162,31 +159,16 @@ impl Engine {
             "the PHP engine can start only once per process"
         );
 
-        let vfs_active = rapira_bundle::active_vfs().is_some();
         let has_phprc = std::env::var_os("PHPRC").is_some_and(|v| !v.is_empty());
 
         // SAFETY: reads compile-time PHP build capability flag without touching PHP state.
         let disable_timeouts = workers > 1 && !unsafe { rapira_has_execution_timers() };
         let mut module = module::build_sapi_module();
-        if vfs_active {
-            module.get_stat = Some(rapira_vfs_get_stat);
-        }
-
-        let mut ini_entries_buf = String::new();
         match php_ini {
             PhpIni::Default => {}
             PhpIni::Isolated => {
                 if !has_phprc {
                     module.php_ini_ignore = 1;
-                }
-            }
-            PhpIni::Inline(text) => {
-                if !has_phprc {
-                    module.php_ini_ignore = 1;
-                    ini_entries_buf.push_str(&text);
-                    if !ini_entries_buf.ends_with('\n') {
-                        ini_entries_buf.push('\n');
-                    }
                 }
             }
             PhpIni::File(path) => {
@@ -199,16 +181,6 @@ impl Engine {
                 }
             }
         }
-        if disable_timeouts {
-            tracing::warn!(target: "rapira", "PHP has no per-thread execution timers; using max_execution_time=0 and max_input_time=-1 for {workers} workers");
-        }
-        let ini_entries_ptr = if ini_entries_buf.is_empty() {
-            std::ptr::null()
-        } else {
-            let c_entries =
-                CString::new(ini_entries_buf).context("PHP INI directives contain NUL byte")?;
-            INI_ENTRIES.get_or_init(|| c_entries).as_ptr()
-        };
 
         // SAFETY: only this thread starts PHP. The register functions stay valid for the life of the process.
         let started = unsafe {
@@ -219,10 +191,11 @@ impl Engine {
                 "PHP thread startup failed"
             );
             sapi_startup(&mut module);
-            if !ini_entries_ptr.is_null() {
+            if disable_timeouts {
                 // sapi_startup() clears ini_entries. https://github.com/php/php-src/blob/php-8.6.0/main/SAPI.c#L66-L69
                 // PHP parses these entries last. https://github.com/php/php-src/blob/php-8.6.0/main/php_ini.c#L716-L727
-                module.ini_entries = ini_entries_ptr;
+                module.ini_entries = c"max_execution_time=0\nmax_input_time=-1\n".as_ptr();
+                tracing::warn!(target: "rapira", "PHP has no per-thread execution timers; using max_execution_time=0 and max_input_time=-1 for {workers} workers");
             }
             php_module_startup(&mut module, &raw mut rapira_module_entry) == SUCCESS
         };
@@ -242,7 +215,6 @@ impl Engine {
         // SAFETY: MINIT is complete and no worker can read the hooks yet.
         unsafe {
             rapira_register_post_reader();
-            rapira_vfs_post_startup();
             zend_accel_schedule_restart_hook = Some(crate::worker::opcache_restart_scheduled);
         }
         crate::env::install();

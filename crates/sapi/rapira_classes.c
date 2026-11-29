@@ -180,7 +180,6 @@ void rapira_unit_wire(zend_class_entry *ce) {
 // the plugin classes extend the base classes, so the base classes register
 // first
 PHP_MINIT_FUNCTION(rapira) {
-    rapira_vfs_minit();
     rapira_lock_timeouts();
     rapira_register_classes();
     for (size_t i = 0; i < rapira_plugin_register_count; i++) {

@@ -379,22 +379,6 @@ impl HttpResponder {
 
     /// # Safety
     /// Must run on a PHP worker thread inside the Tokio handle context (`rapira_sapi::stream::send`).
-    pub(crate) unsafe fn write_bytes(&mut self, bytes: Bytes) -> Result<(), ()> {
-        if self.bodiless || bytes.is_empty() {
-            return if self.is_cancelled() { Err(()) } else { Ok(()) };
-        }
-        let Some(tx) = self.stream.as_ref() else {
-            return Err(());
-        };
-        if unsafe { rapira_sapi::stream::send(tx, Chunk::Data(bytes), None) } {
-            Ok(())
-        } else {
-            Err(())
-        }
-    }
-
-    /// # Safety
-    /// Must run on a PHP worker thread inside the Tokio handle context (`rapira_sapi::stream::send`).
     pub(crate) unsafe fn send_file(&mut self, file: File, offset: u64, len: u64) -> Result<(), ()> {
         if self.bodiless || len == 0 {
             return if self.is_cancelled() { Err(()) } else { Ok(()) };

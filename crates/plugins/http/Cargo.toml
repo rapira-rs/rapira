@@ -10,7 +10,6 @@ description = "The http plugin of rapira - terminates HTTP and answers every req
 workspace = true
 
 [dependencies]
-rapira_bundle = { workspace = true }
 rapira_sapi = { workspace = true }
 rapira_net = { workspace = true }
 rapira_config = { workspace = true }

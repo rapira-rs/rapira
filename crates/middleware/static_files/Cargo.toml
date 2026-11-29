@@ -10,7 +10,6 @@ description = "Static file middleware for the rapira http plugin"
 workspace = true
 
 [dependencies]
-rapira_bundle = { workspace = true }
 rapira_config = { workspace = true }
 rapira_http_middleware = { workspace = true }
 anyhow = { workspace = true }

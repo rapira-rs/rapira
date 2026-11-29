@@ -1157,8 +1157,6 @@ name = "rapira_bundle"
 version = "0.9.2"
 dependencies = [
  "anyhow",
- "bytes",
- "libc",
  "libsui",
  "object",
  "serde",
@@ -1184,7 +1182,6 @@ name = "rapira_config"
 version = "0.9.2"
 dependencies = [
  "anyhow",
- "rapira_bundle",
  "serde",
  "toml",
 ]
@@ -1223,7 +1220,6 @@ dependencies = [
  "connectrpc-health",
  "connectrpc-reflection",
  "futures-util",
- "rapira_bundle",
  "rapira_config",
  "rapira_grpc_auth",
  "rapira_net",
@@ -1244,7 +1240,6 @@ version = "0.9.2"
 dependencies = [
  "anyhow",
  "connectrpc",
- "rapira_bundle",
  "rapira_config",
  "serde",
 ]
@@ -1263,7 +1258,6 @@ dependencies = [
  "hyper-util",
  "libc",
  "memchr",
- "rapira_bundle",
  "rapira_compress",
  "rapira_config",
  "rapira_http_middleware",
@@ -1331,7 +1325,6 @@ dependencies = [
  "http",
  "libc",
  "libmimalloc-sys",
- "rapira_bundle",
  "rapira_config",
  "rapira_php_build",
  "tokio",
@@ -1347,7 +1340,6 @@ dependencies = [
  "http",
  "http-body",
  "percent-encoding",
- "rapira_bundle",
  "rapira_config",
  "rapira_http_middleware",
  "serde",

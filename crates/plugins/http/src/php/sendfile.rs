@@ -41,7 +41,7 @@ fn under_root(canonical: &Path) -> bool {
                 .configured
                 .as_ref()
                 .expect("set in Server::worker_init");
-            let real = rapira_bundle::canonicalize(root).unwrap_or_else(|e| {
+            let real = std::fs::canonicalize(root).unwrap_or_else(|e| {
                 tracing::warn!(
                     target: "rapira",
                     "sendfile root {} cannot be canonicalized ({e}); sendFile() will reject every path",
@@ -58,30 +58,10 @@ fn under_root(canonical: &Path) -> bool {
     })
 }
 
-enum SendSource {
-    Disk(std::fs::File),
-    Memory(bytes::Bytes),
-}
-
 struct FileSlice {
-    source: SendSource,
+    file: std::fs::File,
     /// The slice length in bytes, checked against the file size.
     len: u64,
-}
-
-fn slice_length(size: u64, offset: u64, length: Option<u64>) -> Result<u64, &'static CStr> {
-    if offset > size {
-        return Err(c"the requested slice runs past the end of the file");
-    }
-    match length {
-        Some(l) => {
-            if offset.checked_add(l).is_none_or(|end| end > size) {
-                return Err(c"the requested slice runs past the end of the file");
-            }
-            Ok(l)
-        }
-        None => Ok(size - offset),
-    }
 }
 
 /// `cwd` is the cwd of PHP for a relative `path`. None resolves `path` against the process cwd.
@@ -94,30 +74,13 @@ fn open_send_file(
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     let path = Path::new(OsStr::from_bytes(path));
-    let joined = match cwd {
-        Some(cwd) => Path::new(OsStr::from_bytes(cwd.to_bytes())).join(path),
-        None => path.to_path_buf(),
-    };
-    let canonical =
-        rapira_bundle::canonicalize(&joined).map_err(|_| c"no readable file at the path")?;
+    let canonical = match cwd {
+        Some(cwd) => std::fs::canonicalize(Path::new(OsStr::from_bytes(cwd.to_bytes())).join(path)),
+        None => std::fs::canonicalize(path),
+    }
+    .map_err(|_| c"no readable file at the path")?;
     if !under_root(&canonical) {
         return Err(c"the path is outside the configured sendfile root");
-    }
-    if let Some(res) = rapira_bundle::vfs_open_file(&canonical) {
-        let (bytes, meta) = res.map_err(|err| {
-            if err.kind() == std::io::ErrorKind::IsADirectory {
-                c"not a regular file"
-            } else {
-                c"no readable file at the path"
-            }
-        })?;
-        let len = slice_length(meta.size, offset, length)?;
-        let start = offset as usize;
-        let end = start + len as usize;
-        return Ok(FileSlice {
-            source: SendSource::Memory(bytes.slice(start..end)),
-            len,
-        });
     }
     let file = std::fs::File::open(&canonical).map_err(|_| c"no readable file at the path")?;
     let meta = file
@@ -126,11 +89,20 @@ fn open_send_file(
     if !meta.is_file() {
         return Err(c"not a regular file");
     }
-    let len = slice_length(meta.len(), offset, length)?;
-    Ok(FileSlice {
-        source: SendSource::Disk(file),
-        len,
-    })
+    let size = meta.len();
+    if offset > size {
+        return Err(c"the requested slice runs past the end of the file");
+    }
+    let len = match length {
+        Some(l) => {
+            if offset + l > size {
+                return Err(c"the requested slice runs past the end of the file");
+            }
+            l
+        }
+        None => size - offset,
+    };
+    Ok(FileSlice { file, len })
 }
 
 /// # Safety
@@ -146,7 +118,7 @@ pub(super) unsafe fn send_file_core(
     if let Some(verb) = closed(st) {
         return verb;
     }
-    let FileSlice { source, len } = match open_send_file(path, cwd, offset, length) {
+    let FileSlice { file, len } = match open_send_file(path, cwd, offset, length) {
         Ok(opened) => opened,
         Err(msg) => return Verb::FileNotSendable(msg),
     };
@@ -165,11 +137,7 @@ pub(super) unsafe fn send_file_core(
             discard_unit(st);
             return Verb::Discarded;
         };
-        let send_res = match source {
-            SendSource::Disk(file) => unsafe { responder.send_file(file, offset, len) },
-            SendSource::Memory(bytes) => unsafe { responder.write_bytes(bytes) },
-        };
-        if send_res.is_err() {
+        if unsafe { responder.send_file(file, offset, len) }.is_err() {
             discard_unit(st);
             return Verb::Discarded;
         }

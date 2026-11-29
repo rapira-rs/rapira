@@ -10,7 +10,6 @@ description = "The grpc plugin of rapira - serves unary and server-streaming gRP
 workspace = true
 
 [dependencies]
-rapira_bundle = { workspace = true }
 rapira_sapi = { workspace = true }
 rapira_net = { workspace = true }
 rapira_config = { workspace = true }

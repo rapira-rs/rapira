@@ -1,7 +1,7 @@
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 mod logging;
 mod pack;
@@ -22,7 +22,7 @@ static PLUGIN_REGISTERS: [unsafe extern "C" fn(); 2] = [
 #[derive(Parser)]
 #[command(name = "rapira", version, about)]
 struct Cli {
-    /// Extract an embedded application bundle into this directory and run from disk.
+    /// Extract an embedded application bundle into this directory (also via RAPIRA_EXTRACT_DIR).
     #[arg(long, value_name = "DIR")]
     extract_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -42,6 +42,30 @@ struct ServeArgs {
     /// Path to rapira.toml. Relative paths inside the file resolve against its directory.
     #[arg(value_name = "CONFIG")]
     config: PathBuf,
+}
+
+fn default_extract_dir() -> anyhow::Result<PathBuf> {
+    // SAFETY: geteuid always succeeds and has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let base = std::env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    let dir = base.join(format!("rapira-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("creating extract directory {}", dir.display()));
+        }
+    }
+    let meta = std::fs::symlink_metadata(&dir)
+        .with_context(|| format!("inspecting extract directory {}", dir.display()))?;
+    ensure!(
+        meta.is_dir() && meta.uid() == uid && (meta.mode() & 0o077) == 0,
+        "extract directory {} must be a private directory (0700) owned by uid {uid}",
+        dir.display()
+    );
+    Ok(dir)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -80,33 +104,20 @@ fn main() -> anyhow::Result<()> {
         }
         None => {
             if let Some(bundle) = rapira_bundle::load_embedded()? {
-                let has_phprc = std::env::var_os("PHPRC").is_some_and(|v| !v.is_empty());
-                if let Some(extract_dir) = cli.extract_dir {
-                    let extracted = rapira_bundle::extract_to_dir(&bundle, &extract_dir)?;
-                    let php_ini = match extracted.php_ini {
-                        _ if has_phprc => rapira_sapi::PhpIni::Default,
-                        Some(path) => rapira_sapi::PhpIni::File(path),
-                        None => rapira_sapi::PhpIni::Isolated,
-                    };
-                    let settings = settings::resolve(&extracted.config)?;
-                    logging::init(&settings.log);
-                    return server::serve(settings, signals, php_ini);
-                }
-
-                let vfs = Arc::new(rapira_bundle::Vfs::from_bundle(&bundle));
-                let config_path = PathBuf::from(vfs.config_path());
-                let php_ini_path = vfs.php_ini_path().map(PathBuf::from);
-                rapira_bundle::install_vfs(vfs)?;
-                let php_ini = match php_ini_path {
-                    _ if has_phprc => rapira_sapi::PhpIni::Default,
-                    Some(path) => {
-                        let text = rapira_bundle::read_to_string(&path)
-                            .with_context(|| format!("reading embedded {}", path.display()))?;
-                        rapira_sapi::PhpIni::Inline(text)
-                    }
+                let extract_dir = match cli.extract_dir.or_else(|| {
+                    std::env::var_os("RAPIRA_EXTRACT_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                }) {
+                    Some(dir) => dir,
+                    None => default_extract_dir()?,
+                };
+                let extracted = rapira_bundle::extract_to_dir(&bundle, &extract_dir)?;
+                let php_ini = match extracted.php_ini {
+                    Some(path) => rapira_sapi::PhpIni::File(path),
                     None => rapira_sapi::PhpIni::Isolated,
                 };
-                let settings = settings::resolve(&config_path)?;
+                let settings = settings::resolve(&extracted.config)?;
                 logging::init(&settings.log);
                 return server::serve(settings, signals, php_ini);
             }

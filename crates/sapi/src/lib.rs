@@ -16,7 +16,6 @@ mod reload;
 mod start;
 pub mod stream;
 pub mod types;
-mod vfs;
 mod watchdog;
 pub mod work;
 mod worker;

@@ -209,14 +209,17 @@ fn resolve_uploads(section: UploadsSection, config_dir: &Path) -> Result<Limits>
 }
 
 fn check_static_root(root: &Path) -> Result<()> {
-    // is_dir() returns false for every stat error, and check_dir keeps the errno visible.
-    let is_dir = rapira_bundle::check_dir(root)
+    // is_dir() returns false for every stat error, and metadata keeps the errno visible.
+    let meta = std::fs::metadata(root)
         .map_err(|e| anyhow!("http.static.root {} is not accessible: {e}", root.display()))?;
     ensure!(
-        is_dir,
+        meta.is_dir(),
         "http.static.root {} is not a directory",
         root.display()
     );
+    // The middleware needs search permission on the root, not read permission. A stat of the dot entry inside the root proves it.
+    std::fs::metadata(root.join("."))
+        .map_err(|e| anyhow!("http.static.root {} is not accessible: {e}", root.display()))?;
     Ok(())
 }
 
