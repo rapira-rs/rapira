@@ -7,7 +7,7 @@ CARGO_DEBUG_TARGET_DIR ?= target/zts-debug
 CONFIG ?= rapira.toml
 GDB ?= rust-gdb
 GDB_ARGS ?= -ex run
-LOCATE_PHP = PREFIX=$$("$(PHP_CONFIG)" --prefix) || exit 1; LIBPHP=$$(find "$$PREFIX/lib64" "$$PREFIX/lib" -maxdepth 1 \( -name libphp.so -o -name libphp.dylib \) 2>/dev/null | head -1); test -n "$$LIBPHP" || { echo "no embed library under $$PREFIX; build PHP with --enable-embed=shared"; exit 1; }; LIBDIR=$$(dirname "$$LIBPHP")
+LOCATE_PHP = PREFIX=$$("$(PHP_CONFIG)" --prefix) || exit 1; LIBPHP=$$(find "$$PREFIX/lib64" "$$PREFIX/lib" -maxdepth 1 \( -name libphp.so -o -name libphp.dylib -o -name libphp.a \) 2>/dev/null | head -1); test -n "$$LIBPHP" || { echo "no embed library under $$PREFIX; build PHP with --enable-embed=shared or --enable-embed=static"; exit 1; }; LIBDIR=$$(dirname "$$LIBPHP")
 PHP_ENV = PHP_CONFIG="$(PHP_CONFIG)" LD_LIBRARY_PATH="$$LIBDIR$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" DYLD_LIBRARY_PATH="$$LIBDIR$${DYLD_LIBRARY_PATH:+:$$DYLD_LIBRARY_PATH}"
 
 DEBUG_RUSTFLAGS = --cfg tokio_unstable -C force-frame-pointers=yes
