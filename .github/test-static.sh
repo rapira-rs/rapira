@@ -9,7 +9,8 @@ ddtrace=${3:-}
 OS=$(uname -s)
 
 if [ "$OS" = Darwin ]; then
-    bad=$(otool -L "$bin" | awk 'NR>1 {print $1}' | grep -Ev '^(/usr/lib/|/System/Library/Frameworks/)' || true)
+    otool_out=$(otool -L "$bin")
+    bad=$(printf '%s\n' "$otool_out" | awk 'NR>1 {print $1}' | grep -Ev '^(/usr/lib/|/System/Library/Frameworks/)' || true)
     if [ -n "$bad" ]; then
         echo "Unexpected macOS dynamic libraries in $bin:" >&2
         printf '%s\n' "$bad" >&2
@@ -30,7 +31,8 @@ else
             printf '%s\n' "$bad" >&2
             exit 1
         fi
-        bad_ver=$(readelf --version-info "$bin" 2>/dev/null \
+        ver_out=$(readelf --version-info "$bin")
+        bad_ver=$(printf '%s\n' "$ver_out" \
             | awk '
                 /Name: (GLIBC_|GLIBCXX_)/ {
                     for (i = 1; i <= NF; i++) {
@@ -110,8 +112,10 @@ while (true) {
             $csr = $key !== false ? openssl_csr_new(['commonName' => 'rapira-untrusted-test'], $key, $opts) : false;
             $cert = $csr !== false ? openssl_csr_sign($csr, null, $key, 1, $opts) : false;
             if ($cert === false || !openssl_x509_export_to_file($cert, $ca)) {
-                $ex->writeHead(500, ['content-type' => ['text/plain']]);
-                $ex->writeBody('tls-fail: unable to generate untrusted CA');
+                $msg = 'tls-fail: unable to generate untrusted CA';
+                error_log($msg);
+                $ex->writeHead(200, ['content-type' => ['text/plain']]);
+                $ex->writeBody($msg);
                 continue;
             }
         }
@@ -166,8 +170,10 @@ while (true) {
             $ex->writeHead(200, ['content-type' => ['text/plain']]);
             $ex->writeBody('tls-ok');
         } else {
-            $ex->writeHead(500, ['content-type' => ['text/plain']]);
-            $ex->writeBody('tls-failed: ' . implode(',', $tlsFailed) . " (curl=$curlTrustedErr bad_errno=$curlBadErr)");
+            $msg = 'tls-failed: ' . implode(',', $tlsFailed) . " (curl=$curlTrustedErr bad_errno=$curlBadErr)";
+            error_log($msg);
+            $ex->writeHead(200, ['content-type' => ['text/plain']]);
+            $ex->writeBody($msg);
         }
         continue;
     }
@@ -205,8 +211,10 @@ while (true) {
         $ex->writeHead(200, ['content-type' => ['text/plain']]);
         $ex->writeBody('static-ok');
     } else {
-        $ex->writeHead(500, ['content-type' => ['text/plain']]);
-        $ex->writeBody('failed: ' . implode(',', $failed));
+        $msg = 'failed: ' . implode(',', $failed);
+        error_log($msg);
+        $ex->writeHead(200, ['content-type' => ['text/plain']]);
+        $ex->writeBody($msg);
     }
 }
 PHP
@@ -237,7 +245,7 @@ if [ "$body" != static-ok ]; then
 fi
 
 if [ "${SKIP_TLS_TEST:-0}" != 1 ]; then
-    tls=$(curl -fsS --unix-socket "$dir/http.sock" --retry 3 --retry-all-errors --retry-delay 1 --max-time 30 http://localhost/tls)
+    tls=$(curl -fsS --unix-socket "$dir/http.sock" --retry 3 --retry-all-errors --retry-delay 1 --max-time 45 http://localhost/tls)
     if [ "$tls" != tls-ok ]; then
         echo "Expected 'tls-ok'; received '$tls'." >&2
         exit 1

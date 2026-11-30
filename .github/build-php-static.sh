@@ -74,7 +74,8 @@ if [ "$OS" = Darwin ]; then
     bison_prefix=$(brew --prefix bison)
     PATH="$bison_prefix/bin:$PATH"
     export PATH
-    export LIBS="-liconv -framework CoreFoundation -framework CoreServices"
+    # PHP_EVAL_LIBLINE drops -framework flags from pkg-config output, so pass the macOS frameworks required by static libcurl and libintl here.
+    export LIBS="-liconv -framework CoreFoundation -framework CoreServices -framework SystemConfiguration"
     set -- "$@" --with-iconv="$(xcrun --show-sdk-path)/usr" --with-gettext="$STATIC_PREFIX"
 else
     # Keep the Linux symbol ceiling at GLIBC_2.34 on Rocky 9, which backports epoll_pwait2 under GLIBC_2.35.

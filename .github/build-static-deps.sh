@@ -280,7 +280,7 @@ if [ "$OS" = Darwin ]; then
             --disable-libasprintf --disable-java --disable-csharp
         make -j"$NPROC"
         make install
-        append_license "GNU gettext-runtime" "$GETTEXT_VER" COPYING
+        append_license "GNU gettext-runtime (libintl)" "$GETTEXT_VER" intl/COPYING.LIB
     )
     rm -rf "$WORK/gettext"
 fi

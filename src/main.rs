@@ -46,14 +46,11 @@ const CA_BUNDLE_CANDIDATES: &[&str] = &[
 ];
 
 #[cfg(any(php_static, test))]
-fn select_ca_bundle<F>(
+fn select_ca_bundle(
     ssl_cert_file: Option<&std::ffi::OsStr>,
     ssl_cert_dir: Option<&std::ffi::OsStr>,
-    mut exists: F,
-) -> Option<&'static str>
-where
-    F: FnMut(&str) -> bool,
-{
+    mut exists: impl FnMut(&str) -> bool,
+) -> Option<&'static str> {
     if ssl_cert_file.is_some() || ssl_cert_dir.is_some() {
         return None;
     }

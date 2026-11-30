@@ -439,7 +439,8 @@ jobs:
                     curl -fsSL --retry 3 "https://github.com/DataDog/dd-trace-php/releases/download/$DDTRACE_VERSION/dd-library-php-$DDTRACE_VERSION-$arch-linux-gnu-$api-zts.tar.gz" -o "$RUNNER_TEMP/ddtrace.tgz"
                     echo "$sha  $RUNNER_TEMP/ddtrace.tgz" | sha256sum -c -
                     tar xzf "$RUNNER_TEMP/ddtrace.tgz" -C "$RUNNER_TEMP" --wildcards "*/trace/ext/$api/ddtrace-zts.so"
-                    ddtrace_so=$(find "$RUNNER_TEMP/dd-library-php" -name 'ddtrace-zts.so' | head -1)
+                    ddtrace_so="$RUNNER_TEMP/dd-library-php/trace/ext/$api/ddtrace-zts.so"
+                    test -f "$ddtrace_so"
                     sh .github/test-static.sh "$PWD/$ROOT/bin/rapira" "${{ matrix.php_branch }}" "$ddtrace_so"
                   else
                     strip -x "$ROOT/bin/rapira"
