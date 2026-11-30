@@ -523,22 +523,6 @@ jobs:
                   ( cd dist && sha256sum rapira-* > "rapira-v${VERSION}-SHA256SUMS.txt" )
                   ls -l dist
 
-            - name: Validate baseline x86-64 CPU compatibility
-              if: github.event_name != 'workflow_dispatch' || inputs.static
-              shell: bash
-              run: |
-                  set -euo pipefail
-                  shopt -s nullglob
-                  x64_static=(dist/*-linux-x86_64-static.tar.gz)
-                  if [ "${#x64_static[@]}" -eq 0 ]; then exit 0; fi
-                  sudo apt-get update -q
-                  sudo apt-get install -yq --no-install-recommends qemu-user
-                  for tgz in "${x64_static[@]}"; do
-                    stem=$(basename "$tgz" .tar.gz)
-                    tar -xzf "$tgz" -C "$RUNNER_TEMP"
-                    qemu-x86_64 -cpu qemu64 "$RUNNER_TEMP/$stem/bin/rapira" --version
-                  done
-
             - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
               with:
                   platforms: arm64
@@ -559,8 +543,14 @@ jobs:
                     case "$tgz" in *aarch64*) p=linux/arm64 ;; *) p=linux/amd64 ;; esac
                     case "$tgz" in *-php8.5-*) minor=8.5 ;; *-php8.6-*) minor=8.6 ;; *) echo "::error::unexpected static tarball $tgz"; exit 1 ;; esac
                     tar -xzf "$tgz" -C "$RUNNER_TEMP"
-                    docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$stem:/r:ro" -v "$PWD/.github/test-static.sh:/verify:ro" \
-                      debian:12 sh -ec 'apt-get update -q && apt-get install -yq --no-install-recommends curl ca-certificates && sh /verify /r/bin/rapira "$1"' sh "$minor"
+                    if [ "$p" = "linux/amd64" ]; then
+                      # Run qemu-x86_64 inside debian:12 because ubuntu-26.04 runners ship amd64v3 ld.so.
+                      docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$stem:/r:ro" -v "$PWD/.github/test-static.sh:/verify:ro" \
+                        debian:12 sh -ec 'apt-get update -q && apt-get install -yq --no-install-recommends curl ca-certificates qemu-user && qemu-x86_64 -cpu qemu64 /r/bin/rapira --version && sh /verify /r/bin/rapira "$1"' sh "$minor"
+                    else
+                      docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$stem:/r:ro" -v "$PWD/.github/test-static.sh:/verify:ro" \
+                        debian:12 sh -ec 'apt-get update -q && apt-get install -yq --no-install-recommends curl ca-certificates && sh /verify /r/bin/rapira "$1"' sh "$minor"
+                    fi
                     docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$stem:/r:ro" -v "$PWD/.github/test-static.sh:/verify:ro" \
                       fedora:45 sh /verify /r/bin/rapira "$minor"
                     docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$stem:/r:ro" -v "$PWD/.github/test-static.sh:/verify:ro" \
