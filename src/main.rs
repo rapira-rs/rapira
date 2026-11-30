@@ -37,6 +37,22 @@ struct ServeArgs {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Static OpenSSL uses an isolated openssldir, so probe standard host CA bundles when unset.
+    #[cfg(php_static)]
+    if std::env::var_os("SSL_CERT_FILE").is_none()
+        && std::env::var_os("SSL_CERT_DIR").is_none()
+        && let Some(bundle) = [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+    {
+        // SAFETY: main() runs on one thread before server::serve spawns worker or Tokio threads.
+        unsafe { std::env::set_var("SSL_CERT_FILE", bundle) };
+    }
     let signals = signals::Signals::block()?;
     rapira_sapi::block_timer_signal()?;
     // Transparent huge pages increase the resident size of allocator regions. https://man7.org/linux/man-pages/man2/PR_SET_THP_DISABLE.2const.html
