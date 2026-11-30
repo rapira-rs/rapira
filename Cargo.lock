@@ -991,6 +991,7 @@ dependencies = [
  "rapira_grpc",
  "rapira_http",
  "rapira_observability",
+ "rapira_php_build",
  "rapira_sapi",
  "serde",
  "tokio",
