@@ -22,14 +22,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let php = rapira_php_build::discover()?;
 
-    if php.version < (PhpVersion { major: 8, minor: 5 }) {
+    let php84 = php.version < (PhpVersion { major: 8, minor: 5 });
+    if php84 {
         println!("cargo:rustc-cfg=php84");
     }
     if php.version >= (PhpVersion { major: 8, minor: 7 }) {
         println!("cargo:rustc-cfg=php87");
     }
 
-    rapira_php_build::compile("rapira_sapi", C_FILES, &php);
+    let mut c_files = C_FILES.to_vec();
+    if !php84 {
+        c_files.push("rapira_vfs.c");
+    }
+    rapira_php_build::compile("rapira_sapi", &c_files, &php);
     php.emit_link_directives();
 
     let mut bindings = bindgen::Builder::default()

@@ -68,6 +68,16 @@ impl CachedMeta {
         }
     }
 
+    fn from_vfs(meta: rapira_bundle::VfsMeta) -> Self {
+        Self {
+            is_dir: meta.is_dir,
+            modified: UNIX_EPOCH.checked_add(Duration::from_secs(meta.mtime)),
+            len: meta.size,
+            dev: 0,
+            ino: meta.ino,
+        }
+    }
+
     /// A rename or a symlink switch puts another inode at the path, so the device and the
     /// inode detect a replacement that keeps the mtime and the length.
     fn same_file(&self, other: &Self) -> bool {
@@ -271,6 +281,9 @@ impl CachingBackend {
     }
 
     fn stat(&self, path: &Path) -> io::Result<CachedMeta> {
+        if let Some(res) = rapira_bundle::vfs_stat(path) {
+            return res.map(CachedMeta::from_vfs);
+        }
         let now = Instant::now();
         if let Some(entry) = self.lock().fresh(path, now) {
             return Ok(entry.meta);
@@ -368,6 +381,13 @@ impl Backend for CachingBackend {
     }
 
     fn open(&self, path: PathBuf) -> Self::OpenFuture {
+        if let Some(res) = rapira_bundle::vfs_open_file(&path) {
+            let file = res.map(|(body, meta)| CachedFile::Memory {
+                cursor: Cursor::new(body),
+                meta: CachedMeta::from_vfs(meta),
+            });
+            return Box::pin(ready(file));
+        }
         if let Some(file) = self.hit(&path) {
             return Box::pin(ready(Ok(file)));
         }
@@ -579,6 +599,38 @@ mod tests {
                 ino: 0,
             };
             assert_eq!(meta.modified().ok(), case.served, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn from_vfs_handles_out_of_range_mtime() {
+        struct Case {
+            name: &'static str,
+            mtime: u64,
+            want: Option<SystemTime>,
+        }
+        let cases = [
+            Case {
+                name: "valid epoch timestamp",
+                mtime: 1_700_000_000,
+                want: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            },
+            Case {
+                name: "u64 max overflows SystemTime cleanly",
+                mtime: u64::MAX,
+                want: None,
+            },
+        ];
+        for case in cases {
+            let meta = CachedMeta::from_vfs(rapira_bundle::VfsMeta {
+                is_dir: false,
+                is_symlink: false,
+                size: 10,
+                mode: 0o644,
+                mtime: case.mtime,
+                ino: 2,
+            });
+            assert_eq!(meta.modified, case.want, "{}", case.name);
         }
     }
 }

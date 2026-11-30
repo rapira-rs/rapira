@@ -113,6 +113,20 @@ pub fn resolve_pool(section: PoolSection, table: &str, dir: &Path) -> anyhow::Re
 
 /// `table` is the pool table that names the entrypoint, for the error text.
 pub fn check_entrypoint(table: &str, entrypoint: &Path) -> anyhow::Result<()> {
+    if let Some(res) = rapira_bundle::vfs_stat(entrypoint) {
+        let meta = res.map_err(|e| {
+            anyhow::anyhow!(
+                "{table}.entrypoint {} is not readable: {e}",
+                entrypoint.display()
+            )
+        })?;
+        anyhow::ensure!(
+            !meta.is_dir && !meta.is_symlink,
+            "{table}.entrypoint {} is not a regular file",
+            entrypoint.display()
+        );
+        return Ok(());
+    }
     // The entrypoint is fixed for the pool's lifetime, so one open at boot covers every request.
     // The open proves read permission; the metadata check rejects a directory.
     let meta = File::open(entrypoint)

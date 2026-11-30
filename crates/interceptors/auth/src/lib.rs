@@ -20,7 +20,7 @@ pub struct Auth {
 impl Auth {
     pub fn load(settings: &Settings) -> anyhow::Result<Auth> {
         let path = settings.tokens_file.display();
-        let text = std::fs::read_to_string(&settings.tokens_file)
+        let text = rapira_bundle::read_to_string(&settings.tokens_file)
             .with_context(|| format!("reading grpc.auth.tokens_file `{path}`"))?;
         let tokens = parse(&text).with_context(|| format!("grpc.auth.tokens_file `{path}`"))?;
         Ok(Auth { tokens })

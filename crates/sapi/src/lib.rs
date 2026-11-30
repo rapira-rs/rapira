@@ -16,6 +16,8 @@ mod reload;
 mod start;
 pub mod stream;
 pub mod types;
+#[cfg(not(php84))]
+mod vfs;
 mod watchdog;
 pub mod work;
 mod worker;
@@ -25,7 +27,7 @@ use std::ffi::c_int;
 
 pub use bindings::*;
 pub use context::HttpIdentity;
-pub use engine::{Engine, linked_php_version, zts};
+pub use engine::{Engine, PhpIni, linked_php_version, zts};
 pub use types::{Addr, CgiExchange, CgiResponder, Request};
 pub use watchdog::block_timer_signal;
 

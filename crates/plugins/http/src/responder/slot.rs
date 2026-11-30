@@ -366,10 +366,18 @@ impl HttpResponder {
         if self.bodiless || chunk.is_empty() {
             return if self.is_cancelled() { Err(()) } else { Ok(()) };
         }
+        unsafe { self.write_bytes(copy_response_bytes(chunk)) }
+    }
+
+    /// # Safety
+    /// Must run on a PHP worker thread inside the Tokio handle context (`rapira_sapi::stream::send`).
+    pub(crate) unsafe fn write_bytes(&mut self, bytes: Bytes) -> Result<(), ()> {
+        if self.bodiless || bytes.is_empty() {
+            return if self.is_cancelled() { Err(()) } else { Ok(()) };
+        }
         let Some(tx) = self.stream.as_ref() else {
             return Err(());
         };
-        let bytes = copy_response_bytes(chunk);
         if unsafe { rapira_sapi::stream::send(tx, Chunk::Data(bytes), None) } {
             Ok(())
         } else {

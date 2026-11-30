@@ -10,6 +10,7 @@ description = "Bearer-token auth interceptor for the rapira grpc plugin"
 workspace = true
 
 [dependencies]
+rapira_bundle = { workspace = true }
 rapira_config = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }

@@ -209,6 +209,16 @@ fn resolve_uploads(section: UploadsSection, config_dir: &Path) -> Result<Limits>
 }
 
 fn check_static_root(root: &Path) -> Result<()> {
+    if let Some(res) = rapira_bundle::vfs_stat(root) {
+        let meta =
+            res.map_err(|e| anyhow!("http.static.root {} is not accessible: {e}", root.display()))?;
+        ensure!(
+            meta.is_dir,
+            "http.static.root {} is not a directory",
+            root.display()
+        );
+        return Ok(());
+    }
     // is_dir() returns false for every stat error, and metadata keeps the errno visible.
     let meta = std::fs::metadata(root)
         .map_err(|e| anyhow!("http.static.root {} is not accessible: {e}", root.display()))?;

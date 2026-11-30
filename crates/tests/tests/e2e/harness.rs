@@ -83,7 +83,7 @@ impl Drop for Server {
 }
 
 /// The root package builds the binary. Use `RAPIRA_BIN`, or find `rapira` in a directory above the test binary. Make a relative path absolute because the server starts in the scratch directory.
-fn rapira_bin() -> PathBuf {
+pub fn rapira_bin() -> PathBuf {
     if let Ok(p) = std::env::var("RAPIRA_BIN") {
         if !p.contains('/') {
             return PathBuf::from(p);
@@ -592,8 +592,8 @@ fn stage_dir(dir: &Path, sub: &str, fixture: &Path) -> String {
 }
 
 /// Port zero takes its bound address from the listener log.
-fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
-    let log = std::fs::read_to_string(dir.join("server.log")).ok()?;
+pub fn logged_tcp_addr_in(log_path: &Path, pool: &str) -> Option<SocketAddr> {
+    let log = std::fs::read_to_string(log_path).ok()?;
     let prefix = format!("{pool}: listening on ");
     log.lines().find_map(|line| {
         if let Some((_, addr)) = line.split_once(&prefix) {
@@ -609,6 +609,11 @@ fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
             .parse()
             .ok()
     })
+}
+
+/// Port zero takes its bound address from the listener log.
+fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
+    logged_tcp_addr_in(&dir.join("server.log"), pool)
 }
 
 fn wait_for_listener(
