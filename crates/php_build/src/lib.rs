@@ -156,7 +156,15 @@ impl Php {
         for directive in &self.link_directives {
             match directive {
                 LinkDirective::SearchNative(_) | LinkDirective::SearchFramework(_) => {}
-                LinkDirective::Lib(name) => lines.push(format!("cargo:rustc-link-lib={name}")),
+                LinkDirective::Lib(name) => {
+                    // PHP ext/intl adds -lstdc++ to php-config --libs, while macOS ships libc++ (-lc++).
+                    let lib = if target_os == "macos" && name == "stdc++" {
+                        "c++"
+                    } else {
+                        name.as_str()
+                    };
+                    lines.push(format!("cargo:rustc-link-lib={lib}"));
+                }
                 LinkDirective::Verbatim(file) => {
                     if target_os == "macos" {
                         // ld64 does not accept GNU -l:filename verbatim flags; strip lib*.a so -l preserves order with -L search paths.
@@ -694,6 +702,7 @@ mod tests {
                 directives: vec![
                     SearchNative("/opt/php/lib".into()),
                     SearchNative("/opt/static".into()),
+                    Lib("stdc++".into()),
                     Lib("xml2".into()),
                     Verbatim("liblzma.a".into()),
                     Lib("m".into()),
@@ -702,19 +711,21 @@ mod tests {
                     "cargo:rustc-link-search=native=/opt/php/lib",
                     "cargo:rustc-link-search=native=/opt/static",
                     "cargo:rustc-link-lib=static:-bundle,+whole-archive=php",
+                    "cargo:rustc-link-lib=stdc++",
                     "cargo:rustc-link-lib=xml2",
                     "cargo:rustc-link-lib=dylib:+verbatim=liblzma.a",
                     "cargo:rustc-link-lib=m",
                 ],
             },
             Case {
-                name: "macos static mode strips lib*.a and lib*.dylib for ld64 and preserves order",
+                name: "macos static mode maps stdc++ to c++ and strips lib*.a and lib*.dylib for ld64",
                 target_os: "macos",
                 link_kind: LinkKind::Static,
                 lib_dirs: &["/opt/php/lib"],
                 directives: vec![
                     SearchNative("/opt/homebrew/lib".into()),
                     SearchFramework("/Library/Frameworks".into()),
+                    Lib("stdc++".into()),
                     Lib("xml2".into()),
                     Verbatim("liblzma.a".into()),
                     Verbatim("libssl.dylib".into()),
@@ -726,6 +737,7 @@ mod tests {
                     "cargo:rustc-link-search=native=/opt/homebrew/lib",
                     "cargo:rustc-link-search=framework=/Library/Frameworks",
                     "cargo:rustc-link-lib=static:-bundle,+whole-archive=php",
+                    "cargo:rustc-link-lib=c++",
                     "cargo:rustc-link-lib=xml2",
                     "cargo:rustc-link-lib=lzma",
                     "cargo:rustc-link-lib=dylib=ssl",
