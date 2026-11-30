@@ -99,5 +99,6 @@ jobs:
             ref: ${{ needs.guard.outputs.sha }}
             version: ${{ needs.guard.outputs.version }}
             packages: false
+            static: false
             upload_to: nightly
             rolling: true

@@ -1,12 +1,11 @@
 #!/bin/sh
-# Build static C dependencies for standalone PHP 8.5 and 8.6 builds into STATIC_PREFIX.
+# Build static C dependencies for Linux PHP 8.5 and 8.6 builds into STATIC_PREFIX.
 set -eu
 
 STATIC_PREFIX=${1:-${STATIC_PREFIX:?set STATIC_PREFIX or pass prefix as first argument}}
 mkdir -p "$STATIC_PREFIX/lib/pkgconfig" "$STATIC_PREFIX/share/licenses"
 STATIC_PREFIX=$(cd "$STATIC_PREFIX" && pwd)
 
-OS=$(uname -s)
 ARCH=$(uname -m)
 NPROC=$(getconf _NPROCESSORS_ONLN)
 WORK=$(mktemp -d)
@@ -15,33 +14,20 @@ trap 'rm -rf "$WORK"' EXIT
 LICENSE_FILE="$STATIC_PREFIX/share/licenses/THIRD_PARTY_LICENSES.txt"
 : > "$LICENSE_FILE"
 
-if [ "$OS" = Darwin ]; then
-    BASE_FLAGS="-O2 -fPIC"
-    SSL_TARGET=darwin64-arm64-cc
-else
-    case "$ARCH" in
-        x86_64) BASE_FLAGS="-O2 -fPIC -march=x86-64"; SSL_TARGET=linux-x86_64 ;;
-        aarch64) BASE_FLAGS="-O2 -fPIC -march=armv8-a"; SSL_TARGET=linux-aarch64 ;;
-        *) echo "Unsupported Linux architecture: $ARCH" >&2; exit 1 ;;
-    esac
-fi
+case "$ARCH" in
+    x86_64) BASE_FLAGS="-O2 -fPIC -march=x86-64"; SSL_TARGET=linux-x86_64 ;;
+    aarch64) BASE_FLAGS="-O2 -fPIC -march=armv8-a"; SSL_TARGET=linux-aarch64 ;;
+    *) echo "Unsupported Linux architecture: $ARCH" >&2; exit 1 ;;
+esac
 
 export PKG_CONFIG="pkg-config --static"
 export PKG_CONFIG_PATH="$STATIC_PREFIX/lib/pkgconfig"
 export PKG_CONFIG_LIBDIR="$STATIC_PREFIX/lib/pkgconfig"
 
-verify_sha256() {
-    if [ "$OS" = Darwin ]; then
-        printf '%s  %s\n' "$1" "$2" | shasum -a 256 -c -
-    else
-        printf '%s  %s\n' "$1" "$2" | sha256sum -c -
-    fi
-}
-
 fetch_src() {
     rm -rf "${WORK:?}/$1" "${WORK:?}/$1.tar"
     curl -fsSL --retry 3 "$2" -o "$WORK/$1.tar"
-    verify_sha256 "$3" "$WORK/$1.tar"
+    printf '%s  %s\n' "$3" "$WORK/$1.tar" | sha256sum -c -
     mkdir -p "$WORK/$1"
     tar -xf "$WORK/$1.tar" -C "$WORK/$1" --strip-components=1
     rm -f "$WORK/$1.tar"
@@ -108,7 +94,7 @@ fetch_src curl "https://curl.se/download/curl-${CURL_VER}.tar.xz" \
     8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
 (
     cd "$WORK/curl"
-    set -- \
+    CFLAGS="$BASE_FLAGS" CPPFLAGS="-I$STATIC_PREFIX/include" LDFLAGS="-L$STATIC_PREFIX/lib" ./configure \
         --prefix="$STATIC_PREFIX" \
         --disable-shared --enable-static --with-pic \
         --with-openssl="$STATIC_PREFIX" \
@@ -121,10 +107,6 @@ fetch_src curl "https://curl.se/download/curl-${CURL_VER}.tar.xz" \
         --disable-openssl-auto-load-config \
         --disable-ldap --disable-ldaps --disable-ares \
         --disable-docs --disable-manual
-    if [ "$OS" = Darwin ]; then
-        set -- "$@" --without-apple-idn
-    fi
-    CFLAGS="$BASE_FLAGS" CPPFLAGS="-I$STATIC_PREFIX/include" LDFLAGS="-L$STATIC_PREFIX/lib" ./configure "$@"
     make -j"$NPROC"
     make install
     append_license curl "$CURL_VER" COPYING
@@ -137,15 +119,11 @@ fetch_src libxml2 "https://download.gnome.org/sources/libxml2/2.15/libxml2-${LIB
     98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821
 (
     cd "$WORK/libxml2"
-    set -- \
+    CFLAGS="$BASE_FLAGS" CPPFLAGS="-I$STATIC_PREFIX/include" LDFLAGS="-L$STATIC_PREFIX/lib" ./configure \
         --prefix="$STATIC_PREFIX" \
         --disable-shared --enable-static --with-pic \
         --with-zlib \
         --without-python --without-docs --without-history --without-readline
-    if [ "$OS" = Darwin ]; then
-        set -- "$@" --with-iconv="$(xcrun --show-sdk-path)/usr"
-    fi
-    CFLAGS="$BASE_FLAGS" CPPFLAGS="-I$STATIC_PREFIX/include" LDFLAGS="-L$STATIC_PREFIX/lib" ./configure "$@"
     make -j"$NPROC"
     make install
     append_license libxml2 "$LIBXML2_VER" Copyright
@@ -265,28 +243,9 @@ fetch_src icu "https://github.com/unicode-org/icu/releases/download/release-${IC
 )
 rm -rf "$WORK/icu"
 
-# 12. gettext libintl on macOS (glibc provides gettext on Linux)
-if [ "$OS" = Darwin ]; then
-    GETTEXT_VER=1.0
-    fetch_src gettext "https://ftp.gnu.org/gnu/gettext/gettext-${GETTEXT_VER}.tar.xz" \
-        71132a3fb71e68245b8f2ac4e9e97137d3e5c02f415636eb508ae607bc01add7
-    (
-        cd "$WORK/gettext/gettext-runtime"
-        CFLAGS="$BASE_FLAGS" ./configure \
-            --prefix="$STATIC_PREFIX" \
-            --disable-shared --enable-static --with-pic \
-            --with-included-libintl \
-            --disable-libasprintf --disable-java --disable-csharp
-        make -j"$NPROC"
-        make install
-        append_license "GNU gettext-runtime (libintl)" "$GETTEXT_VER" intl/COPYING.LIB
-    )
-    rm -rf "$WORK/gettext"
-fi
-
 # Remove libtool metadata and fail if any shared library was installed into STATIC_PREFIX.
 rm -f "$STATIC_PREFIX/lib"/*.la
-if find "$STATIC_PREFIX/lib" -maxdepth 1 \( -name '*.so*' -o -name '*.dylib' \) | grep -q .; then
+if find "$STATIC_PREFIX/lib" -maxdepth 1 -name '*.so*' | grep -q .; then
     echo "Unexpected shared libraries installed in $STATIC_PREFIX/lib" >&2
     exit 1
 fi

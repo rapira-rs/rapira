@@ -6,15 +6,7 @@ bin=${1:?usage: test-static.sh <rapira-bin> <php-minor> [ddtrace-so]}
 minor=${2:?usage: test-static.sh <rapira-bin> <php-minor> [ddtrace-so]}
 ddtrace=${3:-}
 
-if [ "$(uname -s)" = Darwin ]; then
-    otool_out=$(otool -L "$bin")
-    bad=$(printf '%s\n' "$otool_out" | awk 'NR>1 {print $1}' | grep -Ev '^(/usr/lib/|/System/Library/Frameworks/)' || true)
-    if [ -n "$bad" ]; then
-        echo "Unexpected macOS dynamic libraries in $bin:" >&2
-        printf '%s\n' "$bad" >&2
-        exit 1
-    fi
-elif command -v readelf >/dev/null 2>&1; then
+if command -v readelf >/dev/null 2>&1; then
     dyn=$(readelf -d "$bin")
     if printf '%s\n' "$dyn" | grep -q '(TEXTREL)'; then
         echo "Binary $bin contains TEXTREL relocations." >&2

@@ -14,6 +14,10 @@ on:
                 description: "Build and validate the deb and rpm packages"
                 type: boolean
                 default: true
+            static:
+                description: "Build and validate static Linux single-binary tarballs (PHP 8.5 and 8.6)"
+                type: boolean
+                default: true
             upload_to:
                 description: "Release tag that gets the assets. Empty keeps them as run artifacts."
                 type: string
@@ -36,6 +40,10 @@ on:
                 description: "Build and validate the deb and rpm packages"
                 type: boolean
                 default: true
+            static:
+                description: "Build and validate static Linux single-binary tarballs (PHP 8.5 and 8.6)"
+                type: boolean
+                default: true
             upload_to:
                 description: "Release tag that gets the assets. Empty keeps them as run artifacts."
                 type: string
@@ -54,10 +62,6 @@ on:
                 default: ""
             dynamic:
                 description: "Build dynamic tarballs and deb/rpm packages"
-                type: boolean
-                default: true
-            static:
-                description: "Build static single-binary tarballs (PHP 8.5 and 8.6)"
                 type: boolean
                 default: true
 
@@ -295,11 +299,11 @@ jobs:
 
     build-static:
         needs: prepare
-        if: github.event_name != 'workflow_dispatch' || inputs.static
+        if: inputs.static
         runs-on: ${{ matrix.runner }}
         timeout-minutes: 90
         container:
-            image: ${{ matrix.container }}
+            image: rockylinux/rockylinux:9@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f
             options: --init
             env:
                 PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -309,32 +313,22 @@ jobs:
             fail-fast: false
             matrix:
                 php_branch: ["8.5", "8.6"]
-                target: [linux-x86_64, linux-aarch64, macos-aarch64]
+                target: [linux-x86_64, linux-aarch64]
                 include:
                     - {
                           target: linux-x86_64,
                           runner: ubuntu-26.04,
-                          container: "rockylinux/rockylinux:9@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f",
-                          target_os: linux,
                           arch: x86_64,
                       }
                     - {
                           target: linux-aarch64,
                           runner: ubuntu-26.04-arm,
-                          container: "rockylinux/rockylinux:9@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f",
-                          target_os: linux,
-                          arch: aarch64,
-                      }
-                    - {
-                          target: macos-aarch64,
-                          runner: macos-latest,
-                          target_os: macos,
                           arch: aarch64,
                       }
         env:
             STATIC_PREFIX: ${{ github.workspace }}/.static-deps
             PHP_PREFIX: ${{ github.workspace }}/.php-static
-            STEM: rapira-v${{ inputs.version }}-php${{ matrix.php_branch }}-${{ matrix.target_os }}-${{ matrix.arch }}-static
+            STEM: rapira-v${{ inputs.version }}-php${{ matrix.php_branch }}-linux-${{ matrix.arch }}-static
             PHP_FULL: ${{ matrix.php_branch == '8.5' && needs.prepare.outputs.php_85 || needs.prepare.outputs.php_86 }}
             DDTRACE_VERSION: "2.0.0"
         steps:
@@ -343,8 +337,7 @@ jobs:
                   ref: ${{ inputs.ref }}
                   persist-credentials: false
 
-            - name: Install build deps (Linux container)
-              if: runner.os == 'Linux'
+            - name: Install build deps
               run: |
                   dnf -y install dnf-plugins-core
                   dnf config-manager --set-enabled crb
@@ -352,12 +345,6 @@ jobs:
                   dnf -y install \
                     gcc gcc-c++ make git tar gzip xz findutils autoconf bison flex re2c \
                     pkgconf-pkg-config clang-devel llvm-devel perl-core binutils
-
-            - name: Install build deps (macOS)
-              if: runner.os == 'macOS'
-              run: |
-                  brew install autoconf bison re2c pkg-config
-                  echo "MACOSX_DEPLOYMENT_TARGET=14.0" >> "$GITHUB_ENV"
 
             - name: Restore static C dependencies
               id: depscache
@@ -406,12 +393,10 @@ jobs:
                   echo "PHP_CONFIG=$PHP_PREFIX/bin/php-config" >> "$GITHUB_ENV"
                   echo "$PHP_PREFIX/bin" >> "$GITHUB_PATH"
                   echo "RUSTFLAGS=--cfg tokio_unstable" >> "$GITHUB_ENV"
-                  if [ "$RUNNER_OS" = "Linux" ]; then
-                    case "$(uname -m)" in
-                      x86_64) echo "CFLAGS=-O2 -fPIC -march=x86-64" >> "$GITHUB_ENV" ;;
-                      aarch64) echo "CFLAGS=-O2 -fPIC -march=armv8-a" >> "$GITHUB_ENV" ;;
-                    esac
-                  fi
+                  case "$(uname -m)" in
+                    x86_64) echo "CFLAGS=-O2 -fPIC -march=x86-64" >> "$GITHUB_ENV" ;;
+                    aarch64) echo "CFLAGS=-O2 -fPIC -march=armv8-a" >> "$GITHUB_ENV" ;;
+                  esac
 
             - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -431,29 +416,22 @@ jobs:
                   cp README.md LICENSE "$ROOT/"
                   cat "$PHP_PREFIX/share/licenses/PHP_LICENSES.txt" "$STATIC_PREFIX/share/licenses/THIRD_PARTY_LICENSES.txt" > "$ROOT/THIRD_PARTY_LICENSES.txt"
                   echo "$PHP_FULL" > "$ROOT/share/php/PHP_VERSION.txt"
-                  if [ "$RUNNER_OS" = "Linux" ]; then
-                    strip --strip-unneeded "$ROOT/bin/rapira"
-                    arch=$(uname -m)
-                    api=$("$PHP_PREFIX/bin/php" -n -i | awk '/^PHP Extension =>/{print $NF}')
-                    case "$arch-$api" in
-                      x86_64-20250925)  sha=b3c0bec26334edd9066ae2aa8271b55457bbfa258ca201b8366299562e1f4caf ;;
-                      x86_64-20261112)  sha=d86b70b687a32cd25a886e66e11e215461652cc78e93ffea44a33d36e461e485 ;;
-                      aarch64-20250925) sha=19aa88e98690c3aad03bc1dd76ff9bb42bf05dfda0ea9173489ff6a606e360be ;;
-                      aarch64-20261112) sha=e982b931e51755d4e20e1db817a53189e433aa507747100ef2eff17efb68e53a ;;
-                      *) echo "::error::no ddtrace checksum for $arch-$api"; exit 1 ;;
-                    esac
-                    curl -fsSL --retry 3 "https://github.com/DataDog/dd-trace-php/releases/download/$DDTRACE_VERSION/dd-library-php-$DDTRACE_VERSION-$arch-linux-gnu-$api-zts.tar.gz" -o "$RUNNER_TEMP/ddtrace.tgz"
-                    echo "$sha  $RUNNER_TEMP/ddtrace.tgz" | sha256sum -c -
-                    tar xzf "$RUNNER_TEMP/ddtrace.tgz" -C "$RUNNER_TEMP" --wildcards "*/trace/ext/$api/ddtrace-zts.so"
-                    ddtrace_so="$RUNNER_TEMP/dd-library-php/trace/ext/$api/ddtrace-zts.so"
-                    test -f "$ddtrace_so"
-                    sh .github/test-static.sh "$PWD/$ROOT/bin/rapira" "${{ matrix.php_branch }}" "$ddtrace_so"
-                  else
-                    strip -x "$ROOT/bin/rapira"
-                    codesign --force -s - "$ROOT/bin/rapira"
-                    codesign -v "$ROOT/bin/rapira"
-                    sh .github/test-static.sh "$PWD/$ROOT/bin/rapira" "${{ matrix.php_branch }}"
-                  fi
+                  strip --strip-unneeded "$ROOT/bin/rapira"
+                  arch=$(uname -m)
+                  api=$("$PHP_PREFIX/bin/php" -n -i | awk '/^PHP Extension =>/{print $NF}')
+                  case "$arch-$api" in
+                    x86_64-20250925)  sha=b3c0bec26334edd9066ae2aa8271b55457bbfa258ca201b8366299562e1f4caf ;;
+                    x86_64-20261112)  sha=d86b70b687a32cd25a886e66e11e215461652cc78e93ffea44a33d36e461e485 ;;
+                    aarch64-20250925) sha=19aa88e98690c3aad03bc1dd76ff9bb42bf05dfda0ea9173489ff6a606e360be ;;
+                    aarch64-20261112) sha=e982b931e51755d4e20e1db817a53189e433aa507747100ef2eff17efb68e53a ;;
+                    *) echo "::error::no ddtrace checksum for $arch-$api"; exit 1 ;;
+                  esac
+                  curl -fsSL --retry 3 "https://github.com/DataDog/dd-trace-php/releases/download/$DDTRACE_VERSION/dd-library-php-$DDTRACE_VERSION-$arch-linux-gnu-$api-zts.tar.gz" -o "$RUNNER_TEMP/ddtrace.tgz"
+                  echo "$sha  $RUNNER_TEMP/ddtrace.tgz" | sha256sum -c -
+                  tar xzf "$RUNNER_TEMP/ddtrace.tgz" -C "$RUNNER_TEMP" --wildcards "*/trace/ext/$api/ddtrace-zts.so"
+                  ddtrace_so="$RUNNER_TEMP/dd-library-php/trace/ext/$api/ddtrace-zts.so"
+                  test -f "$ddtrace_so"
+                  sh .github/test-static.sh "$PWD/$ROOT/bin/rapira" "${{ matrix.php_branch }}" "$ddtrace_so"
 
             - name: Archive
               shell: bash

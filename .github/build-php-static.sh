@@ -1,25 +1,20 @@
 #!/bin/sh
-# Run in the PHP source directory. Requires PHP_PREFIX and STATIC_PREFIX.
+# Run in the PHP source directory on Linux. Requires PHP_PREFIX and STATIC_PREFIX.
 set -eu
 
 minor=${1:?usage: build-php-static.sh <8.5|8.6>}
 : "${PHP_PREFIX:?PHP_PREFIX must be set}"
 : "${STATIC_PREFIX:?STATIC_PREFIX must be set}"
 
-OS=$(uname -s)
 ARCH=$(uname -m)
 NPROC=$(getconf _NPROCESSORS_ONLN)
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
-if [ "$OS" = Darwin ]; then
-    BASE_FLAGS="-O2 -fPIC"
-else
-    case "$ARCH" in
-        x86_64) BASE_FLAGS="-O2 -fPIC -march=x86-64" ;;
-        aarch64) BASE_FLAGS="-O2 -fPIC -march=armv8-a" ;;
-        *) echo "Unsupported Linux architecture: $ARCH" >&2; exit 1 ;;
-    esac
-fi
+case "$ARCH" in
+    x86_64) BASE_FLAGS="-O2 -fPIC -march=x86-64" ;;
+    aarch64) BASE_FLAGS="-O2 -fPIC -march=armv8-a" ;;
+    *) echo "Unsupported Linux architecture: $ARCH" >&2; exit 1 ;;
+esac
 
 set -- \
     --prefix="$PHP_PREFIX" \
@@ -52,11 +47,7 @@ esac
 
 if [ -n "$url" ]; then
     curl -fsSL --retry 3 "$url" -o igbinary.tgz
-    if [ "$OS" = Darwin ]; then
-        printf '%s  igbinary.tgz\n' "$sha" | shasum -a 256 -c -
-    else
-        printf '%s  igbinary.tgz\n' "$sha" | sha256sum -c -
-    fi
+    printf '%s  igbinary.tgz\n' "$sha" | sha256sum -c -
     mkdir -p ext/igbinary
     tar -xzf igbinary.tgz -C ext/igbinary --strip-components=1
     set -- "$@" --enable-igbinary
@@ -69,19 +60,9 @@ export CFLAGS="$BASE_FLAGS"
 export CXXFLAGS="$BASE_FLAGS -std=c++17"
 export CPPFLAGS="$BASE_FLAGS -I$STATIC_PREFIX/include"
 export LDFLAGS="-L$STATIC_PREFIX/lib"
-
-if [ "$OS" = Darwin ]; then
-    bison_prefix=$(brew --prefix bison)
-    PATH="$bison_prefix/bin:$PATH"
-    export PATH
-    # PHP_EVAL_LIBLINE drops -framework flags from pkg-config output, so pass the macOS frameworks required by static libcurl and libintl here.
-    export LIBS="-liconv -framework CoreFoundation -framework CoreServices -framework SystemConfiguration"
-    set -- "$@" --with-iconv="$(xcrun --show-sdk-path)/usr" --with-gettext="$STATIC_PREFIX"
-else
-    # Keep the Linux symbol ceiling at GLIBC_2.34 on Rocky 9, which backports epoll_pwait2 under GLIBC_2.35.
-    export ac_cv_func_epoll_pwait2=no
-    export ac_cv_have_decl_epoll_pwait2=no
-fi
+# Keep the Linux symbol ceiling at GLIBC_2.34 on Rocky 9, which backports epoll_pwait2 under GLIBC_2.35.
+export ac_cv_func_epoll_pwait2=no
+export ac_cv_have_decl_epoll_pwait2=no
 
 ./buildconf --force
 ./configure "$@"
@@ -90,7 +71,6 @@ make install
 
 test -f "$PHP_PREFIX/lib/libphp.a"
 test ! -f "$PHP_PREFIX/lib/libphp.so"
-test ! -f "$PHP_PREFIX/lib/libphp.dylib"
 
 mkdir -p "$PHP_PREFIX/share/licenses"
 {
