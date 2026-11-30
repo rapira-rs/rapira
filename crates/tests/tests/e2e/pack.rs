@@ -230,16 +230,18 @@ while (true) {
     }
     if ($path === '/open-basedir') {
         ini_set('open_basedir', '/');
-        $rootAllowsVfs = is_array(@scandir('/app/public')) && file_exists('/app/worker.php');
+        $rootObdSet = ini_get('open_basedir') === '/';
+        $rootAllowsVfs = $rootObdSet && is_array(@scandir('/app/public')) && file_exists('/app/worker.php');
         ini_set('open_basedir', '/app/public');
-        $blockedScandir = @scandir('/app/config') === false;
-        $allowedScandir = is_array(@scandir('/app/public'));
-        $blockedGlob = @glob('/app/config/*') === false;
+        $publicObdSet = ini_get('open_basedir') === '/app/public';
+        $blockedScandir = $publicObdSet && @scandir('/app/config') === false;
+        $allowedScandir = $publicObdSet && is_array(@scandir('/app/public'));
+        $blockedGlob = $publicObdSet && @glob('/app/config/*') === false;
         $allowedGlob = glob('/app/public/*.txt');
         $blockedGlobIter = (new GlobIterator('/app/config/*'))->count();
         $allowedGlobIter = (new GlobIterator('/app/public/*.txt'))->count();
-        $blockedReadlink = @readlink('/app/downloads/sub/link.bin') === false;
-        $blockedSplRealpath = @(new SplFileInfo('/app/downloads/sub/link.bin'))->getRealPath() === false;
+        $blockedReadlink = $publicObdSet && @readlink('/app/downloads/sub/link.bin') === false;
+        $blockedSplRealpath = $publicObdSet && @(new SplFileInfo('/app/downloads/sub/link.bin'))->getRealPath() === false;
         $ex->writeHead(200, ['content-type' => ['application/json']]);
         $ex->writeBody(json_encode([
             'root_allows_vfs' => $rootAllowsVfs,
@@ -685,6 +687,7 @@ while (true) {
                 &[
                     ("RAPIRA_EXTRACT_DIR", extract_dir.to_str().unwrap()),
                     ("PHPRC", phprc_dir.to_str().unwrap()),
+                    ("PHP_INI_SCAN_DIR", ""),
                 ],
             )
         };
@@ -703,6 +706,11 @@ while (true) {
         srv.stop();
 
         if run == 0 {
+            assert_eq!(
+                fs::read_to_string(dir.join("unused.txt")).unwrap(),
+                "original",
+                "first launch must extract unused.txt with original content"
+            );
             fs::write(dir.join("unused.txt"), "sentinel").unwrap();
             first_dir = Some(dir);
         } else {

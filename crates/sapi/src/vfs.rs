@@ -2,7 +2,6 @@
 
 use std::ffi::{c_char, c_int};
 use std::ptr::null_mut;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use rapira_bundle::vfs::{DirEntry, GlobLookup, Vfs, VfsDirError, VfsLookup, VfsMeta, VfsNode};
@@ -42,17 +41,6 @@ pub struct VfsGlobList {
     paths: Vec<String>,
 }
 
-/// Clamps `mtime` to >= 1 and strictly older than `now - 10` so OPcache's
-/// `opcache.file_update_protection` never rejects a newly packed file.
-fn safe_opcache_mtime(mtime: u64) -> u64 {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let clamped = if now > 10 { mtime.min(now - 10) } else { mtime };
-    clamped.max(1)
-}
-
 unsafe fn fill_stat(meta: VfsMeta, out: *mut RapiraVfsStat) {
     if out.is_null() {
         return;
@@ -61,7 +49,7 @@ unsafe fn fill_stat(meta: VfsMeta, out: *mut RapiraVfsStat) {
     unsafe {
         *out = RapiraVfsStat {
             size: meta.size,
-            mtime: safe_opcache_mtime(meta.mtime),
+            mtime: meta.mtime,
             ino: meta.ino,
             mode: meta.mode,
             is_dir: meta.is_dir,
@@ -481,16 +469,17 @@ pub unsafe extern "C" fn rapira_rs_vfs_glob(
         GlobLookup::Outside => RAPIRA_VFS_OUTSIDE,
         GlobLookup::TooComplex => RAPIRA_VFS_TOO_LONG,
         GlobLookup::Matches(mut paths) => {
-            if let Some(obd) = unsafe { slice_str(open_basedir, obd_len) }
-                && !obd.is_empty()
-            {
+            if !open_basedir.is_null() && obd_len > 0 {
                 let before = paths.len();
-                paths.retain(|item| match vfs.lookup(item, cwd_str, true) {
-                    VfsLookup::Found { canonical, .. } => {
-                        vfs.check_open_basedir(&canonical, obd, cwd_str)
-                    }
-                    _ => vfs.check_open_basedir(item, obd, cwd_str),
-                });
+                match unsafe { slice_str(open_basedir, obd_len) } {
+                    Some(obd) => paths.retain(|item| match vfs.lookup(item, cwd_str, true) {
+                        VfsLookup::Found { canonical, .. } => {
+                            vfs.check_open_basedir(&canonical, obd, cwd_str)
+                        }
+                        _ => vfs.check_open_basedir(item, obd, cwd_str),
+                    }),
+                    None => paths.clear(),
+                }
                 if !out_blocked.is_null() {
                     unsafe { *out_blocked = before - paths.len() };
                 }

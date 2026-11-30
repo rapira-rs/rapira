@@ -58,14 +58,10 @@ pub fn embed_into_binary(
     fs::create_dir_all(parent)
         .with_context(|| format!("creating output directory {}", parent.display()))?;
 
-    let base_name = output
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("rapira");
     let pid = std::process::id();
     let (mut file, mut guard) = loop {
         let seq = EMBED_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{base_name}.tmp-{pid}-{seq}"));
+        let tmp_path = parent.join(format!(".rapira-pack-{pid}-{seq}.tmp"));
         match OpenOptions::new()
             .write(true)
             .create_new(true)

@@ -742,8 +742,13 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
         return NULL;
     }
 
-    const char *persistent_id =
-        (options & STREAM_OPEN_PERSISTENT) ? "rapira_vfs" : NULL;
+    char persistent_buf[48];
+    const char *persistent_id = NULL;
+    if (options & STREAM_OPEN_PERSISTENT) {
+        snprintf(persistent_buf, sizeof(persistent_buf), "rapira_vfs:%p",
+                 handle);
+        persistent_id = persistent_buf;
+    }
     php_stream *stream = php_stream_alloc_rel(&rapira_vfs_file_stream_ops,
                                               handle, persistent_id, mode);
     if (stream == NULL) {

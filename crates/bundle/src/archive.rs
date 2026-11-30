@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -269,7 +269,7 @@ pub fn extract_to_dir(bundle: &Bundle, dest: &Path) -> anyhow::Result<ExtractedB
     let stage_dir = loop {
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = dest.join(format!(".tmp-{pid}-{seq}"));
-        match fs::create_dir(&candidate) {
+        match DirBuilder::new().mode(0o700).create(&candidate) {
             Ok(()) => break candidate,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -307,15 +307,17 @@ pub fn extract_to_dir(bundle: &Bundle, dest: &Path) -> anyhow::Result<ExtractedB
                 let slice = bundle.payload.get(start..end).ok_or_else(|| {
                     anyhow::anyhow!("file {:?} exceeds bundle payload", entry.path)
                 })?;
+                let mode = entry.mode & 0o777;
                 // create_new catches case-insensitive collisions in a fresh staging tree.
                 let mut file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
+                    .mode(mode)
                     .open(&target)
                     .with_context(|| format!("creating file {:?}", entry.path))?;
                 file.write_all(slice)
                     .with_context(|| format!("writing file {:?}", entry.path))?;
-                file.set_permissions(fs::Permissions::from_mode(entry.mode & 0o777))
+                file.set_permissions(fs::Permissions::from_mode(mode))
                     .with_context(|| format!("setting permissions on {:?}", entry.path))?;
                 if entry.mtime > 0
                     && let Some(mtime) = UNIX_EPOCH.checked_add(Duration::from_secs(entry.mtime))

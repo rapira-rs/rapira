@@ -8,6 +8,7 @@ use crate::archive::{Bundle, EntryKind, bundle_identity_hash};
 pub const DEFAULT_MOUNT: &str = "/app";
 
 const MAX_SYMLINK_DEPTH: usize = 40;
+const MAX_GLOB_SEGMENTS: usize = 256;
 const MAX_BRACE_EXPANSIONS: usize = 4096;
 const MAX_BRACE_STEPS: usize = 8192;
 
@@ -484,6 +485,10 @@ impl Vfs {
                         raw_segs[consumed..].to_vec(),
                     )
                 };
+
+            if pat_segs.len() > MAX_GLOB_SEGMENTS {
+                return GlobLookup::TooComplex;
+            }
 
             walker.require_dir = only_dir || trailing_slash;
             walker.append_slash = mark || trailing_slash;
@@ -1154,5 +1159,12 @@ mod tests {
             let got = vfs.glob(case.pattern, case.cwd, case.flags);
             assert_eq!(got, case.want, "{}", case.name);
         }
+
+        let deep_dots = format!("/app/{}a.php", "./".repeat(MAX_GLOB_SEGMENTS + 1));
+        assert_eq!(
+            vfs.glob(&deep_dots, None, 0),
+            GlobLookup::TooComplex,
+            "excessive path segments return TooComplex"
+        );
     }
 }
