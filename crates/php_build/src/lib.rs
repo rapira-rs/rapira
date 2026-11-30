@@ -99,6 +99,15 @@ impl Php {
         for line in self.format_link_directives(&target_os) {
             println!("{line}");
         }
+        #[cfg(target_os = "macos")]
+        if target_os == "macos"
+            && self.link_kind == LinkKind::Static
+            && let Some(dir) = macos_clang_rt_dir()
+        {
+            // rustc links with -nodefaultlibs, so __builtin_available() calls in libphp.a need libclang_rt.osx.a for ___isPlatformVersionAtLeast.
+            println!("cargo:rustc-link-search=native={dir}");
+            println!("cargo:rustc-link-lib=static:-bundle=clang_rt.osx");
+        }
     }
 
     /// Emits `cargo:rustc-link-arg-bins` directives needed by the final binary for static `libphp.a` builds.
@@ -394,6 +403,21 @@ fn parse_version(v: &str) -> anyhow::Result<PhpVersion> {
     let major: u32 = it.next().context("php version missing major")?.parse()?;
     let minor: u32 = it.next().context("php version missing minor")?.parse()?;
     Ok(PhpVersion { major, minor })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_clang_rt_dir() -> Option<String> {
+    let out = Command::new("clang")
+        .arg("-print-resource-dir")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dir = Path::new(String::from_utf8_lossy(&out.stdout).trim()).join("lib/darwin");
+    dir.join("libclang_rt.osx.a")
+        .is_file()
+        .then(|| dir.to_string_lossy().into_owned())
 }
 
 fn php_config(arg: &str) -> anyhow::Result<String> {
