@@ -406,6 +406,12 @@ jobs:
                   echo "PHP_CONFIG=$PHP_PREFIX/bin/php-config" >> "$GITHUB_ENV"
                   echo "$PHP_PREFIX/bin" >> "$GITHUB_PATH"
                   echo "RUSTFLAGS=--cfg tokio_unstable" >> "$GITHUB_ENV"
+                  if [ "$RUNNER_OS" = "Linux" ]; then
+                    case "$(uname -m)" in
+                      x86_64) echo "CFLAGS=-O2 -fPIC -march=x86-64" >> "$GITHUB_ENV" ;;
+                      aarch64) echo "CFLAGS=-O2 -fPIC -march=armv8-a" >> "$GITHUB_ENV" ;;
+                    esac
+                  fi
 
             - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -547,9 +553,6 @@ jobs:
                       # Run qemu-x86_64 inside debian:12 because ubuntu-26.04 runners ship amd64v3 ld.so.
                       docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$stem:/r:ro" -v "$PWD/.github/test-static.sh:/verify:ro" \
                         debian:12 sh -ec 'apt-get update -q && apt-get install -yq --no-install-recommends curl ca-certificates qemu-user && qemu-x86_64 -cpu qemu64 /r/bin/rapira --version && sh /verify /r/bin/rapira "$1"' sh "$minor"
-                    else
-                      docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$stem:/r:ro" -v "$PWD/.github/test-static.sh:/verify:ro" \
-                        debian:12 sh -ec 'apt-get update -q && apt-get install -yq --no-install-recommends curl ca-certificates && sh /verify /r/bin/rapira "$1"' sh "$minor"
                     fi
                     docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$stem:/r:ro" -v "$PWD/.github/test-static.sh:/verify:ro" \
                       fedora:45 sh /verify /r/bin/rapira "$minor"

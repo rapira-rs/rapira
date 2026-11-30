@@ -110,27 +110,6 @@ impl Php {
         }
     }
 
-    /// Emits `cargo:rustc-link-arg-bins` directives needed by the final binary for static `libphp.a` builds.
-    pub fn emit_bin_link_args(&self) {
-        let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| env::consts::OS.into());
-        for line in self.format_bin_link_args(&target_os) {
-            println!("{line}");
-        }
-    }
-
-    /// Formats the binary linker arguments for `target_os`.
-    pub fn format_bin_link_args(&self, target_os: &str) -> Vec<String> {
-        if self.link_kind != LinkKind::Static {
-            return Vec::new();
-        }
-        // Export all linked PHP and Zend symbols so dlopen()ed extensions resolve them.
-        if target_os == "macos" {
-            vec!["cargo:rustc-link-arg-bins=-Wl,-export_dynamic".to_string()]
-        } else {
-            vec!["cargo:rustc-link-arg-bins=-Wl,--export-dynamic".to_string()]
-        }
-    }
-
     /// Formats the Cargo link directives for `target_os`.
     pub fn format_link_directives(&self, target_os: &str) -> Vec<String> {
         let mut lines = Vec::new();
@@ -780,56 +759,6 @@ mod tests {
                 link_directives: case.directives,
             };
             let got = php.format_link_directives(case.target_os);
-            let want: Vec<String> = case.want.iter().map(|s| (*s).to_string()).collect();
-            assert_eq!(got, want, "{}", case.name);
-        }
-    }
-
-    #[test]
-    fn format_bin_link_args_cases() {
-        struct Case {
-            name: &'static str,
-            target_os: &'static str,
-            link_kind: LinkKind,
-            want: &'static [&'static str],
-        }
-
-        let cases = [
-            Case {
-                name: "dynamic linux emits no export-dynamic flag",
-                target_os: "linux",
-                link_kind: LinkKind::Dynamic,
-                want: &[],
-            },
-            Case {
-                name: "dynamic macos emits no export_dynamic flag",
-                target_os: "macos",
-                link_kind: LinkKind::Dynamic,
-                want: &[],
-            },
-            Case {
-                name: "static linux exports dynamic symbol table with GNU flag",
-                target_os: "linux",
-                link_kind: LinkKind::Static,
-                want: &["cargo:rustc-link-arg-bins=-Wl,--export-dynamic"],
-            },
-            Case {
-                name: "static macos exports dynamic symbol table with ld64 flag",
-                target_os: "macos",
-                link_kind: LinkKind::Static,
-                want: &["cargo:rustc-link-arg-bins=-Wl,-export_dynamic"],
-            },
-        ];
-
-        for case in cases {
-            let php = Php {
-                includes: Vec::new(),
-                lib_dirs: Vec::new(),
-                version: PhpVersion { major: 8, minor: 6 },
-                link_kind: case.link_kind,
-                link_directives: Vec::new(),
-            };
-            let got = php.format_bin_link_args(case.target_os);
             let want: Vec<String> = case.want.iter().map(|s| (*s).to_string()).collect();
             assert_eq!(got, want, "{}", case.name);
         }

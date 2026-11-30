@@ -59,7 +59,7 @@ append_license() {
 
 # 1. zlib
 ZLIB_VER=1.4
-fetch_src zlib "https://zlib.net/zlib-${ZLIB_VER}.tar.xz" \
+fetch_src zlib "https://github.com/madler/zlib/releases/download/v${ZLIB_VER}/zlib-${ZLIB_VER}.tar.xz" \
     4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c
 (
     cd "$WORK/zlib"
@@ -232,12 +232,11 @@ fetch_src postgresql "https://ftp.postgresql.org/pub/source/v${PG_VER}/postgresq
         --without-ldap --without-gssapi --without-pam \
         --without-libxml --without-libxslt --without-lz4 --without-zstd
     make -C src/backend generated-headers
-    make -j"$NPROC" -C src/port all
-    make -C src/port install
-    make -j"$NPROC" -C src/common all
-    make -C src/common install
+    make -j"$NPROC" -C src/port libpgport_shlib.a
+    make -j"$NPROC" -C src/common libpgcommon_shlib.a
     make -j"$NPROC" -C src/interfaces/libpq all-static-lib libpq.pc
     make -C src/interfaces/libpq installdirs install-lib-static install-lib-pc
+    cp src/port/libpgport_shlib.a src/common/libpgcommon_shlib.a "$STATIC_PREFIX/lib/"
     # libpq.a calls non-private encoding helpers defined in libpgcommon_shlib.a and libpgport_shlib.a.
     sed 's/-lpgcommon/-lpgcommon_shlib/g; s/-lpgport/-lpgport_shlib/g' \
         "$STATIC_PREFIX/lib/pkgconfig/libpq.pc" > "$STATIC_PREFIX/lib/pkgconfig/libpq.pc.tmp"
@@ -285,10 +284,9 @@ if [ "$OS" = Darwin ]; then
     rm -rf "$WORK/gettext"
 fi
 
-# Remove any shared libraries or libtool metadata so linkers resolve static archives only.
-rm -f "$STATIC_PREFIX/lib"/*.so* "$STATIC_PREFIX/lib"/*.dylib "$STATIC_PREFIX/lib"/*.la
-rm -f "$STATIC_PREFIX/lib64"/*.so* "$STATIC_PREFIX/lib64"/*.dylib "$STATIC_PREFIX/lib64"/*.la 2>/dev/null || :
+# Remove libtool metadata and fail if any shared library was installed into STATIC_PREFIX.
+rm -f "$STATIC_PREFIX/lib"/*.la
 if find "$STATIC_PREFIX/lib" -maxdepth 1 \( -name '*.so*' -o -name '*.dylib' \) | grep -q .; then
-    echo "Unexpected shared libraries remain in $STATIC_PREFIX/lib" >&2
+    echo "Unexpected shared libraries installed in $STATIC_PREFIX/lib" >&2
     exit 1
 fi

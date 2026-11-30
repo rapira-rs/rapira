@@ -4,7 +4,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let php = rapira_php_build::discover()?;
     if php.link_kind == rapira_php_build::LinkKind::Static {
         println!("cargo:rustc-cfg=php_static");
-        php.emit_bin_link_args();
+        // Export all linked PHP and Zend symbols so dlopen()ed extensions resolve them.
+        let flag = if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+            "-Wl,-export_dynamic"
+        } else {
+            "-Wl,--export-dynamic"
+        };
+        println!("cargo:rustc-link-arg-bins={flag}");
     }
     rapira_php_build::rerun_if_changed(&[]);
 
