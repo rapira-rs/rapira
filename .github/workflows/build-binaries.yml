@@ -52,6 +52,14 @@ on:
                 description: "Override PHP 8.6 patch version (blank = latest)"
                 type: string
                 default: ""
+            dynamic:
+                description: "Build dynamic tarballs and deb/rpm packages"
+                type: boolean
+                default: true
+            static:
+                description: "Build static single-binary tarballs (PHP 8.5 and 8.6)"
+                type: boolean
+                default: true
 
 permissions:
     contents: read
@@ -98,6 +106,7 @@ jobs:
 
     build:
         needs: prepare
+        if: github.event_name != 'workflow_dispatch' || inputs.dynamic
         runs-on: ${{ matrix.runner }}
         timeout-minutes: 90
         container:
@@ -284,8 +293,178 @@ jobs:
                   if-no-files-found: error
                   retention-days: 7
 
+    build-static:
+        needs: prepare
+        if: github.event_name != 'workflow_dispatch' || inputs.static
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 90
+        container:
+            image: ${{ matrix.container }}
+            options: --init
+            env:
+                PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        permissions:
+            contents: read
+        strategy:
+            fail-fast: false
+            matrix:
+                php_branch: ["8.5", "8.6"]
+                target: [linux-x86_64, linux-aarch64, macos-aarch64]
+                include:
+                    - {
+                          target: linux-x86_64,
+                          runner: ubuntu-26.04,
+                          container: "rockylinux/rockylinux:9@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f",
+                          target_os: linux,
+                          arch: x86_64,
+                      }
+                    - {
+                          target: linux-aarch64,
+                          runner: ubuntu-26.04-arm,
+                          container: "rockylinux/rockylinux:9@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f",
+                          target_os: linux,
+                          arch: aarch64,
+                      }
+                    - {
+                          target: macos-aarch64,
+                          runner: macos-latest,
+                          target_os: macos,
+                          arch: aarch64,
+                      }
+        env:
+            STATIC_PREFIX: ${{ github.workspace }}/.static-deps
+            PHP_PREFIX: ${{ github.workspace }}/.php-static
+            STEM: rapira-v${{ inputs.version }}-php${{ matrix.php_branch }}-${{ matrix.target_os }}-${{ matrix.arch }}-static
+            PHP_FULL: ${{ matrix.php_branch == '8.5' && needs.prepare.outputs.php_85 || needs.prepare.outputs.php_86 }}
+            DDTRACE_VERSION: "2.0.0"
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ inputs.ref }}
+                  persist-credentials: false
+
+            - name: Install build deps (Linux container)
+              if: runner.os == 'Linux'
+              run: |
+                  dnf -y install dnf-plugins-core
+                  dnf config-manager --set-enabled crb
+                  dnf -y install epel-release
+                  dnf -y install \
+                    gcc gcc-c++ make git tar gzip xz findutils autoconf bison flex re2c \
+                    pkgconf-pkg-config clang-devel llvm-devel perl-core binutils
+
+            - name: Install build deps (macOS)
+              if: runner.os == 'macOS'
+              run: |
+                  brew install autoconf bison re2c pkg-config
+                  echo "MACOSX_DEPLOYMENT_TARGET=14.0" >> "$GITHUB_ENV"
+
+            - name: Restore static C dependencies
+              id: depscache
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ env.STATIC_PREFIX }}
+                  key: static-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/build-static-deps.sh') }}
+
+            - name: Build static C dependencies
+              if: steps.depscache.outputs.cache-hit != 'true'
+              shell: bash
+              run: sh "$GITHUB_WORKSPACE/.github/build-static-deps.sh" "$STATIC_PREFIX"
+
+            - name: Save static C dependencies
+              if: steps.depscache.outputs.cache-hit != 'true'
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ env.STATIC_PREFIX }}
+                  key: ${{ steps.depscache.outputs.cache-primary-key }}
+
+            - name: Restore static PHP embed runtime
+              id: phpcache
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ env.PHP_PREFIX }}
+                  key: php-zts-static-${{ runner.os }}-${{ runner.arch }}-${{ env.PHP_FULL }}-${{ hashFiles('.github/build-static-deps.sh', '.github/build-php-static.sh', '.github/php-configure-flags.txt') }}
+
+            - name: Build static PHP embed from release tarball
+              if: steps.phpcache.outputs.cache-hit != 'true'
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  curl -fsSL "https://www.php.net/distributions/php-${PHP_FULL}.tar.gz" -o php.tar.gz
+                  tar xf php.tar.gz && cd "php-${PHP_FULL}"
+                  sh "$GITHUB_WORKSPACE/.github/build-php-static.sh" "${PHP_FULL%.*}"
+
+            - name: Save static PHP embed runtime
+              if: steps.phpcache.outputs.cache-hit != 'true'
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ env.PHP_PREFIX }}
+                  key: ${{ steps.phpcache.outputs.cache-primary-key }}
+
+            - name: Expose static PHP
+              run: |
+                  echo "PHP_CONFIG=$PHP_PREFIX/bin/php-config" >> "$GITHUB_ENV"
+                  echo "$PHP_PREFIX/bin" >> "$GITHUB_PATH"
+                  echo "RUSTFLAGS=--cfg tokio_unstable" >> "$GITHUB_ENV"
+
+            - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with:
+                  prefix-key: static-${{ matrix.php_branch }}
+                  cache-on-failure: true
+
+            - name: Build static rapira
+              run: cargo build --release --locked --bin rapira
+
+            - name: Assemble and verify static binary
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  ROOT="dist/$STEM"; mkdir -p "$ROOT/bin" "$ROOT/share/php"
+                  cp target/release/rapira "$ROOT/bin/rapira"
+                  cp README.md LICENSE "$ROOT/"
+                  cat "$PHP_PREFIX/share/licenses/PHP_LICENSES.txt" "$STATIC_PREFIX/share/licenses/THIRD_PARTY_LICENSES.txt" > "$ROOT/THIRD_PARTY_LICENSES.txt"
+                  echo "$PHP_FULL" > "$ROOT/share/php/PHP_VERSION.txt"
+                  if [ "$RUNNER_OS" = "Linux" ]; then
+                    strip --strip-unneeded "$ROOT/bin/rapira"
+                    arch=$(uname -m)
+                    api=$("$PHP_PREFIX/bin/php" -n -i | awk '/^PHP Extension =>/{print $NF}')
+                    case "$arch-$api" in
+                      x86_64-20250925)  sha=b3c0bec26334edd9066ae2aa8271b55457bbfa258ca201b8366299562e1f4caf ;;
+                      x86_64-20261112)  sha=d86b70b687a32cd25a886e66e11e215461652cc78e93ffea44a33d36e461e485 ;;
+                      aarch64-20250925) sha=19aa88e98690c3aad03bc1dd76ff9bb42bf05dfda0ea9173489ff6a606e360be ;;
+                      aarch64-20261112) sha=e982b931e51755d4e20e1db817a53189e433aa507747100ef2eff17efb68e53a ;;
+                      *) echo "::error::no ddtrace checksum for $arch-$api"; exit 1 ;;
+                    esac
+                    curl -fsSL --retry 3 "https://github.com/DataDog/dd-trace-php/releases/download/$DDTRACE_VERSION/dd-library-php-$DDTRACE_VERSION-$arch-linux-gnu-$api-zts.tar.gz" -o "$RUNNER_TEMP/ddtrace.tgz"
+                    echo "$sha  $RUNNER_TEMP/ddtrace.tgz" | sha256sum -c -
+                    tar xzf "$RUNNER_TEMP/ddtrace.tgz" -C "$RUNNER_TEMP" --wildcards "*/trace/ext/$api/ddtrace-zts.so"
+                    ddtrace_so=$(find "$RUNNER_TEMP/dd-library-php" -name 'ddtrace-zts.so' | head -1)
+                    sh .github/test-static.sh "$PWD/$ROOT/bin/rapira" "${{ matrix.php_branch }}" "$ddtrace_so"
+                  else
+                    strip -x "$ROOT/bin/rapira"
+                    codesign --force -s - "$ROOT/bin/rapira"
+                    codesign -v "$ROOT/bin/rapira"
+                    sh .github/test-static.sh "$PWD/$ROOT/bin/rapira" "${{ matrix.php_branch }}"
+                  fi
+
+            - name: Archive
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  cd dist
+                  tar czf "$STEM.tar.gz" "$STEM"
+
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: art-static-${{ matrix.target }}-php${{ matrix.php_branch }}
+                  path: dist/*.tar.gz
+                  if-no-files-found: error
+                  retention-days: 7
+
     package:
-        needs: build
+        needs: [build, build-static]
+        if: always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (needs.build.result == 'success' || needs.build-static.result == 'success')
         runs-on: ubuntu-26.04
         timeout-minutes: 30
         permissions:
@@ -313,7 +492,7 @@ jobs:
                   cp incoming/*.tar.gz dist/
 
             - name: Build deb/rpm
-              if: inputs.packages
+              if: inputs.packages && (github.event_name != 'workflow_dispatch' || inputs.dynamic)
               shell: bash
               run: |
                   set -euo pipefail
@@ -343,6 +522,22 @@ jobs:
                   ( cd dist && sha256sum rapira-* > "rapira-v${VERSION}-SHA256SUMS.txt" )
                   ls -l dist
 
+            - name: Validate baseline x86-64 CPU compatibility
+              if: github.event_name != 'workflow_dispatch' || inputs.static
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  shopt -s nullglob
+                  x64_static=(dist/*-linux-x86_64-static.tar.gz)
+                  if [ "${#x64_static[@]}" -eq 0 ]; then exit 0; fi
+                  sudo apt-get update -q
+                  sudo apt-get install -yq --no-install-recommends qemu-user
+                  for tgz in "${x64_static[@]}"; do
+                    stem=$(basename "$tgz" .tar.gz)
+                    tar -xzf "$tgz" -C "$RUNNER_TEMP"
+                    qemu-x86_64 -cpu qemu64 "$RUNNER_TEMP/$stem/bin/rapira" --version
+                  done
+
             - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
               with:
                   platforms: arm64
@@ -351,15 +546,31 @@ jobs:
               shell: bash
               run: |
                   set -euo pipefail
+                  shopt -s nullglob
                   for tgz in dist/*-linux-x86_64.tar.gz dist/*-linux-aarch64.tar.gz; do
                     case "$tgz" in *aarch64*) p=linux/arm64 ;; *) p=linux/amd64 ;; esac
                     tar -xzf "$tgz" -C "$RUNNER_TEMP"
                     docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$(basename "$tgz" .tar.gz):/r:ro" \
                       -v "$PWD/.github/test-runtime.sh:/verify:ro" opensuse/tumbleweed sh /verify /r/bin/rapira /r/lib/rapira
                   done
+                  for tgz in dist/*-linux-x86_64-static.tar.gz dist/*-linux-aarch64-static.tar.gz; do
+                    stem=$(basename "$tgz" .tar.gz)
+                    case "$tgz" in *aarch64*) p=linux/arm64 ;; *) p=linux/amd64 ;; esac
+                    case "$tgz" in *-php8.5-*) minor=8.5 ;; *-php8.6-*) minor=8.6 ;; *) echo "::error::unexpected static tarball $tgz"; exit 1 ;; esac
+                    tar -xzf "$tgz" -C "$RUNNER_TEMP"
+                    docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$stem:/r:ro" -v "$PWD/.github/test-static.sh:/verify:ro" \
+                      debian:12 sh -ec 'apt-get update -q && apt-get install -yq --no-install-recommends curl ca-certificates && sh /verify /r/bin/rapira "$1"' sh "$minor"
+                    docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$stem:/r:ro" -v "$PWD/.github/test-static.sh:/verify:ro" \
+                      fedora:45 sh /verify /r/bin/rapira "$minor"
+                    docker run --rm --init --platform "$p" -v "$RUNNER_TEMP/$stem:/r:ro" -v "$PWD/.github/test-static.sh:/verify:ro" \
+                      opensuse/tumbleweed sh /verify /r/bin/rapira "$minor"
+                    docker run --rm --init --platform "$p" --read-only --tmpfs /tmp:rw,mode=1777 \
+                      -v "$RUNNER_TEMP/$stem/bin/rapira:/usr/local/bin/rapira:ro" \
+                      gcr.io/distroless/cc-debian13:nonroot /usr/local/bin/rapira --version
+                  done
 
             - name: Validate packages
-              if: inputs.packages
+              if: inputs.packages && (github.event_name != 'workflow_dispatch' || inputs.dynamic)
               shell: bash
               run: |
                   set -euo pipefail
