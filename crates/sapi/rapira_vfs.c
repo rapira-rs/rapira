@@ -45,6 +45,12 @@ typedef struct {
     bool is_symlink;
 } rapira_vfs_stat_t;
 
+typedef struct {
+    const char *data;
+    size_t len;
+    rapira_vfs_stat_t stat;
+} rapira_vfs_file_t;
+
 extern bool rapira_rs_vfs_active(void);
 extern bool rapira_rs_vfs_bundle_id(const char **out_ptr, size_t *out_len);
 extern bool rapira_rs_vfs_is_under_root(const char *path, size_t len,
@@ -61,25 +67,17 @@ extern int rapira_rs_vfs_readlink(const char *path, size_t len, const char *cwd,
                                   size_t cwd_len, char *out_buf, size_t out_cap,
                                   size_t *out_len);
 extern int rapira_rs_vfs_open(const char *path, size_t len, const char *cwd,
-                              size_t cwd_len, void **out_handle,
+                              size_t cwd_len, rapira_vfs_file_t *out_file,
                               char *canon_buf, size_t canon_cap,
                               size_t *canon_len);
-extern size_t rapira_rs_vfs_read(void *handle, char *buf, size_t count,
-                                 bool *eof);
-extern int rapira_rs_vfs_seek(void *handle, int64_t offset, int whence,
-                              int64_t *newoffs);
-extern void rapira_rs_vfs_fstat(const void *handle,
-                                rapira_vfs_stat_t *out_stat);
-extern void rapira_rs_vfs_close(void *handle);
 extern int rapira_rs_vfs_opendir(const char *path, size_t len, const char *cwd,
-                                 size_t cwd_len, void **out_handle,
-                                 char *canon_buf, size_t canon_cap,
-                                 size_t *canon_len);
-extern bool rapira_rs_vfs_readdir(void *handle, char *name_buf, size_t name_cap,
-                                  size_t *name_len, bool *is_dir,
-                                  bool *is_symlink);
-extern void rapira_rs_vfs_rewinddir(void *handle);
-extern void rapira_rs_vfs_closedir(void *handle);
+                                 size_t cwd_len, const void **out_entries,
+                                 size_t *out_count, char *canon_buf,
+                                 size_t canon_cap, size_t *canon_len);
+extern bool rapira_rs_vfs_dir_entry(const void *entries, size_t count,
+                                    size_t index, const char **out_name,
+                                    size_t *out_len, bool *is_dir,
+                                    bool *is_symlink);
 extern int rapira_rs_vfs_glob(const char *pattern, size_t len, const char *cwd,
                               size_t cwd_len, uint32_t flags,
                               const char *open_basedir, size_t obd_len,
@@ -243,6 +241,20 @@ zend_stat_t *rapira_vfs_get_stat(void) {
 // In-memory VFS file & directory stream ops
 // ============================================================================
 
+typedef struct {
+    const char *data;
+    size_t len;
+    size_t pos;
+    rapira_vfs_stat_t stat;
+} rapira_vfs_file_handle_t;
+
+typedef struct {
+    const void *entries;
+    size_t count;
+    // 0 => ".", 1 => "..", 2.. => entries[pos - 2].
+    size_t pos;
+} rapira_vfs_dir_handle_t;
+
 static ssize_t rapira_vfs_file_write(php_stream *stream, const char *buf,
                                      size_t count) {
     (void)stream;
@@ -254,18 +266,23 @@ static ssize_t rapira_vfs_file_write(php_stream *stream, const char *buf,
 
 static ssize_t rapira_vfs_file_read(php_stream *stream, char *buf,
                                     size_t count) {
-    bool eof = false;
-    size_t n = rapira_rs_vfs_read(stream->abstract, buf, count, &eof);
-    if (eof) {
+    rapira_vfs_file_handle_t *h = (rapira_vfs_file_handle_t *)stream->abstract;
+    size_t avail = h->pos < h->len ? h->len - h->pos : 0;
+    size_t to_copy = avail < count ? avail : count;
+    if (to_copy > 0 && buf != NULL) {
+        memcpy(buf, h->data + h->pos, to_copy);
+        h->pos += to_copy;
+    }
+    if (to_copy == 0 && count > 0) {
         stream->eof = 1;
     }
-    return (ssize_t)n;
+    return (ssize_t)to_copy;
 }
 
 static int rapira_vfs_file_close(php_stream *stream, int close_handle) {
     (void)close_handle;
     if (stream->abstract != NULL) {
-        rapira_rs_vfs_close(stream->abstract);
+        pefree(stream->abstract, stream->is_persistent);
         stream->abstract = NULL;
     }
     return 0;
@@ -278,21 +295,44 @@ static int rapira_vfs_file_flush(php_stream *stream) {
 
 static int rapira_vfs_file_seek(php_stream *stream, zend_off_t offset,
                                 int whence, zend_off_t *newoffs) {
-    int64_t pos = -1;
-    if (rapira_rs_vfs_seek(stream->abstract, (int64_t)offset, whence, &pos) !=
-        0) {
+    rapira_vfs_file_handle_t *h = (rapira_vfs_file_handle_t *)stream->abstract;
+    int64_t base;
+    switch (whence) {
+    case SEEK_SET:
+        base = 0;
+        break;
+    case SEEK_CUR:
+        if (h->pos > (size_t)INT64_MAX) {
+            return -1;
+        }
+        base = (int64_t)h->pos;
+        break;
+    case SEEK_END:
+        if (h->len > (size_t)INT64_MAX) {
+            return -1;
+        }
+        base = (int64_t)h->len;
+        break;
+    default:
         return -1;
     }
-    *newoffs = (zend_off_t)pos;
+    int64_t next;
+    if (__builtin_add_overflow(base, (int64_t)offset, &next) || next < 0 ||
+        (uint64_t)next > (uint64_t)SIZE_MAX) {
+        return -1;
+    }
+    h->pos = (size_t)next;
+    if (newoffs != NULL) {
+        *newoffs = (zend_off_t)h->pos;
+    }
     stream->eof = 0;
     stream->fatal_error = 0;
     return 0;
 }
 
 static int rapira_vfs_file_stat(php_stream *stream, php_stream_statbuf *ssb) {
-    rapira_vfs_stat_t st;
-    rapira_rs_vfs_fstat(stream->abstract, &st);
-    rapira_vfs_fill_stat(&st, &ssb->sb);
+    rapira_vfs_file_handle_t *h = (rapira_vfs_file_handle_t *)stream->abstract;
+    rapira_vfs_fill_stat(&h->stat, &ssb->sb);
     return 0;
 }
 
@@ -327,17 +367,38 @@ static ssize_t rapira_vfs_dir_read(php_stream *stream, char *buf,
     if (count != sizeof(php_stream_dirent)) {
         return -1;
     }
+    rapira_vfs_dir_handle_t *h = (rapira_vfs_dir_handle_t *)stream->abstract;
     php_stream_dirent *ent = (php_stream_dirent *)buf;
     memset(ent, 0, sizeof(*ent));
+
+    const char *name = NULL;
     size_t name_len = 0;
     bool is_dir = false;
     bool is_symlink = false;
-    if (!rapira_rs_vfs_readdir(stream->abstract, ent->d_name,
-                               sizeof(ent->d_name), &name_len, &is_dir,
-                               &is_symlink)) {
+    if (h->pos == 0) {
+        name = ".";
+        name_len = 1;
+        is_dir = true;
+    } else if (h->pos == 1) {
+        name = "..";
+        name_len = 2;
+        is_dir = true;
+    } else {
+        size_t idx = h->pos - 2;
+        if (idx >= h->count ||
+            !rapira_rs_vfs_dir_entry(h->entries, h->count, idx, &name,
+                                     &name_len, &is_dir, &is_symlink)) {
+            stream->eof = 1;
+            return 0;
+        }
+    }
+    if (name_len >= sizeof(ent->d_name)) {
         stream->eof = 1;
         return 0;
     }
+    h->pos++;
+    memcpy(ent->d_name, name, name_len);
+    ent->d_name[name_len] = '\0';
 #ifdef HAVE_STRUCT_DIRENT_D_TYPE
     ent->d_type = is_symlink ? DT_LNK : (is_dir ? DT_DIR : DT_REG);
 #endif
@@ -347,7 +408,7 @@ static ssize_t rapira_vfs_dir_read(php_stream *stream, char *buf,
 static int rapira_vfs_dir_close(php_stream *stream, int close_handle) {
     (void)close_handle;
     if (stream->abstract != NULL) {
-        rapira_rs_vfs_closedir(stream->abstract);
+        efree(stream->abstract);
         stream->abstract = NULL;
     }
     return 0;
@@ -356,7 +417,9 @@ static int rapira_vfs_dir_close(php_stream *stream, int close_handle) {
 static int rapira_vfs_dir_seek(php_stream *stream, zend_off_t offset,
                                int whence, zend_off_t *newoffs) {
     if (offset == 0 && whence == SEEK_SET) {
-        rapira_rs_vfs_rewinddir(stream->abstract);
+        rapira_vfs_dir_handle_t *h =
+            (rapira_vfs_dir_handle_t *)stream->abstract;
+        h->pos = 0;
         stream->eof = 0;
         if (newoffs != NULL) {
             *newoffs = 0;
@@ -701,10 +764,10 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
             wrapper, path, mode, options, opened_path, context STREAMS_REL_CC);
     }
 
-    void *handle = NULL;
+    rapira_vfs_file_t file = {0};
     char canon[MAXPATHLEN];
     size_t canon_len = 0;
-    int rc = rapira_rs_vfs_open(path, path_len, cwd, cwd_len, &handle, canon,
+    int rc = rapira_rs_vfs_open(path, path_len, cwd, cwd_len, &file, canon,
                                 sizeof(canon), &canon_len);
 
     bool explicit_dot =
@@ -719,7 +782,7 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
         if (rapira_vfs_resolve_in_include_path(
                 path, path_len, inc_canon, sizeof(inc_canon), &inc_len,
                 &saw_host_dir) == RAPIRA_VFS_FOUND) {
-            rc = rapira_rs_vfs_open(inc_canon, inc_len, NULL, 0, &handle, canon,
+            rc = rapira_rs_vfs_open(inc_canon, inc_len, NULL, 0, &file, canon,
                                     sizeof(canon), &canon_len);
         } else if (rc == RAPIRA_VFS_NOT_FOUND && saw_host_dir) {
             rc = RAPIRA_VFS_OUTSIDE;
@@ -738,21 +801,27 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
     }
     if (!(options & STREAM_DISABLE_OPEN_BASEDIR) &&
         rapira_vfs_check_open_basedir(canon, canon_len, cwd, cwd_len, true)) {
-        rapira_rs_vfs_close(handle);
         return NULL;
     }
 
+    bool persistent = (options & STREAM_OPEN_PERSISTENT) != 0;
+    rapira_vfs_file_handle_t *h = pemalloc(sizeof(*h), persistent);
+    h->data = file.data;
+    h->len = file.len;
+    h->pos = 0;
+    h->stat = file.stat;
+
     char persistent_buf[48];
     const char *persistent_id = NULL;
-    if (options & STREAM_OPEN_PERSISTENT) {
+    if (persistent) {
         snprintf(persistent_buf, sizeof(persistent_buf), "rapira_vfs:%p",
-                 handle);
+                 (void *)h);
         persistent_id = persistent_buf;
     }
-    php_stream *stream = php_stream_alloc_rel(&rapira_vfs_file_stream_ops,
-                                              handle, persistent_id, mode);
+    php_stream *stream = php_stream_alloc_rel(&rapira_vfs_file_stream_ops, h,
+                                              persistent_id, mode);
     if (stream == NULL) {
-        rapira_rs_vfs_close(handle);
+        pefree(h, persistent);
         return NULL;
     }
     stream->flags |= PHP_STREAM_FLAG_NO_BUFFER;
@@ -806,11 +875,12 @@ rapira_vfs_dir_opener(php_stream_wrapper *wrapper, const char *path,
     size_t cwd_len = 0;
     rapira_vfs_current_cwd(&cwd, &cwd_len);
 
-    void *handle = NULL;
+    const void *entries = NULL;
+    size_t count = 0;
     char canon[MAXPATHLEN];
     size_t canon_len = 0;
-    int rc = rapira_rs_vfs_opendir(path, strlen(path), cwd, cwd_len, &handle,
-                                   canon, sizeof(canon), &canon_len);
+    int rc = rapira_rs_vfs_opendir(path, strlen(path), cwd, cwd_len, &entries,
+                                   &count, canon, sizeof(canon), &canon_len);
     if (rc == RAPIRA_VFS_OUTSIDE) {
         return rapira_orig_plain_wops->dir_opener(
             wrapper, path, mode, options, opened_path, context STREAMS_REL_CC);
@@ -823,10 +893,19 @@ rapira_vfs_dir_opener(php_stream_wrapper *wrapper, const char *path,
     }
     if (!(options & STREAM_DISABLE_OPEN_BASEDIR) &&
         rapira_vfs_check_open_basedir(canon, canon_len, cwd, cwd_len, true)) {
-        rapira_rs_vfs_closedir(handle);
         return NULL;
     }
-    return php_stream_alloc_rel(&rapira_vfs_dir_stream_ops, handle, NULL, mode);
+    rapira_vfs_dir_handle_t *h = emalloc(sizeof(*h));
+    h->entries = entries;
+    h->count = count;
+    h->pos = 0;
+    php_stream *stream =
+        php_stream_alloc_rel(&rapira_vfs_dir_stream_ops, h, NULL, mode);
+    if (stream == NULL) {
+        efree(h);
+        return NULL;
+    }
+    return stream;
 }
 
 static int rapira_vfs_unlink(php_stream_wrapper *wrapper, const char *url,

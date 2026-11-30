@@ -1,9 +1,8 @@
 //! C FFI bridge exposing the active read-only `rapira_bundle::Vfs` to `rapira_vfs.c`.
 
 use std::ffi::{c_char, c_int};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
-use bytes::Bytes;
 use rapira_bundle::vfs::{DirEntry, GlobLookup, Vfs, VfsDirError, VfsLookup, VfsMeta, VfsNode};
 
 pub const RAPIRA_VFS_OUTSIDE: c_int = 0;
@@ -25,36 +24,32 @@ pub struct RapiraVfsStat {
     pub is_symlink: bool,
 }
 
-pub struct VfsFileHandle {
-    data: Bytes,
-    pos: usize,
-    meta: VfsMeta,
-}
-
-pub struct VfsDirHandle {
-    entries: &'static [DirEntry],
-    /// 0 => ".", 1 => "..", 2.. => entries[pos - 2].
-    pos: usize,
+#[repr(C)]
+pub struct RapiraVfsFile {
+    pub data: *const c_char,
+    pub len: usize,
+    pub stat: RapiraVfsStat,
 }
 
 pub struct VfsGlobList {
     paths: Vec<String>,
 }
 
-unsafe fn fill_stat(meta: VfsMeta, out: *mut RapiraVfsStat) {
-    if out.is_null() {
-        return;
+fn make_stat(meta: VfsMeta) -> RapiraVfsStat {
+    RapiraVfsStat {
+        size: meta.size,
+        mtime: meta.mtime,
+        ino: meta.ino,
+        mode: meta.mode,
+        is_dir: meta.is_dir,
+        is_symlink: meta.is_symlink,
     }
-    // SAFETY: caller provides a writable `RapiraVfsStat` pointer.
-    unsafe {
-        *out = RapiraVfsStat {
-            size: meta.size,
-            mtime: meta.mtime,
-            ino: meta.ino,
-            mode: meta.mode,
-            is_dir: meta.is_dir,
-            is_symlink: meta.is_symlink,
-        };
+}
+
+unsafe fn fill_stat(meta: VfsMeta, out: *mut RapiraVfsStat) {
+    if !out.is_null() {
+        // SAFETY: caller provides a writable `RapiraVfsStat` pointer.
+        unsafe { *out = make_stat(meta) };
     }
 }
 
@@ -221,21 +216,18 @@ pub unsafe extern "C" fn rapira_rs_vfs_readlink(
 }
 
 /// # Safety
-/// Pointer arguments must follow C FFI contracts.
+/// Pointer arguments must follow C FFI contracts. The returned `data` pointer borrows from the `'static` VFS.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_vfs_open(
     path: *const c_char,
     len: usize,
     cwd: *const c_char,
     cwd_len: usize,
-    out_handle: *mut *mut VfsFileHandle,
+    out_file: *mut RapiraVfsFile,
     canon_buf: *mut c_char,
     canon_cap: usize,
     canon_len: *mut usize,
 ) -> c_int {
-    if !out_handle.is_null() {
-        unsafe { *out_handle = null_mut() };
-    }
     let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
         return RAPIRA_VFS_OUTSIDE;
     };
@@ -254,13 +246,14 @@ pub unsafe extern "C" fn rapira_rs_vfs_open(
             if !unsafe { write_c_str(&canonical, canon_buf, canon_cap, canon_len) } {
                 return RAPIRA_VFS_TOO_LONG;
             }
-            if !out_handle.is_null() {
-                let handle = Box::new(VfsFileHandle {
-                    data: data.clone(),
-                    pos: 0,
-                    meta: *meta,
-                });
-                unsafe { *out_handle = Box::into_raw(handle) };
+            if !out_file.is_null() {
+                unsafe {
+                    *out_file = RapiraVfsFile {
+                        data: data.as_ptr().cast::<c_char>(),
+                        len: data.len(),
+                        stat: make_stat(*meta),
+                    };
+                }
             }
             RAPIRA_VFS_FOUND
         }
@@ -269,104 +262,24 @@ pub unsafe extern "C" fn rapira_rs_vfs_open(
 }
 
 /// # Safety
-/// `handle` must come from `rapira_rs_vfs_open`; `buf` must have `count` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_vfs_read(
-    handle: *mut VfsFileHandle,
-    buf: *mut c_char,
-    count: usize,
-    eof: *mut bool,
-) -> usize {
-    if handle.is_null() {
-        if !eof.is_null() {
-            unsafe { *eof = true };
-        }
-        return 0;
-    }
-    let h = unsafe { &mut *handle };
-    let to_copy = h.data.len().saturating_sub(h.pos).min(count);
-    if to_copy > 0 && !buf.is_null() {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                h.data.as_ptr().add(h.pos).cast::<c_char>(),
-                buf,
-                to_copy,
-            );
-        }
-        h.pos += to_copy;
-    }
-    if !eof.is_null() {
-        unsafe { *eof = to_copy == 0 && count > 0 };
-    }
-    to_copy
-}
-
-/// # Safety
-/// `handle` must come from `rapira_rs_vfs_open`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_vfs_seek(
-    handle: *mut VfsFileHandle,
-    offset: i64,
-    whence: c_int,
-    newoffs: *mut i64,
-) -> c_int {
-    if handle.is_null() {
-        return -1;
-    }
-    let h = unsafe { &mut *handle };
-    let base: i128 = match whence {
-        libc::SEEK_SET => 0,
-        libc::SEEK_CUR => h.pos as i128,
-        libc::SEEK_END => h.data.len() as i128,
-        _ => return -1,
-    };
-    let next = base + i128::from(offset);
-    if next < 0 || next > i128::from(i64::MAX) || next > usize::MAX as i128 {
-        return -1;
-    }
-    h.pos = next as usize;
-    if !newoffs.is_null() {
-        unsafe { *newoffs = h.pos as i64 };
-    }
-    0
-}
-
-/// # Safety
-/// `handle` must come from `rapira_rs_vfs_open`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_vfs_fstat(
-    handle: *const VfsFileHandle,
-    out_stat: *mut RapiraVfsStat,
-) {
-    if !handle.is_null() {
-        unsafe { fill_stat((*handle).meta, out_stat) };
-    }
-}
-
-/// # Safety
-/// `handle` must be null or a live pointer from `rapira_rs_vfs_open`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_vfs_close(handle: *mut VfsFileHandle) {
-    if !handle.is_null() {
-        drop(unsafe { Box::from_raw(handle) });
-    }
-}
-
-/// # Safety
-/// Pointer arguments must follow C FFI contracts.
+/// Pointer arguments must follow C FFI contracts. The returned `entries` pointer borrows from the `'static` VFS.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_vfs_opendir(
     path: *const c_char,
     len: usize,
     cwd: *const c_char,
     cwd_len: usize,
-    out_handle: *mut *mut VfsDirHandle,
+    out_entries: *mut *const DirEntry,
+    out_count: *mut usize,
     canon_buf: *mut c_char,
     canon_cap: usize,
     canon_len: *mut usize,
 ) -> c_int {
-    if !out_handle.is_null() {
-        unsafe { *out_handle = null_mut() };
+    if !out_entries.is_null() {
+        unsafe { *out_entries = null() };
+    }
+    if !out_count.is_null() {
+        unsafe { *out_count = 0 };
     }
     let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
         return RAPIRA_VFS_OUTSIDE;
@@ -377,8 +290,11 @@ pub unsafe extern "C" fn rapira_rs_vfs_opendir(
             if !unsafe { write_c_str(&canonical, canon_buf, canon_cap, canon_len) } {
                 return RAPIRA_VFS_TOO_LONG;
             }
-            if !out_handle.is_null() {
-                unsafe { *out_handle = Box::into_raw(Box::new(VfsDirHandle { entries, pos: 0 })) };
+            if !out_entries.is_null() {
+                unsafe { *out_entries = entries.as_ptr() };
+            }
+            if !out_count.is_null() {
+                unsafe { *out_count = entries.len() };
             }
             RAPIRA_VFS_FOUND
         }
@@ -389,57 +305,34 @@ pub unsafe extern "C" fn rapira_rs_vfs_opendir(
 }
 
 /// # Safety
-/// `handle` must come from `rapira_rs_vfs_opendir`.
+/// `entries` and `count` must come from `rapira_rs_vfs_opendir`. The returned name pointer borrows from the `'static` VFS.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_vfs_readdir(
-    handle: *mut VfsDirHandle,
-    name_buf: *mut c_char,
-    name_cap: usize,
-    name_len: *mut usize,
+pub unsafe extern "C" fn rapira_rs_vfs_dir_entry(
+    entries: *const DirEntry,
+    count: usize,
+    index: usize,
+    out_name: *mut *const c_char,
+    out_len: *mut usize,
     is_dir: *mut bool,
     is_symlink: *mut bool,
 ) -> bool {
-    if handle.is_null() {
+    if entries.is_null() || index >= count {
         return false;
     }
-    let h = unsafe { &mut *handle };
-    let (name, dir, link) = match h.pos {
-        0 => (".", true, false),
-        1 => ("..", true, false),
-        idx => match h.entries.get(idx - 2) {
-            Some(e) => (e.name.as_str(), e.is_dir, e.is_symlink),
-            None => return false,
-        },
-    };
-    h.pos += 1;
-    if !unsafe { write_c_str(name, name_buf, name_cap, name_len) } {
-        return false;
+    let entry = unsafe { &std::slice::from_raw_parts(entries, count)[index] };
+    if !out_name.is_null() {
+        unsafe { *out_name = entry.name.as_ptr().cast::<c_char>() };
+    }
+    if !out_len.is_null() {
+        unsafe { *out_len = entry.name.len() };
     }
     if !is_dir.is_null() {
-        unsafe { *is_dir = dir };
+        unsafe { *is_dir = entry.is_dir };
     }
     if !is_symlink.is_null() {
-        unsafe { *is_symlink = link };
+        unsafe { *is_symlink = entry.is_symlink };
     }
     true
-}
-
-/// # Safety
-/// `handle` must come from `rapira_rs_vfs_opendir`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_vfs_rewinddir(handle: *mut VfsDirHandle) {
-    if !handle.is_null() {
-        unsafe { (*handle).pos = 0 };
-    }
-}
-
-/// # Safety
-/// `handle` must be null or a live pointer from `rapira_rs_vfs_opendir`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_vfs_closedir(handle: *mut VfsDirHandle) {
-    if !handle.is_null() {
-        drop(unsafe { Box::from_raw(handle) });
-    }
 }
 
 /// # Safety
