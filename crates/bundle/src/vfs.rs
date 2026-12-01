@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::Bytes;
 
@@ -9,6 +9,7 @@ pub const DEFAULT_MOUNT: &str = "/app";
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 const MAX_GLOB_SEGMENTS: usize = 256;
+const MAX_GLOB_VISITS: usize = 65_536;
 const MAX_BRACE_EXPANSIONS: usize = 4096;
 const MAX_BRACE_STEPS: usize = 8192;
 
@@ -74,7 +75,7 @@ pub enum GlobLookup {
     Outside,
     /// Pattern targets `/app`; returns matched virtual paths.
     Matches(Vec<String>),
-    /// Brace expansion exceeded the safety limit.
+    /// Pattern exceeded a glob complexity limit.
     TooComplex,
 }
 
@@ -591,6 +592,8 @@ impl Vfs {
             require_dir: false,
             append_slash: false,
             stayed_in_mount: false,
+            remaining_visits: MAX_GLOB_VISITS,
+            budget_exceeded: false,
             canon_buf: String::with_capacity(stripped.len().max(self.root.len()) + 32),
             display_buf: String::with_capacity(stripped.len() + 32),
             out: Vec::new(),
@@ -633,6 +636,9 @@ impl Vfs {
             walker.require_dir = only_dir || trailing_slash;
             walker.append_slash = mark || trailing_slash;
             walker.walk(pat_segs, 0);
+            if walker.budget_exceeded {
+                return GlobLookup::TooComplex;
+            }
         }
 
         if !walker.stayed_in_mount {
@@ -642,16 +648,19 @@ impl Vfs {
         let mut matches = walker.out;
         if flags & GLOB_NOSORT == 0 {
             matches.sort();
-            if patterns.len() > 1 {
-                matches.dedup();
-            }
-        } else if patterns.len() > 1 {
-            // Preserve first-seen order when overlapping brace expansions run with GLOB_NOSORT.
-            let mut seen = HashSet::with_capacity(matches.len());
-            matches.retain(|m| seen.insert(m.clone()));
         }
 
-        if matches.is_empty() && flags & GLOB_NOCHECK != 0 {
+        if matches.is_empty()
+            && flags & GLOB_NOCHECK != 0
+            && (!only_dir
+                || matches!(
+                    self.lookup(stripped, base_cwd, true),
+                    VfsLookup::Found {
+                        node: VfsNode::Dir { .. },
+                        ..
+                    }
+                ))
+        {
             matches.push(stripped.to_string());
         }
         GlobLookup::Matches(matches)
@@ -664,13 +673,27 @@ struct GlobWalker<'a> {
     require_dir: bool,
     append_slash: bool,
     stayed_in_mount: bool,
+    remaining_visits: usize,
+    budget_exceeded: bool,
     canon_buf: String,
     display_buf: String,
     out: Vec<String>,
 }
 
 impl<'a> GlobWalker<'a> {
+    fn consume_visit(&mut self) -> bool {
+        if self.remaining_visits == 0 {
+            self.budget_exceeded = true;
+            return false;
+        }
+        self.remaining_visits -= 1;
+        true
+    }
+
     fn walk(&mut self, pat_segs: &[&str], hops: usize) {
+        if !self.consume_visit() {
+            return;
+        }
         let Some((&seg, rest)) = pat_segs.split_first() else {
             self.stayed_in_mount = true;
             let extra = usize::from(self.append_slash && !self.display_buf.ends_with('/'));
@@ -728,6 +751,9 @@ impl<'a> GlobWalker<'a> {
                     }
                     matched_any = true;
                     self.visit_child(child, rest, hops);
+                    if self.budget_exceeded {
+                        return;
+                    }
                 }
                 if !matched_any {
                     self.stayed_in_mount = true;
@@ -737,6 +763,9 @@ impl<'a> GlobWalker<'a> {
     }
 
     fn visit_child(&mut self, child: &'a DirEntry, rest: &[&str], hops: usize) {
+        if !self.consume_visit() {
+            return;
+        }
         if rest.is_empty() {
             self.stayed_in_mount = true;
             let effective_dir = if child.is_symlink {
@@ -1026,13 +1055,34 @@ fn match_single_byte(p: &[u8], pi: usize, ch: u8, noescape: bool) -> Option<usiz
             }
             let mut matched = false;
             let start = j;
-            while j < p.len() && (p[j] != b']' || j == start) {
-                if j + 2 < p.len() && p[j + 1] == b'-' && p[j + 2] != b']' {
-                    matched |= ch >= p[j] && ch <= p[j + 2];
-                    j += 3;
+            while j < p.len() {
+                if p[j] == b']' && j != start {
+                    break;
+                }
+                let (lo, next_j) = if !noescape && p[j] == b'\\' {
+                    let Some(&ec) = p.get(j + 1) else {
+                        j = p.len();
+                        break;
+                    };
+                    (ec, j + 2)
                 } else {
-                    matched |= ch == p[j];
-                    j += 1;
+                    (p[j], j + 1)
+                };
+                if next_j + 1 < p.len() && p[next_j] == b'-' && p[next_j + 1] != b']' {
+                    let (hi, after_hi) = if !noescape && p[next_j + 1] == b'\\' {
+                        let Some(&ec) = p.get(next_j + 2) else {
+                            j = p.len();
+                            break;
+                        };
+                        (ec, next_j + 3)
+                    } else {
+                        (p[next_j + 1], next_j + 2)
+                    };
+                    matched |= ch >= lo && ch <= hi;
+                    j = after_hi;
+                } else {
+                    matched |= ch == lo;
+                    j = next_j;
                 }
             }
             if j >= p.len() || p[j] != b']' {
@@ -1097,15 +1147,32 @@ fn match_single_utf8(p: &str, pi: usize, ch: char, noescape: bool) -> Option<usi
                 if c == ']' && j != start {
                     break;
                 }
-                let next_j = j + c.len_utf8();
-                if p[next_j..].starts_with('-')
-                    && let Some(hi) = p[next_j + 1..].chars().next()
-                    && hi != ']'
-                {
-                    matched |= ch >= c && ch <= hi;
-                    j = next_j + 1 + hi.len_utf8();
+                let (lo, next_j) = if !noescape && c == '\\' {
+                    let Some(ec) = p[j + 1..].chars().next() else {
+                        j = p.len();
+                        break;
+                    };
+                    (ec, j + 1 + ec.len_utf8())
                 } else {
-                    matched |= ch == c;
+                    (c, j + c.len_utf8())
+                };
+                if p[next_j..].starts_with('-')
+                    && let Some(raw_hi) = p[next_j + 1..].chars().next()
+                    && raw_hi != ']'
+                {
+                    let (hi, after_hi) = if !noescape && raw_hi == '\\' {
+                        let Some(ec) = p[next_j + 2..].chars().next() else {
+                            j = p.len();
+                            break;
+                        };
+                        (ec, next_j + 2 + ec.len_utf8())
+                    } else {
+                        (raw_hi, next_j + 1 + raw_hi.len_utf8())
+                    };
+                    matched |= ch >= lo && ch <= hi;
+                    j = after_hi;
+                } else {
+                    matched |= ch == lo;
                     j = next_j;
                 }
             }
@@ -1542,18 +1609,26 @@ mod tests {
                 ]),
             },
             Case {
-                name: "overlapping brace expansion deduplicates when sorted",
+                name: "overlapping brace expansion keeps repeated matches when sorted",
                 pattern: "/app/{a,a,b}.{php,txt}",
                 cwd: None,
                 flags: GLOB_BRACE,
-                want: GlobLookup::Matches(vec!["/app/a.php".into(), "/app/b.txt".into()]),
+                want: GlobLookup::Matches(vec![
+                    "/app/a.php".into(),
+                    "/app/a.php".into(),
+                    "/app/b.txt".into(),
+                ]),
             },
             Case {
-                name: "overlapping brace expansion deduplicates in order with nosort",
+                name: "overlapping brace expansion keeps repeated matches in order with nosort",
                 pattern: "/app/{b.txt,a.php,b.txt}",
                 cwd: None,
                 flags: GLOB_BRACE | GLOB_NOSORT,
-                want: GlobLookup::Matches(vec!["/app/b.txt".into(), "/app/a.php".into()]),
+                want: GlobLookup::Matches(vec![
+                    "/app/b.txt".into(),
+                    "/app/a.php".into(),
+                    "/app/b.txt".into(),
+                ]),
             },
             Case {
                 name: "onlydir with mark matches dirs and dir symlinks with slash",
@@ -1568,6 +1643,20 @@ mod tests {
                 cwd: None,
                 flags: GLOB_NOCHECK,
                 want: GlobLookup::Matches(vec!["/app/*.none".into()]),
+            },
+            Case {
+                name: "onlydir with nocheck returns empty for missing path",
+                pattern: "/app/no-such-dir",
+                cwd: None,
+                flags: GLOB_ONLYDIR | GLOB_NOCHECK,
+                want: GlobLookup::Matches(vec![]),
+            },
+            Case {
+                name: "onlydir with nocheck returns empty for regular file",
+                pattern: "/app/a.php",
+                cwd: None,
+                flags: GLOB_ONLYDIR | GLOB_NOCHECK,
+                want: GlobLookup::Matches(vec![]),
             },
             Case {
                 name: "relative pattern uses virtual cwd",
@@ -1640,6 +1729,127 @@ mod tests {
             vfs.glob(&deep_dots, None, 0),
             GlobLookup::TooComplex,
             "excessive path segments return TooComplex"
+        );
+    }
+
+    #[test]
+    fn vfs_glob_escape_onlydir_and_budget_cases() {
+        let vfs = mem_vfs(&[
+            Spec::File("rapira.toml", b""),
+            Spec::File("-.txt", b""),
+            Spec::File("\\.txt", b""),
+            Spec::File("].txt", b""),
+            Spec::File("b.txt", b""),
+            Spec::File("c.txt", b""),
+            Spec::File("é.txt", b""),
+            Spec::Dir("[a]"),
+            Spec::Dir("dir1"),
+            Spec::Dir("dir2"),
+        ]);
+
+        struct Case {
+            name: &'static str,
+            pattern: &'static str,
+            flags: u32,
+            want: GlobLookup,
+        }
+
+        let cases = [
+            Case {
+                name: "onlydir with nocheck returns existing directory with metacharacters",
+                pattern: "/app/[a]",
+                flags: GLOB_ONLYDIR | GLOB_NOCHECK,
+                want: GlobLookup::Matches(vec!["/app/[a]".into()]),
+            },
+            Case {
+                name: "escaped closing bracket inside class matches literal bracket",
+                pattern: r"/app/[\]].txt",
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/].txt".into()]),
+            },
+            Case {
+                name: "escaped closing bracket inside class is literal with noescape",
+                pattern: r"/app/[\]].txt",
+                flags: GLOB_NOESCAPE,
+                want: GlobLookup::Matches(vec![]),
+            },
+            Case {
+                name: "escaped dash inside class does not form a range",
+                pattern: r"/app/[a\-c].txt",
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/-.txt".into(), "/app/c.txt".into()]),
+            },
+            Case {
+                name: "escaped backslash inside class matches literal backslash",
+                pattern: r"/app/[\\].txt",
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/\\.txt".into()]),
+            },
+            Case {
+                name: "escaped range endpoints match character range",
+                pattern: r"/app/[\a-\c].txt",
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/b.txt".into(), "/app/c.txt".into()]),
+            },
+            Case {
+                name: "unclosed escaped closing bracket falls back to literal bracket",
+                pattern: r"/app/[\].txt",
+                flags: 0,
+                want: GlobLookup::Matches(vec![]),
+            },
+            Case {
+                name: "negated class with escaped closing bracket excludes closing bracket",
+                pattern: r"/app/[!\]].txt",
+                flags: 0,
+                want: GlobLookup::Matches(vec![
+                    "/app/-.txt".into(),
+                    "/app/\\.txt".into(),
+                    "/app/b.txt".into(),
+                    "/app/c.txt".into(),
+                    "/app/é.txt".into(),
+                ]),
+            },
+            Case {
+                name: "utf8 escaped closing bracket inside class matches literal bracket",
+                pattern: r"/app/[\]é].txt",
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/].txt".into(), "/app/é.txt".into()]),
+            },
+            Case {
+                name: "utf8 escaped closing bracket inside class is literal with noescape",
+                pattern: r"/app/[\]é].txt",
+                flags: GLOB_NOESCAPE,
+                want: GlobLookup::Matches(vec![]),
+            },
+            Case {
+                name: "utf8 escaped range endpoints match character range",
+                pattern: r"/app/[\à-\ü].txt",
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/é.txt".into()]),
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                vfs.glob(case.pattern, None, case.flags),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+
+        let branch_bomb = format!("/app/{}missing", "dir*/../".repeat(17));
+        assert_eq!(
+            vfs.glob(&branch_bomb, None, 0),
+            GlobLookup::TooComplex,
+            "exponential parent backtracking returns TooComplex"
+        );
+
+        let shared_budget_bomb = format!("/app/{{dir1,dir2}}/../{}missing", "dir*/../".repeat(13));
+        assert_eq!(
+            vfs.glob(&shared_budget_bomb, None, GLOB_BRACE),
+            GlobLookup::TooComplex,
+            "brace alternatives share the glob visit budget"
         );
     }
 }
