@@ -87,6 +87,10 @@ extern bool rapira_rs_vfs_glob_get(const void *list, size_t index,
                                    const char **out_ptr, size_t *out_len);
 extern void rapira_rs_vfs_glob_free(void *list);
 
+// Process uid and gid cached once in rapira_vfs_minit().
+static uid_t rapira_vfs_uid = 0;
+static gid_t rapira_vfs_gid = 0;
+
 // Per-thread virtual working directory when inside /app.
 ZEND_TLS char rapira_vfs_cwd[MAXPATHLEN];
 ZEND_TLS size_t rapira_vfs_cwd_len = 0;
@@ -171,8 +175,8 @@ static void rapira_vfs_fill_stat(const rapira_vfs_stat_t *src,
     sb->st_dev = 0x524150;
     sb->st_ino = (ino_t)src->ino;
     sb->st_nlink = 1;
-    sb->st_uid = getuid();
-    sb->st_gid = getgid();
+    sb->st_uid = rapira_vfs_uid;
+    sb->st_gid = rapira_vfs_gid;
     sb->st_size = (off_t)src->size;
     sb->st_mtime = (time_t)src->mtime;
     sb->st_ctime = (time_t)src->mtime;
@@ -1563,6 +1567,8 @@ void rapira_vfs_minit(void) {
     if (!rapira_rs_vfs_active()) {
         return;
     }
+    rapira_vfs_uid = getuid();
+    rapira_vfs_gid = getgid();
     // Mix the bundle identity into zend_system_id so persistent
     // opcache.file_cache entries never cross bundle versions.
     const char *bundle_id = NULL;

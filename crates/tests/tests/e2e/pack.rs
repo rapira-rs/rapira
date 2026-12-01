@@ -353,6 +353,8 @@ while (true) {
         'is_file' => is_file('/app/worker.php'),
         'is_dir' => is_dir('/app/config'),
         'is_link' => is_link('/app/downloads/sub/link.bin'),
+        'uid' => fileowner('/app/worker.php'),
+        'gid' => filegroup('/app/worker.php'),
         'realpath' => realpath('/app/downloads/sub/link.bin'),
         'readlink' => readlink('/app/downloads/sub/link.bin'),
         'link_contents' => file_get_contents('/app/downloads/sub/link.bin'),
@@ -486,6 +488,9 @@ while (true) {
     assert_eq!(v["is_file"], true);
     assert_eq!(v["is_dir"], true);
     assert_eq!(v["is_link"], true);
+    // SAFETY: getuid and getgid are thread-safe read-only syscalls.
+    assert_eq!(v["uid"], unsafe { libc::getuid() });
+    assert_eq!(v["gid"], unsafe { libc::getgid() });
     assert_eq!(v["realpath"], "/app/downloads/report.bin");
     assert_eq!(v["readlink"], "../report.bin");
     assert_eq!(v["link_contents"], "0123456789abcdef");
