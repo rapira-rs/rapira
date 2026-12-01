@@ -281,9 +281,6 @@ impl CachingBackend {
     }
 
     fn stat(&self, path: &Path) -> io::Result<CachedMeta> {
-        if let Some(res) = rapira_bundle::vfs_stat(path) {
-            return res.map(CachedMeta::from_vfs);
-        }
         let now = Instant::now();
         if let Some(entry) = self.lock().fresh(path, now) {
             return Ok(entry.meta);
@@ -381,17 +378,96 @@ impl Backend for CachingBackend {
     }
 
     fn open(&self, path: PathBuf) -> Self::OpenFuture {
-        if let Some(res) = rapira_bundle::vfs_open_file(&path) {
-            let file = res.map(|(body, meta)| CachedFile::Memory {
-                cursor: Cursor::new(body),
-                meta: CachedMeta::from_vfs(meta),
-            });
-            return Box::pin(ready(file));
-        }
         if let Some(file) = self.hit(&path) {
             return Box::pin(ready(Ok(file)));
         }
         Box::pin(self.clone().fill(path))
+    }
+}
+
+/// Read-only in-memory file served directly from the active `rapira_bundle::Vfs`.
+pub(crate) struct VfsFile {
+    cursor: Cursor<Bytes>,
+    meta: CachedMeta,
+}
+
+impl AsyncRead for VfsFile {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().cursor).poll_read(cx, buf)
+    }
+}
+
+impl AsyncSeek for VfsFile {
+    fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
+        Pin::new(&mut self.get_mut().cursor).start_seek(position)
+    }
+
+    fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        Pin::new(&mut self.get_mut().cursor).poll_complete(cx)
+    }
+}
+
+impl File for VfsFile {
+    type Metadata = CachedMeta;
+    type MetadataFuture<'a> = Ready<io::Result<CachedMeta>>;
+
+    fn metadata(&self) -> Self::MetadataFuture<'_> {
+        ready(Ok(self.meta))
+    }
+}
+
+/// Lock-free `ServeDir` backend for static roots inside the active in-memory VFS.
+#[derive(Clone, Copy)]
+pub(crate) struct VfsBackend {
+    vfs: &'static rapira_bundle::Vfs,
+}
+
+impl VfsBackend {
+    pub(crate) fn new(vfs: &'static rapira_bundle::Vfs) -> Self {
+        Self { vfs }
+    }
+
+    fn lookup(&self, path: &Path) -> io::Result<&'static rapira_bundle::VfsNode> {
+        let raw = path
+            .to_str()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        match self.vfs.lookup(raw, None, true) {
+            rapira_bundle::VfsLookup::Found { node, .. } => Ok(node),
+            rapira_bundle::VfsLookup::NotFound | rapira_bundle::VfsLookup::Outside => {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+            rapira_bundle::VfsLookup::Loop => Err(io::Error::other("symlink loop")),
+        }
+    }
+}
+
+impl Backend for VfsBackend {
+    type File = VfsFile;
+    type Metadata = CachedMeta;
+    type OpenFuture = Ready<io::Result<VfsFile>>;
+    type MetadataFuture = Ready<io::Result<CachedMeta>>;
+
+    fn metadata(&self, path: PathBuf) -> Self::MetadataFuture {
+        ready(
+            self.lookup(&path)
+                .map(|node| CachedMeta::from_vfs(node.meta())),
+        )
+    }
+
+    fn open(&self, path: PathBuf) -> Self::OpenFuture {
+        let res = self.lookup(&path).and_then(|node| match node {
+            rapira_bundle::VfsNode::File { data, meta } => Ok(VfsFile {
+                cursor: Cursor::new(data.clone()),
+                meta: CachedMeta::from_vfs(*meta),
+            }),
+            rapira_bundle::VfsNode::Dir { .. } => Err(io::Error::from(io::ErrorKind::IsADirectory)),
+            rapira_bundle::VfsNode::Symlink { .. } => Err(io::Error::other("symlink loop")),
+        });
+        ready(res)
     }
 }
 

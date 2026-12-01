@@ -17,13 +17,31 @@ use rapira_http_middleware::{
 use tower_http::services::ServeDir;
 use tower_http::services::fs::{DefaultServeDirFallback, ServeFileSystemResponseBody};
 
-use cache::CachingBackend;
+use cache::{CachingBackend, VfsBackend};
+
+#[derive(Clone)]
+enum StaticDir {
+    Disk(ServeDir<DefaultServeDirFallback, CachingBackend>),
+    Vfs(ServeDir<DefaultServeDirFallback, VfsBackend>),
+}
+
+impl StaticDir {
+    async fn try_call(
+        &mut self,
+        req: http::Request<()>,
+    ) -> io::Result<http::Response<ServeFileSystemResponseBody>> {
+        match self {
+            Self::Disk(dir) => dir.try_call(req).await,
+            Self::Vfs(dir) => dir.try_call(req).await,
+        }
+    }
+}
 
 /// Serves files from a directory and passes every miss to the next middleware or PHP.
 /// A permission error or a bad file name is also a miss. Any other read failure
 /// answers 500. That request does not reach PHP.
 pub struct StaticFiles {
-    dir: ServeDir<DefaultServeDirFallback, CachingBackend>,
+    dir: StaticDir,
     forbid: Vec<String>,
 }
 
@@ -78,16 +96,24 @@ impl StaticFiles {
     /// A relative `root` resolves against the process working directory.
     /// `forbid` holds ASCII case-insensitive file-name suffixes with a leading dot.
     pub fn new(root: PathBuf, forbid: Vec<String>) -> Self {
-        Self {
-            // The URL space belongs to PHP, so a directory URL is the app's route, not an
-            // implicit index.html.
-            dir: ServeDir::with_backend(root, CachingBackend::default())
-                .append_index_html_on_directories(false)
-                // ServeDir has no multipart/byteranges, so a multi-range request gets the
-                // whole file, not 416.
-                .ignore_multi_range_requests(true),
-            forbid,
-        }
+        // The URL space belongs to PHP, so a directory URL is the app's route, not an
+        // implicit index.html. ServeDir has no multipart/byteranges, so a multi-range
+        // request gets the whole file, not 416.
+        let dir = match rapira_bundle::vfs() {
+            Some(vfs) if root.to_str().is_some_and(|s| vfs.is_under_mount(s, None)) => {
+                StaticDir::Vfs(
+                    ServeDir::with_backend(root, VfsBackend::new(vfs))
+                        .append_index_html_on_directories(false)
+                        .ignore_multi_range_requests(true),
+                )
+            }
+            _ => StaticDir::Disk(
+                ServeDir::with_backend(root, CachingBackend::default())
+                    .append_index_html_on_directories(false)
+                    .ignore_multi_range_requests(true),
+            ),
+        };
+        Self { dir, forbid }
     }
 
     /// The check runs on the decoded path because ServeDir percent-decodes before it reads
