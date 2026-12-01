@@ -211,6 +211,16 @@ workers = 1
     assert_eq!(v["ro_unlink"], true);
     assert_eq!(v["ro_mkdir"], true);
     assert_eq!(v["ro_rename"], true);
+    assert_eq!(v["ro_touch"], true, "{v}");
+    assert_eq!(v["ro_chmod"], true, "{v}");
+    assert_eq!(v["ro_chown"], true, "{v}");
+    assert_eq!(v["ro_lchown"], true, "{v}");
+    assert_eq!(v["ro_chgrp"], true, "{v}");
+    assert_eq!(v["ro_lchgrp"], true, "{v}");
+    assert_eq!(v["ro_symlink_dest"], true, "{v}");
+    assert_eq!(v["ro_link_src"], true, "{v}");
+    assert_eq!(v["ro_link_dest"], true, "{v}");
+    assert_eq!(v["host_symlink_to_vfs"], true, "{v}");
     assert_eq!(v["host_write_ok"], true);
     assert_eq!(v["host_read"], "host-ok");
     assert_eq!(v["chdir_tmp_ok"], true);

@@ -141,6 +141,28 @@ while (true) {
     $jitSupported = is_array($op) && isset($op['jit']) && is_array($op['jit']);
     $jitEnabled = $jitSupported && (($op['jit']['enabled'] ?? false) === true);
 
+    // Read-only metadata and link builtins must fail with EROFS on /app.
+    $roBuiltin = static function (callable $fn): bool {
+        error_clear_last();
+        $ok = $fn();
+        $msg = (string) (error_get_last()['message'] ?? '');
+        return $ok === false && str_contains($msg, 'Read-only file system');
+    };
+    $roTouch = $roBuiltin(static fn (): bool => @touch('/app/worker.php'));
+    $roChmod = $roBuiltin(static fn (): bool => @chmod('/app/worker.php', 0644));
+    $roChown = $roBuiltin(static fn (): bool => @chown('/app/worker.php', 0));
+    $roLchown = $roBuiltin(static fn (): bool => @lchown('/app/downloads/sub/link.bin', 0));
+    $roChgrp = $roBuiltin(static fn (): bool => @chgrp('/app/worker.php', 0));
+    $roLchgrp = $roBuiltin(static fn (): bool => @lchgrp('/app/downloads/sub/link.bin', 0));
+    $roSymlinkDest = $roBuiltin(static fn (): bool => @symlink($tmpDir, '/app/new-link'));
+    $roLinkSrc = $roBuiltin(static fn (): bool => @link('/app/worker.php', $tmpDir . '/vfs-hardlink'));
+    $roLinkDest = $roBuiltin(static fn (): bool => @link($tmpDir, '/app/new-hardlink'));
+    $hostSymlinkPath = $tmpDir . '/to-vfs-link';
+    $hostSymlinkToVfs = symlink('/app/worker.php', $hostSymlinkPath);
+    if ($hostSymlinkToVfs) {
+        unlink($hostSymlinkPath);
+    }
+
     $payload = [
         'cwd' => $origCwd,
         'file_exists_hit' => file_exists('/app/worker.php'),
@@ -174,6 +196,16 @@ while (true) {
         'ro_unlink' => @unlink('/app/worker.php') === false,
         'ro_mkdir' => @mkdir('/app/newdir') === false,
         'ro_rename' => @rename('/app/worker.php', '/app/other.php') === false,
+        'ro_touch' => $roTouch,
+        'ro_chmod' => $roChmod,
+        'ro_chown' => $roChown,
+        'ro_lchown' => $roLchown,
+        'ro_chgrp' => $roChgrp,
+        'ro_lchgrp' => $roLchgrp,
+        'ro_symlink_dest' => $roSymlinkDest,
+        'ro_link_src' => $roLinkSrc,
+        'ro_link_dest' => $roLinkDest,
+        'host_symlink_to_vfs' => $hostSymlinkToVfs,
         'host_write_ok' => $hostWriteOk,
         'host_read' => $hostRead,
         'chdir_tmp_ok' => $chdirTmpOk,
