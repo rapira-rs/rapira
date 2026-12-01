@@ -91,33 +91,62 @@ fn open_send_file(
     offset: u64,
     length: Option<u64>,
 ) -> Result<FileSlice, &'static CStr> {
+    use std::borrow::Cow;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+
+    if let Some(vfs) = rapira_bundle::vfs()
+        && let Ok(raw) = std::str::from_utf8(path)
+    {
+        let cwd_str = cwd.and_then(|c| c.to_str().ok());
+        let lookup = if raw.starts_with('/') {
+            vfs.lookup(raw, None, true)
+        } else if let Some(c) = cwd_str {
+            match vfs.lookup(raw, Some(c), true) {
+                rapira_bundle::VfsLookup::Outside if raw.contains("..") => {
+                    let joined = Path::new(c).join(raw);
+                    joined
+                        .to_str()
+                        .map_or(rapira_bundle::VfsLookup::Outside, |s| {
+                            vfs.lookup(s, None, true)
+                        })
+                }
+                other => other,
+            }
+        } else {
+            vfs.lookup(raw, None, true)
+        };
+        match lookup {
+            rapira_bundle::VfsLookup::Outside => {}
+            rapira_bundle::VfsLookup::NotFound | rapira_bundle::VfsLookup::Loop => {
+                return Err(c"no readable file at the path");
+            }
+            rapira_bundle::VfsLookup::Found { canonical, node } => {
+                if !under_root(Path::new(canonical)) {
+                    return Err(c"the path is outside the configured sendfile root");
+                }
+                let rapira_bundle::VfsNode::File { data, meta } = node else {
+                    return Err(c"not a regular file");
+                };
+                let len = slice_length(meta.size, offset, length)?;
+                let start = offset as usize;
+                let end = start + len as usize;
+                return Ok(FileSlice {
+                    source: SendSource::Memory(data.slice(start..end)),
+                    len,
+                });
+            }
+        }
+    }
+
     let path = Path::new(OsStr::from_bytes(path));
-    let joined = match cwd {
-        Some(cwd) => Path::new(OsStr::from_bytes(cwd.to_bytes())).join(path),
-        None => path.to_path_buf(),
+    let joined: Cow<'_, Path> = match cwd {
+        Some(cwd) => Cow::Owned(Path::new(OsStr::from_bytes(cwd.to_bytes())).join(path)),
+        None => Cow::Borrowed(path),
     };
-    let canonical =
-        rapira_bundle::canonicalize(&joined).map_err(|_| c"no readable file at the path")?;
+    let canonical = std::fs::canonicalize(&*joined).map_err(|_| c"no readable file at the path")?;
     if !under_root(&canonical) {
         return Err(c"the path is outside the configured sendfile root");
-    }
-    if let Some(res) = rapira_bundle::vfs_open_file(&canonical) {
-        let (bytes, meta) = res.map_err(|err| {
-            if err.kind() == std::io::ErrorKind::IsADirectory {
-                c"not a regular file"
-            } else {
-                c"no readable file at the path"
-            }
-        })?;
-        let len = slice_length(meta.size, offset, length)?;
-        let start = offset as usize;
-        let end = start + len as usize;
-        return Ok(FileSlice {
-            source: SendSource::Memory(bytes.slice(start..end)),
-            len,
-        });
     }
     let file = std::fs::File::open(&canonical).map_err(|_| c"no readable file at the path")?;
     let meta = file
