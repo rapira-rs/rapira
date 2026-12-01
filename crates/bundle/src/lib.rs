@@ -20,9 +20,6 @@ pub use vfs::{
     GLOB_ONLYDIR, GlobLookup, Vfs, VfsDirError, VfsLookup, VfsMeta, VfsNode,
 };
 
-/// Section name embedded into ELF and Mach-O executables via `libsui`.
-pub const SECTION_NAME: &str = "rapira_app";
-
 static ACTIVE_VFS: OnceLock<Vfs> = OnceLock::new();
 
 /// Installs the process-global in-memory VFS from a decoded bundle.

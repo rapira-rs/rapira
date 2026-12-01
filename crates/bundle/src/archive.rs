@@ -11,12 +11,12 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const MAGIC: &[u8; 16] = b"RAPIRA_BUNDLE\0\0\0";
+pub(crate) const MAGIC: &[u8; 16] = b"RAPIRA_BUNDLE\0\0\0";
 const FORMAT_VERSION: u32 = 1;
-const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SYMLINK_DEPTH: usize = 40;
 /// Upper bound on uncompressed bundle payload size (1 GiB).
-const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 

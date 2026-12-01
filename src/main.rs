@@ -101,7 +101,8 @@ fn main() -> anyhow::Result<()> {
                         .map(PathBuf::from)
                 });
                 let (config_path, php_ini) = if let Some(extract_dir) = extract_dir {
-                    let extracted = rapira_bundle::extract_to_dir(raw, &extract_dir)?;
+                    let extracted = rapira_bundle::extract_to_dir(&raw, &extract_dir)?;
+                    drop(raw);
                     let php_ini = match extracted.php_ini {
                         Some(path) => rapira_sapi::PhpIni::File(path),
                         None => rapira_sapi::PhpIni::Isolated,
@@ -112,7 +113,8 @@ fn main() -> anyhow::Result<()> {
                         rapira_sapi::PHP_VERSION_ID >= 80500,
                         "in-memory VFS requires PHP 8.5 or later; use --extract-dir or RAPIRA_EXTRACT_DIR"
                     );
-                    let bundle = rapira_bundle::decode(raw)?;
+                    let bundle = rapira_bundle::decode(&raw)?;
+                    drop(raw);
                     let vfs = rapira_bundle::init_vfs(bundle);
                     let config_path = PathBuf::from(vfs.config_path());
                     let php_ini = match vfs.php_ini_path() {
