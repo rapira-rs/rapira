@@ -287,6 +287,15 @@ pub struct Spawn {
     env: Vec<(String, String)>,
     /// The RUST_LOG filter; None removes RUST_LOG from the environment, so the `[log]` section sets the filter.
     rust_log: Option<String>,
+    /// When set, runs a packed `rapira` executable directly instead of staging `rapira.toml`.
+    packed: Option<PackedRun>,
+}
+
+struct PackedRun {
+    bin: PathBuf,
+    pool: &'static str,
+    args: Vec<String>,
+    work_dir: Option<PathBuf>,
 }
 
 /// The `[http]` pool of a [`Spawn`].
@@ -334,6 +343,20 @@ impl Spawn {
         }
     }
 
+    /// A packed `rapira` executable whose embedded config starts `pool`.
+    pub fn packed(bin: impl Into<PathBuf>, pool: &'static str) -> Spawn {
+        Spawn {
+            packed: Some(PackedRun {
+                bin: bin.into(),
+                pool,
+                args: Vec::new(),
+                work_dir: None,
+            }),
+            phprc: false,
+            ..Spawn::empty()
+        }
+    }
+
     fn empty() -> Spawn {
         let ini = tests::fixture("ini/shared/php.ini");
         Spawn {
@@ -354,6 +377,7 @@ impl Spawn {
             phprc: true,
             env: Vec::new(),
             rust_log: Some("info".to_owned()),
+            packed: None,
         }
     }
 
@@ -463,8 +487,31 @@ impl Spawn {
         self
     }
 
+    /// CLI arguments passed to a [`Spawn::packed`] executable.
+    pub fn args<I, S>(mut self, args: I) -> Spawn
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        if let Some(packed) = &mut self.packed {
+            packed.args.extend(args.into_iter().map(Into::into));
+        }
+        self
+    }
+
+    /// Working directory for a [`Spawn::packed`] executable.
+    pub fn work_dir(mut self, dir: impl Into<PathBuf>) -> Spawn {
+        if let Some(packed) = &mut self.packed {
+            packed.work_dir = Some(dir.into());
+        }
+        self
+    }
+
     /// Starts the server and waits for its first listener. Use [`wait_serving`] to wait for PHP.
-    pub fn spawn(self) -> Server {
+    pub fn spawn(mut self) -> Server {
+        if let Some(packed) = self.packed.take() {
+            return self.spawn_packed(packed);
+        }
         let grpc_port = Cell::new(0);
         let dir = scratch_dir();
         let render = self.stage(&dir, &grpc_port);
@@ -479,6 +526,49 @@ impl Spawn {
             });
         }
         srv
+    }
+
+    fn spawn_packed(&self, packed: PackedRun) -> Server {
+        let dir = packed.work_dir.unwrap_or_else(scratch_dir);
+        std::fs::create_dir_all(&dir).expect("create packed work_dir");
+        let log = File::create(dir.join("server.log")).expect("create server.log");
+        let mut cmd = Command::new(&packed.bin);
+        cmd.args(&packed.args)
+            .current_dir(&dir)
+            .env_remove("PHPRC")
+            .env_remove("RAPIRA_EXTRACT_DIR")
+            .stdin(Stdio::null());
+        match &self.rust_log {
+            Some(v) => cmd.env("RUST_LOG", v),
+            None => cmd.env_remove("RUST_LOG"),
+        };
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .stdout(Stdio::from(log.try_clone().expect("clone log fd")))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn packed binary {}: {e}", packed.bin.display()));
+        let listen = ListenAddr::Tcp(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let Some(ListenAddr::Tcp(addr)) = wait_for_listener(listen, packed.pool, &dir, &mut child)
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let tail = log_tail(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!(
+                "packed binary did not bind {} within {BOOT:?}\n{tail}",
+                packed.pool
+            );
+        };
+        Server {
+            child,
+            addr,
+            dir,
+            first_pool: packed.pool,
+            grpc: (packed.pool == "grpc").then_some(ListenAddr::Tcp(addr)),
+        }
     }
 
     fn first_pool(&self) -> &'static str {
@@ -592,8 +682,8 @@ fn stage_dir(dir: &Path, sub: &str, fixture: &Path) -> String {
 }
 
 /// Port zero takes its bound address from the listener log.
-pub fn logged_tcp_addr_in(log_path: &Path, pool: &str) -> Option<SocketAddr> {
-    let log = std::fs::read_to_string(log_path).ok()?;
+fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
+    let log = std::fs::read_to_string(dir.join("server.log")).ok()?;
     let prefix = format!("{pool}: listening on ");
     log.lines().find_map(|line| {
         if let Some((_, addr)) = line.split_once(&prefix) {
@@ -609,11 +699,6 @@ pub fn logged_tcp_addr_in(log_path: &Path, pool: &str) -> Option<SocketAddr> {
             .parse()
             .ok()
     })
-}
-
-/// Port zero takes its bound address from the listener log.
-fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
-    logged_tcp_addr_in(&dir.join("server.log"), pool)
 }
 
 fn wait_for_listener(

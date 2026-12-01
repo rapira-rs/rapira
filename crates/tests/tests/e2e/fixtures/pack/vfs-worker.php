@@ -1,0 +1,209 @@
+<?php
+declare(strict_types=1);
+
+require_once '/app/src/helper.php';
+set_include_path('/app/src');
+require_once 'inc.php';
+
+$d = \Rapira\get_dispatcher();
+while (true) {
+    try {
+        $ex = $d->receive();
+    } catch (\Rapira\Exception\ClosedException) {
+        break;
+    }
+    $path = parse_url($ex->getRequest()->target, PHP_URL_PATH);
+    if ($path === '/sendfile') {
+        $ex->sendFile('/app/downloads/report.bin', 4, 6);
+        continue;
+    }
+    if ($path === '/sendfile-rel') {
+        $ex->sendFile('downloads/sub/link.bin');
+        continue;
+    }
+    if ($path === '/sub/secret.php') {
+        $ex->writeHead(200, ['content-type' => ['text/plain']]);
+        $ex->writeBody('routed-to-php');
+        continue;
+    }
+    if ($path === '/open-basedir') {
+        ini_set('open_basedir', '/');
+        $rootObdSet = ini_get('open_basedir') === '/';
+        $rootAllowsVfs = $rootObdSet && is_array(@scandir('/app/public')) && file_exists('/app/worker.php');
+        ini_set('open_basedir', '/app/public');
+        $publicObdSet = ini_get('open_basedir') === '/app/public';
+        $blockedScandir = $publicObdSet && @scandir('/app/config') === false;
+        $allowedScandir = $publicObdSet && is_array(@scandir('/app/public'));
+        $blockedGlob = $publicObdSet && @glob('/app/config/*') === false;
+        $allowedGlob = glob('/app/public/*.txt');
+        $blockedGlobIter = (new GlobIterator('/app/config/*'))->count();
+        $allowedGlobIter = (new GlobIterator('/app/public/*.txt'))->count();
+        $blockedReadlink = $publicObdSet && @readlink('/app/downloads/sub/link.bin') === false;
+        $blockedSplRealpath = $publicObdSet && @(new SplFileInfo('/app/downloads/sub/link.bin'))->getRealPath() === false;
+        $ex->writeHead(200, ['content-type' => ['application/json']]);
+        $ex->writeBody(json_encode([
+            'root_allows_vfs' => $rootAllowsVfs,
+            'blocked_scandir' => $blockedScandir,
+            'allowed_scandir' => $allowedScandir,
+            'blocked_glob' => $blockedGlob,
+            'allowed_glob' => $allowedGlob,
+            'blocked_glob_iter' => $blockedGlobIter,
+            'allowed_glob_iter' => $allowedGlobIter,
+            'blocked_readlink' => $blockedReadlink,
+            'blocked_spl_realpath' => $blockedSplRealpath,
+        ], JSON_THROW_ON_ERROR));
+        continue;
+    }
+
+    // Isolated host workspace write and chdir coexistence check.
+    $tmpDir = realpath((string) getenv('RAPIRA_TEST_HOST_DIR'));
+    $tmpFile = $tmpDir . '/host-probe.tmp';
+    $hostWriteOk = file_put_contents($tmpFile, 'host-ok') === 7;
+    $hostRead = file_get_contents($tmpFile);
+    unlink($tmpFile);
+
+    $origCwd = getcwd();
+    $chdirTmpOk = chdir($tmpDir);
+    $cwdAfterTmp = getcwd();
+    $chdirConfigOk = chdir('/app/config');
+    $cwdAfterConfig = getcwd();
+    $relReadFromConfig = trim((string) file_get_contents('settings.ini'));
+    $chdirBackOk = chdir('/app');
+
+    // Exact-length fread keeps feof false until a zero-byte read hits EOF.
+    $efh = fopen('/app/config/settings.ini', 'rb');
+    $exactLen = filesize('/app/config/settings.ini');
+    $exactRead = fread($efh, $exactLen);
+    $feofAfterExact = feof($efh);
+    $extraRead = fread($efh, 1);
+    $feofAfterExtra = feof($efh);
+    fclose($efh);
+
+    // Read-only seek beyond EOF and failed-seek position preservation.
+    $fh = fopen('/app/config/settings.ini', 'rb');
+    $seekBeyondOk = fseek($fh, 100, SEEK_SET) === 0;
+    $seekBeyondPos = ftell($fh);
+    $readBeyondEof = fread($fh, 10);
+    $seekNegRejected = fseek($fh, -1, SEEK_SET) === -1;
+    $seekPosAfterNeg = ftell($fh);
+    $seekCurAfterNeg = fseek($fh, 0, SEEK_CUR) === 0;
+    fclose($fh);
+
+    // include from VFS CWD with include_path='.' does not fall through to host CWD.
+    $prevIncPath = get_include_path();
+    set_include_path('.');
+    $hostCwdIncludeLeaked = (@include 'host-cwd-only.php') !== false;
+
+    // USE_PATH fopen from VFS CWD falls back to host include_path entries.
+    $hostIncFile = $tmpDir . '/host-inc.txt';
+    file_put_contents($hostIncFile, 'host-inc-ok');
+    set_include_path('.' . PATH_SEPARATOR . $tmpDir);
+    $incFh = fopen('host-inc.txt', 'rb', true);
+    $hostIncRead = is_resource($incFh) ? stream_get_contents($incFh) : false;
+    if (is_resource($incFh)) { fclose($incFh); }
+    set_include_path($prevIncPath);
+    unlink($hostIncFile);
+
+    // GlobIterator checks.
+    $git = new GlobIterator('/app/config/packages/*.yaml');
+    $globIterItems = [];
+    foreach ($git as $fi) {
+        $globIterItems[] = [
+            'pathname' => $fi->getPathname(),
+            'realpath' => $fi->getRealPath(),
+            'readable' => $fi->isReadable(),
+            'writable' => $fi->isWritable(),
+            'is_file' => $fi->isFile(),
+            'size' => $fi->getSize(),
+        ];
+    }
+
+    // RecursiveDirectoryIterator check.
+    $recPaths = [];
+    $rit = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator('/app/config', FilesystemIterator::SKIP_DOTS)
+    );
+    foreach ($rit as $fi) {
+        $recPaths[] = $fi->getPathname();
+    }
+    sort($recPaths);
+
+    // SplFileInfo and SplFileObject checks.
+    $linkInfo = new SplFileInfo('/app/downloads/sub/link.bin');
+    $iniObj = new SplFileObject('/app/config/settings.ini', 'r');
+    $firstIniLine = trim((string) $iniObj->fgets());
+
+    // OPcache and JIT status.
+    $op = function_exists('opcache_get_status') ? opcache_get_status(true) : false;
+    $opEnabled = is_array($op) && ($op['opcache_enabled'] ?? false) === true;
+    $opScripts = is_array($op) && isset($op['scripts']) ? array_keys($op['scripts']) : [];
+    $opHits = is_array($op) ? ($op['opcache_statistics']['hits'] ?? 0) : -1;
+    $jitSupported = is_array($op) && isset($op['jit']) && is_array($op['jit']);
+    $jitEnabled = $jitSupported && (($op['jit']['enabled'] ?? false) === true);
+
+    $payload = [
+        'cwd' => $origCwd,
+        'file_exists_hit' => file_exists('/app/worker.php'),
+        'file_exists_miss' => file_exists('/app/missing.php'),
+        'is_readable' => is_readable('/app/worker.php'),
+        'is_writable' => is_writable('/app/worker.php'),
+        'is_writeable' => is_writeable('/app/worker.php'),
+        'is_file' => is_file('/app/worker.php'),
+        'is_dir' => is_dir('/app/config'),
+        'is_link' => is_link('/app/downloads/sub/link.bin'),
+        'uid' => fileowner('/app/worker.php'),
+        'gid' => filegroup('/app/worker.php'),
+        'realpath' => realpath('/app/downloads/sub/link.bin'),
+        'readlink' => readlink('/app/downloads/sub/link.bin'),
+        'link_contents' => file_get_contents('/app/downloads/sub/link.bin'),
+        'parse_ini' => parse_ini_file('/app/config/settings.ini'),
+        'scandir' => scandir('/app/config/packages'),
+        'glob_brace' => glob('/app/config/packages/*.{yaml,yml}', GLOB_BRACE),
+        'glob_iter_count' => $git->count(),
+        'glob_iter_items' => $globIterItems,
+        'rec_paths' => $recPaths,
+        'spl_link_readable' => $linkInfo->isReadable(),
+        'spl_link_writable' => $linkInfo->isWritable(),
+        'spl_link_realpath' => $linkInfo->getRealPath(),
+        'spl_link_target' => $linkInfo->getLinkTarget(),
+        'spl_file_line' => $firstIniLine,
+        'helper' => helper_value(),
+        'inc' => inc_value(),
+        'ro_fopen' => @fopen('/app/new.txt', 'w') === false,
+        'ro_put' => @file_put_contents('/app/worker.php', 'x') === false,
+        'ro_unlink' => @unlink('/app/worker.php') === false,
+        'ro_mkdir' => @mkdir('/app/newdir') === false,
+        'ro_rename' => @rename('/app/worker.php', '/app/other.php') === false,
+        'host_write_ok' => $hostWriteOk,
+        'host_read' => $hostRead,
+        'chdir_tmp_ok' => $chdirTmpOk,
+        'cwd_after_tmp' => $cwdAfterTmp === $tmpDir,
+        'chdir_config_ok' => $chdirConfigOk,
+        'cwd_after_config' => $cwdAfterConfig,
+        'rel_read_from_config' => $relReadFromConfig,
+        'chdir_back_ok' => $chdirBackOk,
+        'exact_read' => trim((string) $exactRead),
+        'feof_after_exact' => $feofAfterExact,
+        'extra_read' => $extraRead,
+        'feof_after_extra' => $feofAfterExtra,
+        'seek_beyond_ok' => $seekBeyondOk,
+        'seek_beyond_pos' => $seekBeyondPos,
+        'read_beyond_eof' => $readBeyondEof,
+        'seek_neg_rejected' => $seekNegRejected,
+        'seek_pos_after_neg' => $seekPosAfterNeg,
+        'seek_cur_after_neg' => $seekCurAfterNeg,
+        'host_cwd_include_leaked' => $hostCwdIncludeLeaked,
+        'host_inc_read' => $hostIncRead,
+        'precision' => ini_get('precision'),
+        'opcache_validate_timestamps' => ini_get('opcache.validate_timestamps'),
+        'op_enabled' => $opEnabled,
+        'op_has_worker' => in_array('/app/worker.php', $opScripts, true),
+        'op_has_helper' => in_array('/app/src/helper.php', $opScripts, true),
+        'op_hits' => $opHits,
+        'jit_supported' => $jitSupported,
+        'jit_enabled' => $jitEnabled,
+    ];
+
+    $ex->writeHead(200, ['content-type' => ['application/json']]);
+    $ex->writeBody(json_encode($payload, JSON_THROW_ON_ERROR));
+}
