@@ -453,19 +453,6 @@ impl VfsBackend {
     pub(crate) fn new(vfs: &'static rapira_bundle::Vfs) -> Self {
         Self { vfs }
     }
-
-    fn lookup(&self, path: &Path) -> io::Result<&'static rapira_bundle::VfsNode> {
-        let raw = path
-            .to_str()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        match self.vfs.lookup(raw, None, true) {
-            rapira_bundle::VfsLookup::Found { node, .. } => Ok(node),
-            rapira_bundle::VfsLookup::NotFound | rapira_bundle::VfsLookup::Outside => {
-                Err(io::Error::from(io::ErrorKind::NotFound))
-            }
-            rapira_bundle::VfsLookup::Loop => Err(io::Error::other("symlink loop")),
-        }
-    }
 }
 
 impl Backend for VfsBackend {
@@ -475,21 +462,23 @@ impl Backend for VfsBackend {
     type MetadataFuture = Ready<io::Result<CachedMeta>>;
 
     fn metadata(&self, path: PathBuf) -> Self::MetadataFuture {
-        ready(
-            self.lookup(&path)
-                .map(|node| CachedMeta::from_vfs(node.meta())),
-        )
+        let res = self
+            .vfs
+            .lookup_io(&path)
+            .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::NotFound)))
+            .map(|(_, node)| CachedMeta::from_vfs(node.meta()));
+        ready(res)
     }
 
     fn open(&self, path: PathBuf) -> Self::OpenFuture {
-        let res = self.lookup(&path).and_then(|node| match node {
-            rapira_bundle::VfsNode::File { data, meta } => Ok(VfsFile {
-                cursor: Cursor::new(data.clone()),
-                meta: CachedMeta::from_vfs(*meta),
-            }),
-            rapira_bundle::VfsNode::Dir { .. } => Err(io::Error::from(io::ErrorKind::IsADirectory)),
-            rapira_bundle::VfsNode::Symlink { .. } => Err(io::Error::other("symlink loop")),
-        });
+        let res = self
+            .vfs
+            .open_file_io(&path)
+            .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::NotFound)))
+            .map(|(data, meta)| VfsFile {
+                cursor: Cursor::new(data),
+                meta: CachedMeta::from_vfs(meta),
+            });
         ready(res)
     }
 }

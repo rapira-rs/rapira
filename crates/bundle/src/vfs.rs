@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io;
+use std::path::Path;
 
 use bytes::Bytes;
 
@@ -303,10 +305,30 @@ impl Vfs {
         false
     }
 
-    /// Resolves `raw` component-by-component, following symlinks before applying `..`
-    /// (both in the caller's path and inside symlink targets).
+    /// Resolves `raw` component-by-component and follows symlinks before applying `..`.
     pub fn lookup(&self, raw: &str, cwd: Option<&str>, follow_last: bool) -> VfsLookup<'_> {
         self.lookup_with_hops(raw, cwd, follow_last, 0).0
+    }
+
+    /// Resolves `path` in the VFS and maps errors to `io::Error`, returning `None` when outside `/app`.
+    pub fn lookup_io(&self, path: &Path) -> Option<io::Result<(&str, &VfsNode)>> {
+        let raw = path.to_str()?;
+        match self.lookup(raw, None, true) {
+            VfsLookup::Outside => None,
+            VfsLookup::NotFound => Some(Err(io::Error::from(io::ErrorKind::NotFound))),
+            VfsLookup::Loop => Some(Err(io::Error::other("symlink loop"))),
+            VfsLookup::Found { canonical, node } => Some(Ok((canonical, node))),
+        }
+    }
+
+    /// Opens a regular file from the VFS, returning `None` when `path` lies outside `/app`.
+    pub fn open_file_io(&self, path: &Path) -> Option<io::Result<(Bytes, VfsMeta)>> {
+        let res = self.lookup_io(path)?;
+        Some(res.and_then(|(_, node)| match node {
+            VfsNode::File { data, meta } => Ok((data.clone(), *meta)),
+            VfsNode::Dir { .. } => Err(io::Error::from(io::ErrorKind::IsADirectory)),
+            VfsNode::Symlink { .. } => Err(io::Error::other("symlink loop")),
+        }))
     }
 
     /// Fast lookup for a normalized absolute path (`candidate`) with no `.`, `..`, or `//`.

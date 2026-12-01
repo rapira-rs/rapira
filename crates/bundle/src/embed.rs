@@ -2,8 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::offset_of;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use anyhow::{Context, bail, ensure};
 use object::macho::{
@@ -15,6 +14,7 @@ use object::{Endianness, LittleEndian};
 use sha2::{Digest, Sha256};
 
 use crate::archive::{MAGIC, MAX_MANIFEST_BYTES, MAX_PAYLOAD_BYTES};
+use crate::temp;
 
 const TRAILER_MAGIC: &[u8; 16] = b"RAPIRA_TRAILER\0\0";
 const TRAILER_LEN: usize = 8 + TRAILER_MAGIC.len();
@@ -44,19 +44,26 @@ const MACHO_LINKEDIT_DATA_SIZE: usize = size_of::<LinkeditDataCommand<LittleEndi
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MAX_MACHO_CMDS_SIZE: usize = 1024 * 1024;
 
-static EMBED_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempFileGuard {
-    path: PathBuf,
-    active: bool,
+struct TextSegment {
+    fileoff: u64,
+    filesize: u64,
 }
 
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
+struct LinkeditSegment {
+    cmd_off: usize,
+    fileoff: u64,
+}
+
+struct CodeSigCmd {
+    cmd_off: usize,
+    dataoff: usize,
+    datasize: usize,
+}
+
+struct SymtabCmdInfo {
+    cmd_off: usize,
+    stroff: usize,
+    strsize: usize,
 }
 
 /// Embeds `bundle_bytes` into a copy of `base_binary` and writes the packed executable atomically to `output`.
@@ -74,45 +81,31 @@ pub fn embed_into_binary(
     fs::create_dir_all(parent)
         .with_context(|| format!("creating output directory {}", parent.display()))?;
 
-    let pid = std::process::id();
-    let (mut file, mut guard) = loop {
-        let seq = EMBED_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".rapira-pack-{pid}-{seq}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(f) => {
-                break (
-                    f,
-                    TempFileGuard {
-                        path: tmp_path,
-                        active: true,
-                    },
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("creating temporary output {}", tmp_path.display()));
-            }
-        }
-    };
+    let (mut file, mut guard) =
+        temp::create_unique(parent, ".rapira-pack-", ".tmp", false, |tmp_path| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(tmp_path)
+        })
+        .map_err(|(tmp_path, e)| {
+            anyhow::Error::new(e)
+                .context(format!("creating temporary output {}", tmp_path.display()))
+        })?;
 
     file.write_all(&out_bytes)
-        .with_context(|| format!("writing packed binary {}", guard.path.display()))?;
+        .with_context(|| format!("writing packed binary {}", guard.path().display()))?;
     file.sync_all()
-        .with_context(|| format!("syncing packed binary {}", guard.path.display()))?;
+        .with_context(|| format!("syncing packed binary {}", guard.path().display()))?;
     drop(file);
 
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&guard.path, fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("setting executable bit on {}", guard.path.display()))?;
+    fs::set_permissions(guard.path(), fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("setting executable bit on {}", guard.path().display()))?;
 
-    fs::rename(&guard.path, output)
+    fs::rename(guard.path(), output)
         .with_context(|| format!("moving packed binary to {}", output.display()))?;
-    guard.active = false;
+    guard.disarm();
     Ok(())
 }
 
@@ -199,10 +192,10 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
         .filter(|&end| end <= base_binary.len())
         .ok_or_else(|| anyhow::anyhow!("Mach-O load commands exceed file size"))?;
 
-    let mut text_seg: Option<(u64, u64)> = None;
-    let mut linkedit: Option<(usize, u64)> = None;
-    let mut code_sig: Option<(usize, usize, usize)> = None;
-    let mut symtab: Option<(usize, usize, usize)> = None;
+    let mut text_seg: Option<TextSegment> = None;
+    let mut linkedit: Option<LinkeditSegment> = None;
+    let mut code_sig: Option<CodeSigCmd> = None;
+    let mut symtab: Option<SymtabCmdInfo> = None;
     let mut min_data_off = base_binary.len();
 
     let mut off = MACHO_HEADER_SIZE;
@@ -254,9 +247,12 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
                     }
                 }
                 if segname_eq(segname, b"__TEXT") {
-                    text_seg = Some((fileoff, filesize));
+                    text_seg = Some(TextSegment { fileoff, filesize });
                 } else if segname_eq(segname, b"__LINKEDIT") {
-                    linkedit = Some((off, fileoff));
+                    linkedit = Some(LinkeditSegment {
+                        cmd_off: off,
+                        fileoff,
+                    });
                 }
             }
             macho::LC_CODE_SIGNATURE => {
@@ -272,7 +268,11 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
                     base_binary,
                     off + offset_of!(LinkeditDataCommand<LittleEndian>, datasize),
                 )? as usize;
-                code_sig = Some((off, dataoff, datasize));
+                code_sig = Some(CodeSigCmd {
+                    cmd_off: off,
+                    dataoff,
+                    datasize,
+                });
             }
             macho::LC_SYMTAB => {
                 ensure!(
@@ -287,28 +287,32 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
                     base_binary,
                     off + offset_of!(SymtabCommand<LittleEndian>, strsize),
                 )? as usize;
-                symtab = Some((off, stroff, strsize));
+                symtab = Some(SymtabCmdInfo {
+                    cmd_off: off,
+                    stroff,
+                    strsize,
+                });
             }
             _ => {}
         }
         off += cmdsize;
     }
 
-    let (text_fileoff, text_filesize) =
+    let text_seg =
         text_seg.ok_or_else(|| anyhow::anyhow!("Mach-O binary is missing __TEXT segment"))?;
-    let (linkedit_cmd_off, linkedit_fileoff) =
+    let linkedit =
         linkedit.ok_or_else(|| anyhow::anyhow!("Mach-O binary is missing __LINKEDIT segment"))?;
     let linkedit_fileoff_usize =
-        usize::try_from(linkedit_fileoff).context("Mach-O __LINKEDIT offset overflow")?;
+        usize::try_from(linkedit.fileoff).context("Mach-O __LINKEDIT offset overflow")?;
 
     let (pre_sig_end, cs_cmd_off, add_cs_cmd) = match code_sig {
-        Some((cs_off, old_sig_off, old_sig_size)) => {
+        Some(sig) => {
             ensure!(
-                old_sig_off >= linkedit_fileoff_usize
-                    && old_sig_off.saturating_add(old_sig_size) <= base_binary.len(),
+                sig.dataoff >= linkedit_fileoff_usize
+                    && sig.dataoff.saturating_add(sig.datasize) <= base_binary.len(),
                 "Mach-O LC_CODE_SIGNATURE points outside __LINKEDIT"
             );
-            (old_sig_off, cs_off, false)
+            (sig.dataoff, sig.cmd_off, false)
         }
         None => {
             let new_cmds_end = cmds_end + MACHO_LINKEDIT_DATA_SIZE;
@@ -376,27 +380,27 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
     let new_linkedit_vmsize = align_up_u64(new_linkedit_filesize, page_align);
     write_u64_le(
         &mut out,
-        linkedit_cmd_off + offset_of!(SegmentCommand64<LittleEndian>, vmsize),
+        linkedit.cmd_off + offset_of!(SegmentCommand64<LittleEndian>, vmsize),
         new_linkedit_vmsize,
     );
     write_u64_le(
         &mut out,
-        linkedit_cmd_off + offset_of!(SegmentCommand64<LittleEndian>, filesize),
+        linkedit.cmd_off + offset_of!(SegmentCommand64<LittleEndian>, filesize),
         new_linkedit_filesize,
     );
 
     // When the string table ends right at the old signature (within 16-byte alignment padding),
     // extend strsize to new_sig_off so re-signing with `codesign --force` preserves the bundle.
-    if let Some((sym_off, stroff, strsize)) = symtab
-        && stroff >= linkedit_fileoff_usize
-        && let Some(str_end) = stroff.checked_add(strsize)
+    if let Some(sym) = symtab
+        && sym.stroff >= linkedit_fileoff_usize
+        && let Some(str_end) = sym.stroff.checked_add(sym.strsize)
         && pre_sig_end.checked_sub(str_end).is_some_and(|gap| gap < 16)
     {
         let new_strsize =
-            u32::try_from(new_sig_off - stroff).context("Mach-O string table size overflow")?;
+            u32::try_from(new_sig_off - sym.stroff).context("Mach-O string table size overflow")?;
         write_u32_le(
             &mut out,
-            sym_off + offset_of!(SymtabCommand<LittleEndian>, strsize),
+            sym.cmd_off + offset_of!(SymtabCommand<LittleEndian>, strsize),
             new_strsize,
         );
     }
@@ -427,8 +431,8 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
     out.extend_from_slice(&0u32.to_be_bytes()); // team_offset
     out.extend_from_slice(&0u32.to_be_bytes()); // spare3
     out.extend_from_slice(&0u64.to_be_bytes()); // code_limit64
-    out.extend_from_slice(&text_fileoff.to_be_bytes());
-    out.extend_from_slice(&text_filesize.to_be_bytes());
+    out.extend_from_slice(&text_seg.fileoff.to_be_bytes());
+    out.extend_from_slice(&text_seg.filesize.to_be_bytes());
     out.extend_from_slice(&CS_EXECSEG_MAIN_BINARY.to_be_bytes());
     out.extend_from_slice(CS_IDENT);
 

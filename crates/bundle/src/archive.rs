@@ -3,7 +3,6 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail, ensure};
@@ -11,14 +10,14 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::temp;
+
 pub(crate) const MAGIC: &[u8; 16] = b"RAPIRA_BUNDLE\0\0\0";
 const FORMAT_VERSION: u32 = 1;
 pub(crate) const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SYMLINK_DEPTH: usize = 40;
 /// Upper bound on uncompressed bundle payload size (1 GiB).
 pub(crate) const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024 * 1024;
-
-static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Options for packing a directory into a Rapira bundle.
 #[derive(Debug, Clone)]
@@ -279,24 +278,16 @@ pub fn extract_to_dir(data: &[u8], dest: &Path) -> anyhow::Result<ExtractedBundl
 
     let bundle = decode_payload(manifest, compressed)?;
 
-    let pid = std::process::id();
-    let stage_dir = loop {
-        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dest.join(format!(".tmp-{pid}-{seq}"));
-        match DirBuilder::new().mode(0o700).create(&candidate) {
-            Ok(()) => break candidate,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("creating staging directory {}", candidate.display())
-                });
-            }
-        }
-    };
-    let mut guard = StageDirGuard {
-        path: stage_dir.clone(),
-        active: true,
-    };
+    let ((), mut guard) = temp::create_unique(dest, ".tmp-", "", true, |candidate| {
+        DirBuilder::new().mode(0o700).create(candidate)
+    })
+    .map_err(|(candidate, e)| {
+        anyhow::Error::new(e).context(format!(
+            "creating staging directory {}",
+            candidate.display()
+        ))
+    })?;
+    let stage_dir = guard.path().to_path_buf();
 
     for entry in &bundle.manifest.entries {
         if matches!(entry.kind, EntryKind::Dir) {
@@ -351,7 +342,7 @@ pub fn extract_to_dir(data: &[u8], dest: &Path) -> anyhow::Result<ExtractedBundl
 
     match fs::rename(&stage_dir, &target_root) {
         Ok(()) => {
-            guard.active = false;
+            guard.disarm();
             Ok(make_extracted(target_root, &bundle.manifest))
         }
         // Another process published the same immutable bundle hash first.
@@ -365,19 +356,6 @@ pub fn extract_to_dir(data: &[u8], dest: &Path) -> anyhow::Result<ExtractedBundl
                 target_root.display()
             )
         }),
-    }
-}
-
-struct StageDirGuard {
-    path: PathBuf,
-    active: bool,
-}
-
-impl Drop for StageDirGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = fs::remove_dir_all(&self.path);
-        }
     }
 }
 

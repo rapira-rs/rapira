@@ -1,5 +1,6 @@
 mod archive;
 mod embed;
+mod temp;
 pub mod vfs;
 
 use std::io;
@@ -50,45 +51,22 @@ pub fn read_to_string(path: &Path) -> io::Result<String> {
     std::fs::read_to_string(path)
 }
 
-/// Resolves `path` in the active VFS when it targets the virtual mount, otherwise via `std::fs::canonicalize`.
+/// Resolves `path` in the active VFS when it targets `/app`, or calls `std::fs::canonicalize`.
 pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
-    if let Some(vfs) = vfs()
-        && let Some(raw) = path.to_str()
-    {
-        match vfs.lookup(raw, None, true) {
-            VfsLookup::Outside => {}
-            VfsLookup::NotFound => return Err(io::Error::from(io::ErrorKind::NotFound)),
-            VfsLookup::Loop => return Err(io::Error::other("symlink loop")),
-            VfsLookup::Found { canonical, .. } => return Ok(PathBuf::from(canonical)),
-        }
+    if let Some(res) = vfs().and_then(|v| v.lookup_io(path)) {
+        return res.map(|(canonical, _)| PathBuf::from(canonical));
     }
     std::fs::canonicalize(path)
 }
 
-/// Returns VFS metadata when `path` targets the active virtual mount, or `None` when outside `/app`.
+/// Returns VFS metadata when `path` targets `/app`, or `None` when outside `/app`.
 pub fn vfs_stat(path: &Path) -> Option<io::Result<VfsMeta>> {
-    let vfs = vfs()?;
-    let raw = path.to_str()?;
-    match vfs.lookup(raw, None, true) {
-        VfsLookup::Outside => None,
-        VfsLookup::NotFound => Some(Err(io::Error::from(io::ErrorKind::NotFound))),
-        VfsLookup::Loop => Some(Err(io::Error::other("symlink loop"))),
-        VfsLookup::Found { node, .. } => Some(Ok(node.meta())),
-    }
+    vfs()?
+        .lookup_io(path)
+        .map(|res| res.map(|(_, node)| node.meta()))
 }
 
-/// Opens a regular file from the active VFS when `path` targets `/app`, returning its bytes and metadata.
+/// Opens a regular file from the active VFS when `path` targets `/app`.
 pub fn vfs_open_file(path: &Path) -> Option<io::Result<(Bytes, VfsMeta)>> {
-    let vfs = vfs()?;
-    let raw = path.to_str()?;
-    match vfs.lookup(raw, None, true) {
-        VfsLookup::Outside => None,
-        VfsLookup::NotFound => Some(Err(io::Error::from(io::ErrorKind::NotFound))),
-        VfsLookup::Loop => Some(Err(io::Error::other("symlink loop"))),
-        VfsLookup::Found { node, .. } => match node {
-            VfsNode::File { data, meta } => Some(Ok((data.clone(), *meta))),
-            VfsNode::Dir { .. } => Some(Err(io::Error::from(io::ErrorKind::IsADirectory))),
-            VfsNode::Symlink { .. } => Some(Err(io::Error::other("symlink loop"))),
-        },
-    }
+    vfs()?.open_file_io(path)
 }
