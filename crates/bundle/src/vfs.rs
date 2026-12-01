@@ -545,10 +545,14 @@ impl Vfs {
 
     /// Evaluates a POSIX-style `glob()` pattern against the VFS when it targets `/app`.
     pub fn glob(&self, pattern: &str, cwd: Option<&str>, flags: u32) -> GlobLookup {
-        let stripped = match split_scheme(pattern) {
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("glob") => rest,
-            Some(_) => return GlobLookup::Outside,
-            None => pattern,
+        let stripped = if pattern.starts_with('/') {
+            pattern
+        } else {
+            match split_scheme(pattern) {
+                Some((scheme, rest)) if scheme.eq_ignore_ascii_case("glob") => rest,
+                Some(_) => return GlobLookup::Outside,
+                None => pattern,
+            }
         };
         if stripped.is_empty() {
             return GlobLookup::Outside;
@@ -567,13 +571,18 @@ impl Vfs {
             return GlobLookup::Outside;
         }
 
-        let expanded = if flags & GLOB_BRACE != 0 {
+        let expanded_owned: Vec<String>;
+        let single = [stripped];
+        let expanded_refs: Vec<&str>;
+        let patterns: &[&str] = if flags & GLOB_BRACE != 0 && stripped.contains('{') {
             let Some(out) = expand_braces(stripped, MAX_BRACE_EXPANSIONS, MAX_BRACE_STEPS) else {
                 return GlobLookup::TooComplex;
             };
-            out
+            expanded_owned = out;
+            expanded_refs = expanded_owned.iter().map(String::as_str).collect();
+            &expanded_refs
         } else {
-            vec![stripped.to_string()]
+            &single
         };
 
         let mut walker = GlobWalker {
@@ -582,37 +591,40 @@ impl Vfs {
             require_dir: false,
             append_slash: false,
             stayed_in_mount: false,
+            canon_buf: String::with_capacity(stripped.len().max(self.root.len()) + 32),
+            display_buf: String::with_capacity(stripped.len() + 32),
             out: Vec::new(),
         };
         let only_dir = flags & GLOB_ONLYDIR != 0;
         let mark = flags & GLOB_MARK != 0;
+        let mut raw_segs: Vec<&str> = Vec::new();
 
-        for pat in &expanded {
+        for &pat in patterns {
             let trailing_slash = pat.ends_with('/');
-            let (start_canon, start_display, pat_segs): (&str, String, Vec<&str>) =
-                if let Some(c) = base_cwd {
-                    let VfsLookup::Found {
-                        canonical,
-                        node: VfsNode::Dir { .. },
-                    } = self.lookup(c, None, true)
-                    else {
-                        continue;
-                    };
-                    let segs = pat.split('/').filter(|s| !s.is_empty()).collect();
-                    (canonical, String::new(), segs)
-                } else {
-                    let raw_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
-                    let Some((consumed, display_prefix)) =
-                        match_mount_prefix(&raw_segs, self.root_seg())
-                    else {
-                        continue;
-                    };
-                    (
-                        self.root.as_str(),
-                        display_prefix,
-                        raw_segs[consumed..].to_vec(),
-                    )
+            raw_segs.clear();
+            raw_segs.extend(pat.split('/').filter(|s| !s.is_empty()));
+
+            walker.canon_buf.clear();
+            walker.display_buf.clear();
+            let pat_segs: &[&str] = if let Some(c) = base_cwd {
+                let VfsLookup::Found {
+                    canonical,
+                    node: VfsNode::Dir { .. },
+                } = self.lookup(c, None, true)
+                else {
+                    continue;
                 };
+                walker.canon_buf.push_str(canonical);
+                &raw_segs
+            } else {
+                let Some(consumed) =
+                    write_mount_prefix(&raw_segs, self.root_seg(), &mut walker.display_buf)
+                else {
+                    continue;
+                };
+                walker.canon_buf.push_str(&self.root);
+                &raw_segs[consumed..]
+            };
 
             if pat_segs.len() > MAX_GLOB_SEGMENTS {
                 return GlobLookup::TooComplex;
@@ -620,7 +632,7 @@ impl Vfs {
 
             walker.require_dir = only_dir || trailing_slash;
             walker.append_slash = mark || trailing_slash;
-            walker.walk(start_canon, &start_display, &pat_segs, 0);
+            walker.walk(pat_segs, 0);
         }
 
         if !walker.stayed_in_mount {
@@ -630,10 +642,14 @@ impl Vfs {
         let mut matches = walker.out;
         if flags & GLOB_NOSORT == 0 {
             matches.sort();
+            if patterns.len() > 1 {
+                matches.dedup();
+            }
+        } else if patterns.len() > 1 {
+            // Preserve first-seen order when overlapping brace expansions run with GLOB_NOSORT.
+            let mut seen = HashSet::with_capacity(matches.len());
+            matches.retain(|m| seen.insert(m.clone()));
         }
-        // Preserve unique matches when brace expansion overlaps.
-        let mut seen = HashSet::with_capacity(matches.len());
-        matches.retain(|m| seen.insert(m.clone()));
 
         if matches.is_empty() && flags & GLOB_NOCHECK != 0 {
             matches.push(stripped.to_string());
@@ -648,15 +664,19 @@ struct GlobWalker<'a> {
     require_dir: bool,
     append_slash: bool,
     stayed_in_mount: bool,
+    canon_buf: String,
+    display_buf: String,
     out: Vec<String>,
 }
 
-impl GlobWalker<'_> {
-    fn walk(&mut self, cur_canon: &str, cur_display: &str, pat_segs: &[&str], hops: usize) {
+impl<'a> GlobWalker<'a> {
+    fn walk(&mut self, pat_segs: &[&str], hops: usize) {
         let Some((&seg, rest)) = pat_segs.split_first() else {
             self.stayed_in_mount = true;
-            let mut result = cur_display.to_string();
-            if self.append_slash && !result.ends_with('/') {
+            let extra = usize::from(self.append_slash && !self.display_buf.ends_with('/'));
+            let mut result = String::with_capacity(self.display_buf.len() + extra);
+            result.push_str(&self.display_buf);
+            if extra > 0 {
                 result.push('/');
             }
             self.out.push(result);
@@ -665,74 +685,49 @@ impl GlobWalker<'_> {
 
         match seg {
             "." => {
-                let next_display = join_display(cur_display, ".");
-                self.walk(cur_canon, &next_display, rest, hops);
+                let saved_display = self.display_buf.len();
+                push_display(&mut self.display_buf, ".");
+                self.walk(rest, hops);
+                self.display_buf.truncate(saved_display);
             }
             ".." => {
-                if cur_canon == self.vfs.root || !self.vfs.is_mount_path(cur_canon) {
+                if self.canon_buf == self.vfs.root || !self.vfs.is_mount_path(&self.canon_buf) {
                     return;
                 }
-                let parent_canon = cur_canon
-                    .rsplit_once('/')
-                    .map_or(self.vfs.root.as_str(), |(p, _)| p);
-                let next_display = join_display(cur_display, "..");
-                self.walk(parent_canon, &next_display, rest, hops);
+                let parent_len = self.canon_buf.rfind('/').unwrap_or(self.vfs.root.len());
+                let parent = self.canon_buf[..parent_len].to_string();
+                let prev_canon = std::mem::replace(&mut self.canon_buf, parent);
+                let saved_display = self.display_buf.len();
+                push_display(&mut self.display_buf, "..");
+                self.walk(rest, hops);
+                self.display_buf.truncate(saved_display);
+                self.canon_buf = prev_canon;
             }
             _ => {
-                if !self.vfs.is_mount_path(cur_canon) {
+                if !self.vfs.is_mount_path(&self.canon_buf) {
                     return;
                 }
-                let Some(children) = self.vfs.children.get(cur_canon) else {
+                let Some(children): Option<&'a [DirEntry]> =
+                    self.vfs.children.get(&self.canon_buf).map(Vec::as_slice)
+                else {
                     self.stayed_in_mount = true;
                     return;
                 };
+                if is_literal_segment(seg, self.noescape) {
+                    if let Ok(idx) = children.binary_search_by(|c| c.name.as_str().cmp(seg)) {
+                        self.visit_child(&children[idx], rest, hops);
+                    } else {
+                        self.stayed_in_mount = true;
+                    }
+                    return;
+                }
                 let mut matched_any = false;
                 for child in children {
                     if !match_segment(seg, &child.name, self.noescape) {
                         continue;
                     }
                     matched_any = true;
-                    let child_canon = format!("{cur_canon}/{}", child.name);
-                    let child_display = join_display(cur_display, &child.name);
-
-                    if rest.is_empty() {
-                        self.stayed_in_mount = true;
-                        let effective_dir = if child.is_symlink {
-                            match self.vfs.lookup_with_hops(&child_canon, None, true, hops).0 {
-                                VfsLookup::Found {
-                                    node: VfsNode::Dir { .. },
-                                    ..
-                                } => true,
-                                VfsLookup::Loop => continue,
-                                _ => false,
-                            }
-                        } else {
-                            child.is_dir
-                        };
-                        if self.require_dir && !effective_dir {
-                            continue;
-                        }
-                        let mut result = child_display;
-                        if self.append_slash && effective_dir && !result.ends_with('/') {
-                            result.push('/');
-                        }
-                        self.out.push(result);
-                    } else if child.is_dir {
-                        self.walk(&child_canon, &child_display, rest, hops);
-                    } else if child.is_symlink {
-                        match self.vfs.lookup_with_hops(&child_canon, None, true, hops) {
-                            (
-                                VfsLookup::Found {
-                                    canonical: target_canon,
-                                    node: VfsNode::Dir { .. },
-                                },
-                                next_hops,
-                            ) => self.walk(target_canon, &child_display, rest, next_hops),
-                            _ => self.stayed_in_mount = true,
-                        }
-                    } else {
-                        self.stayed_in_mount = true;
-                    }
+                    self.visit_child(child, rest, hops);
                 }
                 if !matched_any {
                     self.stayed_in_mount = true;
@@ -740,14 +735,96 @@ impl GlobWalker<'_> {
             }
         }
     }
+
+    fn visit_child(&mut self, child: &'a DirEntry, rest: &[&str], hops: usize) {
+        if rest.is_empty() {
+            self.stayed_in_mount = true;
+            let effective_dir = if child.is_symlink {
+                let saved_canon = self.canon_buf.len();
+                self.canon_buf.push('/');
+                self.canon_buf.push_str(&child.name);
+                let lookup = self
+                    .vfs
+                    .lookup_with_hops(&self.canon_buf, None, true, hops)
+                    .0;
+                self.canon_buf.truncate(saved_canon);
+                match lookup {
+                    VfsLookup::Found {
+                        node: VfsNode::Dir { .. },
+                        ..
+                    } => true,
+                    VfsLookup::Loop => return,
+                    _ => false,
+                }
+            } else {
+                child.is_dir
+            };
+            if self.require_dir && !effective_dir {
+                return;
+            }
+            let sep = usize::from(!self.display_buf.is_empty());
+            let slash =
+                usize::from(self.append_slash && effective_dir && !child.name.ends_with('/'));
+            let mut result =
+                String::with_capacity(self.display_buf.len() + sep + child.name.len() + slash);
+            if sep > 0 {
+                result.push_str(&self.display_buf);
+                result.push('/');
+            }
+            result.push_str(&child.name);
+            if slash > 0 {
+                result.push('/');
+            }
+            self.out.push(result);
+        } else if child.is_dir {
+            let saved_canon = self.canon_buf.len();
+            let saved_display = self.display_buf.len();
+            self.canon_buf.push('/');
+            self.canon_buf.push_str(&child.name);
+            push_display(&mut self.display_buf, &child.name);
+            self.walk(rest, hops);
+            self.display_buf.truncate(saved_display);
+            self.canon_buf.truncate(saved_canon);
+        } else if child.is_symlink {
+            let saved_canon = self.canon_buf.len();
+            self.canon_buf.push('/');
+            self.canon_buf.push_str(&child.name);
+            let lookup = self.vfs.lookup_with_hops(&self.canon_buf, None, true, hops);
+            self.canon_buf.truncate(saved_canon);
+            match lookup {
+                (
+                    VfsLookup::Found {
+                        canonical: target_canon,
+                        node: VfsNode::Dir { .. },
+                    },
+                    next_hops,
+                ) => {
+                    let prev_canon =
+                        std::mem::replace(&mut self.canon_buf, target_canon.to_string());
+                    let saved_display = self.display_buf.len();
+                    push_display(&mut self.display_buf, &child.name);
+                    self.walk(rest, next_hops);
+                    self.display_buf.truncate(saved_display);
+                    self.canon_buf = prev_canon;
+                }
+                _ => self.stayed_in_mount = true,
+            }
+        } else {
+            self.stayed_in_mount = true;
+        }
+    }
 }
 
-fn join_display(base: &str, part: &str) -> String {
-    if base.is_empty() {
-        part.to_string()
-    } else {
-        format!("{base}/{part}")
+fn push_display(buf: &mut String, part: &str) {
+    if !buf.is_empty() {
+        buf.push('/');
     }
+    buf.push_str(part);
+}
+
+fn is_literal_segment(seg: &str, noescape: bool) -> bool {
+    !seg.bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[') || (!noescape && b == b'\\'))
 }
 
 fn is_clean_rel(s: &str) -> bool {
@@ -800,16 +877,21 @@ fn normalize_lexical(raw: &str, cwd: Option<&str>) -> Option<String> {
     })
 }
 
-/// Recognizes the virtual mount prefix in `raw_segs` while skipping `.` components
-/// (so `/./app/*.php` matches `/app` while `/app2/*.php` returns `None`).
-fn match_mount_prefix(raw_segs: &[&str], root_seg: &str) -> Option<(usize, String)> {
-    let mut display_parts = Vec::new();
+/// Writes the virtual mount display prefix from `raw_segs` into `out` while skipping `.`
+/// components (so `/./app/*.php` writes `/./app` while `/app2/*.php` returns `None`).
+fn write_mount_prefix(raw_segs: &[&str], root_seg: &str, out: &mut String) -> Option<usize> {
     for (idx, &seg) in raw_segs.iter().enumerate() {
-        display_parts.push(seg);
         if seg == "." {
             continue;
         }
-        return (seg == root_seg).then(|| (idx + 1, format!("/{}", display_parts.join("/"))));
+        if seg != root_seg {
+            return None;
+        }
+        for &part in &raw_segs[..=idx] {
+            out.push('/');
+            out.push_str(part);
+        }
+        return Some(idx + 1);
     }
     None
 }
@@ -892,23 +974,29 @@ fn match_segment(pattern: &str, text: &str, noescape: bool) -> bool {
     if text.starts_with('.') && !pattern.starts_with('.') {
         return false;
     }
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    if pattern.is_ascii() && text.is_ascii() {
+        match_segment_bytes(pattern.as_bytes(), text.as_bytes(), noescape)
+    } else {
+        match_segment_utf8(pattern, text, noescape)
+    }
+}
+
+fn match_segment_bytes(p: &[u8], t: &[u8], noescape: bool) -> bool {
     let mut pi = 0usize;
     let mut ti = 0usize;
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && p[pi] == '*' {
-            while pi < p.len() && p[pi] == '*' {
+        if pi < p.len() && p[pi] == b'*' {
+            while pi < p.len() && p[pi] == b'*' {
                 pi += 1;
             }
             star_pi = Some(pi);
             star_ti = ti;
             continue;
         }
-        if let Some(next_pi) = match_single_token(&p, pi, t[ti], noescape) {
+        if let Some(next_pi) = match_single_byte(p, pi, t[ti], noescape) {
             pi = next_pi;
             ti += 1;
             continue;
@@ -921,25 +1009,25 @@ fn match_segment(pattern: &str, text: &str, noescape: bool) -> bool {
         }
         return false;
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
 }
 
-fn match_single_token(p: &[char], pi: usize, ch: char, noescape: bool) -> Option<usize> {
+fn match_single_byte(p: &[u8], pi: usize, ch: u8, noescape: bool) -> Option<usize> {
     match *p.get(pi)? {
-        '?' => Some(pi + 1),
-        '[' => {
+        b'?' => Some(pi + 1),
+        b'[' => {
             let mut j = pi + 1;
-            let negate = j < p.len() && (p[j] == '!' || p[j] == '^');
+            let negate = j < p.len() && (p[j] == b'!' || p[j] == b'^');
             if negate {
                 j += 1;
             }
             let mut matched = false;
             let start = j;
-            while j < p.len() && (p[j] != ']' || j == start) {
-                if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
+            while j < p.len() && (p[j] != b']' || j == start) {
+                if j + 2 < p.len() && p[j + 1] == b'-' && p[j + 2] != b']' {
                     matched |= ch >= p[j] && ch <= p[j + 2];
                     j += 3;
                 } else {
@@ -947,14 +1035,91 @@ fn match_single_token(p: &[char], pi: usize, ch: char, noescape: bool) -> Option
                     j += 1;
                 }
             }
-            if j >= p.len() || p[j] != ']' {
+            if j >= p.len() || p[j] != b']' {
+                (ch == b'[').then_some(pi + 1)
+            } else {
+                (matched != negate).then_some(j + 1)
+            }
+        }
+        b'\\' if !noescape && pi + 1 < p.len() => (ch == p[pi + 1]).then_some(pi + 2),
+        c => (ch == c).then_some(pi + 1),
+    }
+}
+
+fn match_segment_utf8(p: &str, t: &str, noescape: bool) -> bool {
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while let Some(tch) = t[ti..].chars().next() {
+        if p[pi..].starts_with('*') {
+            while p[pi..].starts_with('*') {
+                pi += 1;
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+            continue;
+        }
+        if let Some(next_pi) = match_single_utf8(p, pi, tch, noescape) {
+            pi = next_pi;
+            ti += tch.len_utf8();
+            continue;
+        }
+        if let Some(sp) = star_pi {
+            let skipped = t[star_ti..].chars().next().expect("star_ti < t.len()");
+            star_ti += skipped.len_utf8();
+            ti = star_ti;
+            pi = sp;
+            continue;
+        }
+        return false;
+    }
+    while p[pi..].starts_with('*') {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn match_single_utf8(p: &str, pi: usize, ch: char, noescape: bool) -> Option<usize> {
+    let first = p[pi..].chars().next()?;
+    match first {
+        '?' => Some(pi + 1),
+        '[' => {
+            let mut j = pi + 1;
+            let negate = matches!(p.as_bytes().get(j), Some(b'!' | b'^'));
+            if negate {
+                j += 1;
+            }
+            let mut matched = false;
+            let start = j;
+            while let Some(c) = p[j..].chars().next() {
+                if c == ']' && j != start {
+                    break;
+                }
+                let next_j = j + c.len_utf8();
+                if p[next_j..].starts_with('-')
+                    && let Some(hi) = p[next_j + 1..].chars().next()
+                    && hi != ']'
+                {
+                    matched |= ch >= c && ch <= hi;
+                    j = next_j + 1 + hi.len_utf8();
+                } else {
+                    matched |= ch == c;
+                    j = next_j;
+                }
+            }
+            if !p[j..].starts_with(']') {
                 (ch == '[').then_some(pi + 1)
             } else {
                 (matched != negate).then_some(j + 1)
             }
         }
-        '\\' if !noescape && pi + 1 < p.len() => (ch == p[pi + 1]).then_some(pi + 2),
-        c => (ch == c).then_some(pi + 1),
+        '\\' if !noescape => match p[pi + 1..].chars().next() {
+            Some(ec) => (ch == ec).then_some(pi + 1 + ec.len_utf8()),
+            None => (ch == '\\').then_some(pi + 1),
+        },
+        c => (ch == c).then_some(pi + c.len_utf8()),
     }
 }
 
@@ -1313,6 +1478,10 @@ mod tests {
             Spec::File("a.php", b""),
             Spec::File("b.txt", b""),
             Spec::File(".hidden", b""),
+            Spec::File("café.php", b""),
+            Spec::File("α.txt", b""),
+            Spec::File("].txt", b""),
+            Spec::File("[raw.txt", b""),
             Spec::Dir("sub"),
             Spec::File("sub/c.php", b""),
             Spec::Link("dirlink", "sub"),
@@ -1340,11 +1509,15 @@ mod tests {
                 cwd: None,
                 flags: 0,
                 want: GlobLookup::Matches(vec![
+                    "/app/[raw.txt".into(),
+                    "/app/].txt".into(),
                     "/app/a.php".into(),
                     "/app/b.txt".into(),
+                    "/app/café.php".into(),
                     "/app/dirlink".into(),
                     "/app/rapira.toml".into(),
                     "/app/sub".into(),
+                    "/app/α.txt".into(),
                 ]),
             },
             Case {
@@ -1359,7 +1532,28 @@ mod tests {
                 pattern: "/app/*.{php,txt}",
                 cwd: None,
                 flags: GLOB_BRACE,
+                want: GlobLookup::Matches(vec![
+                    "/app/[raw.txt".into(),
+                    "/app/].txt".into(),
+                    "/app/a.php".into(),
+                    "/app/b.txt".into(),
+                    "/app/café.php".into(),
+                    "/app/α.txt".into(),
+                ]),
+            },
+            Case {
+                name: "overlapping brace expansion deduplicates when sorted",
+                pattern: "/app/{a,a,b}.{php,txt}",
+                cwd: None,
+                flags: GLOB_BRACE,
                 want: GlobLookup::Matches(vec!["/app/a.php".into(), "/app/b.txt".into()]),
+            },
+            Case {
+                name: "overlapping brace expansion deduplicates in order with nosort",
+                pattern: "/app/{b.txt,a.php,b.txt}",
+                cwd: None,
+                flags: GLOB_BRACE | GLOB_NOSORT,
+                want: GlobLookup::Matches(vec!["/app/b.txt".into(), "/app/a.php".into()]),
             },
             Case {
                 name: "onlydir with mark matches dirs and dir symlinks with slash",
@@ -1381,6 +1575,58 @@ mod tests {
                 cwd: Some("/app/sub"),
                 flags: 0,
                 want: GlobLookup::Matches(vec!["c.php".into()]),
+            },
+            Case {
+                name: "literal segment and symlink directory recursion preserve display path",
+                pattern: "/app/dirlink/*.php",
+                cwd: None,
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/dirlink/c.php".into()]),
+            },
+            Case {
+                name: "dot and parent segments preserve display path",
+                pattern: "/./app/sub/../*.php",
+                cwd: None,
+                flags: 0,
+                want: GlobLookup::Matches(vec![
+                    "/./app/sub/../a.php".into(),
+                    "/./app/sub/../café.php".into(),
+                ]),
+            },
+            Case {
+                name: "utf8 question mark matches single multibyte codepoint",
+                pattern: "/app/caf?.php",
+                cwd: None,
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/café.php".into()]),
+            },
+            Case {
+                name: "utf8 character class range matches multibyte codepoint",
+                pattern: "/app/[α-ω].txt",
+                cwd: None,
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/α.txt".into()]),
+            },
+            Case {
+                name: "closing bracket first in class matches literal bracket",
+                pattern: "/app/[]a].txt",
+                cwd: None,
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/].txt".into()]),
+            },
+            Case {
+                name: "unclosed character class matches literal opening bracket",
+                pattern: "/app/[raw.txt",
+                cwd: None,
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/[raw.txt".into()]),
+            },
+            Case {
+                name: "escaped opening bracket matches literal bracket",
+                pattern: r"/app/\[raw.txt",
+                cwd: None,
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/[raw.txt".into()]),
             },
         ];
 
