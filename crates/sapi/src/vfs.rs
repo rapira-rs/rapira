@@ -173,7 +173,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_stat(
         VfsLookup::NotFound => RAPIRA_VFS_NOT_FOUND,
         VfsLookup::Loop => RAPIRA_VFS_LOOP,
         VfsLookup::Found { canonical, node } => {
-            if !unsafe { write_c_str(&canonical, canon_buf, canon_cap, canon_len) } {
+            if !unsafe { write_c_str(canonical, canon_buf, canon_cap, canon_len) } {
                 return RAPIRA_VFS_TOO_LONG;
             }
             unsafe { fill_stat(node.meta(), out_stat) };
@@ -243,7 +243,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_open(
             canonical,
             node: VfsNode::File { data, meta },
         } => {
-            if !unsafe { write_c_str(&canonical, canon_buf, canon_cap, canon_len) } {
+            if !unsafe { write_c_str(canonical, canon_buf, canon_cap, canon_len) } {
                 return RAPIRA_VFS_TOO_LONG;
             }
             if !out_file.is_null() {
@@ -287,7 +287,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_opendir(
     match vfs.list_dir_with_canonical(raw, cwd_str) {
         Ok(None) => RAPIRA_VFS_OUTSIDE,
         Ok(Some((canonical, entries))) => {
-            if !unsafe { write_c_str(&canonical, canon_buf, canon_cap, canon_len) } {
+            if !unsafe { write_c_str(canonical, canon_buf, canon_cap, canon_len) } {
                 return RAPIRA_VFS_TOO_LONG;
             }
             if !out_entries.is_null() {
@@ -367,7 +367,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_glob(
                 match unsafe { slice_str(open_basedir, obd_len) } {
                     Some(obd) => paths.retain(|item| match vfs.lookup(item, cwd_str, true) {
                         VfsLookup::Found { canonical, .. } => {
-                            vfs.check_open_basedir(&canonical, obd, cwd_str)
+                            vfs.check_open_basedir(canonical, obd, cwd_str)
                         }
                         _ => vfs.check_open_basedir(item, obd, cwd_str),
                     }),
