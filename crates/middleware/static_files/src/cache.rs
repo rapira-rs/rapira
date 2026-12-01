@@ -29,7 +29,7 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -270,34 +270,38 @@ impl Store {
 
 #[derive(Clone, Default)]
 pub(crate) struct CachingBackend {
-    store: Arc<Mutex<Store>>,
+    store: Arc<RwLock<Store>>,
 }
 
 impl CachingBackend {
     /// The critical section contains only map operations and integer arithmetic. A poisoned
     /// lock therefore cannot mean that the store is in a bad state.
-    fn lock(&self) -> MutexGuard<'_, Store> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    fn read(&self) -> RwLockReadGuard<'_, Store> {
+        self.store.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Store> {
+        self.store.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn stat(&self, path: &Path) -> io::Result<CachedMeta> {
         let now = Instant::now();
-        if let Some(entry) = self.lock().fresh(path, now) {
+        if let Some(entry) = self.read().fresh(path, now) {
             return Ok(entry.meta);
         }
         let meta = match std::fs::metadata(path) {
             Ok(meta) => CachedMeta::new(&meta),
             Err(err) => {
-                self.lock().take(path);
+                self.write().take(path);
                 return Err(err);
             }
         };
-        self.lock().revalidate(path, &meta, now);
+        self.write().revalidate(path, &meta, now);
         Ok(meta)
     }
 
     fn hit(&self, path: &Path) -> Option<CachedFile> {
-        let store = self.lock();
+        let store = self.read();
         let entry = store.fresh(path, Instant::now())?;
         Some(CachedFile::Memory {
             cursor: Cursor::new(entry.body.clone()),
@@ -316,7 +320,7 @@ impl CachingBackend {
         let file = match std::fs::File::open(&path) {
             Ok(file) => file,
             Err(err) => {
-                self.lock().take(&path);
+                self.write().take(&path);
                 return Err(err);
             }
         };
@@ -331,7 +335,7 @@ impl CachingBackend {
         }
 
         // ServeDir streams a file that the cache cannot store.
-        if meta.len > MAX_FILE || !self.lock().make_room(&path, meta.len, Instant::now()) {
+        if meta.len > MAX_FILE || !self.write().make_room(&path, meta.len, Instant::now()) {
             return Ok(Self::stream(file, meta));
         }
 
@@ -351,13 +355,13 @@ impl CachingBackend {
         // metadata with the old bytes. A revalidation would compare the new metadata with
         // itself and find no change. The cache would serve the old bytes until the next write.
         if !reread.same_file(&meta) || buf.len() as u64 != meta.len {
-            self.lock().take(&path);
+            self.write().take(&path);
             file.seek(SeekFrom::Start(0))?;
             return Ok(Self::stream(file, reread));
         }
 
         let body = Bytes::from(buf);
-        self.lock().put(path, body.clone(), meta, Instant::now());
+        self.write().put(path, body.clone(), meta, Instant::now());
         Ok(CachedFile::Memory {
             cursor: Cursor::new(body),
             meta,
@@ -365,10 +369,29 @@ impl CachingBackend {
     }
 }
 
+/// Inline ready future for cache hits and boxed future for disk fills.
+pub(crate) enum CachingOpenFuture {
+    Ready(Option<io::Result<CachedFile>>),
+    Fill(Pin<Box<dyn Future<Output = io::Result<CachedFile>> + Send>>),
+}
+
+impl Future for CachingOpenFuture {
+    type Output = io::Result<CachedFile>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Ready(res) => {
+                Poll::Ready(res.take().expect("CachingOpenFuture polled after ready"))
+            }
+            Self::Fill(fut) => fut.as_mut().poll(cx),
+        }
+    }
+}
+
 impl Backend for CachingBackend {
     type File = CachedFile;
     type Metadata = CachedMeta;
-    type OpenFuture = Pin<Box<dyn Future<Output = io::Result<CachedFile>> + Send>>;
+    type OpenFuture = CachingOpenFuture;
     type MetadataFuture = Ready<io::Result<CachedMeta>>;
 
     /// A stat is short. The blocking pool would cost more than the syscall, so a miss does
@@ -379,9 +402,9 @@ impl Backend for CachingBackend {
 
     fn open(&self, path: PathBuf) -> Self::OpenFuture {
         if let Some(file) = self.hit(&path) {
-            return Box::pin(ready(Ok(file)));
+            return CachingOpenFuture::Ready(Some(Ok(file)));
         }
-        Box::pin(self.clone().fill(path))
+        CachingOpenFuture::Fill(Box::pin(self.clone().fill(path)))
     }
 }
 
