@@ -18,6 +18,7 @@ bytes = "1"
 http = "1"
 httparse = "1"
 libfuzzer-sys = "0.4"
+rapira_bundle = { path = "../../../bundle" }
 rapira_grpc = { path = "../../../plugins/grpc" }
 rapira_http = { path = "../../../plugins/http" }
 rapira_http_middleware = { path = "../../../http_middleware" }
@@ -61,6 +62,13 @@ bench = false
 [[bin]]
 name = "cgi_headers"
 path = "fuzz_targets/cgi_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "vfs_paths"
+path = "fuzz_targets/vfs_paths.rs"
 test = false
 doc = false
 bench = false

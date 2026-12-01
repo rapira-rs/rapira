@@ -44,14 +44,13 @@ impl Vfs {
             return GlobLookup::Outside;
         }
         let is_relative = !stripped.starts_with('/');
-        let base_cwd = if is_relative {
-            match cwd.filter(|c| strip_mount_prefix(c).is_some()) {
-                Some(c) => Some(c),
-                None => return GlobLookup::Outside,
-            }
-        } else {
-            None
-        };
+        let base_cwd = cwd.filter(|c| strip_mount_prefix(c).is_some());
+        if is_relative
+            && base_cwd.is_none()
+            && (flags & GLOB_BRACE == 0 || !stripped.starts_with('{'))
+        {
+            return GlobLookup::Outside;
+        }
 
         if !is_relative && !pattern_may_target_mount(stripped) {
             return GlobLookup::Outside;
@@ -88,13 +87,28 @@ impl Vfs {
         let mut raw_segs: Vec<&str> = Vec::new();
 
         for &pat in patterns {
+            if pat.is_empty() {
+                if base_cwd.is_some() {
+                    walker.stayed_in_mount = true;
+                }
+                continue;
+            }
             let trailing_slash = pat.ends_with('/');
             raw_segs.clear();
             raw_segs.extend(pat.split('/').filter(|s| !s.is_empty()));
 
             walker.canon_buf.clear();
             walker.display_buf.clear();
-            let pat_segs: &[&str] = if let Some(c) = base_cwd {
+            let pat_segs: &[&str] = if pat.starts_with('/') {
+                let Some(consumed) = write_mount_prefix(&raw_segs, &mut walker.display_buf) else {
+                    continue;
+                };
+                walker.canon_buf.push_str(MOUNT_ROOT);
+                &raw_segs[consumed..]
+            } else {
+                let Some(c) = base_cwd else {
+                    continue;
+                };
                 let VfsLookup::Found {
                     canonical,
                     node: VfsNode::Dir { .. },
@@ -104,12 +118,6 @@ impl Vfs {
                 };
                 walker.canon_buf.push_str(canonical);
                 &raw_segs
-            } else {
-                let Some(consumed) = write_mount_prefix(&raw_segs, &mut walker.display_buf) else {
-                    continue;
-                };
-                walker.canon_buf.push_str(MOUNT_ROOT);
-                &raw_segs[consumed..]
             };
 
             if pat_segs.len() > MAX_GLOB_SEGMENTS {
@@ -804,6 +812,34 @@ mod tests {
                 cwd: None,
                 flags: 0,
                 want: GlobLookup::Matches(vec!["/app/[raw.txt".into()]),
+            },
+            Case {
+                name: "empty brace expansion with virtual cwd returns empty",
+                pattern: "{}",
+                cwd: Some("/app"),
+                flags: GLOB_BRACE | GLOB_MARK,
+                want: GlobLookup::Matches(vec![]),
+            },
+            Case {
+                name: "empty brace expansion with nocheck returns pattern",
+                pattern: "{}",
+                cwd: Some("/app"),
+                flags: GLOB_BRACE | GLOB_NOCHECK,
+                want: GlobLookup::Matches(vec!["{}".into()]),
+            },
+            Case {
+                name: "empty and literal brace alternatives match only literal",
+                pattern: "{,a.php}",
+                cwd: Some("/app"),
+                flags: GLOB_BRACE | GLOB_MARK,
+                want: GlobLookup::Matches(vec!["a.php".into()]),
+            },
+            Case {
+                name: "mixed absolute and relative brace alternatives both match",
+                pattern: "{/app/a.php,a.php}",
+                cwd: Some("/app"),
+                flags: GLOB_BRACE,
+                want: GlobLookup::Matches(vec!["/app/a.php".into(), "a.php".into()]),
             },
         ];
 
