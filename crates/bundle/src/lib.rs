@@ -13,7 +13,7 @@ pub use archive::{
     pack_dir, validate_relative_path,
 };
 pub use embed::{
-    binary_has_embedded_bundle, embed_into_binary, has_embedded_bundle, load_embedded,
+    binary_has_embedded_bundle, embed_into_binary, find_embedded, has_embedded_bundle,
 };
 pub use vfs::{
     DEFAULT_MOUNT, DirEntry, GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT,
@@ -26,7 +26,7 @@ pub const SECTION_NAME: &str = "rapira_app";
 static ACTIVE_VFS: OnceLock<Vfs> = OnceLock::new();
 
 /// Installs the process-global in-memory VFS from a decoded bundle.
-pub fn init_vfs(bundle: &Bundle) -> &'static Vfs {
+pub fn init_vfs(bundle: Bundle) -> &'static Vfs {
     ACTIVE_VFS.get_or_init(|| Vfs::from_bundle(bundle))
 }
 

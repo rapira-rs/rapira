@@ -9,7 +9,6 @@ use object::read::macho::MachOFile64;
 use object::{Endianness, Object, ObjectSection};
 
 use crate::SECTION_NAME;
-use crate::archive::{Bundle, decode};
 
 const ELF_NOTE_TYPE_SECTION_DATA: u32 = 0x5355_4901;
 
@@ -118,14 +117,9 @@ pub fn has_embedded_bundle() -> anyhow::Result<bool> {
         .is_some())
 }
 
-/// Loads and verifies the embedded bundle from the currently running executable, if present.
-pub fn load_embedded() -> anyhow::Result<Option<Bundle>> {
-    let Some(bytes) = libsui::find_section(SECTION_NAME)
-        .context("reading embedded bundle section from executable")?
-    else {
-        return Ok(None);
-    };
-    decode(bytes).map(Some)
+/// Returns the raw embedded bundle bytes from the currently running executable, if present.
+pub fn find_embedded() -> anyhow::Result<Option<&'static [u8]>> {
+    libsui::find_section(SECTION_NAME).context("reading embedded bundle section from executable")
 }
 
 fn elf_has_section(bytes: &[u8], section_name: &str) -> bool {

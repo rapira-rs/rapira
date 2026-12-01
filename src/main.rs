@@ -94,36 +94,36 @@ fn main() -> anyhow::Result<()> {
             pack::run(args)
         }
         None => {
-            if let Some(bundle) = rapira_bundle::load_embedded()? {
+            if let Some(raw) = rapira_bundle::find_embedded()? {
                 let extract_dir = cli.extract_dir.or_else(|| {
                     std::env::var_os("RAPIRA_EXTRACT_DIR")
                         .filter(|v| !v.is_empty())
                         .map(PathBuf::from)
                 });
-                if let Some(extract_dir) = extract_dir {
-                    let extracted = rapira_bundle::extract_to_dir(&bundle, &extract_dir)?;
+                let (config_path, php_ini) = if let Some(extract_dir) = extract_dir {
+                    let extracted = rapira_bundle::extract_to_dir(raw, &extract_dir)?;
                     let php_ini = match extracted.php_ini {
                         Some(path) => rapira_sapi::PhpIni::File(path),
                         None => rapira_sapi::PhpIni::Isolated,
                     };
-                    let settings = settings::resolve(&extracted.config)?;
-                    logging::init(&settings.log);
-                    return server::serve(settings, signals, php_ini);
-                }
-
-                ensure!(
-                    rapira_sapi::PHP_VERSION_ID >= 80500,
-                    "in-memory VFS requires PHP 8.5 or later; use --extract-dir or RAPIRA_EXTRACT_DIR"
-                );
-                let vfs = rapira_bundle::init_vfs(&bundle);
-                let config_path = PathBuf::from(vfs.config_path());
-                let php_ini = match vfs.php_ini_path() {
-                    Some(path) => {
-                        let text = rapira_bundle::read_to_string(Path::new(path))
-                            .with_context(|| format!("reading embedded {path}"))?;
-                        rapira_sapi::PhpIni::Inline(text)
-                    }
-                    None => rapira_sapi::PhpIni::Isolated,
+                    (extracted.config, php_ini)
+                } else {
+                    ensure!(
+                        rapira_sapi::PHP_VERSION_ID >= 80500,
+                        "in-memory VFS requires PHP 8.5 or later; use --extract-dir or RAPIRA_EXTRACT_DIR"
+                    );
+                    let bundle = rapira_bundle::decode(raw)?;
+                    let vfs = rapira_bundle::init_vfs(bundle);
+                    let config_path = PathBuf::from(vfs.config_path());
+                    let php_ini = match vfs.php_ini_path() {
+                        Some(path) => {
+                            let text = rapira_bundle::read_to_string(Path::new(path))
+                                .with_context(|| format!("reading embedded {path}"))?;
+                            rapira_sapi::PhpIni::Inline(text)
+                        }
+                        None => rapira_sapi::PhpIni::Isolated,
+                    };
+                    (config_path, php_ini)
                 };
                 let settings = settings::resolve(&config_path)?;
                 logging::init(&settings.log);

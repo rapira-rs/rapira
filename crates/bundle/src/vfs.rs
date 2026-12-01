@@ -111,10 +111,14 @@ fn dir_node(mode: u32, mtime: u64, ino: u64) -> VfsNode {
 
 impl Vfs {
     /// Builds an indexed in-memory VFS from a decoded `Bundle`.
-    pub fn from_bundle(bundle: &Bundle) -> Self {
-        let manifest = &bundle.manifest;
-        let payload = &bundle.payload;
+    pub fn from_bundle(bundle: Bundle) -> Self {
+        let Bundle { manifest, payload } = bundle;
         let root = DEFAULT_MOUNT.to_string();
+        let config_path = format!("{root}/{}", manifest.config);
+        let php_ini_path = manifest.php_ini.as_ref().map(|p| format!("{root}/{p}"));
+        let bundle_id =
+            bundle_identity_hash(&manifest).unwrap_or_else(|_| manifest.payload_sha256.clone());
+
         let mut nodes = HashMap::with_capacity(manifest.entries.len() + 1);
         let mut child_maps: HashMap<String, BTreeMap<String, (bool, bool)>> = HashMap::new();
 
@@ -128,14 +132,16 @@ impl Vfs {
             next_ino += 1;
             ino
         };
-        for entry in &manifest.entries {
+        for entry in manifest.entries {
             let mtime = entry.mtime.max(1);
             let ino = alloc_ino();
-            let node = match &entry.kind {
+            let is_dir = matches!(entry.kind, EntryKind::Dir);
+            let is_symlink = matches!(entry.kind, EntryKind::Symlink { .. });
+            let node = match entry.kind {
                 EntryKind::Dir => dir_node(entry.mode, mtime, ino),
-                EntryKind::File { offset, size, .. } => {
-                    let start = *offset as usize;
-                    let end = start + *size as usize;
+                EntryKind::File { offset, size } => {
+                    let start = offset as usize;
+                    let end = start + size as usize;
                     let data = if end <= payload.len() {
                         payload.slice(start..end)
                     } else {
@@ -146,32 +152,32 @@ impl Vfs {
                         meta: VfsMeta {
                             is_dir: false,
                             is_symlink: false,
-                            size: *size,
+                            size,
                             mode: entry.mode,
                             mtime,
                             ino,
                         },
                     }
                 }
-                EntryKind::Symlink { target } => VfsNode::Symlink {
-                    target: target.clone(),
-                    meta: VfsMeta {
-                        is_dir: false,
-                        is_symlink: true,
-                        size: target.len() as u64,
-                        mode: 0o777,
-                        mtime,
-                        ino,
-                    },
-                },
+                EntryKind::Symlink { target } => {
+                    let size = target.len() as u64;
+                    VfsNode::Symlink {
+                        target,
+                        meta: VfsMeta {
+                            is_dir: false,
+                            is_symlink: true,
+                            size,
+                            mode: 0o777,
+                            mtime,
+                            ino,
+                        },
+                    }
+                }
             };
 
             // Register entry and synthesize any implicit parent directories.
             let mut cur = entry.path.as_str();
-            let mut flags = (
-                matches!(entry.kind, EntryKind::Dir),
-                matches!(entry.kind, EntryKind::Symlink { .. }),
-            );
+            let mut flags = (is_dir, is_symlink);
             loop {
                 let (parent, name) = cur.rsplit_once('/').unwrap_or(("", cur));
                 child_maps
@@ -188,10 +194,10 @@ impl Vfs {
                 flags = (true, false);
             }
 
-            if matches!(entry.kind, EntryKind::Dir) {
+            if is_dir {
                 child_maps.entry(entry.path.clone()).or_default();
             }
-            nodes.insert(entry.path.clone(), node);
+            nodes.insert(entry.path, node);
         }
 
         let children = child_maps
@@ -208,11 +214,6 @@ impl Vfs {
                 (dir, list)
             })
             .collect();
-
-        let config_path = format!("{root}/{}", manifest.config);
-        let php_ini_path = manifest.php_ini.as_ref().map(|p| format!("{root}/{p}"));
-        let bundle_id =
-            bundle_identity_hash(manifest).unwrap_or_else(|_| manifest.payload_sha256.clone());
 
         Self {
             root,
@@ -893,7 +894,7 @@ mod tests {
             },
             payload: Bytes::from(payload),
         };
-        Vfs::from_bundle(&bundle)
+        Vfs::from_bundle(bundle)
     }
 
     #[test]

@@ -184,8 +184,8 @@ fn encode(manifest: &Manifest, payload: &[u8], compression_level: i32) -> anyhow
     Ok(out)
 }
 
-/// Decodes and verifies a binary bundle, returning its manifest and uncompressed payload.
-pub fn decode(data: &[u8]) -> anyhow::Result<Bundle> {
+/// Parses and validates a bundle header and manifest without decompressing the payload.
+fn parse_header(data: &[u8]) -> anyhow::Result<(Manifest, &[u8])> {
     let rest = data
         .strip_prefix(MAGIC)
         .ok_or_else(|| anyhow::anyhow!("invalid bundle magic"))?;
@@ -217,7 +217,11 @@ pub fn decode(data: &[u8]) -> anyhow::Result<Bundle> {
     );
 
     validate_manifest(&manifest)?;
+    Ok((manifest, compressed))
+}
 
+/// Decompresses and SHA-256 verifies a bundle payload whose manifest was already validated.
+fn decode_payload(manifest: Manifest, compressed: &[u8]) -> anyhow::Result<Bundle> {
     let limit = manifest.payload_size.min(MAX_PAYLOAD_BYTES);
     let decoder =
         zstd::stream::read::Decoder::new(compressed).context("initializing bundle zstd decoder")?;
@@ -246,24 +250,34 @@ pub fn decode(data: &[u8]) -> anyhow::Result<Bundle> {
     })
 }
 
-/// Extracts a verified bundle into an immutable directory `<dest>/<hash16>`.
-/// Stages files in a sibling temp directory and publishes with an atomic rename.
-pub fn extract_to_dir(bundle: &Bundle, dest: &Path) -> anyhow::Result<ExtractedBundle> {
-    validate_manifest(&bundle.manifest)?;
+/// Decodes and verifies a binary bundle, returning its manifest and uncompressed payload.
+pub fn decode(data: &[u8]) -> anyhow::Result<Bundle> {
+    let (manifest, compressed) = parse_header(data)?;
+    decode_payload(manifest, compressed)
+}
+
+/// Extracts an encoded bundle into an immutable directory `<dest>/<hash16>`.
+/// Reuses an existing extraction after validating the manifest header.
+/// On a miss, decompresses and verifies the payload, stages files in a sibling temp directory,
+/// and publishes with an atomic rename.
+pub fn extract_to_dir(data: &[u8], dest: &Path) -> anyhow::Result<ExtractedBundle> {
+    let (manifest, compressed) = parse_header(data)?;
     fs::create_dir_all(dest)
         .with_context(|| format!("creating extract directory {}", dest.display()))?;
 
-    let id = bundle_identity_hash(&bundle.manifest)?;
+    let id = bundle_identity_hash(&manifest)?;
     let target_root = dest.join(&id[..16]);
-    let make_extracted = |root: PathBuf| ExtractedBundle {
-        config: root.join(&bundle.manifest.config),
-        php_ini: bundle.manifest.php_ini.as_ref().map(|p| root.join(p)),
+    let make_extracted = |root: PathBuf, m: &Manifest| ExtractedBundle {
+        config: root.join(&m.config),
+        php_ini: m.php_ini.as_ref().map(|p| root.join(p)),
         root,
     };
 
-    if target_root.join(&bundle.manifest.config).is_file() {
-        return Ok(make_extracted(target_root));
+    if target_root.join(&manifest.config).is_file() {
+        return Ok(make_extracted(target_root, &manifest));
     }
+
+    let bundle = decode_payload(manifest, compressed)?;
 
     let pid = std::process::id();
     let stage_dir = loop {
@@ -338,11 +352,11 @@ pub fn extract_to_dir(bundle: &Bundle, dest: &Path) -> anyhow::Result<ExtractedB
     match fs::rename(&stage_dir, &target_root) {
         Ok(()) => {
             guard.active = false;
-            Ok(make_extracted(target_root))
+            Ok(make_extracted(target_root, &bundle.manifest))
         }
         // Another process published the same immutable bundle hash first.
         Err(_) if target_root.join(&bundle.manifest.config).is_file() => {
-            Ok(make_extracted(target_root))
+            Ok(make_extracted(target_root, &bundle.manifest))
         }
         Err(e) => Err(e).with_context(|| {
             format!(
@@ -1014,6 +1028,69 @@ mod tests {
             match (decode(&case.raw), case.want_err) {
                 (Ok(decoded), None) => {
                     assert_eq!(decoded.payload.as_ref(), small_payload, "{}", case.name);
+                }
+                (Err(err), Some(needle)) => assert!(
+                    err.to_string().contains(needle),
+                    "{}: expected {needle:?}, got {err}",
+                    case.name
+                ),
+                (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_header_validates_manifest_without_decompressing_payload() {
+        let small_payload = b"[http]\n";
+        let manifest = Manifest {
+            config: "rapira.toml".to_string(),
+            php_ini: None,
+            created_at: 1,
+            payload_sha256: sha256_hex(small_payload),
+            payload_size: small_payload.len() as u64,
+            entries: vec![Entry {
+                path: "rapira.toml".to_string(),
+                kind: EntryKind::File {
+                    offset: 0,
+                    size: small_payload.len() as u64,
+                },
+                mode: 0o644,
+                mtime: 1,
+            }],
+        };
+
+        let valid = encode(&manifest, small_payload, 3).unwrap();
+        let mut tampered = valid.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        let truncated = valid[..valid.len() - 1].to_vec();
+
+        struct Case {
+            name: &'static str,
+            raw: Vec<u8>,
+            want_err: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "valid bundle header parses cleanly",
+                raw: valid,
+                want_err: None,
+            },
+            Case {
+                name: "tampered payload bytes still parse header for warm extract check",
+                raw: tampered,
+                want_err: None,
+            },
+            Case {
+                name: "truncated payload length rejected by header parse",
+                raw: truncated,
+                want_err: Some("payload length mismatch"),
+            },
+        ];
+        for case in cases {
+            match (parse_header(&case.raw), case.want_err) {
+                (Ok((parsed, _)), None) => {
+                    assert_eq!(parsed, manifest, "{}", case.name);
                 }
                 (Err(err), Some(needle)) => assert!(
                     err.to_string().contains(needle),
