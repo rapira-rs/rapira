@@ -17,8 +17,8 @@ pub use embed::{
     binary_has_embedded_bundle, embed_into_binary, find_embedded, has_embedded_bundle,
 };
 pub use vfs::{
-    DEFAULT_MOUNT, DirEntry, GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT,
-    GLOB_ONLYDIR, GlobLookup, Vfs, VfsDirError, VfsLookup, VfsMeta, VfsNode,
+    DirEntry, GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT, GLOB_ONLYDIR,
+    GlobLookup, Vfs, VfsDirError, VfsLookup, VfsMeta, VfsNode, has_non_file_scheme,
 };
 
 static ACTIVE_VFS: OnceLock<Vfs> = OnceLock::new();

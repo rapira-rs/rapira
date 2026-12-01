@@ -53,6 +53,7 @@ typedef struct {
 
 extern bool rapira_rs_vfs_active(void);
 extern bool rapira_rs_vfs_bundle_id(const char **out_ptr, size_t *out_len);
+extern bool rapira_rs_vfs_has_non_file_scheme(const char *path, size_t len);
 extern bool rapira_rs_vfs_is_under_root(const char *path, size_t len,
                                         const char *cwd, size_t cwd_len);
 extern bool rapira_rs_vfs_check_open_basedir(const char *path, size_t len,
@@ -196,25 +197,6 @@ static bool rapira_mode_is_write(const char *mode) {
         if (*p == 'w' || *p == 'a' || *p == 'x' || *p == 'c' || *p == '+') {
             return true;
         }
-    }
-    return false;
-}
-
-static bool rapira_has_non_file_scheme(const char *path, size_t len) {
-    size_t i = 0;
-    while (i < len && ((path[i] >= 'a' && path[i] <= 'z') ||
-                       (path[i] >= 'A' && path[i] <= 'Z') ||
-                       (path[i] >= '0' && path[i] <= '9') || path[i] == '+' ||
-                       path[i] == '-' || path[i] == '.')) {
-        i++;
-    }
-    if (i > 1 && i + 3 <= len && path[i] == ':' && path[i + 1] == '/' &&
-        path[i + 2] == '/') {
-        if ((i == 2 && path[0] == '.' && path[1] == '.') ||
-            (i == 4 && strncasecmp(path, "file", 4) == 0)) {
-            return false;
-        }
-        return true;
     }
     return false;
 }
@@ -779,7 +761,7 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
         (path[1] == '/' || (path_len >= 3 && path[1] == '.' && path[2] == '/'));
     if (rc != RAPIRA_VFS_FOUND && (options & USE_PATH) && path_len > 0 &&
         path[0] != '/' && !explicit_dot &&
-        !rapira_has_non_file_scheme(path, path_len)) {
+        !rapira_rs_vfs_has_non_file_scheme(path, path_len)) {
         char inc_canon[MAXPATHLEN];
         size_t inc_len = 0;
         bool saw_host_dir = false;
@@ -961,7 +943,7 @@ static zend_string *rapira_vfs_resolve_path(zend_string *filename) {
     }
     const char *fn = ZSTR_VAL(filename);
     size_t flen = ZSTR_LEN(filename);
-    if (rapira_has_non_file_scheme(fn, flen)) {
+    if (rapira_rs_vfs_has_non_file_scheme(fn, flen)) {
         return rapira_orig_resolve_path(filename);
     }
 

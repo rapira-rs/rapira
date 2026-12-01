@@ -119,6 +119,16 @@ pub unsafe extern "C" fn rapira_rs_vfs_bundle_id(
 }
 
 /// # Safety
+/// `path` must be null or point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rapira_rs_vfs_has_non_file_scheme(
+    path: *const c_char,
+    len: usize,
+) -> bool {
+    unsafe { slice_str(path, len) }.is_some_and(rapira_bundle::vfs::has_non_file_scheme)
+}
+
+/// # Safety
 /// `path` and `cwd` must be null or point to `len` / `cwd_len` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_vfs_is_under_root(
