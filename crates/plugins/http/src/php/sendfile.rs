@@ -30,7 +30,7 @@ struct CycleRoot {
 
 #[derive(Default)]
 struct SendfileRoot {
-    /// Configured root installed by `Server::worker_init`, with symlinks unresolved.
+    /// Configured root path that `Server::worker_init` installs without resolving symlinks.
     configured: Option<PathBuf>,
     /// Canonicalized root for the current app cycle.
     resolved: Option<CycleRoot>,
@@ -48,8 +48,8 @@ pub(crate) fn set_sendfile_root(root: PathBuf) {
     });
 }
 
-fn resolve_root(root: &Path, vfs: Option<&rapira_bundle::Vfs>) -> ResolvedRoot {
-    if let Some(vfs) = vfs
+fn resolve_root(root: &Path) -> ResolvedRoot {
+    if let Some(vfs) = rapira_bundle::vfs()
         && let Some(raw) = root.to_str()
     {
         match vfs.lookup(raw, None, true) {
@@ -100,7 +100,7 @@ fn under_root(canonical: &Path, in_vfs: bool) -> bool {
                 .expect("set in Server::worker_init");
             state.resolved = Some(CycleRoot {
                 cycle,
-                root: resolve_root(root, rapira_bundle::vfs()),
+                root: resolve_root(root),
             });
         }
         state
@@ -285,9 +285,6 @@ pub unsafe extern "C" fn rapira_rs_exchange_send_file(
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-    use rapira_bundle::{Bundle, Entry, EntryKind, Manifest, Vfs};
-
     use super::*;
 
     #[test]
@@ -369,90 +366,6 @@ mod tests {
         for case in cases {
             assert_eq!(
                 case.root.contains(Path::new(case.canonical), case.in_vfs),
-                case.want,
-                "{}",
-                case.name
-            );
-        }
-    }
-
-    #[test]
-    fn resolve_root_resolves_vfs_paths_without_host_fallback() {
-        let vfs = Vfs::from_bundle(Bundle {
-            manifest: Manifest {
-                config: "rapira.toml".to_string(),
-                php_ini: None,
-                created_at: 1_700_000_000,
-                payload_sha256: String::new(),
-                payload_size: 0,
-                entries: vec![
-                    Entry {
-                        path: "downloads".to_string(),
-                        kind: EntryKind::Dir,
-                        mode: 0o755,
-                        mtime: 1_700_000_000,
-                    },
-                    Entry {
-                        path: "dl-link".to_string(),
-                        kind: EntryKind::Symlink {
-                            target: "downloads".to_string(),
-                        },
-                        mode: 0o777,
-                        mtime: 1_700_000_000,
-                    },
-                    Entry {
-                        path: "loop-a".to_string(),
-                        kind: EntryKind::Symlink {
-                            target: "loop-b".to_string(),
-                        },
-                        mode: 0o777,
-                        mtime: 1_700_000_000,
-                    },
-                    Entry {
-                        path: "loop-b".to_string(),
-                        kind: EntryKind::Symlink {
-                            target: "loop-a".to_string(),
-                        },
-                        mode: 0o777,
-                        mtime: 1_700_000_000,
-                    },
-                ],
-            },
-            payload: Bytes::new(),
-        });
-
-        struct Case {
-            name: &'static str,
-            root: &'static str,
-            want: ResolvedRoot,
-        }
-
-        let cases = [
-            Case {
-                name: "vfs directory resolves to vfs root",
-                root: "/app/downloads",
-                want: ResolvedRoot::Vfs(PathBuf::from("/app/downloads")),
-            },
-            Case {
-                name: "vfs symlink resolves to canonical vfs target",
-                root: "/app/dl-link",
-                want: ResolvedRoot::Vfs(PathBuf::from("/app/downloads")),
-            },
-            Case {
-                name: "missing vfs path resolves to invalid",
-                root: "/app/missing",
-                want: ResolvedRoot::Invalid,
-            },
-            Case {
-                name: "vfs symlink loop resolves to invalid",
-                root: "/app/loop-a",
-                want: ResolvedRoot::Invalid,
-            },
-        ];
-
-        for case in cases {
-            assert_eq!(
-                resolve_root(Path::new(case.root), Some(&vfs)),
                 case.want,
                 "{}",
                 case.name

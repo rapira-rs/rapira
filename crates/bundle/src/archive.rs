@@ -255,10 +255,9 @@ pub fn decode(data: &[u8]) -> anyhow::Result<Bundle> {
     decode_payload(manifest, compressed)
 }
 
-/// Extracts an encoded bundle into an immutable directory `<dest>/<hash16>`.
-/// Reuses an existing extraction after validating the manifest header.
-/// On a miss, decompresses and verifies the payload, stages files in a sibling temp directory,
-/// and publishes with an atomic rename.
+/// Extracts an encoded bundle into `<dest>/<hash16>`.
+/// Reuses an existing extraction when the manifest header validates and the config file exists.
+/// On a miss, decodes the payload into a staging directory and publishes it with `rename`.
 pub fn extract_to_dir(data: &[u8], dest: &Path) -> anyhow::Result<ExtractedBundle> {
     let (manifest, compressed) = parse_header(data)?;
     fs::create_dir_all(dest)

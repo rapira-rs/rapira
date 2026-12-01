@@ -13,16 +13,16 @@ use rapira_config::PoolSettings;
 use crate::queue::PoolQueue;
 use crate::*;
 
-/// Optional PHP INI configuration passed to [`Engine::start`].
+/// Selects how [`Engine::start`] loads PHP INI settings.
 #[derive(Debug, Clone)]
 pub enum PhpIni {
-    /// Use PHP standard INI discovery (`PHPRC` and the compiled-in path).
+    /// Uses PHP default INI discovery (`PHPRC` and the compiled-in path).
     Default,
-    /// Ignore host `php.ini` and scan directories unless `PHPRC` is set.
+    /// Ignores host `php.ini` and scan directories when `PHPRC` is unset.
     Isolated,
-    /// Inline `php.ini` text loaded from an embedded bundle.
+    /// Loads inline `php.ini` text from an embedded bundle.
     Inline(String),
-    /// Explicit `php.ini` file path for `--extract-dir` bundles.
+    /// Loads the `php.ini` file at this path for `--extract-dir` bundles.
     File(PathBuf),
 }
 
