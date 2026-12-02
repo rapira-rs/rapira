@@ -154,6 +154,13 @@ void rapira_dispatcher_forget(void);
 extern void rapira_rs_finish_response(void);
 // Drops the putenv() writes of the PHP request (env.rs).
 extern void rapira_rs_env_clear(void);
+// The SAPI getenv callback (rapira_env.c). PHP reads it for ${NAME} in INI
+// text.
+#if PHP_VERSION_ID >= 80700
+zend_string *rapira_sapi_getenv(const char *name, size_t name_len);
+#else
+char *rapira_sapi_getenv(const char *name, size_t name_len);
+#endif
 
 // The unit behind a Work object. It is the first field of the C prefix of every
 // class that receive() hands out. Rust owns the two words (HeldPtr in work.rs);
@@ -185,8 +192,7 @@ typedef struct {
 static_assert(offsetof(rapira_unit_obj, held) == 0,
               "the held word must be the first field of rapira_unit_obj");
 
-static zend_always_inline rapira_unit_obj *
-rapira_unit_from(zend_object *obj) {
+static zend_always_inline rapira_unit_obj *rapira_unit_from(zend_object *obj) {
     return (rapira_unit_obj *)((char *)obj - offsetof(rapira_unit_obj, std));
 }
 
