@@ -14,6 +14,10 @@ on:
                 description: "Build and validate the deb and rpm packages"
                 type: boolean
                 default: true
+            dynamic:
+                description: "Build dynamic tarballs and deb/rpm packages"
+                type: boolean
+                default: true
             static:
                 description: "Build and validate static Linux single-binary tarballs (PHP 8.5 and 8.6)"
                 type: boolean
@@ -110,7 +114,7 @@ jobs:
 
     build:
         needs: prepare
-        if: github.event_name != 'workflow_dispatch' || inputs.dynamic
+        if: inputs.dynamic
         runs-on: ${{ matrix.runner }}
         timeout-minutes: 90
         container:
@@ -477,7 +481,7 @@ jobs:
                   cp incoming/*.tar.gz dist/
 
             - name: Build deb/rpm
-              if: inputs.packages && (github.event_name != 'workflow_dispatch' || inputs.dynamic)
+              if: inputs.packages && inputs.dynamic
               shell: bash
               run: |
                   set -euo pipefail
@@ -542,7 +546,7 @@ jobs:
                   done
 
             - name: Validate packages
-              if: inputs.packages && (github.event_name != 'workflow_dispatch' || inputs.dynamic)
+              if: inputs.packages && inputs.dynamic
               shell: bash
               run: |
                   set -euo pipefail
