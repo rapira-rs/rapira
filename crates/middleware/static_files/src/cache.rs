@@ -29,7 +29,7 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -65,6 +65,16 @@ impl CachedMeta {
             len: meta.len(),
             dev: meta.dev(),
             ino: meta.ino(),
+        }
+    }
+
+    fn from_vfs(meta: rapira_bundle::VfsMeta) -> Self {
+        Self {
+            is_dir: meta.is_dir,
+            modified: UNIX_EPOCH.checked_add(Duration::from_secs(meta.mtime)),
+            len: meta.size,
+            dev: 0,
+            ino: meta.ino,
         }
     }
 
@@ -260,34 +270,38 @@ impl Store {
 
 #[derive(Clone, Default)]
 pub(crate) struct CachingBackend {
-    store: Arc<Mutex<Store>>,
+    store: Arc<RwLock<Store>>,
 }
 
 impl CachingBackend {
     /// The critical section contains only map operations and integer arithmetic. A poisoned
     /// lock therefore cannot mean that the store is in a bad state.
-    fn lock(&self) -> MutexGuard<'_, Store> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    fn read(&self) -> RwLockReadGuard<'_, Store> {
+        self.store.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Store> {
+        self.store.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn stat(&self, path: &Path) -> io::Result<CachedMeta> {
         let now = Instant::now();
-        if let Some(entry) = self.lock().fresh(path, now) {
+        if let Some(entry) = self.read().fresh(path, now) {
             return Ok(entry.meta);
         }
         let meta = match std::fs::metadata(path) {
             Ok(meta) => CachedMeta::new(&meta),
             Err(err) => {
-                self.lock().take(path);
+                self.write().take(path);
                 return Err(err);
             }
         };
-        self.lock().revalidate(path, &meta, now);
+        self.write().revalidate(path, &meta, now);
         Ok(meta)
     }
 
     fn hit(&self, path: &Path) -> Option<CachedFile> {
-        let store = self.lock();
+        let store = self.read();
         let entry = store.fresh(path, Instant::now())?;
         Some(CachedFile::Memory {
             cursor: Cursor::new(entry.body.clone()),
@@ -306,7 +320,7 @@ impl CachingBackend {
         let file = match std::fs::File::open(&path) {
             Ok(file) => file,
             Err(err) => {
-                self.lock().take(&path);
+                self.write().take(&path);
                 return Err(err);
             }
         };
@@ -321,7 +335,7 @@ impl CachingBackend {
         }
 
         // ServeDir streams a file that the cache cannot store.
-        if meta.len > MAX_FILE || !self.lock().make_room(&path, meta.len, Instant::now()) {
+        if meta.len > MAX_FILE || !self.write().make_room(&path, meta.len, Instant::now()) {
             return Ok(Self::stream(file, meta));
         }
 
@@ -341,13 +355,13 @@ impl CachingBackend {
         // metadata with the old bytes. A revalidation would compare the new metadata with
         // itself and find no change. The cache would serve the old bytes until the next write.
         if !reread.same_file(&meta) || buf.len() as u64 != meta.len {
-            self.lock().take(&path);
+            self.write().take(&path);
             file.seek(SeekFrom::Start(0))?;
             return Ok(Self::stream(file, reread));
         }
 
         let body = Bytes::from(buf);
-        self.lock().put(path, body.clone(), meta, Instant::now());
+        self.write().put(path, body.clone(), meta, Instant::now());
         Ok(CachedFile::Memory {
             cursor: Cursor::new(body),
             meta,
@@ -355,10 +369,29 @@ impl CachingBackend {
     }
 }
 
+/// Inline ready future for cache hits and boxed future for disk fills.
+pub(crate) enum CachingOpenFuture {
+    Ready(Option<io::Result<CachedFile>>),
+    Fill(Pin<Box<dyn Future<Output = io::Result<CachedFile>> + Send>>),
+}
+
+impl Future for CachingOpenFuture {
+    type Output = io::Result<CachedFile>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Ready(res) => {
+                Poll::Ready(res.take().expect("CachingOpenFuture polled after ready"))
+            }
+            Self::Fill(fut) => fut.as_mut().poll(cx),
+        }
+    }
+}
+
 impl Backend for CachingBackend {
     type File = CachedFile;
     type Metadata = CachedMeta;
-    type OpenFuture = Pin<Box<dyn Future<Output = io::Result<CachedFile>> + Send>>;
+    type OpenFuture = CachingOpenFuture;
     type MetadataFuture = Ready<io::Result<CachedMeta>>;
 
     /// A stat is short. The blocking pool would cost more than the syscall, so a miss does
@@ -369,9 +402,84 @@ impl Backend for CachingBackend {
 
     fn open(&self, path: PathBuf) -> Self::OpenFuture {
         if let Some(file) = self.hit(&path) {
-            return Box::pin(ready(Ok(file)));
+            return CachingOpenFuture::Ready(Some(Ok(file)));
         }
-        Box::pin(self.clone().fill(path))
+        CachingOpenFuture::Fill(Box::pin(self.clone().fill(path)))
+    }
+}
+
+/// Read-only in-memory file served directly from the active `rapira_bundle::Vfs`.
+pub(crate) struct VfsFile {
+    cursor: Cursor<Bytes>,
+    meta: CachedMeta,
+}
+
+impl AsyncRead for VfsFile {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().cursor).poll_read(cx, buf)
+    }
+}
+
+impl AsyncSeek for VfsFile {
+    fn start_seek(self: Pin<&mut Self>, position: SeekFrom) -> io::Result<()> {
+        Pin::new(&mut self.get_mut().cursor).start_seek(position)
+    }
+
+    fn poll_complete(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        Pin::new(&mut self.get_mut().cursor).poll_complete(cx)
+    }
+}
+
+impl File for VfsFile {
+    type Metadata = CachedMeta;
+    type MetadataFuture<'a> = Ready<io::Result<CachedMeta>>;
+
+    fn metadata(&self) -> Self::MetadataFuture<'_> {
+        ready(Ok(self.meta))
+    }
+}
+
+/// Lock-free `ServeDir` backend for static roots inside the active in-memory VFS.
+#[derive(Clone, Copy)]
+pub(crate) struct VfsBackend {
+    vfs: &'static rapira_bundle::Vfs,
+}
+
+impl VfsBackend {
+    pub(crate) fn new(vfs: &'static rapira_bundle::Vfs) -> Self {
+        Self { vfs }
+    }
+}
+
+impl Backend for VfsBackend {
+    type File = VfsFile;
+    type Metadata = CachedMeta;
+    type OpenFuture = Ready<io::Result<VfsFile>>;
+    type MetadataFuture = Ready<io::Result<CachedMeta>>;
+
+    fn metadata(&self, path: PathBuf) -> Self::MetadataFuture {
+        let res = self
+            .vfs
+            .lookup_io(&path)
+            .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::NotFound)))
+            .map(|(_, node)| CachedMeta::from_vfs(node.meta()));
+        ready(res)
+    }
+
+    fn open(&self, path: PathBuf) -> Self::OpenFuture {
+        let res = self
+            .vfs
+            .open_file_io(&path)
+            .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::NotFound)))
+            .map(|(data, meta)| VfsFile {
+                cursor: Cursor::new(data),
+                meta: CachedMeta::from_vfs(meta),
+            });
+        ready(res)
     }
 }
 
@@ -579,6 +687,38 @@ mod tests {
                 ino: 0,
             };
             assert_eq!(meta.modified().ok(), case.served, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn from_vfs_handles_out_of_range_mtime() {
+        struct Case {
+            name: &'static str,
+            mtime: u64,
+            want: Option<SystemTime>,
+        }
+        let cases = [
+            Case {
+                name: "valid epoch timestamp",
+                mtime: 1_700_000_000,
+                want: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            },
+            Case {
+                name: "u64 max overflows SystemTime cleanly",
+                mtime: u64::MAX,
+                want: None,
+            },
+        ];
+        for case in cases {
+            let meta = CachedMeta::from_vfs(rapira_bundle::VfsMeta {
+                is_dir: false,
+                is_symlink: false,
+                size: 10,
+                mode: 0o644,
+                mtime: case.mtime,
+                ino: 2,
+            });
+            assert_eq!(meta.modified, case.want, "{}", case.name);
         }
     }
 }

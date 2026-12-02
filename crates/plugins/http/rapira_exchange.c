@@ -68,24 +68,33 @@ ZEND_METHOD(Rapira_Internal_Http_Exchange, sendFile) {
         RETURN_THROWS();
     }
 
-    // On ZTS a relative path starts in the PHP thread's working directory. https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_virtual_cwd.c#L248-L285
+    // On ZTS or when VFS is active, a relative path starts in the PHP thread's
+    // working directory.
+    // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_virtual_cwd.c#L248-L285
     size_t path_len = ZSTR_LEN(path);
+    const char *vfs_cwd = NULL;
     char *cwd = NULL;
-#ifdef VIRTUAL_DIR
     if (path_len > 0 && !IS_ABSOLUTE_PATH(ZSTR_VAL(path), path_len)) {
-        size_t cwd_len;
-        cwd = virtual_getcwd_ex(&cwd_len);
-        if (!cwd) {
-            // A thread without a cwd resolves no relative path.
-            path_len = 0;
-        }
-    }
+#if PHP_VERSION_ID >= 80500
+        size_t vfs_cwd_len = 0;
+        vfs_cwd = rapira_vfs_get_cwd(&vfs_cwd_len);
 #endif
+#ifdef VIRTUAL_DIR
+        if (!vfs_cwd) {
+            size_t cwd_len = 0;
+            cwd = virtual_getcwd_ex(&cwd_len);
+            if (!cwd) {
+                // A thread without a cwd resolves no relative path.
+                path_len = 0;
+            }
+        }
+#endif
+    }
 
     const rapira_held *held = rapira_held_of(Z_OBJ_P(ZEND_THIS));
     bool sent = rapira_rs_exchange_send_file(
-        held, ZSTR_VAL(path), path_len, cwd, (int64_t)offset, (int64_t)length,
-        length_is_null, eos);
+        held, ZSTR_VAL(path), path_len, vfs_cwd ? vfs_cwd : cwd,
+        (int64_t)offset, (int64_t)length, length_is_null, eos);
     if (cwd) {
         efree(cwd);
     }

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString, c_char};
 use std::fmt::NumBuffer;
 use std::os::unix::ffi::OsStringExt;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::Arc;
 
 type Bytes = Box<[u8]>;
@@ -89,7 +89,7 @@ fn index_key(name: &[u8]) -> Option<zend_long> {
 
 thread_local! {
     static POOL: OnceCell<Arc<PoolEnv>> = const { OnceCell::new() };
-    /// The putenv() writes, one per name in the order of the first write. None is a removal. A value is a C string, because the getenv callback of the SAPI returns it as one.
+    /// The putenv() writes, one per name in the order of the first write. None is a removal. A value is a C string so PHP < 8.7 can return it from the SAPI getenv callback.
     static WRITES: RefCell<Vec<(Bytes, Option<CString>)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -213,22 +213,6 @@ pub unsafe extern "C" fn rapira_rs_env_get(
             .and_then(|env| env.values.get(name))
             .map_or(null_mut(), |value| value.as_ptr())
     })
-}
-
-/// The getenv callback of the SAPI. PHP reads it for `${NAME}` in INI text and copies the string at once. For null, PHP reads the process environment. This is the result for a name that `putenv()` removed, and for each name on a thread with no pool. https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_ini_parser.y#L172-L193
-///
-/// # Safety
-/// `name` points to `name_len` readable bytes.
-pub(crate) unsafe extern "C" fn getenv(name: *const c_char, name_len: usize) -> *mut c_char {
-    let mut value = null();
-    let mut value_len = 0;
-    // SAFETY: the caller gives a live buffer of name_len bytes, and the out pointers are writable.
-    let fixed = unsafe { rapira_rs_env_get(name, name_len, &mut value, &mut value_len) };
-    if fixed.is_null() {
-        return value.cast_mut();
-    }
-    // SAFETY: a permanent string is live and ends with a NUL byte.
-    unsafe { (&raw mut (*fixed).val).cast() }
 }
 
 /// Writes `name` into the putenv() layer. A null `value` is a removal.

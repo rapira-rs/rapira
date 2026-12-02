@@ -9,6 +9,8 @@ use tracing::error;
 use crate::plugin::Plugin;
 use crate::pool::{Event, Pool};
 use crate::queue::{Intake, PoolQueue};
+#[cfg(not(php84))]
+use crate::rapira_vfs_set_cwd_from_script;
 use crate::worker::Worker;
 use crate::{
     RAPIRA_MODE_CLASSIC, RAPIRA_MODE_DISPATCHER, RAPIRA_MODE_WORKER, php_execute_script,
@@ -156,6 +158,8 @@ impl crate::Engine {
 /// Requires an active request. `php_execute_script` catches a bailout itself.
 pub(crate) unsafe fn run_script(script: &CStr) -> bool {
     unsafe {
+        #[cfg(not(php84))]
+        rapira_vfs_set_cwd_from_script(script.as_ptr());
         let mut fh: zend_file_handle = std::mem::zeroed();
         zend_stream_init_filename(&mut fh, script.as_ptr());
         fh.primary_script = true;

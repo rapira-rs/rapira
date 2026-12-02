@@ -1,7 +1,9 @@
+use anyhow::{Context, bail, ensure};
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod logging;
+mod pack;
 mod pidfile;
 mod server;
 mod settings;
@@ -19,6 +21,9 @@ static PLUGIN_REGISTERS: [unsafe extern "C" fn(); 2] = [
 #[derive(Parser)]
 #[command(name = "rapira", version, about)]
 struct Cli {
+    /// Extract an embedded application bundle into this directory and run from disk (also via RAPIRA_EXTRACT_DIR).
+    #[arg(long, value_name = "DIR")]
+    extract_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -27,6 +32,8 @@ struct Cli {
 enum Commands {
     /// Start the server and serve requests.
     Serve(ServeArgs),
+    /// Pack a PHP application directory into a standalone executable.
+    Pack(pack::PackArgs),
 }
 
 #[derive(Args)]
@@ -48,7 +55,7 @@ fn main() -> anyhow::Result<()> {
             "/etc/ssl/cert.pem",
         ]
         .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
+        .find(|p| Path::new(p).is_file())
     {
         // SAFETY: main() runs on one thread before server::serve spawns worker or Tokio threads.
         unsafe { std::env::set_var("SSL_CERT_FILE", bundle) };
@@ -68,13 +75,65 @@ fn main() -> anyhow::Result<()> {
         )
     };
 
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    match cli.command {
         Some(Commands::Serve(args)) => {
+            if cli.extract_dir.is_some() {
+                bail!(
+                    "--extract-dir applies only when running an embedded bundle without a subcommand"
+                );
+            }
             let settings = settings::resolve(&args.config)?;
             logging::init(&settings.log);
-            server::serve(settings, signals)
+            server::serve(settings, signals, rapira_sapi::PhpIni::Default)
+        }
+        Some(Commands::Pack(args)) => {
+            if cli.extract_dir.is_some() {
+                bail!("--extract-dir cannot be combined with `pack`");
+            }
+            pack::run(args)
         }
         None => {
+            if let Some(raw) = rapira_bundle::find_embedded()? {
+                let extract_dir = cli.extract_dir.or_else(|| {
+                    std::env::var_os("RAPIRA_EXTRACT_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                });
+                let (config_path, php_ini) = if let Some(extract_dir) = extract_dir {
+                    let extracted = rapira_bundle::extract_to_dir(&raw, &extract_dir)?;
+                    drop(raw);
+                    let php_ini = match extracted.php_ini {
+                        Some(path) => rapira_sapi::PhpIni::File(path),
+                        None => rapira_sapi::PhpIni::Isolated,
+                    };
+                    (extracted.config, php_ini)
+                } else {
+                    ensure!(
+                        rapira_sapi::PHP_VERSION_ID >= 80500,
+                        "in-memory VFS requires PHP 8.5 or later; use --extract-dir or RAPIRA_EXTRACT_DIR"
+                    );
+                    let bundle = rapira_bundle::decode(&raw)?;
+                    drop(raw);
+                    let vfs = rapira_bundle::init_vfs(bundle);
+                    let config_path = PathBuf::from(vfs.config_path());
+                    let php_ini = match vfs.php_ini_path() {
+                        Some(path) => {
+                            let text = rapira_bundle::read_to_string(Path::new(path))
+                                .with_context(|| format!("reading embedded {path}"))?;
+                            rapira_sapi::PhpIni::Inline(text)
+                        }
+                        None => rapira_sapi::PhpIni::Isolated,
+                    };
+                    (config_path, php_ini)
+                };
+                let settings = settings::resolve(&config_path)?;
+                logging::init(&settings.log);
+                return server::serve(settings, signals, php_ini);
+            }
+            if cli.extract_dir.is_some() {
+                bail!("--extract-dir requires an embedded application bundle");
+            }
             Cli::command().print_help()?;
             println!();
             Ok(())

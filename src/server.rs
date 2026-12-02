@@ -124,7 +124,7 @@ fn apply_nts_fallback(settings: &mut Settings, zts: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn serve(mut settings: Settings, signals: Signals) -> Result<()> {
+pub fn serve(mut settings: Settings, signals: Signals, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     info!(target: "rapira", "rapira_core v{} starting", env!("CARGO_PKG_VERSION"));
     apply_nts_fallback(&mut settings, rapira_sapi::zts())?;
 
@@ -157,6 +157,7 @@ pub fn serve(mut settings: Settings, signals: Signals) -> Result<()> {
     let mut engine = rapira_sapi::Engine::start(
         &crate::PLUGIN_REGISTERS,
         plugins.iter().map(|(_, pool)| pool),
+        php_ini,
     )?;
     let _pidfile = settings
         .server
