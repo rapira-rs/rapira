@@ -351,3 +351,34 @@ fn client_disconnect_before_uncaught_error_runs_shutdown_and_survives() -> anyho
     }
     Ok(())
 }
+
+#[test]
+fn invalid_session_serializer_stays_disabled_across_worker_requests() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Worker,
+        fixture("general_tests/invalid-session-serializer-worker.php"),
+    )
+    .php_ini("session.save_handler = files\nsession.serialize_handler = nonexistent_serializer\n")
+    .spawn();
+
+    struct Case {
+        name: &'static str,
+        path: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "first request reports disabled session",
+            path: "/?req=1",
+        },
+        Case {
+            name: "second request after session reset still reports disabled without crashing",
+            path: "/?req=2",
+        },
+    ];
+    for case in cases {
+        let StatusBody { status, body } = drain(submit(srv.addr, req(case.path))?);
+        assert_eq!(status, 200, "{}", case.name);
+        assert_eq!(body.trim(), "disabled", "{}", case.name);
+    }
+    Ok(())
+}

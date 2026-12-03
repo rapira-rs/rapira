@@ -377,7 +377,8 @@ static void rapira_reset_session(void) {
         PS(session_started_filename) = NULL;
         PS(session_started_lineno) = 0;
     }
-    PS(session_status) = php_session_none;
+    PS(session_status) =
+        (PS(mod) && PS(serializer)) ? php_session_none : php_session_disabled;
     // php_rinit_session_globals() resets these per request, and the worker path
     // skips RINIT
     PS(mod_user_is_open) = false;
