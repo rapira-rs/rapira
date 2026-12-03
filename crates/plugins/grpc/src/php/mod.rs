@@ -14,7 +14,7 @@ unsafe extern "C" {
     pub static mut rapira_ce_grpc_method_info: *mut zend_class_entry;
     pub static mut rapira_ce_grpc_service_info: *mut zend_class_entry;
     pub static mut rapira_ce_grpc_context: *mut zend_class_entry;
-    // The unit classes. receive() creates the object for a GrpcState with the class of its method kind.
+    // The unit classes. receive() creates the object for a CallState with the class of its method kind.
     pub static mut rapira_ce_grpc_unary_call: *mut zend_class_entry;
     pub static mut rapira_ce_grpc_server_streaming_call: *mut zend_class_entry;
     pub static mut rapira_ce_grpc_headers_already_committed_error: *mut zend_class_entry;

@@ -45,7 +45,7 @@ The HTTP pool shares 1,024 intake slots and a 64 MiB budget for pending request 
 
 ## Middleware
 
-`[http].middleware` lists the middleware names in chain order, the first listed outermost. `Config.middleware` holds `Vec<Arc<dyn Middleware>>` from `rapira_http_middleware` (re-exported as `rapira_http::middleware`).
+`[http].middleware` lists the middleware names in chain order, the first listed outermost. `Config.middleware` holds `Vec<Arc<dyn Middleware>>` from `rapira_http_middleware`.
 
 Each middleware implements `Middleware` and declares its active lifecycle stages via `phases()` (`Phases::REQUEST`, `Phases::RESPONSE_HEAD`, or both). `on_request(&self, req: &mut RequestCtx)` runs outer to inner on the IO shard and returns `RequestStep::Next`, `RequestStep::Respond(ShortResponse)`, or `RequestStep::Async(...)`. `on_response_head(&self, is_head, extensions, head: &mut ResponseHead)` runs inner to outer before wire framing (only for middlewares strictly outside a short-circuiting stage) and can return a `Box<dyn BodyEncoder>` to transform response body bytes. `RequestCtx` provides `method`, `uri`, `version`, `headers`, `peer`, and per-request `extensions`.
 
@@ -136,8 +136,8 @@ Each of these errors in the middleware list fails the boot with exit code 1:
 - `http.middleware lists "static" but [http.static] is missing`
 - `[http.static] is configured but http.middleware does not list "static"`
 - `[http.compress] is configured but http.middleware does not list "compress"`
-- `http.compress.gzip_level must be in 1..=9`
-- `http.compress.zstd_level must be in 1..=19`
+- `http.compress.gzip_level must be between 1 and 9 (got <n>)`
+- `http.compress.zstd_level must be between 1 and 19 (got <n>)`
 
 ## Build
 

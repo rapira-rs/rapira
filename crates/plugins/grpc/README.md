@@ -13,12 +13,12 @@ The grpc plugin of the `rapira` binary. It serves unary and server-streaming RPC
 - `Server::from_settings` sets the service list, binds the listener and prepares the health and reflection routes before PHP starts.
 - `serve()` runs on the shared IO runtime. It receives the gRPC pool's `Intake`, the stop flag and the connection drain timeout.
 
-`PreparedListener::run` accepts connections. `PhpDispatcher` submits a `GrpcState` to the pool for each unary or server-streaming call of a configured service. PHP finalizes the call with `respond()` or `fail()`. For a server-streaming method, `respond()` takes a generator and the plugin sends each message when the generator yields it.
+`PreparedListener::run` accepts connections. `PhpDispatcher` submits a `CallState` to the pool for each unary or server-streaming call of a configured service. PHP finalizes the call with `respond()` or `fail()`. For a server-streaming method, `respond()` takes a generator and the plugin sends each message when the generator yields it.
 
-`GrpcState` in `src/php/call.rs` is the dispatcher-mode unit. It implements `rapira_sapi::work::Held`:
+`CallState` in `src/call/mod.rs` is the dispatcher-mode unit. Its `rapira_sapi::work::Held` impl lives in `src/php/call.rs`:
 
 - `cancelled()` returns true when the call is closed: the client cancelled it, closed the connection, or the deadline passed. `receive()` skips such a unit.
-- The SAPI keeps the `GrpcState` in the call object from `receive()`, answers `isFinalized()` and `isCancelled()` from it, and reclaims it when the object is freed. When the object is freed before the call is settled, the drop of the reply reports INTERNAL to the client.
+- The SAPI keeps the `CallState` in the call object from `receive()`, answers `isFinalized()` and `isCancelled()` from it, and reclaims it when the object is freed. When the object is freed before the call is settled, the drop of the reply reports INTERNAL to the client.
 - `shed()` answers UNAVAILABLE during a boot retry if the pool has no ready worker.
 - `class()` gives `receive()` the class of the call object, by the kind of its reply: unary or stream.
 

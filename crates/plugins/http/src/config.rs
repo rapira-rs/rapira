@@ -636,7 +636,7 @@ mod tests {
         want: Option<StaticSettings>,
     }
 
-    /// The root resolves relative to the config dir like every other path key. The default forbid list is `[".php"]`, which guards the PHP sources. The resolver checks only the shape. The middleware constructor normalizes the case.
+    /// The root resolves relative to the config dir like every other path key. The default forbid list is `[".php"]`, which guards the PHP sources. The resolver checks only the shape. The middleware matches suffixes case-insensitively.
     #[test]
     fn static_middleware_resolves() {
         let cases = [
