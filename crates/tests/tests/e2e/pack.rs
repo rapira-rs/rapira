@@ -109,6 +109,9 @@ if (is_string($out) && $out !== '') {
         app.join("public/sub/secret.php"),
     )
     .unwrap();
+    std::os::unix::fs::symlink("asset.txt", app.join("public/in-root.css")).unwrap();
+    std::os::unix::fs::symlink("../.env", app.join("public/escape.css")).unwrap();
+    std::os::unix::fs::symlink("sub/secret.php", app.join("public/php-link.css")).unwrap();
     fs::write(app.join("downloads/report.bin"), "0123456789abcdef").unwrap();
     std::os::unix::fs::symlink("../report.bin", app.join("downloads/sub/link.bin")).unwrap();
     fs::write(app.join("config/packages/a.yaml"), "a: 1\n").unwrap();
@@ -195,11 +198,35 @@ if (is_string($out) && $out !== '') {
     );
     assert_eq!(preload["glob_iter_count"], 1, "{preload}");
 
-    // 2. Default static forbid (.php) routes through to PHP.
+    // 2. Default static forbid (.php) and unsafe symlinks route through to PHP; intra-root symlink serves.
     let StatusBody { status, body } =
-        http_get(srv.addr, "/sub/secret.php", REQ).expect("GET secret.php");
+        http_get(srv.addr, "/in-root.css", REQ).expect("GET in-root.css");
     assert_eq!(status, 200, "{}", diagnostics(&srv));
-    assert_eq!(body, b"routed-to-php");
+    assert_eq!(body, b"embedded-static-asset");
+
+    struct BlockedCase {
+        name: &'static str,
+        path: &'static str,
+    }
+    let blocked_cases = [
+        BlockedCase {
+            name: "forbidden php extension",
+            path: "/sub/secret.php",
+        },
+        BlockedCase {
+            name: "symlink escaping static root",
+            path: "/escape.css",
+        },
+        BlockedCase {
+            name: "symlink targeting forbidden php file",
+            path: "/php-link.css",
+        },
+    ];
+    for case in blocked_cases {
+        let StatusBody { status, body } = http_get(srv.addr, case.path, REQ).expect(case.name);
+        assert_eq!(status, 200, "{}: {}", case.name, diagnostics(&srv));
+        assert_eq!(body, b"routed-to-php", "{}", case.name);
+    }
 
     // 3. Comprehensive VFS, SPL, OPcache, JIT, and embedded php.ini checks.
     let StatusBody { status, body } = http_get(srv.addr, "/vfs", REQ).expect("GET /vfs");

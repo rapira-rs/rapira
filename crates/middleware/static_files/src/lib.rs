@@ -6,6 +6,7 @@ pub use config::{Section, Settings, resolve};
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -42,7 +43,7 @@ impl StaticDir {
 /// answers 500. That request does not reach PHP.
 pub struct StaticFiles {
     dir: StaticDir,
-    forbid: Vec<String>,
+    forbid: Arc<[String]>,
 }
 
 struct ServeDirStream {
@@ -96,22 +97,27 @@ impl StaticFiles {
     /// A relative `root` resolves against the process working directory.
     /// `forbid` holds ASCII case-insensitive file-name suffixes with a leading dot.
     pub fn new(root: PathBuf, forbid: Vec<String>) -> Self {
+        let forbid: Arc<[String]> = forbid.into();
         // The URL space belongs to PHP, so a directory URL is the app's route, not an
         // implicit index.html. ServeDir has no multipart/byteranges, so a multi-range
         // request gets the whole file, not 416.
         let dir = match rapira_bundle::vfs() {
             Some(vfs) if root.to_str().is_some_and(|s| vfs.is_under_mount(s, None)) => {
+                let backend = VfsBackend::new(vfs, &root, Arc::clone(&forbid));
                 StaticDir::Vfs(
-                    ServeDir::with_backend(root, VfsBackend::new(vfs))
+                    ServeDir::with_backend(root, backend)
                         .append_index_html_on_directories(false)
                         .ignore_multi_range_requests(true),
                 )
             }
-            _ => StaticDir::Disk(
-                ServeDir::with_backend(root, CachingBackend::default())
-                    .append_index_html_on_directories(false)
-                    .ignore_multi_range_requests(true),
-            ),
+            _ => {
+                let backend = CachingBackend::new(root.clone(), Arc::clone(&forbid));
+                StaticDir::Disk(
+                    ServeDir::with_backend(root, backend)
+                        .append_index_html_on_directories(false)
+                        .ignore_multi_range_requests(true),
+                )
+            }
         };
         Self { dir, forbid }
     }
@@ -428,8 +434,11 @@ mod tests {
             std::fs::write(&file_path, &payload).unwrap();
 
             rt.block_on(async {
-                let mut dir = ServeDir::with_backend(root.clone(), CachingBackend::default())
-                    .append_index_html_on_directories(false);
+                let mut dir = ServeDir::with_backend(
+                    root.clone(),
+                    CachingBackend::new(root.clone(), Arc::from([])),
+                )
+                .append_index_html_on_directories(false);
                 let req = http::Request::builder()
                     .method(Method::GET)
                     .uri("/large.txt")

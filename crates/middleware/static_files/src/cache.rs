@@ -24,8 +24,10 @@
 //! blocks the runtime. The root must be on local storage.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::future::{Ready, ready};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -268,12 +270,38 @@ impl Store {
     }
 }
 
-#[derive(Clone, Default)]
+/// Returns true when a canonical target path relative to the static root has no dot-segment and no forbidden suffix.
+pub(crate) fn is_allowed_target(rel: &Path, forbid: &[String]) -> bool {
+    for comp in rel.components() {
+        if comp.as_os_str().as_bytes().starts_with(b".") {
+            return false;
+        }
+    }
+    let Some(file) = rel.file_name().map(OsStr::as_bytes) else {
+        return true;
+    };
+    !forbid.iter().any(|ext| {
+        let start = file.len().saturating_sub(ext.len());
+        file[start..].eq_ignore_ascii_case(ext.as_bytes())
+    })
+}
+
+#[derive(Clone)]
 pub(crate) struct CachingBackend {
     store: Arc<RwLock<Store>>,
+    root: Arc<PathBuf>,
+    forbid: Arc<[String]>,
 }
 
 impl CachingBackend {
+    pub(crate) fn new(root: PathBuf, forbid: Arc<[String]>) -> Self {
+        Self {
+            store: Arc::new(RwLock::new(Store::default())),
+            root: Arc::new(root),
+            forbid,
+        }
+    }
+
     /// The critical section contains only map operations and integer arithmetic. A poisoned
     /// lock therefore cannot mean that the store is in a bad state.
     fn read(&self) -> RwLockReadGuard<'_, Store> {
@@ -284,12 +312,34 @@ impl CachingBackend {
         self.store.write().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Resolves `path` and `self.root` canonically on every miss so symlinks cannot escape the
+    /// static root or target dotfiles or forbidden extensions, including across symlink deploys.
+    fn resolve_allowed(&self, path: &Path) -> io::Result<PathBuf> {
+        let canon_target = std::fs::canonicalize(path)?;
+        let canon_root = std::fs::canonicalize(self.root.as_ref())
+            .map_err(|_| io::Error::from(io::ErrorKind::NotFound))?;
+        let Ok(rel) = canon_target.strip_prefix(&canon_root) else {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        if !is_allowed_target(rel, &self.forbid) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        Ok(canon_target)
+    }
+
     fn stat(&self, path: &Path) -> io::Result<CachedMeta> {
         let now = Instant::now();
         if let Some(entry) = self.read().fresh(path, now) {
             return Ok(entry.meta);
         }
-        let meta = match std::fs::metadata(path) {
+        let canon = match self.resolve_allowed(path) {
+            Ok(canon) => canon,
+            Err(err) => {
+                self.write().take(path);
+                return Err(err);
+            }
+        };
+        let meta = match std::fs::metadata(&canon) {
             Ok(meta) => CachedMeta::new(&meta),
             Err(err) => {
                 self.write().take(path);
@@ -317,7 +367,14 @@ impl CachingBackend {
     }
 
     async fn fill(self, path: PathBuf) -> io::Result<CachedFile> {
-        let file = match std::fs::File::open(&path) {
+        let canon = match self.resolve_allowed(&path) {
+            Ok(canon) => canon,
+            Err(err) => {
+                self.write().take(&path);
+                return Err(err);
+            }
+        };
+        let file = match std::fs::File::open(&canon) {
             Ok(file) => file,
             Err(err) => {
                 self.write().take(&path);
@@ -444,14 +501,49 @@ impl File for VfsFile {
 }
 
 /// Lock-free `ServeDir` backend for static roots inside the active in-memory VFS.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct VfsBackend {
     vfs: &'static rapira_bundle::Vfs,
+    canon_root: Option<Arc<PathBuf>>,
+    forbid: Arc<[String]>,
 }
 
 impl VfsBackend {
-    pub(crate) fn new(vfs: &'static rapira_bundle::Vfs) -> Self {
-        Self { vfs }
+    pub(crate) fn new(
+        vfs: &'static rapira_bundle::Vfs,
+        root: &Path,
+        forbid: Arc<[String]>,
+    ) -> Self {
+        let canon_root = root
+            .to_str()
+            .and_then(|s| match vfs.lookup(s, None, true) {
+                rapira_bundle::VfsLookup::Found { canonical, node } if node.meta().is_dir => {
+                    Some(Arc::new(PathBuf::from(canonical)))
+                }
+                _ => None,
+            });
+        Self {
+            vfs,
+            canon_root,
+            forbid,
+        }
+    }
+
+    fn lookup_allowed(&self, path: &Path) -> io::Result<&'static rapira_bundle::VfsNode> {
+        let Some(canon_root) = &self.canon_root else {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        let (canonical, node) = self
+            .vfs
+            .lookup_io(path)
+            .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::NotFound)))?;
+        let Ok(rel) = Path::new(canonical).strip_prefix(canon_root.as_ref()) else {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        if !is_allowed_target(rel, &self.forbid) {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        Ok(node)
     }
 }
 
@@ -462,23 +554,21 @@ impl Backend for VfsBackend {
     type MetadataFuture = Ready<io::Result<CachedMeta>>;
 
     fn metadata(&self, path: PathBuf) -> Self::MetadataFuture {
-        let res = self
-            .vfs
-            .lookup_io(&path)
-            .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::NotFound)))
-            .map(|(_, node)| CachedMeta::from_vfs(node.meta()));
-        ready(res)
+        ready(
+            self.lookup_allowed(&path)
+                .map(|node| CachedMeta::from_vfs(node.meta())),
+        )
     }
 
     fn open(&self, path: PathBuf) -> Self::OpenFuture {
-        let res = self
-            .vfs
-            .open_file_io(&path)
-            .unwrap_or_else(|| Err(io::Error::from(io::ErrorKind::NotFound)))
-            .map(|(data, meta)| VfsFile {
-                cursor: Cursor::new(data),
-                meta: CachedMeta::from_vfs(meta),
-            });
+        let res = self.lookup_allowed(&path).and_then(|node| match node {
+            rapira_bundle::VfsNode::File { data, meta } => Ok(VfsFile {
+                cursor: Cursor::new(data.clone()),
+                meta: CachedMeta::from_vfs(*meta),
+            }),
+            rapira_bundle::VfsNode::Dir { .. } => Err(io::Error::from(io::ErrorKind::IsADirectory)),
+            rapira_bundle::VfsNode::Symlink { .. } => Err(io::Error::other("symlink loop")),
+        });
         ready(res)
     }
 }

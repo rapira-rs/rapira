@@ -21,7 +21,7 @@ while (true) {
         $ex->sendFile('downloads/sub/link.bin');
         continue;
     }
-    if ($path === '/sub/secret.php') {
+    if ($path === '/sub/secret.php' || $path === '/escape.css' || $path === '/php-link.css') {
         $ex->writeHead(200, ['content-type' => ['text/plain']]);
         $ex->writeBody('routed-to-php');
         continue;
