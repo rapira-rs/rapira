@@ -41,7 +41,7 @@ const MACHO_SEGMENT_SIZE: usize = size_of::<SegmentCommand64<LittleEndian>>();
 const MACHO_SECTION_SIZE: usize = size_of::<Section64<LittleEndian>>();
 const MACHO_SYMTAB_SIZE: usize = size_of::<SymtabCommand<LittleEndian>>();
 const MACHO_LINKEDIT_DATA_SIZE: usize = size_of::<LinkeditDataCommand<LittleEndian>>();
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 const MAX_MACHO_CMDS_SIZE: usize = 1024 * 1024;
 
 struct TextSegment {
@@ -524,7 +524,7 @@ fn macho_trailer_end_from_slice(bytes: &[u8]) -> Option<usize> {
     usize::try_from(end).ok()
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn macho_trailer_end_from_reader<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,

@@ -20,7 +20,7 @@ libc = { workspace = true }
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 
 [build-dependencies]
-bindgen = { version = "0", default-features = false, features = ["runtime"] }
+bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
 rapira_php_build = { workspace = true }
 
 [dev-dependencies]

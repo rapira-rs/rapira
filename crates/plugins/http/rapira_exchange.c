@@ -118,7 +118,8 @@ ZEND_METHOD(Rapira_Internal_Http_Exchange, flush) {
     RAPIRA_RETURN_THROWS_UNLESS(rapira_rs_exchange_flush(held), "flush");
 }
 
-// Rust builds the request graph (src/php/). This shell owns memo slot 0 (Request).
+// Rust builds the request graph (src/php/). This shell owns memo slot 0
+// (Request).
 ZEND_METHOD(Rapira_Internal_Http_Exchange, getRequest) {
     ZEND_PARSE_PARAMETERS_NONE();
     rapira_unit_obj *ex = rapira_unit_from(Z_OBJ_P(ZEND_THIS));

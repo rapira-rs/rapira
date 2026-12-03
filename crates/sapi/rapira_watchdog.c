@@ -26,7 +26,9 @@ static void rapira_watchdog_wake(int signo) { (void)signo; }
 
 int rapira_watchdog_install(void) {
 #ifdef SIGRTMAX
-    // Use the high end of the application signal range. Zend's timer uses SIGRTMIN. https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_max_execution_timer.c#L58-L63
+    // Use the high end of the application signal range. Zend's timer uses
+    // SIGRTMIN.
+    // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_max_execution_timer.c#L58-L63
     struct sigaction current;
     if (sigaction(SIGRTMAX, NULL, &current) == -1) {
         return errno;
@@ -34,7 +36,8 @@ int rapira_watchdog_install(void) {
     if (current.sa_handler != SIG_DFL) {
         return EBUSY;
     }
-    // A caller can block a signal for sigwait() without installing a handler. https://pubs.opengroup.org/onlinepubs/9799919799/functions/sigwait.html
+    // A caller can block a signal for sigwait() without installing a handler.
+    // https://pubs.opengroup.org/onlinepubs/9799919799/functions/sigwait.html
     sigset_t set, previous;
     sigemptyset(&set);
     sigaddset(&set, SIGRTMAX);

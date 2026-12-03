@@ -985,6 +985,8 @@ dependencies = [
  "rapira_bundle",
  "rapira_config",
  "serde",
+ "sha2",
+ "subtle",
 ]
 
 [[package]]
