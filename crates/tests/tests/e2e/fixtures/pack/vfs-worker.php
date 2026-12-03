@@ -257,8 +257,6 @@ while (true) {
     $roSymlinkDest = $roBuiltin(static fn (): bool => @symlink($tmpDir, '/app/new-link'));
     $roLinkSrc = $roBuiltin(static fn (): bool => @link('/app/worker.php', $tmpDir . '/vfs-hardlink'));
     $roLinkDest = $roBuiltin(static fn (): bool => @link($tmpDir, '/app/new-hardlink'));
-    $roNonUtf8Abs = $roBuiltin(static fn (): bool => @fopen("/app/bad\xff", 'w') !== false);
-    $roNonUtf8Rel = $roBuiltin(static fn (): bool => @fopen("bad\xff", 'w') !== false);
     $hostSymlinkPath = $tmpDir . '/to-vfs-link';
     $hostSymlinkToVfs = symlink('/app/worker.php', $hostSymlinkPath);
     if ($hostSymlinkToVfs) {
@@ -313,8 +311,6 @@ while (true) {
         'ro_symlink_dest' => $roSymlinkDest,
         'ro_link_src' => $roLinkSrc,
         'ro_link_dest' => $roLinkDest,
-        'ro_non_utf8_abs' => $roNonUtf8Abs,
-        'ro_non_utf8_rel' => $roNonUtf8Rel,
         'host_symlink_to_vfs' => $hostSymlinkToVfs,
         'host_write_ok' => $hostWriteOk,
         'host_read' => $hostRead,

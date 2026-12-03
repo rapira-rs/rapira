@@ -72,71 +72,13 @@ unsafe fn write_c_str(src: &str, dst: *mut c_char, cap: usize, out_len: *mut usi
     true
 }
 
-unsafe fn slice_bytes<'a>(ptr: *const c_char, len: usize) -> Option<&'a [u8]> {
+unsafe fn slice_str<'a>(ptr: *const c_char, len: usize) -> Option<&'a str> {
     if ptr.is_null() {
         return None;
     }
     // SAFETY: caller guarantees `ptr` points to `len` readable bytes.
-    Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
-}
-
-unsafe fn slice_str<'a>(ptr: *const c_char, len: usize) -> Option<&'a str> {
-    std::str::from_utf8(unsafe { slice_bytes(ptr, len) }?).ok()
-}
-
-fn split_scheme_bytes(raw: &[u8]) -> Option<(&[u8], &[u8])> {
-    let mut i = 0;
-    while i < raw.len() && (raw[i].is_ascii_alphanumeric() || matches!(raw[i], b'+' | b'-' | b'.'))
-    {
-        i += 1;
-    }
-    if i > 1 && raw[i..].starts_with(b"://") && &raw[..i] != b".." {
-        Some((&raw[..i], &raw[i + 3..]))
-    } else {
-        None
-    }
-}
-
-fn has_non_file_scheme_bytes(raw: &[u8]) -> bool {
-    matches!(split_scheme_bytes(raw), Some((scheme, _)) if !scheme.eq_ignore_ascii_case(b"file"))
-}
-
-/// Checks lexically whether raw path bytes (possibly non-UTF-8) resolve under `/app`.
-fn bytes_under_mount(raw: &[u8], cwd: Option<&[u8]>) -> bool {
-    let stripped = match split_scheme_bytes(raw) {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case(b"file") => rest,
-        Some(_) => return false,
-        None => raw,
-    };
-    if stripped.is_empty() {
-        return false;
-    }
-    let mut stack: Vec<&[u8]> = Vec::new();
-    fn push_segs<'a>(bytes: &'a [u8], stack: &mut Vec<&'a [u8]>) {
-        for seg in bytes.split(|&b| b == b'/') {
-            match seg {
-                b"" | b"." => {}
-                b".." => {
-                    stack.pop();
-                }
-                s => stack.push(s),
-            }
-        }
-    }
-    if !stripped.starts_with(b"/") {
-        let Some(base) = cwd.filter(|c| !c.is_empty()) else {
-            return false;
-        };
-        push_segs(base, &mut stack);
-    }
-    push_segs(stripped, &mut stack);
-    stack.first().copied() == Some(b"app")
-}
-
-enum VfsArgs<'a> {
-    Ready(&'static Vfs, &'a str, Option<&'a str>),
-    NonUtf8UnderMount,
-    Outside,
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    std::str::from_utf8(bytes).ok()
 }
 
 unsafe fn vfs_args<'a>(
@@ -144,23 +86,11 @@ unsafe fn vfs_args<'a>(
     len: usize,
     cwd: *const c_char,
     cwd_len: usize,
-) -> VfsArgs<'a> {
-    let Some(vfs) = rapira_bundle::vfs() else {
-        return VfsArgs::Outside;
-    };
-    let Some(path_bytes) = (unsafe { slice_bytes(path, len) }) else {
-        return VfsArgs::Outside;
-    };
-    let cwd_bytes = unsafe { slice_bytes(cwd, cwd_len) };
-    match (
-        std::str::from_utf8(path_bytes),
-        cwd_bytes.map(std::str::from_utf8),
-    ) {
-        (Ok(raw), None) => VfsArgs::Ready(vfs, raw, None),
-        (Ok(raw), Some(Ok(cwd_str))) => VfsArgs::Ready(vfs, raw, Some(cwd_str)),
-        _ if bytes_under_mount(path_bytes, cwd_bytes) => VfsArgs::NonUtf8UnderMount,
-        _ => VfsArgs::Outside,
-    }
+) -> Option<(&'static Vfs, &'a str, Option<&'a str>)> {
+    let vfs = rapira_bundle::vfs()?;
+    let raw = unsafe { slice_str(path, len) }?;
+    let cwd_str = unsafe { slice_str(cwd, cwd_len) };
+    Some((vfs, raw, cwd_str))
 }
 
 #[unsafe(no_mangle)]
@@ -195,7 +125,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_has_non_file_scheme(
     path: *const c_char,
     len: usize,
 ) -> bool {
-    unsafe { slice_bytes(path, len) }.is_some_and(has_non_file_scheme_bytes)
+    unsafe { slice_str(path, len) }.is_some_and(rapira_bundle::vfs::has_non_file_scheme)
 }
 
 /// # Safety
@@ -207,11 +137,8 @@ pub unsafe extern "C" fn rapira_rs_vfs_is_under_root(
     cwd: *const c_char,
     cwd_len: usize,
 ) -> bool {
-    match unsafe { vfs_args(path, len, cwd, cwd_len) } {
-        VfsArgs::Ready(vfs, raw, cwd_str) => vfs.is_under_mount(raw, cwd_str),
-        VfsArgs::NonUtf8UnderMount => true,
-        VfsArgs::Outside => false,
-    }
+    unsafe { vfs_args(path, len, cwd, cwd_len) }
+        .is_some_and(|(vfs, raw, cwd_str)| vfs.is_under_mount(raw, cwd_str))
 }
 
 /// # Safety
@@ -225,7 +152,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_check_open_basedir(
     cwd: *const c_char,
     cwd_len: usize,
 ) -> bool {
-    let VfsArgs::Ready(vfs, raw, cwd_str) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
+    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
         return false;
     };
     let Some(obd) = (unsafe { slice_str(open_basedir, obd_len) }) else {
@@ -248,10 +175,8 @@ pub unsafe extern "C" fn rapira_rs_vfs_stat(
     canon_cap: usize,
     canon_len: *mut usize,
 ) -> c_int {
-    let (vfs, raw, cwd_str) = match unsafe { vfs_args(path, len, cwd, cwd_len) } {
-        VfsArgs::Ready(vfs, raw, cwd_str) => (vfs, raw, cwd_str),
-        VfsArgs::NonUtf8UnderMount => return RAPIRA_VFS_NOT_FOUND,
-        VfsArgs::Outside => return RAPIRA_VFS_OUTSIDE,
+    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
+        return RAPIRA_VFS_OUTSIDE;
     };
     match vfs.lookup(raw, cwd_str, follow_links) {
         VfsLookup::Outside => RAPIRA_VFS_OUTSIDE,
@@ -279,10 +204,8 @@ pub unsafe extern "C" fn rapira_rs_vfs_readlink(
     out_cap: usize,
     out_len: *mut usize,
 ) -> c_int {
-    let (vfs, raw, cwd_str) = match unsafe { vfs_args(path, len, cwd, cwd_len) } {
-        VfsArgs::Ready(vfs, raw, cwd_str) => (vfs, raw, cwd_str),
-        VfsArgs::NonUtf8UnderMount => return RAPIRA_VFS_NOT_FOUND,
-        VfsArgs::Outside => return RAPIRA_VFS_OUTSIDE,
+    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
+        return RAPIRA_VFS_OUTSIDE;
     };
     match vfs.lookup(raw, cwd_str, false) {
         VfsLookup::Outside => RAPIRA_VFS_OUTSIDE,
@@ -315,10 +238,8 @@ pub unsafe extern "C" fn rapira_rs_vfs_open(
     canon_cap: usize,
     canon_len: *mut usize,
 ) -> c_int {
-    let (vfs, raw, cwd_str) = match unsafe { vfs_args(path, len, cwd, cwd_len) } {
-        VfsArgs::Ready(vfs, raw, cwd_str) => (vfs, raw, cwd_str),
-        VfsArgs::NonUtf8UnderMount => return RAPIRA_VFS_NOT_FOUND,
-        VfsArgs::Outside => return RAPIRA_VFS_OUTSIDE,
+    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
+        return RAPIRA_VFS_OUTSIDE;
     };
     match vfs.lookup(raw, cwd_str, true) {
         VfsLookup::Outside => RAPIRA_VFS_OUTSIDE,
@@ -370,10 +291,8 @@ pub unsafe extern "C" fn rapira_rs_vfs_opendir(
     if !out_count.is_null() {
         unsafe { *out_count = 0 };
     }
-    let (vfs, raw, cwd_str) = match unsafe { vfs_args(path, len, cwd, cwd_len) } {
-        VfsArgs::Ready(vfs, raw, cwd_str) => (vfs, raw, cwd_str),
-        VfsArgs::NonUtf8UnderMount => return RAPIRA_VFS_NOT_FOUND,
-        VfsArgs::Outside => return RAPIRA_VFS_OUTSIDE,
+    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
+        return RAPIRA_VFS_OUTSIDE;
     };
     match vfs.list_dir_with_canonical(raw, cwd_str) {
         Ok(None) => RAPIRA_VFS_OUTSIDE,
@@ -446,15 +365,8 @@ pub unsafe extern "C" fn rapira_rs_vfs_glob(
     if !out_blocked.is_null() {
         unsafe { *out_blocked = 0 };
     }
-    let (vfs, raw, cwd_str) = match unsafe { vfs_args(pattern, len, cwd, cwd_len) } {
-        VfsArgs::Ready(vfs, raw, cwd_str) => (vfs, raw, cwd_str),
-        VfsArgs::NonUtf8UnderMount => {
-            if !out_list.is_null() {
-                unsafe { *out_list = Box::into_raw(Box::new(VfsGlobList { paths: Vec::new() })) };
-            }
-            return RAPIRA_VFS_FOUND;
-        }
-        VfsArgs::Outside => return RAPIRA_VFS_OUTSIDE,
+    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(pattern, len, cwd, cwd_len) }) else {
+        return RAPIRA_VFS_OUTSIDE;
     };
     match vfs.glob(raw, cwd_str, flags) {
         GlobLookup::Outside => RAPIRA_VFS_OUTSIDE,
@@ -519,72 +431,5 @@ pub unsafe extern "C" fn rapira_rs_vfs_glob_get(
 pub unsafe extern "C" fn rapira_rs_vfs_glob_free(list: *mut VfsGlobList) {
     if !list.is_null() {
         drop(unsafe { Box::from_raw(list) });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn non_utf8_mount_detection_cases() {
-        struct Case {
-            name: &'static str,
-            raw: &'static [u8],
-            cwd: Option<&'static [u8]>,
-            want: bool,
-        }
-        let cases = [
-            Case {
-                name: "absolute non-utf8 path under /app stays in mount",
-                raw: b"/app/bad\xff",
-                cwd: None,
-                want: true,
-            },
-            Case {
-                name: "relative non-utf8 path under active /app cwd stays in mount",
-                raw: b"bad\xff",
-                cwd: Some(b"/app/sub"),
-                want: true,
-            },
-            Case {
-                name: "file scheme non-utf8 path under /app stays in mount",
-                raw: b"FILE:///app/bad\xff",
-                cwd: None,
-                want: true,
-            },
-            Case {
-                name: "non-utf8 path escaping /app via parent stays outside",
-                raw: b"/app/../tmp/bad\xff",
-                cwd: None,
-                want: false,
-            },
-            Case {
-                name: "relative non-utf8 path escaping /app cwd stays outside",
-                raw: b"../tmp/bad\xff",
-                cwd: Some(b"/app"),
-                want: false,
-            },
-            Case {
-                name: "non-file scheme with non-utf8 bytes stays outside",
-                raw: b"php://filter/bad\xff",
-                cwd: Some(b"/app"),
-                want: false,
-            },
-            Case {
-                name: "absolute host path with non-utf8 bytes stays outside",
-                raw: b"/tmp/bad\xff",
-                cwd: Some(b"/app"),
-                want: false,
-            },
-        ];
-        for case in cases {
-            assert_eq!(
-                bytes_under_mount(case.raw, case.cwd),
-                case.want,
-                "{}",
-                case.name
-            );
-        }
     }
 }

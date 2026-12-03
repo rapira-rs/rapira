@@ -312,8 +312,6 @@ if (is_string($out) && $out !== '') {
     assert_eq!(v["ro_symlink_dest"], true, "{v}");
     assert_eq!(v["ro_link_src"], true, "{v}");
     assert_eq!(v["ro_link_dest"], true, "{v}");
-    assert_eq!(v["ro_non_utf8_abs"], true, "{v}");
-    assert_eq!(v["ro_non_utf8_rel"], true, "{v}");
     assert_eq!(v["host_symlink_to_vfs"], true, "{v}");
     assert_eq!(v["host_write_ok"], true);
     assert_eq!(v["host_read"], "host-ok");
