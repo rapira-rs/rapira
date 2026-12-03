@@ -482,9 +482,6 @@ impl<'a> Parser<'a> {
                 let bare = self.held.first() == Some(&b'-');
                 self.end_part(true, bare)?;
             }
-            State::Headers if self.is_delimiter_line(&self.head[self.line..], true) => {
-                return Err(StatusCode::BAD_REQUEST);
-            }
             _ => return Err(StatusCode::BAD_REQUEST),
         }
         Ok(MultipartBody {
@@ -517,7 +514,7 @@ impl<'a> Parser<'a> {
                     self.state = State::LineStart(0);
                     return Ok(&bytes[end..]);
                 }
-                if self.is_delimiter_line(line, false) {
+                if self.is_delimiter_line(line) {
                     return Err(StatusCode::BAD_REQUEST);
                 }
                 from = end;
@@ -551,7 +548,7 @@ impl<'a> Parser<'a> {
                 self.state = State::LineStart(0);
                 return Ok(&bytes[from..]);
             }
-            if self.is_delimiter_line(line, false) {
+            if self.is_delimiter_line(line) {
                 return Err(StatusCode::BAD_REQUEST);
             }
             self.line = self.head.len();
@@ -564,8 +561,7 @@ impl<'a> Parser<'a> {
         Ok(&[])
     }
 
-    /// `at_end` is true for the last line of a body, which has no line ending.
-    fn is_delimiter_line(&self, line: &[u8], at_end: bool) -> bool {
+    fn is_delimiter_line(&self, line: &[u8]) -> bool {
         let Some(rest) = line.strip_prefix(self.finder.needle()) else {
             return false;
         };
@@ -577,7 +573,7 @@ impl<'a> Parser<'a> {
                 Step::Content => return false,
             }
         }
-        at_end && tail.is_close() && !tail.cr
+        false
     }
 
     /// Scans bytes that start inside a line. A delimiter must start a line. A line that only begins with the delimiter bytes is content, so the scan continues at the next line. The scan is linear in the body, because it skips a run of delimiter bytes inside a line in one step.
