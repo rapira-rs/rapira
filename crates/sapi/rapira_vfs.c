@@ -1461,13 +1461,18 @@ static bool rapira_spl_pathname(const spl_filesystem_object *intern,
         size_t dlen = dir_path ? ZSTR_LEN(dir_path) : 0;
         size_t nlen = strlen(intern->u.dir.entry.d_name);
         if (dlen == 0) {
+            if (dir_path != NULL) {
+                zend_string_release(dir_path);
+            }
             return rapira_copy_path(intern->u.dir.entry.d_name, nlen, out_buf,
                                     out_cap, out_len);
         }
         if (dlen + 1 + nlen + 1 > out_cap) {
+            zend_string_release(dir_path);
             return false;
         }
         memcpy(out_buf, ZSTR_VAL(dir_path), dlen);
+        zend_string_release(dir_path);
         if (out_buf[dlen - 1] != '/') {
             out_buf[dlen++] = '/';
         }

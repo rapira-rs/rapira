@@ -204,6 +204,10 @@ workers = 1
     assert_eq!(v["spl_link_realpath"], "/app/downloads/report.bin");
     assert_eq!(v["spl_link_target"], "../report.bin");
     assert_eq!(v["spl_file_line"], "k = \"v\"");
+    assert!(
+        v["spl_dir_leak"].as_i64().unwrap() < 4096,
+        "SPL DirectoryIterator entry checks leaked memory: {v}"
+    );
     assert_eq!(v["helper"], "from-helper");
     assert_eq!(v["inc"], "from-inc");
     assert_eq!(v["ro_fopen"], true);

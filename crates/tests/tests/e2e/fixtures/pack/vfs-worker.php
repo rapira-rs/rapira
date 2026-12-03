@@ -133,6 +133,17 @@ while (true) {
     $iniObj = new SplFileObject('/app/config/settings.ini', 'r');
     $firstIniLine = trim((string) $iniObj->fgets());
 
+    // Verify SPL DirectoryIterator path helper does not leak zend_string on entry checks.
+    gc_collect_cycles();
+    $memBefore = memory_get_usage(false);
+    for ($i = 0; $i < 2000; $i++) {
+        $dirIt = new DirectoryIterator(substr('/app/config/packages' . $i, 0, 20));
+        $dirIt->isReadable();
+        unset($dirIt);
+    }
+    gc_collect_cycles();
+    $splDirLeak = memory_get_usage(false) - $memBefore;
+
     // OPcache and JIT status.
     $op = function_exists('opcache_get_status') ? opcache_get_status(true) : false;
     $opEnabled = is_array($op) && ($op['opcache_enabled'] ?? false) === true;
@@ -191,6 +202,7 @@ while (true) {
         'spl_link_realpath' => $linkInfo->getRealPath(),
         'spl_link_target' => $linkInfo->getLinkTarget(),
         'spl_file_line' => $firstIniLine,
+        'spl_dir_leak' => $splDirLeak,
         'helper' => helper_value(),
         'inc' => inc_value(),
         'ro_fopen' => @fopen('/app/new.txt', 'w') === false,
