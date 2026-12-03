@@ -66,12 +66,37 @@ workers = 1
     let opcache_ext = php_extension("opcache.so")
         .map(|p| format!("zend_extension = \"{}\"\n", p.display()))
         .unwrap_or_default();
+    // PHP requires a preload user when the server runs as root. https://www.php.net/manual/en/opcache.configuration.php#ini.opcache.preload-user
+    // SAFETY: geteuid is a thread-safe read-only syscall.
+    let preload_user = if unsafe { libc::geteuid() } == 0 {
+        "opcache.preload_user = root\n"
+    } else {
+        ""
+    };
     // A trailing [PATH=...] section verifies global VFS overrides do not fall into that section.
     fs::write(
         app.join("php.ini"),
         format!(
-            "{opcache_ext}precision = 7\nopcache.enable = 1\nopcache.validate_timestamps = 1\nopcache.memory_consumption = 64\nopcache.jit = tracing\nopcache.jit_buffer_size = 16M\n[PATH=/app/admin]\nprecision = 12\n"
+            "{opcache_ext}precision = 7\nopcache.enable = 1\nopcache.validate_timestamps = 1\nopcache.memory_consumption = 64\nopcache.jit = tracing\nopcache.jit_buffer_size = 16M\nopcache.preload = /app/preload.php\n{preload_user}[PATH=/app/admin]\nprecision = 12\n"
         ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("preload.php"),
+        r#"<?php
+declare(strict_types=1);
+
+$out = getenv('RAPIRA_TEST_HOST_DIR');
+if (is_string($out) && $out !== '') {
+    file_put_contents($out . '/preload.json', json_encode([
+        'file_exists' => file_exists('/app/src/helper.php'),
+        'realpath' => realpath('/app/downloads/sub/link.bin'),
+        'glob' => glob('/app/config/packages/*.yaml'),
+        'spl_realpath' => (new SplFileInfo('/app/downloads/sub/link.bin'))->getRealPath(),
+        'glob_iter_count' => (new GlobIterator('/app/config/packages/*.yaml'))->count(),
+    ], JSON_THROW_ON_ERROR));
+}
+"#,
     )
     .unwrap();
 
@@ -149,6 +174,23 @@ workers = 1
     let StatusBody { status, body } = http_get(srv.addr, "/asset.txt", REQ).expect("GET asset");
     assert_eq!(status, 200, "{}", diagnostics(&srv));
     assert_eq!(body, b"embedded-static-asset");
+
+    // 1b. opcache.preload ran with VFS function, glob://, and SPL hooks active.
+    let preload_raw = fs::read_to_string(host_tmp.join("preload.json"))
+        .unwrap_or_else(|e| panic!("preload.json missing: {e}\n{}", diagnostics(&srv)));
+    let preload: Value = serde_json::from_str(&preload_raw).expect("valid preload.json");
+    assert_eq!(preload["file_exists"], true, "{preload}");
+    assert_eq!(preload["realpath"], "/app/downloads/report.bin", "{preload}");
+    assert_eq!(
+        preload["glob"],
+        serde_json::json!(["/app/config/packages/a.yaml"]),
+        "{preload}"
+    );
+    assert_eq!(
+        preload["spl_realpath"], "/app/downloads/report.bin",
+        "{preload}"
+    );
+    assert_eq!(preload["glob_iter_count"], 1, "{preload}");
 
     // 2. Default static forbid (.php) routes through to PHP.
     let StatusBody { status, body } =

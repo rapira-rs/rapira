@@ -2572,6 +2572,18 @@ static void rapira_vfs_swap_spl_method(zend_class_entry *base_ce,
     ZEND_HASH_FOREACH_END();
 }
 
+static zend_result (*rapira_orig_post_startup_cb)(void) = NULL;
+static void rapira_vfs_install_post_startup_hooks(void);
+
+static zend_result rapira_vfs_post_startup_cb(void) {
+    if (rapira_orig_post_startup_cb != NULL &&
+        rapira_orig_post_startup_cb() != SUCCESS) {
+        return FAILURE;
+    }
+    rapira_vfs_install_post_startup_hooks();
+    return SUCCESS;
+}
+
 // Runs inside PHP_MINIT_FUNCTION(rapira), before OPcache initializes.
 void rapira_vfs_minit(void) {
     if (!rapira_rs_vfs_active()) {
@@ -2610,11 +2622,16 @@ void rapira_vfs_minit(void) {
 
     rapira_orig_resolve_path = zend_resolve_path;
     zend_resolve_path = rapira_vfs_resolve_path;
+
+    // Chain into zend_post_startup_cb so VFS function, glob://, and SPL hooks
+    // install after all module MINITs and before OPcache runs opcache.preload.
+    rapira_orig_post_startup_cb = zend_post_startup_cb;
+    zend_post_startup_cb = rapira_vfs_post_startup_cb;
 }
 
-// Runs in Engine::start() after php_module_startup() (and OPcache
-// post-startup).
-void rapira_vfs_post_startup(void) {
+// Runs from zend_post_startup_cb after all module MINITs and before
+// opcache.preload.
+static void rapira_vfs_install_post_startup_hooks(void) {
     if (!rapira_rs_vfs_active()) {
         return;
     }
