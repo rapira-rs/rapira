@@ -324,6 +324,10 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
             (base_binary.len(), cmds_end, true)
         }
     };
+    ensure!(
+        linkedit_fileoff_usize <= pre_sig_end,
+        "Mach-O __LINKEDIT offset exceeds binary size"
+    );
 
     // Place 16-byte alignment padding before the bundle so the trailer ends directly at new_sig_off.
     let payload_and_trailer = bundle_bytes.len() + TRAILER_LEN;
@@ -1024,5 +1028,30 @@ mod tests {
         for case in cases {
             assert!(!binary_has_embedded_bundle(&case.bytes), "{}", case.name);
         }
+    }
+
+    #[test]
+    fn embed_macho_rejects_linkedit_offset_past_binary_size() {
+        let mut base = minimal_macho64(macho::CPU_TYPE_ARM64, false);
+        let ncmds = read_u32_le(&base, 16).unwrap();
+        let mut off = MACHO_HEADER_SIZE;
+        let mut patched = false;
+        for _ in 0..ncmds {
+            let cmd = read_u32_le(&base, off).unwrap();
+            let cmdsize = read_u32_le(&base, off + 4).unwrap() as usize;
+            if cmd == macho::LC_SEGMENT_64 && segname_eq(&base[off + 8..off + 24], b"__LINKEDIT") {
+                let bad_off = base.len() as u64 + 65_536;
+                write_u64_le(&mut base, off + 40, bad_off);
+                patched = true;
+            }
+            off += cmdsize;
+        }
+        assert!(patched);
+        let bundle = fake_bundle(b"hi");
+        let err = embed_bytes(&base, &bundle).expect_err("must reject out-of-range __LINKEDIT");
+        assert!(
+            err.to_string().contains("__LINKEDIT"),
+            "unexpected error: {err}"
+        );
     }
 }
