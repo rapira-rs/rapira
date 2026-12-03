@@ -211,6 +211,7 @@ workers = 1
     assert_eq!(v["spl_link_writable"], false);
     assert_eq!(v["spl_link_realpath"], "/app/downloads/report.bin");
     assert_eq!(v["spl_link_target"], "../report.bin");
+    assert_eq!(v["empty_spl_realpath"], "/app", "{v}");
     assert_eq!(v["spl_file_line"], "k = \"v\"");
     assert!(
         v["spl_dir_leak"].as_i64().unwrap() < 4096,

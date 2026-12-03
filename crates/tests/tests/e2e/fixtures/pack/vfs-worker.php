@@ -130,6 +130,7 @@ while (true) {
 
     // SplFileInfo and SplFileObject checks.
     $linkInfo = new SplFileInfo('/app/downloads/sub/link.bin');
+    $emptySplRealpath = (new SplFileInfo(''))->getRealPath();
     $iniObj = new SplFileObject('/app/config/settings.ini', 'r');
     $firstIniLine = trim((string) $iniObj->fgets());
 
@@ -235,6 +236,7 @@ while (true) {
         'spl_link_writable' => $linkInfo->isWritable(),
         'spl_link_realpath' => $linkInfo->getRealPath(),
         'spl_link_target' => $linkInfo->getLinkTarget(),
+        'empty_spl_realpath' => $emptySplRealpath,
         'spl_file_line' => $firstIniLine,
         'spl_dir_leak' => $splDirLeak,
         'lock_supported' => $lockSupported,

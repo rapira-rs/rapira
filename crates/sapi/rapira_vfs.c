@@ -1852,6 +1852,17 @@ static ZEND_NAMED_FUNCTION(rapira_spl_get_realpath) {
     char path[MAXPATHLEN];
     size_t path_len = 0;
     if (!rapira_spl_pathname(intern, true, path, sizeof(path), &path_len)) {
+        zend_string *src =
+            intern->orig_path != NULL ? intern->orig_path : intern->file_name;
+        if (rapira_vfs_cwd_active && intern->type != SPL_FS_DIR &&
+            (src == NULL || ZSTR_LEN(src) == 0)) {
+            if (rapira_vfs_check_open_basedir(
+                    rapira_vfs_cwd, rapira_vfs_cwd_len, rapira_vfs_cwd,
+                    rapira_vfs_cwd_len, true)) {
+                RETURN_FALSE;
+            }
+            RETURN_STRINGL(rapira_vfs_cwd, rapira_vfs_cwd_len);
+        }
         orig_spl_get_realpath(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
