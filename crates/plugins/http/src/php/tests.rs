@@ -72,7 +72,7 @@ impl Attached {
         let res = self
             .rt
             .block_on(build_php_response(
-                &MiddlewareChain::default(),
+                &MiddlewareChain::new(Vec::new()),
                 self.is_head,
                 false,
                 &Extensions::new(),

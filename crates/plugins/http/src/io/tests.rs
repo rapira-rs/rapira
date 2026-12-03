@@ -119,14 +119,14 @@ async fn shard_io_keepalive_and_write_timeouts() {
             }
             Scenario::BufferedFlushExemptFromKeepalive => {
                 let _peer = peer;
-                let inflight = Rc::new(LocalInflight::default());
+                let inflight = Rc::new(LocalInflight::new(Arc::new(InflightShard::default())));
                 let (_tx, slot) = HttpResponder::pair(false);
                 let mut scope = RequestScope::new(Rc::clone(&phase), Rc::clone(&inflight));
                 scope.attach_slot(Arc::clone(&slot));
                 let mut head = ResponseHead::new(200);
                 head.known_len = Some(5);
                 let resp = build_php_response(
-                    &MiddlewareChain::default(),
+                    &MiddlewareChain::new(Vec::new()),
                     false,
                     false,
                     &Extensions::new(),
@@ -354,11 +354,11 @@ async fn track_body_and_request_scope_lifecycle() {
         },
     ];
 
-    let chain = MiddlewareChain::default();
+    let chain = MiddlewareChain::new(Vec::new());
     let ext = Extensions::new();
     for case in cases {
         let phase = ConnPhase::new();
-        let inflight = Rc::new(LocalInflight::default());
+        let inflight = Rc::new(LocalInflight::new(Arc::new(InflightShard::default())));
         let (mut tx, slot) = HttpResponder::pair(false);
         let mut scope = RequestScope::new(Rc::clone(&phase), Rc::clone(&inflight));
         assert_eq!(inflight.local.get(), 1, "{}", case.name);

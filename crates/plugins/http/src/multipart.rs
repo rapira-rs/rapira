@@ -35,13 +35,6 @@ impl Drop for SpooledFile {
     }
 }
 
-/// The field lines of one name in a part header section, in field line order.
-#[derive(Debug, PartialEq)]
-pub struct HeaderValues {
-    pub name: String,
-    pub values: Vec<Vec<u8>>,
-}
-
 /// A half-open index range into one of the flat buffers of `MultipartBody`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Span {
@@ -73,7 +66,6 @@ struct HeaderGroup {
 }
 
 /// Flat contiguous storage for all field names, field values, header names, header values and upload metadata in one multipart body.
-#[derive(Default)]
 struct Arena {
     bytes: Vec<u8>,
     header_values: Vec<Span>,
@@ -110,13 +102,6 @@ impl<'a> HeaderRef<'a> {
         body.arena.header_values[self.group.values.range()]
             .iter()
             .map(move |&span| body.arena.slice(span))
-    }
-
-    pub fn to_owned_values(&self) -> HeaderValues {
-        HeaderValues {
-            name: self.name().to_owned(),
-            values: self.values().map(<[u8]>::to_vec).collect(),
-        }
     }
 }
 
@@ -1074,6 +1059,19 @@ fn spool(dir: &Path) -> std::io::Result<(std::fs::File, SpooledFile)> {
 mod tests {
     use super::*;
 
+    #[derive(Debug, PartialEq)]
+    struct HeaderValues {
+        name: String,
+        values: Vec<Vec<u8>>,
+    }
+
+    fn owned_headers(h: HeaderRef<'_>) -> HeaderValues {
+        HeaderValues {
+            name: h.name().to_owned(),
+            values: h.values().map(<[u8]>::to_vec).collect(),
+        }
+    }
+
     fn limits() -> Limits {
         // The spool makes subdirectories, so the tests use a directory of their own.
         let dir = std::env::temp_dir().join("rapira-unit-spool");
@@ -1287,7 +1285,7 @@ mod tests {
             let mb = ok(case.body);
             let got: Vec<HeaderValues> = mb
                 .field_headers(&mb.fields[0])
-                .map(|h| h.to_owned_values())
+                .map(owned_headers)
                 .collect();
             assert_eq!(got, want, "{}", case.name);
         }
@@ -1485,9 +1483,9 @@ mod tests {
                 assert_eq!(want.fields.len(), got.fields.len(), "{case}: field count");
                 for (w, g) in want.fields.iter().zip(&got.fields) {
                     let wh: Vec<HeaderValues> =
-                        want.field_headers(w).map(|h| h.to_owned_values()).collect();
+                        want.field_headers(w).map(owned_headers).collect();
                     let gh: Vec<HeaderValues> =
-                        got.field_headers(g).map(|h| h.to_owned_values()).collect();
+                        got.field_headers(g).map(owned_headers).collect();
                     assert_eq!(
                         (want.field_name(w), want.field_value(w), wh),
                         (got.field_name(g), got.field_value(g), gh),
@@ -1510,9 +1508,9 @@ mod tests {
                         "{case}: file"
                     );
                     let wh: Vec<HeaderValues> =
-                        want.file_headers(w).map(|h| h.to_owned_values()).collect();
+                        want.file_headers(w).map(owned_headers).collect();
                     let gh: Vec<HeaderValues> =
-                        got.file_headers(g).map(|h| h.to_owned_values()).collect();
+                        got.file_headers(g).map(owned_headers).collect();
                     assert_eq!((wh, w.size), (gh, g.size), "{case}: file headers and size");
                     let spooled = |f: &UploadedFile| std::fs::read(&f.file.path).expect("spooled");
                     assert_eq!(spooled(w), spooled(g), "{case}: spooled bytes");

@@ -588,7 +588,7 @@ async fn unified_normalizer_and_stream_invariants() {
                 fail_finish: case.fail_finish,
             })])
         } else {
-            MiddlewareChain::default()
+            MiddlewareChain::new(Vec::new())
         };
         let ext = Extensions::new();
 
