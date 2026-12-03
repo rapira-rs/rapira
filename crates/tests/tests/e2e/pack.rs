@@ -208,6 +208,10 @@ workers = 1
         v["spl_dir_leak"].as_i64().unwrap() < 4096,
         "SPL DirectoryIterator entry checks leaked memory: {v}"
     );
+    assert_eq!(v["lock_supported"], true, "{v}");
+    assert_eq!(v["lock_sh"], true, "{v}");
+    assert_eq!(v["lock_un"], true, "{v}");
+    assert_eq!(v["lock_ex"], false, "{v}");
     assert_eq!(v["helper"], "from-helper");
     assert_eq!(v["inc"], "from-inc");
     assert_eq!(v["ro_fopen"], true);

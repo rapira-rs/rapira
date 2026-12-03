@@ -346,12 +346,16 @@ static int rapira_vfs_file_set_option(php_stream *stream, int option, int value,
                                       void *ptrparam) {
     (void)stream;
     if (option == PHP_STREAM_OPTION_LOCKING) {
-        if (ptrparam == NULL) {
+        if ((uintptr_t)ptrparam == PHP_STREAM_LOCK_SUPPORTED) {
             return PHP_STREAM_OPTION_RETURN_OK;
         }
-        int op = value & ~LOCK_NB;
-        return (op == LOCK_SH || op == LOCK_UN) ? PHP_STREAM_OPTION_RETURN_OK
-                                                : PHP_STREAM_OPTION_RETURN_ERR;
+        if (ptrparam == NULL) {
+            int op = value & ~LOCK_NB;
+            return (op == LOCK_SH || op == LOCK_UN)
+                       ? PHP_STREAM_OPTION_RETURN_OK
+                       : PHP_STREAM_OPTION_RETURN_ERR;
+        }
+        return PHP_STREAM_OPTION_RETURN_ERR;
     }
     return PHP_STREAM_OPTION_RETURN_NOTIMPL;
 }

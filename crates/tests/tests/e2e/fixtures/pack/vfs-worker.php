@@ -144,6 +144,16 @@ while (true) {
     gc_collect_cycles();
     $splDirLeak = memory_get_usage(false) - $memBefore;
 
+    // VFS stream locking: shared/unlock succeed, exclusive lock fails on read-only VFS.
+    $lockFp = fopen('/app/config/settings.ini', 'r');
+    $lockSupported = is_resource($lockFp) && stream_supports_lock($lockFp);
+    $lockSh = is_resource($lockFp) && flock($lockFp, LOCK_SH);
+    $lockUn = is_resource($lockFp) && flock($lockFp, LOCK_UN);
+    $lockEx = is_resource($lockFp) && flock($lockFp, LOCK_EX);
+    if (is_resource($lockFp)) {
+        fclose($lockFp);
+    }
+
     // OPcache and JIT status.
     $op = function_exists('opcache_get_status') ? opcache_get_status(true) : false;
     $opEnabled = is_array($op) && ($op['opcache_enabled'] ?? false) === true;
@@ -203,6 +213,10 @@ while (true) {
         'spl_link_target' => $linkInfo->getLinkTarget(),
         'spl_file_line' => $firstIniLine,
         'spl_dir_leak' => $splDirLeak,
+        'lock_supported' => $lockSupported,
+        'lock_sh' => $lockSh,
+        'lock_un' => $lockUn,
+        'lock_ex' => $lockEx,
         'helper' => helper_value(),
         'inc' => inc_value(),
         'ro_fopen' => @fopen('/app/new.txt', 'w') === false,
