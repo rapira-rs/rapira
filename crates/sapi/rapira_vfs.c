@@ -426,10 +426,13 @@ static int rapira_vfs_file_set_option(php_stream *stream, int option, int value,
         }
         if (ptrparam == NULL) {
             int op = value & ~LOCK_NB;
-            return (op == LOCK_SH || op == LOCK_UN)
-                       ? PHP_STREAM_OPTION_RETURN_OK
-                       : PHP_STREAM_OPTION_RETURN_ERR;
+            if (op == LOCK_SH || op == LOCK_UN) {
+                return PHP_STREAM_OPTION_RETURN_OK;
+            }
+            errno = EROFS;
+            return PHP_STREAM_OPTION_RETURN_ERR;
         }
+        errno = EINVAL;
         return PHP_STREAM_OPTION_RETURN_ERR;
     }
     return PHP_STREAM_OPTION_RETURN_NOTIMPL;
@@ -2243,6 +2246,43 @@ static ZEND_NAMED_FUNCTION(rapira_spl_get_type) {
                            FS_TYPE);
 }
 
+static bool rapira_is_scheme_char(unsigned char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+           (ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.';
+}
+
+// Returns true when PG(include_path) has a non-file stream wrapper entry that
+// php_resolve_path() can invoke while open_basedir is suspended.
+static bool rapira_include_path_has_non_plain_wrapper(void) {
+    const char *inc = PG(include_path);
+    if (inc == NULL || *inc == '\0') {
+        return false;
+    }
+    const char *ptr = inc;
+    while (*ptr != '\0') {
+        const char *p = ptr;
+        while (*p != '\0' && rapira_is_scheme_char((unsigned char)*p)) {
+            p++;
+        }
+        bool is_wrapper = false;
+        if ((p - ptr) > 1 && p[0] == ':' && p[1] == '/' && p[2] == '/' &&
+            !((p - ptr) == 2 && ptr[0] == '.' && ptr[1] == '.')) {
+            is_wrapper = true;
+            p += 3;
+        }
+        const char *end = strchr(p, DEFAULT_DIR_SEPARATOR);
+        size_t entry_len = end != NULL ? (size_t)(end - ptr) : strlen(ptr);
+        if (is_wrapper && rapira_rs_vfs_has_non_file_scheme(ptr, entry_len)) {
+            return true;
+        }
+        if (end == NULL) {
+            break;
+        }
+        ptr = end + 1;
+    }
+    return false;
+}
+
 static ZEND_NAMED_FUNCTION(rapira_spl_file_object_ctor) {
     zend_string *filename = NULL;
     zend_string *mode_str = NULL;
@@ -2329,6 +2369,17 @@ static ZEND_NAMED_FUNCTION(rapira_spl_file_object_ctor) {
         zend_throw_exception(spl_ce_LogicException,
                              "Cannot use SplFileObject with directories", 0);
         RETURN_THROWS();
+    }
+
+    // Keep PG(open_basedir) active unless the path resolves to the plain-files
+    // wrapper and include_path has no custom stream wrapper that
+    // php_resolve_path() could call while open_basedir is suspended.
+    if (PG(open_basedir) == NULL || *PG(open_basedir) == '\0' ||
+        php_stream_locate_url_wrapper(fn, NULL, 0) !=
+            &php_plain_files_wrapper ||
+        (use_include_path && rapira_include_path_has_non_plain_wrapper())) {
+        orig_spl_file_object_ctor(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
     }
 
     // VFS path is verified readable and within open_basedir. Replace any

@@ -5,6 +5,38 @@ require_once '/app/src/helper.php';
 set_include_path('/app/src');
 require_once 'inc.php';
 
+final class RapiraObdProbeWrapper
+{
+    public static string $target = '';
+    public static bool $restoreFile = false;
+    public static bool $called = false;
+    public static bool $leaked = false;
+    public $context;
+
+    private static function probe(): void
+    {
+        self::$called = true;
+        if (self::$restoreFile) {
+            @stream_wrapper_restore('file');
+        }
+        if (@file_get_contents(self::$target) !== false) {
+            self::$leaked = true;
+        }
+    }
+
+    public function url_stat(string $path, int $flags): array|false
+    {
+        self::probe();
+        return false;
+    }
+
+    public function stream_open(string $path, string $mode, int $options, ?string &$openedPath): bool
+    {
+        self::probe();
+        return false;
+    }
+}
+
 $d = \Rapira\get_dispatcher();
 while (true) {
     try {
@@ -71,6 +103,26 @@ while (true) {
             $blockedSplFileObj = str_contains($e->getMessage(), 'open_basedir');
         }
 
+        // Custom wrapper in include_path with use_include_path=true must not see open_basedir disabled.
+        $outsideRunFile = dirname($tmpDir) . '/run/host-cwd-only.php';
+        chdir($tmpDir);
+        stream_wrapper_register('rapiraprobe', RapiraObdProbeWrapper::class);
+        RapiraObdProbeWrapper::$target = $outsideRunFile;
+        RapiraObdProbeWrapper::$restoreFile = false;
+        RapiraObdProbeWrapper::$called = false;
+        RapiraObdProbeWrapper::$leaked = false;
+        $prevObdInc = get_include_path();
+        set_include_path('rapiraprobe://dir' . PATH_SEPARATOR . '/app/public');
+        try {
+            new SplFileObject('asset.txt', 'r', true);
+        } catch (Throwable) {
+        }
+        set_include_path($prevObdInc);
+        stream_wrapper_unregister('rapiraprobe');
+        chdir('/app/public');
+        $incWrapperCalled = RapiraObdProbeWrapper::$called;
+        $incWrapperLeaked = RapiraObdProbeWrapper::$leaked;
+
         ini_set('open_basedir', '/app/public');
         $publicObdSet = ini_get('open_basedir') === '/app/public';
         $blockedScandir = $publicObdSet && @scandir('/app/config') === false;
@@ -81,6 +133,22 @@ while (true) {
         $allowedGlobIter = (new GlobIterator('/app/public/*.txt'))->count();
         $blockedReadlink = $publicObdSet && @readlink('/app/downloads/sub/link.bin') === false;
         $blockedSplRealpath = $publicObdSet && @(new SplFileInfo('/app/downloads/sub/link.bin'))->getRealPath() === false;
+
+        // Userland file:// wrapper override must not run with open_basedir disabled.
+        RapiraObdProbeWrapper::$target = $tmpDir . '/outside-obd.txt';
+        RapiraObdProbeWrapper::$restoreFile = true;
+        RapiraObdProbeWrapper::$called = false;
+        RapiraObdProbeWrapper::$leaked = false;
+        stream_wrapper_unregister('file');
+        stream_wrapper_register('file', RapiraObdProbeWrapper::class);
+        try {
+            new SplFileObject('/app/public/asset.txt', 'r');
+        } catch (Throwable) {
+        }
+        @stream_wrapper_restore('file');
+        $fileWrapperCalled = RapiraObdProbeWrapper::$called;
+        $fileWrapperLeaked = RapiraObdProbeWrapper::$leaked;
+
         $ex->writeHead(200, ['content-type' => ['application/json']]);
         $ex->writeBody(json_encode([
             'root_allows_vfs' => $rootAllowsVfs,
@@ -97,6 +165,8 @@ while (true) {
             'blocked_copy_src' => $blockedCopySrc,
             'blocked_linkinfo' => $blockedLinkinfo,
             'blocked_spl_fileobj' => $blockedSplFileObj,
+            'inc_wrapper_called' => $incWrapperCalled,
+            'inc_wrapper_leaked' => $incWrapperLeaked,
             'blocked_scandir' => $blockedScandir,
             'allowed_scandir' => $allowedScandir,
             'blocked_glob' => $blockedGlob,
@@ -105,6 +175,8 @@ while (true) {
             'allowed_glob_iter' => $allowedGlobIter,
             'blocked_readlink' => $blockedReadlink,
             'blocked_spl_realpath' => $blockedSplRealpath,
+            'file_wrapper_called' => $fileWrapperCalled,
+            'file_wrapper_leaked' => $fileWrapperLeaked,
         ], JSON_THROW_ON_ERROR));
         continue;
     }
@@ -199,12 +271,22 @@ while (true) {
     gc_collect_cycles();
     $splDirLeak = memory_get_usage(false) - $memBefore;
 
-    // VFS stream locking: shared/unlock succeed, exclusive lock fails on read-only VFS.
+    // VFS stream locking: shared/unlock succeed, exclusive lock fails without leaking stale EWOULDBLOCK.
     $lockFp = fopen('/app/config/settings.ini', 'r');
     $lockSupported = is_resource($lockFp) && stream_supports_lock($lockFp);
     $lockSh = is_resource($lockFp) && flock($lockFp, LOCK_SH);
     $lockUn = is_resource($lockFp) && flock($lockFp, LOCK_UN);
-    $lockEx = is_resource($lockFp) && flock($lockFp, LOCK_EX);
+    $nbPair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+    if (is_array($nbPair)) {
+        stream_set_blocking($nbPair[0], false);
+        fread($nbPair[0], 1);
+    }
+    $lockExWb = -1;
+    $lockEx = is_resource($lockFp) && flock($lockFp, LOCK_EX, $lockExWb);
+    if (is_array($nbPair)) {
+        fclose($nbPair[0]);
+        fclose($nbPair[1]);
+    }
     if (is_resource($lockFp)) {
         fclose($lockFp);
     }
@@ -295,6 +377,7 @@ while (true) {
         'lock_sh' => $lockSh,
         'lock_un' => $lockUn,
         'lock_ex' => $lockEx,
+        'lock_ex_wouldblock' => $lockExWb,
         'helper' => helper_value(),
         'inc' => inc_value(),
         'ro_fopen' => @fopen('/app/new.txt', 'w') === false,

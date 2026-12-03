@@ -126,6 +126,7 @@ if (is_string($out) && $out !== '') {
     fs::write(app.join("both.txt"), "from-cwd").unwrap();
     fs::write(app.join("v2/inc_prio.php"), "<?php return 'from-vfs';\n").unwrap();
     fs::write(host_tmp.join("inc_prio.php"), "<?php return 'from-host';\n").unwrap();
+    fs::write(host_tmp.join("outside-obd.txt"), "host-secret").unwrap();
     fs::copy(fixture_path("pack/vfs-worker.php"), app.join("worker.php")).unwrap();
 
     let packed_bin = work.join("my-app");
@@ -296,6 +297,7 @@ if (is_string($out) && $out !== '') {
     assert_eq!(v["lock_sh"], true, "{v}");
     assert_eq!(v["lock_un"], true, "{v}");
     assert_eq!(v["lock_ex"], false, "{v}");
+    assert_eq!(v["lock_ex_wouldblock"], 0, "{v}");
     assert_eq!(v["helper"], "from-helper");
     assert_eq!(v["inc"], "from-inc");
     assert_eq!(v["ro_fopen"], true);
@@ -398,6 +400,8 @@ if (is_string($out) && $out !== '') {
     assert_eq!(obd["blocked_copy_src"], true, "{obd}");
     assert_eq!(obd["blocked_linkinfo"], true, "{obd}");
     assert_eq!(obd["blocked_spl_fileobj"], true, "{obd}");
+    assert_eq!(obd["inc_wrapper_called"], true, "{obd}");
+    assert_eq!(obd["inc_wrapper_leaked"], false, "{obd}");
     assert_eq!(obd["blocked_scandir"], true, "{obd}");
     assert_eq!(obd["allowed_scandir"], true, "{obd}");
     assert_eq!(obd["blocked_glob"], true, "{obd}");
@@ -410,6 +414,8 @@ if (is_string($out) && $out !== '') {
     assert_eq!(obd["allowed_glob_iter"], 1, "{obd}");
     assert_eq!(obd["blocked_readlink"], true, "{obd}");
     assert_eq!(obd["blocked_spl_realpath"], true, "{obd}");
+    assert_eq!(obd["file_wrapper_called"], true, "{obd}");
+    assert_eq!(obd["file_wrapper_leaked"], false, "{obd}");
 
     srv.stop();
     drop(srv);
