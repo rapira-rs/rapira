@@ -266,6 +266,10 @@ workers = 1
     );
     assert_eq!(v["chdir_inc_1"], "v1", "{v}");
     assert_eq!(v["chdir_inc_2"], "v2", "{v}");
+    assert_eq!(v["parent_realpath"], "/", "{v}");
+    assert_eq!(v["parent_file_exists"], true, "{v}");
+    assert_eq!(v["parent_chdir_ok"], true, "{v}");
+    assert_eq!(v["cwd_after_parent"], "/", "{v}");
     assert_eq!(v["use_path_inc_wins"], "from-v2", "{v}");
     assert_eq!(v["inc_host_before_vfs"], "from-host", "{v}");
     assert_eq!(v["inc_empty_host_then_vfs"], "v2", "{v}");

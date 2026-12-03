@@ -162,6 +162,13 @@ while (true) {
     $chdirInc2 = include 'cfg.php';
     chdir((string) $savedCwd);
 
+    // Relative parent path escaping /app must anchor to /app (not host launch CWD).
+    $parentRealpath = realpath('..');
+    $parentFileExists = file_exists('..' . $tmpDir);
+    $parentChdirOk = chdir('..');
+    $cwdAfterParent = getcwd();
+    chdir('/app');
+
     // include_path / USE_PATH precedence across virtual CWD, VFS, and host dirs.
     $savedInc = get_include_path();
     set_include_path('/app/v2');
@@ -277,6 +284,10 @@ while (true) {
         'opcache_validate_timestamps' => ini_get('opcache.validate_timestamps'),
         'chdir_inc_1' => $chdirInc1,
         'chdir_inc_2' => $chdirInc2,
+        'parent_realpath' => $parentRealpath,
+        'parent_file_exists' => $parentFileExists,
+        'parent_chdir_ok' => $parentChdirOk,
+        'cwd_after_parent' => $cwdAfterParent,
         'use_path_inc_wins' => $usePathIncWins,
         'inc_host_before_vfs' => $incHostBeforeVfs,
         'inc_empty_host_then_vfs' => $incEmptyHostThenVfs,
