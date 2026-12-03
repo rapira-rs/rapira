@@ -4,7 +4,7 @@ use rapira_config::Mode;
 use tests::wire::submit;
 use tests::{StatusBody, drain, drain_resp, fixture, req, server_log};
 
-use crate::harness::{Server, Spawn, slot_line, wait_serving};
+use crate::harness::{Server, Spawn, scratch_dir, slot_line, wait_serving};
 
 fn post(body: Vec<u8>) -> http::Request<Vec<u8>> {
     let mut r = req("/");
@@ -311,6 +311,104 @@ fn client_disconnect_respects_ignore_user_abort() -> anyhow::Result<()> {
     assert!(
         b2.contains("aborted=0"),
         "connection status must reset (got: {b2:?})"
+    );
+    Ok(())
+}
+
+#[test]
+fn client_disconnect_before_uncaught_error_runs_shutdown_and_survives() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        mode: &'static str,
+        want_body: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "uncaught throw after client disconnect still runs shutdown functions",
+            mode: "throw",
+            want_body: "ok shutdown=1",
+        },
+        Case {
+            name: "bailout followed by shutdown throw after client disconnect does not crash",
+            mode: "bailout_shutdown_throw",
+            want_body: "ok shutdown=0",
+        },
+    ];
+    for case in cases {
+        let dir = scratch_dir();
+        let gate = dir.join("release");
+        let srv = Spawn::http(
+            Mode::Worker,
+            fixture("general_tests/abort-uncaught-worker.php"),
+        )
+        .php_ini("display_errors = 1\nignore_user_abort = 0\n")
+        .env("RAPIRA_TEST_GATE", gate.to_str().unwrap())
+        .json_log()
+        .spawn();
+        let rx = submit(srv.addr, req(&format!("/?mode={}", case.mode)))?;
+        server_log::wait_app_record(&srv.log_file(), "held");
+        drop(rx);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&gate, "go")?;
+        let StatusBody { status, body } = drain(submit(srv.addr, req("/?mode=probe"))?);
+        assert_eq!(status, 200, "{}: worker must survive", case.name);
+        assert_eq!(body.trim(), case.want_body, "{}", case.name);
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_session_serializer_stays_disabled_across_worker_requests() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Worker,
+        fixture("general_tests/invalid-session-serializer-worker.php"),
+    )
+    .php_ini("session.save_handler = files\nsession.serialize_handler = nonexistent_serializer\n")
+    .spawn();
+
+    struct Case {
+        name: &'static str,
+        path: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "first request reports disabled session",
+            path: "/?req=1",
+        },
+        Case {
+            name: "second request after session reset still reports disabled without crashing",
+            path: "/?req=2",
+        },
+    ];
+    for case in cases {
+        let StatusBody { status, body } = drain(submit(srv.addr, req(case.path))?);
+        assert_eq!(status, 200, "{}", case.name);
+        assert_eq!(body.trim(), "disabled", "{}", case.name);
+    }
+    Ok(())
+}
+
+#[test]
+fn worker_releases_post_body_stream_before_parking_idle() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Worker,
+        fixture("general_tests/post-stream-teardown-worker.php"),
+    )
+    .spawn();
+
+    let mut post = req("/");
+    *post.method_mut() = http::Method::POST;
+    *post.body_mut() = b"hello world".to_vec();
+    let StatusBody { status, body } = drain(submit(srv.addr, post)?);
+    assert_eq!((status, body.trim()), (200, "len=11"));
+
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/?probe=1"))?);
+    assert_eq!(
+        (status, body.trim()),
+        (200, "leaked=0"),
+        "temporary POST body stream must be freed during teardown before idle park"
     );
     Ok(())
 }

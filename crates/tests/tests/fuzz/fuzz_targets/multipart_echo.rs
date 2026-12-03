@@ -5,8 +5,8 @@
 use std::sync::LazyLock;
 
 use arbitrary::{Arbitrary, Unstructured};
-use rapira_fuzz::MAX_LEN;
-use rapira_http::multipart::{HeaderValues, Limits, boundary, is_multipart};
+use rapira_fuzz::{HeaderValues, MAX_LEN, header_values};
+use rapira_http::multipart::{Limits, boundary, is_multipart};
 
 #[derive(Arbitrary)]
 struct EchoPart<'a> {
@@ -242,7 +242,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                     .next()
                     .unwrap_or_else(|| panic!("missing field: {ctx}"));
                 let headers: Vec<HeaderValues> =
-                    got.field_headers(f).map(|h| h.to_owned_values()).collect();
+                    got.field_headers(f).map(header_values).collect();
                 assert_eq!(got.field_name(f), s.name, "field name: {ctx}");
                 assert_eq!(got.field_value(f), s.data, "field value: {ctx}");
                 assert_eq!(headers, grouped(&s.headers), "field headers: {ctx}");
@@ -258,7 +258,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                     .map(|(_, v)| v.clone())
                     .filter(|v| !v.is_empty());
                 let headers: Vec<HeaderValues> =
-                    got.file_headers(f).map(|h| h.to_owned_values()).collect();
+                    got.file_headers(f).map(header_values).collect();
                 assert_eq!(got.file_name(f), s.name, "file name: {ctx}");
                 assert_eq!(
                     got.file_client_filename(f),

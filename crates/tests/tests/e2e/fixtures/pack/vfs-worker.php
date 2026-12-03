@@ -5,6 +5,38 @@ require_once '/app/src/helper.php';
 set_include_path('/app/src');
 require_once 'inc.php';
 
+final class RapiraObdProbeWrapper
+{
+    public static string $target = '';
+    public static bool $restoreFile = false;
+    public static bool $called = false;
+    public static bool $leaked = false;
+    public $context;
+
+    private static function probe(): void
+    {
+        self::$called = true;
+        if (self::$restoreFile) {
+            @stream_wrapper_restore('file');
+        }
+        if (@file_get_contents(self::$target) !== false) {
+            self::$leaked = true;
+        }
+    }
+
+    public function url_stat(string $path, int $flags): array|false
+    {
+        self::probe();
+        return false;
+    }
+
+    public function stream_open(string $path, string $mode, int $options, ?string &$openedPath): bool
+    {
+        self::probe();
+        return false;
+    }
+}
+
 $d = \Rapira\get_dispatcher();
 while (true) {
     try {
@@ -21,15 +53,87 @@ while (true) {
         $ex->sendFile('downloads/sub/link.bin');
         continue;
     }
-    if ($path === '/sub/secret.php') {
+    if ($path === '/sub/secret.php' || $path === '/escape.css' || $path === '/php-link.css') {
         $ex->writeHead(200, ['content-type' => ['text/plain']]);
         $ex->writeBody('routed-to-php');
         continue;
     }
+    if ($path === '/open-basedir-dot') {
+        $tmpDir = realpath((string) getenv('RAPIRA_TEST_HOST_DIR'));
+        $dotSet = ini_set('open_basedir', '.') !== false;
+        $dotLeaked = @file_get_contents($tmpDir . '/outside-obd.txt') !== false;
+        $ex->writeHead(200, ['content-type' => ['application/json']]);
+        $ex->writeBody(json_encode([
+            'dot_set' => $dotSet,
+            'dot_leaked' => $dotLeaked,
+        ], JSON_THROW_ON_ERROR));
+        continue;
+    }
     if ($path === '/open-basedir') {
+        $tmpDir = realpath((string) getenv('RAPIRA_TEST_HOST_DIR'));
         ini_set('open_basedir', '/');
         $rootObdSet = ini_get('open_basedir') === '/';
         $rootAllowsVfs = $rootObdSet && is_array(@scandir('/app/public')) && file_exists('/app/worker.php');
+
+        ini_set('open_basedir', '/app/public' . PATH_SEPARATOR . $tmpDir);
+        chdir('/app/public');
+        $relIsFile = @is_file('asset.txt');
+        $relFilesize = @filesize('asset.txt');
+        $relIsDir = @is_dir('.');
+        $relStat = @stat('asset.txt');
+        $relStatSize = is_array($relStat) ? ($relStat['size'] ?? -1) : -1;
+        $copyDest = $tmpDir . '/vfs-copied.txt';
+        $relCopyOk = @copy('asset.txt', $copyDest) && @file_get_contents($copyDest) === 'embedded-static-asset';
+        @unlink($copyDest);
+        try {
+            $relSplIsFile = (new SplFileInfo('asset.txt'))->isFile();
+        } catch (Throwable) {
+            $relSplIsFile = false;
+        }
+        try {
+            $relSplSize = (new SplFileInfo('asset.txt'))->getSize();
+        } catch (Throwable) {
+            $relSplSize = -1;
+        }
+        try {
+            $relSplFileObj = trim((string) (new SplFileObject('asset.txt', 'r'))->fgets());
+        } catch (Throwable) {
+            $relSplFileObj = '';
+        }
+        $relLinkinfo = @linkinfo('asset.txt');
+        $relLinkinfoOk = is_int($relLinkinfo) && $relLinkinfo > 0;
+        error_clear_last();
+        $blockedIsFile = @is_file('/app/config/settings.ini') === false
+            && str_contains((string) (error_get_last()['message'] ?? ''), 'open_basedir');
+        $blockedCopySrc = @copy('/app/config/settings.ini', $tmpDir . '/vfs-blocked.txt') === false;
+        $blockedLinkinfo = @linkinfo('/app/downloads/sub/link.bin') === false;
+        try {
+            new SplFileObject('/app/config/settings.ini', 'r');
+            $blockedSplFileObj = false;
+        } catch (RuntimeException $e) {
+            $blockedSplFileObj = str_contains($e->getMessage(), 'open_basedir');
+        }
+
+        // Custom wrapper in include_path with use_include_path=true must not see open_basedir disabled.
+        $outsideRunFile = dirname($tmpDir) . '/run/host-cwd-only.php';
+        chdir($tmpDir);
+        stream_wrapper_register('rapiraprobe', RapiraObdProbeWrapper::class);
+        RapiraObdProbeWrapper::$target = $outsideRunFile;
+        RapiraObdProbeWrapper::$restoreFile = false;
+        RapiraObdProbeWrapper::$called = false;
+        RapiraObdProbeWrapper::$leaked = false;
+        $prevObdInc = get_include_path();
+        set_include_path('rapiraprobe://dir' . PATH_SEPARATOR . '/app/public');
+        try {
+            new SplFileObject('asset.txt', 'r', true);
+        } catch (Throwable) {
+        }
+        set_include_path($prevObdInc);
+        stream_wrapper_unregister('rapiraprobe');
+        chdir('/app/public');
+        $incWrapperCalled = RapiraObdProbeWrapper::$called;
+        $incWrapperLeaked = RapiraObdProbeWrapper::$leaked;
+
         ini_set('open_basedir', '/app/public');
         $publicObdSet = ini_get('open_basedir') === '/app/public';
         $blockedScandir = $publicObdSet && @scandir('/app/config') === false;
@@ -40,9 +144,53 @@ while (true) {
         $allowedGlobIter = (new GlobIterator('/app/public/*.txt'))->count();
         $blockedReadlink = $publicObdSet && @readlink('/app/downloads/sub/link.bin') === false;
         $blockedSplRealpath = $publicObdSet && @(new SplFileInfo('/app/downloads/sub/link.bin'))->getRealPath() === false;
+
+        // Include-path shadow in a forbidden host dir must not bypass open_basedir.
+        $prevIncShadow = get_include_path();
+        set_include_path('/app/public' . PATH_SEPARATOR . $tmpDir);
+        try {
+            $shadowObj = new SplFileObject('asset.txt', 'r', true);
+            $shadowLine = trim((string) $shadowObj->fgets());
+            $shadowPathname = $shadowObj->getPathname();
+        } catch (Throwable) {
+            $shadowLine = '';
+            $shadowPathname = '';
+        }
+        set_include_path($prevIncShadow);
+
+        // Userland file:// wrapper override must not run with open_basedir disabled.
+        RapiraObdProbeWrapper::$target = $tmpDir . '/outside-obd.txt';
+        RapiraObdProbeWrapper::$restoreFile = true;
+        RapiraObdProbeWrapper::$called = false;
+        RapiraObdProbeWrapper::$leaked = false;
+        stream_wrapper_unregister('file');
+        stream_wrapper_register('file', RapiraObdProbeWrapper::class);
+        try {
+            new SplFileObject('/app/public/asset.txt', 'r');
+        } catch (Throwable) {
+        }
+        @stream_wrapper_restore('file');
+        $fileWrapperCalled = RapiraObdProbeWrapper::$called;
+        $fileWrapperLeaked = RapiraObdProbeWrapper::$leaked;
+
         $ex->writeHead(200, ['content-type' => ['application/json']]);
         $ex->writeBody(json_encode([
             'root_allows_vfs' => $rootAllowsVfs,
+            'rel_is_file' => $relIsFile,
+            'rel_filesize' => $relFilesize,
+            'rel_is_dir' => $relIsDir,
+            'rel_stat_size' => $relStatSize,
+            'rel_copy_ok' => $relCopyOk,
+            'rel_spl_is_file' => $relSplIsFile,
+            'rel_spl_size' => $relSplSize,
+            'rel_spl_fileobj' => $relSplFileObj,
+            'rel_linkinfo_ok' => $relLinkinfoOk,
+            'blocked_is_file' => $blockedIsFile,
+            'blocked_copy_src' => $blockedCopySrc,
+            'blocked_linkinfo' => $blockedLinkinfo,
+            'blocked_spl_fileobj' => $blockedSplFileObj,
+            'inc_wrapper_called' => $incWrapperCalled,
+            'inc_wrapper_leaked' => $incWrapperLeaked,
             'blocked_scandir' => $blockedScandir,
             'allowed_scandir' => $allowedScandir,
             'blocked_glob' => $blockedGlob,
@@ -51,6 +199,10 @@ while (true) {
             'allowed_glob_iter' => $allowedGlobIter,
             'blocked_readlink' => $blockedReadlink,
             'blocked_spl_realpath' => $blockedSplRealpath,
+            'shadow_line' => $shadowLine,
+            'shadow_pathname' => $shadowPathname,
+            'file_wrapper_called' => $fileWrapperCalled,
+            'file_wrapper_leaked' => $fileWrapperLeaked,
         ], JSON_THROW_ON_ERROR));
         continue;
     }
@@ -130,8 +282,57 @@ while (true) {
 
     // SplFileInfo and SplFileObject checks.
     $linkInfo = new SplFileInfo('/app/downloads/sub/link.bin');
+    $emptySplRealpath = (new SplFileInfo(''))->getRealPath();
     $iniObj = new SplFileObject('/app/config/settings.ini', 'r');
     $firstIniLine = trim((string) $iniObj->fgets());
+
+    // Verify SPL DirectoryIterator path helper does not leak zend_string on entry checks.
+    gc_collect_cycles();
+    $memBefore = memory_get_usage(false);
+    for ($i = 0; $i < 2000; $i++) {
+        $dirIt = new DirectoryIterator(substr('/app/config/packages' . $i, 0, 20));
+        $dirIt->isReadable();
+        unset($dirIt);
+    }
+    gc_collect_cycles();
+    $splDirLeak = memory_get_usage(false) - $memBefore;
+
+    // VFS stream locking: shared/unlock succeed, exclusive lock fails without leaking stale EWOULDBLOCK.
+    $lockFp = fopen('/app/config/settings.ini', 'r');
+    $lockSupported = is_resource($lockFp) && stream_supports_lock($lockFp);
+    $lockSh = is_resource($lockFp) && flock($lockFp, LOCK_SH);
+    $lockUn = is_resource($lockFp) && flock($lockFp, LOCK_UN);
+    $nbPair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
+    if (is_array($nbPair)) {
+        stream_set_blocking($nbPair[0], false);
+        fread($nbPair[0], 1);
+    }
+    $lockExWb = -1;
+    $lockEx = is_resource($lockFp) && flock($lockFp, LOCK_EX, $lockExWb);
+    if (is_array($nbPair)) {
+        fclose($nbPair[0]);
+        fclose($nbPair[1]);
+    }
+    if (is_resource($lockFp)) {
+        fclose($lockFp);
+    }
+
+    // Relative include across virtual chdir() must not serve stale OPcache entries.
+    $savedCwd = getcwd();
+    chdir('/app/v1');
+    $chdirInc1 = include 'cfg.php';
+    chdir('/app/v2');
+    $chdirInc2 = include 'cfg.php';
+    chdir((string) $savedCwd);
+
+    // include_path / USE_PATH precedence across virtual CWD, VFS, and host dirs.
+    $savedInc = get_include_path();
+    set_include_path('/app/v2');
+    $usePathIncWins = trim((string) @file_get_contents('both.txt', true));
+    set_include_path($tmpDir . PATH_SEPARATOR . '/app/v2');
+    $incHostBeforeVfs = include 'inc_prio.php';
+    $incEmptyHostThenVfs = include 'cfg.php';
+    set_include_path($savedInc);
 
     // OPcache and JIT status.
     $op = function_exists('opcache_get_status') ? opcache_get_status(true) : false;
@@ -188,7 +389,14 @@ while (true) {
         'spl_link_writable' => $linkInfo->isWritable(),
         'spl_link_realpath' => $linkInfo->getRealPath(),
         'spl_link_target' => $linkInfo->getLinkTarget(),
+        'empty_spl_realpath' => $emptySplRealpath,
         'spl_file_line' => $firstIniLine,
+        'spl_dir_leak' => $splDirLeak,
+        'lock_supported' => $lockSupported,
+        'lock_sh' => $lockSh,
+        'lock_un' => $lockUn,
+        'lock_ex' => $lockEx,
+        'lock_ex_wouldblock' => $lockExWb,
         'helper' => helper_value(),
         'inc' => inc_value(),
         'ro_fopen' => @fopen('/app/new.txt', 'w') === false,
@@ -228,6 +436,11 @@ while (true) {
         'host_inc_read' => $hostIncRead,
         'precision' => ini_get('precision'),
         'opcache_validate_timestamps' => ini_get('opcache.validate_timestamps'),
+        'chdir_inc_1' => $chdirInc1,
+        'chdir_inc_2' => $chdirInc2,
+        'use_path_inc_wins' => $usePathIncWins,
+        'inc_host_before_vfs' => $incHostBeforeVfs,
+        'inc_empty_host_then_vfs' => $incEmptyHostThenVfs,
         'op_enabled' => $opEnabled,
         'op_has_worker' => in_array('/app/worker.php', $opScripts, true),
         'op_has_helper' => in_array('/app/src/helper.php', $opScripts, true),

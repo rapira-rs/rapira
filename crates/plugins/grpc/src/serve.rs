@@ -176,19 +176,22 @@ pub(crate) async fn serve(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
 
+    use buffa_descriptor::DescriptorPool;
     use rapira_sapi::queue::PoolQueue;
 
     use super::*;
-    use crate::schema::{Schema, Source};
+    use crate::schema::Schema;
 
     fn test_serving() -> (Serving, watch::Receiver<Status>, Arc<AtomicUsize>) {
         let (_queue, intake) = PoolQueue::new();
-        let schema_path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/grpc/echo.binpb");
-        let schema = Arc::new(Schema::load(&Source::File(schema_path), None).expect("echo schema"));
+        let schema = Arc::new(Schema {
+            pool: Arc::new(DescriptorPool::decode(&[]).expect("empty descriptor pool")),
+            methods: HashMap::new(),
+            services: Vec::new(),
+        });
         let inflight = Arc::new(AtomicUsize::new(0));
         let dispatcher = PhpDispatcher {
             schema,

@@ -1,10 +1,13 @@
 //! Standalone `rapira pack` executable tests: in-memory VFS, OPcache and JIT, static middleware,
 //! `sendFile()`, gRPC embedded descriptors and auth, and `--extract-dir` / `RAPIRA_EXTRACT_DIR`.
 
+use std::ffi::CString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::Method;
 use serde_json::Value;
@@ -39,6 +42,8 @@ fn packed_binary_serves_http_vfs_opcache_static_and_sendfile() {
     fs::create_dir_all(app.join("downloads/sub")).unwrap();
     fs::create_dir_all(app.join("config/packages")).unwrap();
     fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir_all(app.join("v1")).unwrap();
+    fs::create_dir_all(app.join("v2")).unwrap();
     fs::create_dir_all(&host_tmp).unwrap();
 
     fs::write(
@@ -64,12 +69,37 @@ workers = 1
     let opcache_ext = php_extension("opcache.so")
         .map(|p| format!("zend_extension = \"{}\"\n", p.display()))
         .unwrap_or_default();
+    // PHP requires a preload user when the server runs as root. https://www.php.net/manual/en/opcache.configuration.php#ini.opcache.preload-user
+    // SAFETY: geteuid is a thread-safe read-only syscall.
+    let preload_user = if unsafe { libc::geteuid() } == 0 {
+        "opcache.preload_user = root\n"
+    } else {
+        ""
+    };
     // A trailing [PATH=...] section verifies global VFS overrides do not fall into that section.
     fs::write(
         app.join("php.ini"),
         format!(
-            "{opcache_ext}precision = 7\nopcache.enable = 1\nopcache.validate_timestamps = 1\nopcache.memory_consumption = 64\nopcache.jit = tracing\nopcache.jit_buffer_size = 16M\n[PATH=/app/admin]\nprecision = 12\n"
+            "{opcache_ext}precision = 7\nopcache.enable = 1\nopcache.validate_timestamps = 1\nopcache.memory_consumption = 64\nopcache.jit = tracing\nopcache.jit_buffer_size = 16M\nopcache.preload = /app/preload.php\n{preload_user}[PATH=/app/admin]\nprecision = 12\n"
         ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("preload.php"),
+        r#"<?php
+declare(strict_types=1);
+
+$out = getenv('RAPIRA_TEST_HOST_DIR');
+if (is_string($out) && $out !== '') {
+    file_put_contents($out . '/preload.json', json_encode([
+        'file_exists' => file_exists('/app/src/helper.php'),
+        'realpath' => realpath('/app/downloads/sub/link.bin'),
+        'glob' => glob('/app/config/packages/*.yaml'),
+        'spl_realpath' => (new SplFileInfo('/app/downloads/sub/link.bin'))->getRealPath(),
+        'glob_iter_count' => (new GlobIterator('/app/config/packages/*.yaml'))->count(),
+    ], JSON_THROW_ON_ERROR));
+}
+"#,
     )
     .unwrap();
 
@@ -79,6 +109,9 @@ workers = 1
         app.join("public/sub/secret.php"),
     )
     .unwrap();
+    std::os::unix::fs::symlink("asset.txt", app.join("public/in-root.css")).unwrap();
+    std::os::unix::fs::symlink("../.env", app.join("public/escape.css")).unwrap();
+    std::os::unix::fs::symlink("sub/secret.php", app.join("public/php-link.css")).unwrap();
     fs::write(app.join("downloads/report.bin"), "0123456789abcdef").unwrap();
     std::os::unix::fs::symlink("../report.bin", app.join("downloads/sub/link.bin")).unwrap();
     fs::write(app.join("config/packages/a.yaml"), "a: 1\n").unwrap();
@@ -87,6 +120,14 @@ workers = 1
     fs::write(app.join(".env"), "APP_ENV=prod\n").unwrap();
     fs::copy(fixture_path("pack/helper.php"), app.join("src/helper.php")).unwrap();
     fs::copy(fixture_path("pack/inc.php"), app.join("src/inc.php")).unwrap();
+    fs::write(app.join("v1/cfg.php"), "<?php return 'v1';\n").unwrap();
+    fs::write(app.join("v2/cfg.php"), "<?php return 'v2';\n").unwrap();
+    fs::write(app.join("v2/both.txt"), "from-v2").unwrap();
+    fs::write(app.join("both.txt"), "from-cwd").unwrap();
+    fs::write(app.join("v2/inc_prio.php"), "<?php return 'from-vfs';\n").unwrap();
+    fs::write(host_tmp.join("inc_prio.php"), "<?php return 'from-host';\n").unwrap();
+    fs::write(host_tmp.join("outside-obd.txt"), "host-secret").unwrap();
+    fs::write(host_tmp.join("asset.txt"), "host-shadow-secret").unwrap();
     fs::copy(fixture_path("pack/vfs-worker.php"), app.join("worker.php")).unwrap();
 
     let packed_bin = work.join("my-app");
@@ -142,11 +183,55 @@ workers = 1
     assert_eq!(status, 200, "{}", diagnostics(&srv));
     assert_eq!(body, b"embedded-static-asset");
 
-    // 2. Default static forbid (.php) routes through to PHP.
+    // 1b. opcache.preload ran with VFS function, glob://, and SPL hooks active.
+    let preload_raw = fs::read_to_string(host_tmp.join("preload.json"))
+        .unwrap_or_else(|e| panic!("preload.json missing: {e}\n{}", diagnostics(&srv)));
+    let preload: Value = serde_json::from_str(&preload_raw).expect("valid preload.json");
+    assert_eq!(preload["file_exists"], true, "{preload}");
+    assert_eq!(
+        preload["realpath"], "/app/downloads/report.bin",
+        "{preload}"
+    );
+    assert_eq!(
+        preload["glob"],
+        serde_json::json!(["/app/config/packages/a.yaml"]),
+        "{preload}"
+    );
+    assert_eq!(
+        preload["spl_realpath"], "/app/downloads/report.bin",
+        "{preload}"
+    );
+    assert_eq!(preload["glob_iter_count"], 1, "{preload}");
+
+    // 2. Default static forbid (.php) and unsafe symlinks route through to PHP; intra-root symlink serves.
     let StatusBody { status, body } =
-        http_get(srv.addr, "/sub/secret.php", REQ).expect("GET secret.php");
+        http_get(srv.addr, "/in-root.css", REQ).expect("GET in-root.css");
     assert_eq!(status, 200, "{}", diagnostics(&srv));
-    assert_eq!(body, b"routed-to-php");
+    assert_eq!(body, b"embedded-static-asset");
+
+    struct BlockedCase {
+        name: &'static str,
+        path: &'static str,
+    }
+    let blocked_cases = [
+        BlockedCase {
+            name: "forbidden php extension",
+            path: "/sub/secret.php",
+        },
+        BlockedCase {
+            name: "symlink escaping static root",
+            path: "/escape.css",
+        },
+        BlockedCase {
+            name: "symlink targeting forbidden php file",
+            path: "/php-link.css",
+        },
+    ];
+    for case in blocked_cases {
+        let StatusBody { status, body } = http_get(srv.addr, case.path, REQ).expect(case.name);
+        assert_eq!(status, 200, "{}: {}", case.name, diagnostics(&srv));
+        assert_eq!(body, b"routed-to-php", "{}", case.name);
+    }
 
     // 3. Comprehensive VFS, SPL, OPcache, JIT, and embedded php.ini checks.
     let StatusBody { status, body } = http_get(srv.addr, "/vfs", REQ).expect("GET /vfs");
@@ -203,7 +288,17 @@ workers = 1
     assert_eq!(v["spl_link_writable"], false);
     assert_eq!(v["spl_link_realpath"], "/app/downloads/report.bin");
     assert_eq!(v["spl_link_target"], "../report.bin");
+    assert_eq!(v["empty_spl_realpath"], "/app", "{v}");
     assert_eq!(v["spl_file_line"], "k = \"v\"");
+    assert!(
+        v["spl_dir_leak"].as_i64().unwrap() < 4096,
+        "SPL DirectoryIterator entry checks leaked memory: {v}"
+    );
+    assert_eq!(v["lock_supported"], true, "{v}");
+    assert_eq!(v["lock_sh"], true, "{v}");
+    assert_eq!(v["lock_un"], true, "{v}");
+    assert_eq!(v["lock_ex"], false, "{v}");
+    assert_eq!(v["lock_ex_wouldblock"], 0, "{v}");
     assert_eq!(v["helper"], "from-helper");
     assert_eq!(v["inc"], "from-inc");
     assert_eq!(v["ro_fopen"], true);
@@ -246,6 +341,11 @@ workers = 1
         v["opcache_validate_timestamps"], "0",
         "mandatory VFS override must apply globally even after trailing [PATH=...]: {v}"
     );
+    assert_eq!(v["chdir_inc_1"], "v1", "{v}");
+    assert_eq!(v["chdir_inc_2"], "v2", "{v}");
+    assert_eq!(v["use_path_inc_wins"], "from-v2", "{v}");
+    assert_eq!(v["inc_host_before_vfs"], "from-host", "{v}");
+    assert_eq!(v["inc_empty_host_then_vfs"], "v2", "{v}");
     assert_eq!(v["op_enabled"], true, "OPcache must be enabled: {v}");
     assert_eq!(
         v["op_has_worker"], true,
@@ -284,6 +384,21 @@ workers = 1
     let obd: Value = serde_json::from_slice(&body)
         .unwrap_or_else(|e| panic!("invalid JSON {e}: {}", String::from_utf8_lossy(&body)));
     assert_eq!(obd["root_allows_vfs"], true, "{obd}");
+    assert_eq!(obd["rel_is_file"], true, "{obd}");
+    assert_eq!(obd["rel_filesize"], 21, "{obd}");
+    assert_eq!(obd["rel_is_dir"], true, "{obd}");
+    assert_eq!(obd["rel_stat_size"], 21, "{obd}");
+    assert_eq!(obd["rel_copy_ok"], true, "{obd}");
+    assert_eq!(obd["rel_spl_is_file"], true, "{obd}");
+    assert_eq!(obd["rel_spl_size"], 21, "{obd}");
+    assert_eq!(obd["rel_spl_fileobj"], "embedded-static-asset", "{obd}");
+    assert_eq!(obd["rel_linkinfo_ok"], true, "{obd}");
+    assert_eq!(obd["blocked_is_file"], true, "{obd}");
+    assert_eq!(obd["blocked_copy_src"], true, "{obd}");
+    assert_eq!(obd["blocked_linkinfo"], true, "{obd}");
+    assert_eq!(obd["blocked_spl_fileobj"], true, "{obd}");
+    assert_eq!(obd["inc_wrapper_called"], false, "{obd}");
+    assert_eq!(obd["inc_wrapper_leaked"], false, "{obd}");
     assert_eq!(obd["blocked_scandir"], true, "{obd}");
     assert_eq!(obd["allowed_scandir"], true, "{obd}");
     assert_eq!(obd["blocked_glob"], true, "{obd}");
@@ -296,9 +411,28 @@ workers = 1
     assert_eq!(obd["allowed_glob_iter"], 1, "{obd}");
     assert_eq!(obd["blocked_readlink"], true, "{obd}");
     assert_eq!(obd["blocked_spl_realpath"], true, "{obd}");
+    assert_eq!(obd["shadow_line"], "embedded-static-asset", "{obd}");
+    assert_eq!(obd["shadow_pathname"], "asset.txt", "{obd}");
+    assert_eq!(obd["file_wrapper_called"], true, "{obd}");
+    assert_eq!(obd["file_wrapper_leaked"], false, "{obd}");
 
     srv.stop();
     drop(srv);
+
+    // 6. Relative open_basedir='.' must not widen to host '/' when virtual cwd is /app.
+    let mut srv_dot = Spawn::packed(&packed_bin, "http")
+        .work_dir(&run_dir)
+        .env("RAPIRA_TEST_HOST_DIR", host_tmp.to_str().unwrap())
+        .spawn();
+    let StatusBody { status, body } =
+        http_get(srv_dot.addr, "/open-basedir-dot", REQ).expect("GET /open-basedir-dot");
+    assert_eq!(status, 200, "{}", diagnostics(&srv_dot));
+    let dot_obd: Value = serde_json::from_slice(&body)
+        .unwrap_or_else(|e| panic!("invalid JSON {e}: {}", String::from_utf8_lossy(&body)));
+    assert_eq!(dot_obd["dot_set"], true, "{dot_obd}");
+    assert_eq!(dot_obd["dot_leaked"], false, "{dot_obd}");
+    srv_dot.stop();
+    drop(srv_dot);
     let _ = fs::remove_dir_all(&work);
 }
 
@@ -681,5 +815,69 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
         );
     }
 
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn pack_cli_terminates_on_sigterm() {
+    let work = scratch_dir();
+    let app = work.join("app");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(
+        app.join("rapira.toml"),
+        "[http.pool]\nentrypoint = \"worker.php\"\n",
+    )
+    .unwrap();
+    fs::copy(fixture_path("pack/noop-worker.php"), app.join("worker.php")).unwrap();
+
+    // A FIFO with no writer blocks `fs::read(&base_path)` until a signal interrupts it.
+    let fifo = work.join("base.fifo");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_fifo` is a NUL-terminated path for `mkfifo`.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let mut child = Command::new(rapira_bin())
+        .args([
+            "pack",
+            app.to_str().unwrap(),
+            "--base",
+            fifo.to_str().unwrap(),
+            "--output",
+            work.join("out").to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn rapira pack");
+
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "rapira pack exited before SIGTERM"
+    );
+
+    // SAFETY: `child.id()` is the live child process pid.
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&work);
+            panic!("rapira pack ignored SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGTERM),
+        "expected SIGTERM termination, got {status:?}"
+    );
     let _ = fs::remove_dir_all(&work);
 }

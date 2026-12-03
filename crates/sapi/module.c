@@ -26,7 +26,8 @@ size_t rapira_ub_write(const char *str, size_t len) {
     } else if (aborted) {
         PG(connection_status) = PHP_CONNECTION_ABORTED;
         php_output_set_status(PHP_OUTPUT_DISABLED);
-        if (rapira_in_handler && !PG(ignore_user_abort) && !EG(exception)) {
+        if (rapira_in_handler && !PG(ignore_user_abort) && !EG(exception) &&
+            EG(current_execute_data) != NULL) {
             zend_throw_unwind_exit();
         }
     }
@@ -376,7 +377,8 @@ static void rapira_reset_session(void) {
         PS(session_started_filename) = NULL;
         PS(session_started_lineno) = 0;
     }
-    PS(session_status) = php_session_none;
+    PS(session_status) =
+        (PS(mod) && PS(serializer)) ? php_session_none : php_session_disabled;
     // php_rinit_session_globals() resets these per request, and the worker path
     // skips RINIT
     PS(mod_user_is_open) = false;
@@ -417,8 +419,13 @@ static bool rapira_report_uncaught(bool call_handler) {
             return false;
         }
     }
-    // the Throwable path uses E_DONT_BAIL and releases the object
+    // the Throwable path uses E_DONT_BAIL and releases the object. Clear
+    // rapira_in_handler so display_errors output on an aborted client does not
+    // inject UnwindExit after EG(exception) is cleared.
+    bool was_in_handler = rapira_in_handler;
+    rapira_in_handler = false;
     zend_exception_error(EG(exception), E_ERROR);
+    rapira_in_handler = was_in_handler;
     return true;
 }
 
@@ -446,6 +453,7 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
 
     // a destructor sweep per unit would run __destruct on live objects
     php_call_shutdown_functions();
+    rapira_observer_end_to(observed_base);
     // the internal frame of handle_request is live, so zend_call_function
     // leaves a throw of a shutdown function pending (Zend/zend_execute_API.c)
     RAPIRA_GUARD(
@@ -453,6 +461,7 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
         observed_base);
     // the table release frees closure captures, which can run __destruct
     php_free_shutdown_functions();
+    rapira_observer_end_to(observed_base);
 
     // this must follow every step that runs app code, or the exception is
     // thrown again later. The release can run a __destruct that bails out
@@ -464,7 +473,7 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
 
     // only _zend_bailout sets it mid-request (zend.c:1264), and
     // rapira_request_init clears it per unit
-    if (outcome != RAPIRA_BAILOUT && CG(unclean_shutdown)) {
+    if (CG(unclean_shutdown)) {
         outcome = RAPIRA_BAILOUT;
         rapira_observer_end_to(observed_base);
     }
@@ -473,16 +482,17 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
 
 int rapira_request_activate(void) {
     int outcome = RAPIRA_OK;
-    zend_try {
-        php_output_activate();
-        sapi_activate();
-        rapira_modules_request(true);
-        rapira_request_init();
-        rapira_reset_super_global();
-        rapira_activate_auto_globals();
-    }
-    zend_catch { outcome = RAPIRA_BAILOUT; }
-    zend_end_try();
+    zend_execute_data *observed_base = EG(current_observed_frame);
+    RAPIRA_GUARD(
+        {
+            php_output_activate();
+            sapi_activate();
+            rapira_modules_request(true);
+            rapira_request_init();
+            rapira_reset_super_global();
+            rapira_activate_auto_globals();
+        },
+        outcome, observed_base);
 
     if (outcome == RAPIRA_BAILOUT) {
         gc_protect(false);
@@ -505,6 +515,8 @@ static void rapira_release_header_callback(void) {
     }
 #endif
 }
+
+static void rapira_release_temporary_streams(void);
 
 // the per-request SAPI teardown (main/main.c:1985,2002,2031)
 int rapira_request_teardown(void) {
@@ -540,6 +552,7 @@ int rapira_request_teardown(void) {
     RAPIRA_GUARD(php_output_deactivate(), outcome, observed_base);
     RAPIRA_GUARD(rapira_release_header_callback(), outcome, observed_base);
     RAPIRA_GUARD(sapi_deactivate(), outcome, observed_base);
+    RAPIRA_GUARD(rapira_release_temporary_streams(), outcome, observed_base);
 
     // The next unit re-arms the timer in rapira_request_init(), and next_unit()
     // disarms it before parking or stopping.
@@ -947,7 +960,7 @@ static const php_stream_wrapper rapira_php_wrapper = {
 // sapi_deactivate_module only sets the request body stream to NULL, and no code
 // frees the resource. The body is a rapira zero-copy stream (or memory/temp
 // stream from fallback paths).
-void rapira_release_temporary_streams(void) {
+static void rapira_release_temporary_streams(void) {
     zend_resource *val = NULL;
     int stream_type = php_file_le_stream();
     ZEND_HASH_FOREACH_PTR(&EG(regular_list), val) {

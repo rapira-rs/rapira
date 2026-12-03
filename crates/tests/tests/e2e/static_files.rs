@@ -96,6 +96,87 @@ fn static_files_serve_over_the_wire() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn static_files_reject_symlinks_outside_root_or_to_forbidden_targets() {
+    let work = scratch_dir();
+    let root = work.join("public");
+    std::fs::create_dir_all(&root).expect("create public");
+    std::fs::write(work.join("secret.txt"), "outside-secret").expect("write secret");
+    std::fs::write(root.join("ok.css"), "body{color:green}").expect("write ok.css");
+    std::fs::write(root.join(".env"), "DB_PASS=secret").expect("write .env");
+    std::fs::write(root.join("index.php"), "<?php secret();").expect("write index.php");
+
+    std::os::unix::fs::symlink("ok.css", root.join("in-root.css")).expect("symlink in-root");
+    std::os::unix::fs::symlink("../secret.txt", root.join("escape.txt")).expect("symlink escape");
+    std::os::unix::fs::symlink(".env", root.join("dot-target.txt")).expect("symlink dot");
+    std::os::unix::fs::symlink("index.php", root.join("php-target.txt")).expect("symlink php");
+    std::os::unix::fs::symlink("ok.css", root.join("retarget.txt")).expect("symlink retarget");
+
+    let srv = spawn_echo_loop(&root, None);
+
+    // Symlink to an allowed file inside root serves directly.
+    let raw = http_get_raw(srv.addr, "/in-root.css", &[], T).expect("GET /in-root.css");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(head_field(&raw, "x-rapira-target"), "");
+    assert_eq!(body, b"body{color:green}");
+
+    // Symlinks escaping root or targeting dotfiles or forbidden extensions must miss to PHP.
+    struct Case {
+        name: &'static str,
+        path: &'static str,
+    }
+    let blocked = [
+        Case {
+            name: "symlink escaping static root",
+            path: "/escape.txt",
+        },
+        Case {
+            name: "symlink targeting dotfile inside root",
+            path: "/dot-target.txt",
+        },
+        Case {
+            name: "symlink targeting forbidden extension inside root",
+            path: "/php-target.txt",
+        },
+    ];
+    for case in blocked {
+        let raw = http_get_raw(srv.addr, case.path, &[], T).expect(case.name);
+        let StatusBody { status, body } = split_response(&raw);
+        assert_eq!(status, 200, "{}\n{}", case.name, diagnostics(&srv));
+        assert_eq!(
+            head_field(&raw, "x-rapira-target"),
+            case.path,
+            "{} must miss to php",
+            case.name
+        );
+        assert_eq!(body, b"method=GET body=", "{}", case.name);
+    }
+
+    // A previously cached valid symlink must stop serving after TTL once retargeted outside root.
+    let raw = http_get_raw(srv.addr, "/retarget.txt", &[], T).expect("GET /retarget.txt before");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(body, b"body{color:green}");
+
+    std::fs::remove_file(root.join("retarget.txt")).expect("remove retarget");
+    std::os::unix::fs::symlink("../secret.txt", root.join("retarget.txt"))
+        .expect("retarget outside");
+    std::thread::sleep(Duration::from_millis(1100));
+
+    let raw = http_get_raw(srv.addr, "/retarget.txt", &[], T).expect("GET /retarget.txt after");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(
+        head_field(&raw, "x-rapira-target"),
+        "/retarget.txt",
+        "retargeted symlink must miss to php after TTL"
+    );
+    assert_eq!(body, b"method=GET body=");
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// The client sees no sign of the cache. A second request gives the same validators. A
 /// conditional request gives 304 from the entry. A new version of the file appears after the
 /// freshness window ends.

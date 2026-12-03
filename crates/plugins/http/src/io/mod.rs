@@ -143,7 +143,6 @@ impl Inflight {
 }
 
 /// `!Send` per-shard inflight counter backed by a cache-padded atomic read during drain.
-#[derive(Default)]
 pub(crate) struct LocalInflight {
     atomic: Arc<InflightShard>,
     local: Cell<usize>,

@@ -65,7 +65,7 @@ pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
 }
 
 /// The settings of `section`. Reads no file.
-fn settings(section: Section, dir: &Path) -> Result<Settings> {
+pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
     let listen = parse_listen(
         dir,
         "grpc",
@@ -155,10 +155,6 @@ fn optional_timeout(key: &str, secs: Option<u64>) -> Result<Option<Duration>> {
 impl Server {
     /// Loads the schema and the interceptors, binds the listener and prepares the routes before PHP starts.
     pub fn from_settings(settings: Settings) -> Result<Self> {
-        let schema = Arc::new(Schema::load(
-            &settings.descriptor_set,
-            settings.services.as_deref(),
-        )?);
         let mut interceptors: Vec<Arc<dyn connectrpc::Interceptor>> =
             Vec::with_capacity(settings.interceptors.len());
         let mut auth = settings.auth;
@@ -173,6 +169,10 @@ impl Server {
                 other => bail!("unknown grpc interceptor `{other}`"),
             }
         }
+        let schema = Arc::new(Schema::load(
+            &settings.descriptor_set,
+            settings.services.as_deref(),
+        )?);
         let mut deadlines = DeadlinePolicy::new();
         if let Some(timeout) = settings.default_timeout {
             deadlines = deadlines.with_default_timeout(timeout);
@@ -537,13 +537,10 @@ mod tests {
                 want_err: "unknown grpc interceptor `bogus`",
             },
         ];
-        let descriptor =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/grpc/echo.binpb");
         for case in cases {
-            let section: Section = toml::from_str(&format!(
-                "descriptor_set = \"{}\"\n[pool]\nentrypoint = \"a.php\"\n",
-                descriptor.display()
-            ))
+            let section: Section = toml::from_str(
+                "descriptor_set = \"unused.binpb\"\n[pool]\nentrypoint = \"a.php\"\n",
+            )
             .unwrap();
             let mut cfg = settings(section, Path::new("/")).unwrap();
             cfg.interceptors = case.interceptors;

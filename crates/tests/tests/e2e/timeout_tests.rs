@@ -474,3 +474,62 @@ fn a_wait_before_the_script_does_not_use_the_cpu_budget() -> anyhow::Result<()> 
     );
     Ok(())
 }
+
+/// Checks that tryReceive() returning null and receive(timeout) throwing TimeoutException keep the per-unit execution timer armed instead of leaving EG(timeout_seconds) at 0.
+#[test]
+fn try_receive_and_timeout_keep_the_execution_budget() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        target: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "tryReceive returning null keeps max_execution_time armed",
+            target: "/?mode=try",
+        },
+        Case {
+            name: "receive timing out with TimeoutException re-arms max_execution_time",
+            target: "/?mode=timeout",
+        },
+    ];
+    let ini = timeout_ini();
+    for c in cases {
+        let srv = Spawn::http(
+            Mode::Dispatcher,
+            fixture("timeout_tests/nounit-timeout-dispatcher.php"),
+        )
+        .php_ini(&ini)
+        .json_log()
+        .spawn();
+
+        let first = drain(submit(srv.addr, req(c.target))?);
+        assert_eq!(
+            (first.status, first.body.as_str()),
+            (200, "ok"),
+            "{}",
+            c.name
+        );
+        server_log::wait_app_record(&srv.log_file(), "spinning");
+
+        let second = drain(submit(srv.addr, req("/?mode=probe"))?);
+        assert_eq!(
+            (second.status, second.body.as_str()),
+            (200, "ok"),
+            "{}: worker must recover after timeout",
+            c.name
+        );
+        let records = server_log::records(&srv.log_file());
+        let fatal = records
+            .iter()
+            .any(|e| e.target == "php" && e.message.contains("Maximum execution time"));
+        let spun = records
+            .iter()
+            .any(|e| e.target == "app" && e.message == "spun");
+        assert!(
+            fatal && !spun,
+            "{}: expected execution timeout fatal without completing spin (fatal={fatal}, spun={spun})",
+            c.name
+        );
+    }
+    Ok(())
+}

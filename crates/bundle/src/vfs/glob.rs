@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 use super::{
     DirEntry, MOUNT_ROOT, MOUNT_SEG, Vfs, VfsLookup, VfsNode, is_mount_path, split_scheme,
     strip_mount_prefix,
@@ -260,21 +258,24 @@ impl<'a> GlobWalker<'a> {
         if rest.is_empty() {
             self.stayed_in_mount = true;
             let effective_dir = if child.is_symlink {
-                let saved_canon = self.canon_buf.len();
-                self.canon_buf.push('/');
-                self.canon_buf.push_str(&child.name);
-                let lookup = self
-                    .vfs
-                    .lookup_with_hops(&self.canon_buf, None, true, hops)
-                    .0;
-                self.canon_buf.truncate(saved_canon);
-                match lookup {
-                    VfsLookup::Found {
-                        node: VfsNode::Dir { .. },
-                        ..
-                    } => true,
-                    VfsLookup::Loop => return,
-                    _ => false,
+                if !self.require_dir && !self.append_slash {
+                    false
+                } else {
+                    let saved_canon = self.canon_buf.len();
+                    self.canon_buf.push('/');
+                    self.canon_buf.push_str(&child.name);
+                    let lookup = self
+                        .vfs
+                        .lookup_with_hops(&self.canon_buf, None, true, hops)
+                        .0;
+                    self.canon_buf.truncate(saved_canon);
+                    matches!(
+                        lookup,
+                        VfsLookup::Found {
+                            node: VfsNode::Dir { .. },
+                            ..
+                        }
+                    )
                 }
             } else {
                 child.is_dir
@@ -377,11 +378,11 @@ fn pattern_may_target_mount(pattern: &str) -> bool {
 }
 
 fn expand_braces(pattern: &str, max_outputs: usize, max_steps: usize) -> Option<Vec<String>> {
-    let mut work = VecDeque::from([pattern.to_string()]);
+    let mut work = vec![pattern.to_string()];
     let mut out = Vec::new();
     let mut steps = 0usize;
 
-    while let Some(cur) = work.pop_front() {
+    while let Some(cur) = work.pop() {
         steps += 1;
         if steps > max_steps {
             return None;
@@ -430,8 +431,8 @@ fn expand_braces(pattern: &str, max_outputs: usize, max_steps: usize) -> Option<
         if out.len() + work.len() + parts.len() > max_outputs {
             return None;
         }
-        for part in parts {
-            work.push_back(format!("{prefix}{part}{suffix}"));
+        for part in parts.into_iter().rev() {
+            work.push(format!("{prefix}{part}{suffix}"));
         }
     }
     Some(out)
@@ -975,5 +976,92 @@ mod tests {
             GlobLookup::TooComplex,
             "brace alternatives share the glob visit budget"
         );
+    }
+
+    #[test]
+    fn vfs_glob_symlink_loop_cases() {
+        let vfs = mem_vfs(&[
+            Spec::File("rapira.toml", b""),
+            Spec::Link("loop_a", "loop_b"),
+            Spec::Link("loop_b", "loop_a"),
+        ]);
+        struct Case {
+            name: &'static str,
+            pattern: &'static str,
+            flags: u32,
+            want: GlobLookup,
+        }
+        let cases = [
+            Case {
+                name: "plain glob includes symlink loops",
+                pattern: "/app/loop_*",
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/loop_a".into(), "/app/loop_b".into()]),
+            },
+            Case {
+                name: "glob with GLOB_MARK does not append slash to symlink loop",
+                pattern: "/app/loop_*",
+                flags: GLOB_MARK,
+                want: GlobLookup::Matches(vec!["/app/loop_a".into(), "/app/loop_b".into()]),
+            },
+            Case {
+                name: "glob with GLOB_ONLYDIR excludes symlink loop",
+                pattern: "/app/loop_*",
+                flags: GLOB_ONLYDIR,
+                want: GlobLookup::Matches(vec![]),
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                vfs.glob(case.pattern, None, case.flags),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn vfs_glob_nested_brace_order_cases() {
+        let vfs = mem_vfs(&[
+            Spec::File("rapira.toml", b""),
+            Spec::Dir("sub"),
+            Spec::File("sub/a.php", b""),
+            Spec::File("sub/b.php", b""),
+            Spec::File("top.php", b""),
+        ]);
+        struct Case {
+            name: &'static str,
+            pattern: &'static str,
+            want: GlobLookup,
+        }
+        let cases = [
+            Case {
+                name: "nested brace expands depth-first in left-to-right declaration order",
+                pattern: "/app/{sub/{a,b},top}.php",
+                want: GlobLookup::Matches(vec![
+                    "/app/sub/a.php".into(),
+                    "/app/sub/b.php".into(),
+                    "/app/top.php".into(),
+                ]),
+            },
+            Case {
+                name: "reverse top-level order keeps declaration order under GLOB_NOSORT",
+                pattern: "/app/{top,sub/{b,a}}.php",
+                want: GlobLookup::Matches(vec![
+                    "/app/top.php".into(),
+                    "/app/sub/b.php".into(),
+                    "/app/sub/a.php".into(),
+                ]),
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                vfs.glob(case.pattern, None, GLOB_BRACE | GLOB_NOSORT),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
     }
 }

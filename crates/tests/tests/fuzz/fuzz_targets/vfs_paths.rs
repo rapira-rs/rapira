@@ -186,6 +186,11 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             want_public,
             "open_basedir(/app/public) mismatch for {canonical:?}"
         );
+        assert_eq!(
+            vfs.check_open_basedir(raw, "/app/public", cwd),
+            want_public,
+            "open_basedir(/app/public) raw mismatch for {raw:?} -> {canonical:?}"
+        );
     }
     let _ = vfs.check_open_basedir(raw, raw, cwd);
 

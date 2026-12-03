@@ -36,9 +36,15 @@ fn head_status(h: &sapi_headers_struct) -> u16 {
 fn head_lines(h: &sapi_headers_struct) -> impl Iterator<Item = &sapi_header_struct> {
     let mut el: *mut _zend_llist_element = h.headers.head;
     std::iter::from_fn(move || {
-        let e: &_zend_llist_element = unsafe { el.as_ref()? };
-        el = e.next;
-        Some(unsafe { &*(e.data.as_ptr() as *const sapi_header_struct) })
+        if el.is_null() {
+            return None;
+        }
+        // SAFETY: `el` is a live `_zend_llist_element` whose trailing flexible array holds a `sapi_header_struct`.
+        unsafe {
+            let cur = el;
+            el = (*cur).next;
+            Some(&*(&raw const (*cur).data).cast::<sapi_header_struct>())
+        }
     })
 }
 

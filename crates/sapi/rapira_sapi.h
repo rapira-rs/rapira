@@ -264,7 +264,6 @@ void rapira_register_post_reader(void);
 // In-memory VFS hooks (rapira_vfs.c). They do nothing unless rapira_bundle
 // installed a VFS.
 void rapira_vfs_minit(void);
-void rapira_vfs_post_startup(void);
 const char *rapira_vfs_get_cwd(size_t *len);
 void rapira_vfs_set_cwd_from_script(const char *script_path);
 zend_stat_t *rapira_vfs_get_stat(void);

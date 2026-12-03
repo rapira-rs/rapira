@@ -6,7 +6,8 @@ use std::path::Path;
 
 use anyhow::{Context, bail, ensure};
 use object::macho::{
-    self, LinkeditDataCommand, MachHeader64, Section64, SegmentCommand64, SymtabCommand,
+    self, LinkeditDataCommand, LoadCommandType, MachHeader64, Section64, SegmentCommand64,
+    SymtabCommand,
 };
 use object::read::elf::ElfFile64;
 use object::read::macho::MachOFile64;
@@ -41,7 +42,8 @@ const MACHO_SEGMENT_SIZE: usize = size_of::<SegmentCommand64<LittleEndian>>();
 const MACHO_SECTION_SIZE: usize = size_of::<Section64<LittleEndian>>();
 const MACHO_SYMTAB_SIZE: usize = size_of::<SymtabCommand<LittleEndian>>();
 const MACHO_LINKEDIT_DATA_SIZE: usize = size_of::<LinkeditDataCommand<LittleEndian>>();
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACHO_PAGE_SIZE: u64 = 0x4000;
+#[cfg(any(target_os = "macos", test))]
 const MAX_MACHO_CMDS_SIZE: usize = 1024 * 1024;
 
 struct TextSegment {
@@ -174,14 +176,13 @@ fn embed_elf(base_binary: &[u8], bundle_bytes: &[u8]) -> Vec<u8> {
 }
 
 /// Appends `[pad][bundle][trailer]` to the tail of `__LINKEDIT` before `LC_CODE_SIGNATURE` and
-/// writes an ad-hoc SHA-256 `CodeDirectory` so macOS (arm64 and x86_64) executes the binary.
+/// writes an ad-hoc SHA-256 `CodeDirectory` so macOS executes the binary.
 /// Keeping `__LINKEDIT.fileoff` unchanged avoids shifting any existing Mach-O load-command offsets.
 fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     ensure!(
         base_binary.len() >= MACHO_HEADER_SIZE,
         "Mach-O binary header is truncated"
     );
-    let cputype = read_u32_le(base_binary, offset_of!(MachHeader64<LittleEndian>, cputype))?;
     let ncmds = read_u32_le(base_binary, offset_of!(MachHeader64<LittleEndian>, ncmds))?;
     let sizeofcmds = read_u32_le(
         base_binary,
@@ -201,7 +202,7 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
     let mut off = MACHO_HEADER_SIZE;
     for _ in 0..ncmds {
         ensure!(off + 8 <= cmds_end, "Mach-O load command is truncated");
-        let cmd = read_u32_le(base_binary, off)?;
+        let cmd = LoadCommandType(read_u32_le(base_binary, off)?);
         let cmdsize = read_u32_le(base_binary, off + 4)? as usize;
         ensure!(
             cmdsize >= 8 && off + cmdsize <= cmds_end,
@@ -324,6 +325,10 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
             (base_binary.len(), cmds_end, true)
         }
     };
+    ensure!(
+        linkedit_fileoff_usize <= pre_sig_end,
+        "Mach-O __LINKEDIT offset exceeds binary size"
+    );
 
     // Place 16-byte alignment padding before the bundle so the trailer ends directly at new_sig_off.
     let payload_and_trailer = bundle_bytes.len() + TRAILER_LEN;
@@ -357,7 +362,7 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
             offset_of!(MachHeader64<LittleEndian>, sizeofcmds),
             (sizeofcmds + MACHO_LINKEDIT_DATA_SIZE) as u32,
         );
-        write_u32_le(&mut out, cs_cmd_off, macho::LC_CODE_SIGNATURE);
+        write_u32_le(&mut out, cs_cmd_off, macho::LC_CODE_SIGNATURE.0);
         write_u32_le(&mut out, cs_cmd_off + 4, MACHO_LINKEDIT_DATA_SIZE as u32);
     }
     write_u32_le(
@@ -372,12 +377,7 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
     );
 
     let new_linkedit_filesize = (new_sig_off + sig_size - linkedit_fileoff_usize) as u64;
-    let page_align = if cputype == macho::CPU_TYPE_ARM64 {
-        0x4000u64
-    } else {
-        0x1000u64
-    };
-    let new_linkedit_vmsize = align_up_u64(new_linkedit_filesize, page_align);
+    let new_linkedit_vmsize = align_up_u64(new_linkedit_filesize, MACHO_PAGE_SIZE);
     write_u64_le(
         &mut out,
         linkedit.cmd_off + offset_of!(SegmentCommand64<LittleEndian>, vmsize),
@@ -487,7 +487,7 @@ fn macho_sig_offset_from_cmds(ncmds: u32, cmds: &[u8], file_len: u64) -> Option<
         if off + 8 > cmds.len() {
             return None;
         }
-        let cmd = read_u32_le(cmds, off).ok()?;
+        let cmd = LoadCommandType(read_u32_le(cmds, off).ok()?);
         let cmdsize = read_u32_le(cmds, off + 4).ok()? as usize;
         if cmdsize < 8 || off + cmdsize > cmds.len() {
             return None;
@@ -520,7 +520,7 @@ fn macho_trailer_end_from_slice(bytes: &[u8]) -> Option<usize> {
     usize::try_from(end).ok()
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn macho_trailer_end_from_reader<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
@@ -674,7 +674,7 @@ mod tests {
         elf
     }
 
-    fn minimal_macho64(cputype: u32, with_code_signature: bool) -> Vec<u8> {
+    fn minimal_macho64(with_code_signature: bool) -> Vec<u8> {
         // Layout:
         // [0x0000..0x4000] __TEXT (Mach-O header + load commands + padding + dummy text)
         // [0x4000..0x4020] __LINKEDIT string table (32 bytes, 16-byte aligned)
@@ -700,8 +700,8 @@ mod tests {
 
         // MachHeader64
         write_u32_le(&mut buf, 0, macho::MH_MAGIC_64);
-        write_u32_le(&mut buf, 4, cputype);
-        write_u32_le(&mut buf, 12, macho::MH_EXECUTE);
+        write_u32_le(&mut buf, 4, macho::CPU_TYPE_ARM64.0);
+        write_u32_le(&mut buf, 12, macho::MH_EXECUTE.0);
         write_u32_le(&mut buf, 16, ncmds);
         write_u32_le(&mut buf, 20, sizeofcmds);
 
@@ -709,7 +709,7 @@ mod tests {
 
         // 1. __TEXT segment with 1 section starting at 0x1000 (leaves header padding)
         let text_cmd_size = (MACHO_SEGMENT_SIZE + MACHO_SECTION_SIZE) as u32;
-        write_u32_le(&mut buf, off, macho::LC_SEGMENT_64);
+        write_u32_le(&mut buf, off, macho::LC_SEGMENT_64.0);
         write_u32_le(&mut buf, off + 4, text_cmd_size);
         buf[off + 8..off + 14].copy_from_slice(b"__TEXT");
         write_u64_le(&mut buf, off + 24, 0x1_0000_0000); // vmaddr
@@ -728,7 +728,7 @@ mod tests {
         off += text_cmd_size as usize;
 
         // 2. __LINKEDIT segment
-        write_u32_le(&mut buf, off, macho::LC_SEGMENT_64);
+        write_u32_le(&mut buf, off, macho::LC_SEGMENT_64.0);
         write_u32_le(&mut buf, off + 4, MACHO_SEGMENT_SIZE as u32);
         buf[off + 8..off + 18].copy_from_slice(b"__LINKEDIT");
         write_u64_le(&mut buf, off + 24, 0x1_0000_4000); // vmaddr
@@ -740,7 +740,7 @@ mod tests {
         off += MACHO_SEGMENT_SIZE;
 
         // 3. LC_SYMTAB pointing to the 32-byte string table at linkedit_off
-        write_u32_le(&mut buf, off, macho::LC_SYMTAB);
+        write_u32_le(&mut buf, off, macho::LC_SYMTAB.0);
         write_u32_le(&mut buf, off + 4, MACHO_SYMTAB_SIZE as u32);
         write_u32_le(&mut buf, off + 16, linkedit_off as u32); // stroff
         write_u32_le(&mut buf, off + 20, str_size as u32); // strsize
@@ -748,7 +748,7 @@ mod tests {
 
         // 4. Optional LC_CODE_SIGNATURE
         if with_code_signature {
-            write_u32_le(&mut buf, off, macho::LC_CODE_SIGNATURE);
+            write_u32_le(&mut buf, off, macho::LC_CODE_SIGNATURE.0);
             write_u32_le(&mut buf, off + 4, MACHO_LINKEDIT_DATA_SIZE as u32);
             write_u32_le(&mut buf, off + 8, old_sig_off as u32);
             write_u32_le(&mut buf, off + 12, old_sig_size as u32);
@@ -757,7 +757,7 @@ mod tests {
         buf
     }
 
-    fn verify_macho_code_signature(packed: &[u8], expected_cputype: u32) {
+    fn verify_macho_code_signature(packed: &[u8]) {
         assert!(
             MachOFile64::<Endianness>::parse(packed).is_ok(),
             "packed Mach-O must remain valid for object::MachOFile64"
@@ -769,7 +769,7 @@ mod tests {
         let mut linkedit = None;
         let mut symtab = None;
         for _ in 0..ncmds {
-            let cmd = read_u32_le(packed, off).unwrap();
+            let cmd = LoadCommandType(read_u32_le(packed, off).unwrap());
             let cmdsize = read_u32_le(packed, off + 4).unwrap() as usize;
             match cmd {
                 macho::LC_CODE_SIGNATURE => {
@@ -808,12 +808,7 @@ mod tests {
         let (vmsize, fileoff, filesize) = linkedit.expect("__LINKEDIT must be present");
         assert_eq!(fileoff, 0x4000, "__LINKEDIT fileoff must not move");
         assert_eq!(filesize, (packed.len() - 0x4000) as u64);
-        let page = if expected_cputype == macho::CPU_TYPE_ARM64 {
-            0x4000
-        } else {
-            0x1000
-        };
-        assert!(vmsize >= filesize && vmsize % page == 0);
+        assert!(vmsize >= filesize && vmsize % MACHO_PAGE_SIZE == 0);
 
         let (stroff, strsize) = symtab.expect("LC_SYMTAB must be present");
         assert_eq!(stroff, 0x4000);
@@ -873,26 +868,26 @@ mod tests {
             name: &'static str,
             base: Vec<u8>,
             payload_len: usize,
-            macho_cpu: Option<u32>,
+            is_macho: bool,
         }
         let cases = [
             Case {
                 name: "elf64 embeds and extracts trailer cleanly",
                 base: minimal_elf64(),
                 payload_len: 37,
-                macho_cpu: None,
+                is_macho: false,
             },
             Case {
                 name: "macho64 arm64 with existing signature embeds and signs",
-                base: minimal_macho64(macho::CPU_TYPE_ARM64, true),
+                base: minimal_macho64(true),
                 payload_len: 5003,
-                macho_cpu: Some(macho::CPU_TYPE_ARM64),
+                is_macho: true,
             },
             Case {
-                name: "macho64 x86_64 without signature adds LC_CODE_SIGNATURE and signs",
-                base: minimal_macho64(macho::CPU_TYPE_X86_64, false),
+                name: "macho64 arm64 without signature adds LC_CODE_SIGNATURE and signs",
+                base: minimal_macho64(false),
                 payload_len: 17,
-                macho_cpu: Some(macho::CPU_TYPE_X86_64),
+                is_macho: true,
             },
         ];
 
@@ -907,8 +902,8 @@ mod tests {
                 "{}",
                 case.name
             );
-            if let Some(cpu) = case.macho_cpu {
-                verify_macho_code_signature(&packed, cpu);
+            if case.is_macho {
+                verify_macho_code_signature(&packed);
                 let mut cursor = std::io::Cursor::new(packed.as_slice());
                 let end = macho_trailer_end_from_reader(&mut cursor, packed.len() as u64)
                     .expect(case.name);
@@ -943,7 +938,7 @@ mod tests {
 
     #[test]
     fn macho_resign_with_larger_signature_preserves_embedded_bundle() {
-        let base = minimal_macho64(macho::CPU_TYPE_ARM64, true);
+        let base = minimal_macho64(true);
         let bundle = fake_bundle(b"developer-id-resign-check");
         let mut packed = embed_bytes(&base, &bundle).unwrap();
 
@@ -958,7 +953,7 @@ mod tests {
         let ncmds = read_u32_le(&packed, 16).unwrap();
         let mut off = MACHO_HEADER_SIZE;
         for _ in 0..ncmds {
-            let cmd = read_u32_le(&packed, off).unwrap();
+            let cmd = LoadCommandType(read_u32_le(&packed, off).unwrap());
             let cmdsize = read_u32_le(&packed, off + 4).unwrap() as usize;
             if cmd == macho::LC_CODE_SIGNATURE {
                 write_u32_le(&mut packed, off + 12, larger_sig.len() as u32);
@@ -1024,5 +1019,30 @@ mod tests {
         for case in cases {
             assert!(!binary_has_embedded_bundle(&case.bytes), "{}", case.name);
         }
+    }
+
+    #[test]
+    fn embed_macho_rejects_linkedit_offset_past_binary_size() {
+        let mut base = minimal_macho64(false);
+        let ncmds = read_u32_le(&base, 16).unwrap();
+        let mut off = MACHO_HEADER_SIZE;
+        let mut patched = false;
+        for _ in 0..ncmds {
+            let cmd = LoadCommandType(read_u32_le(&base, off).unwrap());
+            let cmdsize = read_u32_le(&base, off + 4).unwrap() as usize;
+            if cmd == macho::LC_SEGMENT_64 && segname_eq(&base[off + 8..off + 24], b"__LINKEDIT") {
+                let bad_off = base.len() as u64 + 65_536;
+                write_u64_le(&mut base, off + 40, bad_off);
+                patched = true;
+            }
+            off += cmdsize;
+        }
+        assert!(patched);
+        let bundle = fake_bundle(b"hi");
+        let err = embed_bytes(&base, &bundle).expect_err("must reject out-of-range __LINKEDIT");
+        assert!(
+            err.to_string().contains("__LINKEDIT"),
+            "unexpected error: {err}"
+        );
     }
 }

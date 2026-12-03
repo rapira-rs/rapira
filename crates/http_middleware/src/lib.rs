@@ -156,7 +156,6 @@ pub trait Middleware: Send + Sync + 'static {
 }
 
 /// Compiled middleware list tracking the union of active phases.
-#[derive(Default)]
 pub struct MiddlewareChain {
     all: Vec<Arc<dyn Middleware>>,
     active: Phases,

@@ -22,7 +22,7 @@ pub(crate) struct ScriptPaths {
 impl ScriptPaths {
     pub(crate) fn filename(&self) -> &CStr {
         // SAFETY: PHP terminates the permanent string with NUL. The configured path passed the file check, and a path from the file system has no NUL.
-        unsafe { CStr::from_ptr((*self.server_filename.0).val.as_ptr()) }
+        unsafe { CStr::from_ptr((&raw const (*self.server_filename.0).val).cast::<c_char>()) }
     }
 }
 
@@ -324,9 +324,34 @@ pub(crate) fn with_ctx<T: Copy>(default: T, f: impl FnOnce(&mut CgiExchange) -> 
     })
 }
 
-pub(crate) fn bind_server_context(ctx: &mut CgiExchange) {
-    unsafe {
-        (*rapira_sg()).server_context = (ctx as *mut CgiExchange) as *mut c_void;
+/// Owns a heap-allocated `CgiExchange` while its raw pointer is installed in `SG(server_context)`.
+/// Reclaiming through `Box::from_raw` on drop keeps raw-pointer provenance valid across C SAPI callbacks.
+pub(crate) struct BoundContext(*mut CgiExchange);
+
+impl BoundContext {
+    pub(crate) fn bind(ctx: Box<CgiExchange>) -> Self {
+        let ptr = Box::into_raw(ctx);
+        // SAFETY: the PHP engine is initialized on this thread and `ptr` stays valid until Drop.
+        unsafe {
+            (*rapira_sg()).server_context = ptr.cast::<c_void>();
+        }
+        Self(ptr)
+    }
+
+    /// Runs `f` with a short-lived mutable borrow derived from the raw pointer while no C callback is active.
+    /// # Safety
+    /// No C SAPI callback may dereference `SG(server_context)` during `f`.
+    pub(crate) unsafe fn with_mut<R>(&self, f: impl FnOnce(&mut CgiExchange) -> R) -> R {
+        // SAFETY: `self.0` was created via `Box::into_raw` and no other reference is live.
+        f(unsafe { &mut *self.0 })
+    }
+}
+
+impl Drop for BoundContext {
+    fn drop(&mut self) {
+        unbind_server_context();
+        // SAFETY: `SG(server_context)` is now NULL and `self.0` came from `Box::into_raw`.
+        drop(unsafe { Box::from_raw(self.0) });
     }
 }
 

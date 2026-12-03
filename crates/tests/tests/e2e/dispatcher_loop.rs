@@ -1129,6 +1129,13 @@ fn rejected_bodies_never_reach_php() -> anyhow::Result<()> {
             status: Some(413),
         },
         Case {
+            name: "file parts over max_files",
+            method: "POST",
+            content_type: &[MULTIPART],
+            body: b"--B\r\ncontent-disposition: form-data; name=f; filename=a\r\n\r\nx\r\n--B\r\ncontent-disposition: form-data; name=g; filename=b\r\n\r\ny\r\n--B--".to_vec(),
+            status: Some(413),
+        },
+        Case {
             name: "empty multipart body",
             method: "POST",
             content_type: &[MULTIPART],
@@ -1181,7 +1188,7 @@ fn rejected_bodies_never_reach_php() -> anyhow::Result<()> {
 
     // The file limit is whole MiB, so the over-limit file part is one byte over 1 MiB.
     let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/echo-loop-worker.php"))
-        .http_extra("[http.uploads]\ndir = \"uploads\"\nmax_file_size_mb = 1")
+        .http_extra("[http.uploads]\ndir = \"uploads\"\nmax_file_size_mb = 1\nmax_files = 1")
         .spawn();
     let mut accepted = 0;
     for case in cases {

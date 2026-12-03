@@ -309,14 +309,14 @@ mod tests {
 
         for case in cases {
             rt.block_on(async {
-                let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                std_listener.set_nonblocking(true).unwrap();
-                let addr = std_listener.local_addr().unwrap();
-                let _client = std::net::TcpStream::connect(addr).unwrap();
-                // SAFETY: `std_listener` owns its descriptor for the lifetime of `AsyncFd`.
+                use std::io::Write as _;
+
+                let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+                reader.set_nonblocking(true).unwrap();
+                writer.write_all(b"x").unwrap();
+                // SAFETY: `reader` owns its descriptor for the lifetime of `AsyncFd`.
                 let async_fd =
-                    unsafe { AsyncFd::register_with_interest(std_listener, Interest::READABLE) }
-                        .unwrap();
+                    unsafe { AsyncFd::register_with_interest(reader, Interest::READABLE) }.unwrap();
 
                 let (stop_tx, mut stop_rx) = watch::channel(false);
                 let mut calls = 0usize;

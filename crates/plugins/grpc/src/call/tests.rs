@@ -1038,3 +1038,14 @@ fn shed_and_discard_lifecycle() {
         }
     }
 }
+
+#[test]
+fn nested_stream_begin_is_rejected_until_leave_or_end() {
+    let (mut st, _head_rx, _parts_rx) = stream_state(None);
+    assert_eq!(st.begin(), Verb::Ok);
+    assert_eq!(st.begin(), Verb::Finalized);
+    st.leave();
+    assert_eq!(st.begin(), Verb::Ok);
+    st.end(try_send_part);
+    assert_eq!(st.begin(), Verb::Finalized);
+}

@@ -28,7 +28,6 @@ struct CycleRoot {
     root: ResolvedRoot,
 }
 
-#[derive(Default)]
 struct SendfileRoot {
     /// Configured root path that `Server::worker_init` installs without resolving symlinks.
     configured: Option<PathBuf>,

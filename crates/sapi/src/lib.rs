@@ -39,7 +39,6 @@ pub const FAILURE: c_int = -1;
 unsafe extern "C" {
     pub(crate) fn rapira_clear_last_error();
     pub(crate) fn rapira_request_teardown() -> c_int;
-    pub(crate) fn rapira_release_temporary_streams();
     // Holds the shutdown functions of the boot until the cycle ends (module.c).
     pub(crate) fn rapira_stash_boot_shutdown_functions();
     pub(crate) fn rapira_request_activate() -> c_int;

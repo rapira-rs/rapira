@@ -375,12 +375,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_glob(
             if !open_basedir.is_null() && obd_len > 0 {
                 let before = paths.len();
                 match unsafe { slice_str(open_basedir, obd_len) } {
-                    Some(obd) => paths.retain(|item| match vfs.lookup(item, cwd_str, true) {
-                        VfsLookup::Found { canonical, .. } => {
-                            vfs.check_open_basedir(canonical, obd, cwd_str)
-                        }
-                        _ => vfs.check_open_basedir(item, obd, cwd_str),
-                    }),
+                    Some(obd) => paths.retain(|item| vfs.check_open_basedir(item, obd, cwd_str)),
                     None => paths.clear(),
                 }
                 if !out_blocked.is_null() {

@@ -72,7 +72,7 @@ impl Attached {
         let res = self
             .rt
             .block_on(build_php_response(
-                &MiddlewareChain::default(),
+                &MiddlewareChain::new(Vec::new()),
                 self.is_head,
                 false,
                 &Extensions::new(),
@@ -327,6 +327,73 @@ fn repeated_content_length_is_a_bad_field() {
         Verb::HeadNotWritten,
         "a rejected head commits nothing"
     );
+}
+
+/// An unparseable content-length in the head table is a `\ValueError` and commits nothing.
+#[test]
+fn invalid_content_length_is_a_bad_field() {
+    struct Case {
+        name: &'static str,
+        value: &'static str,
+        valid: bool,
+    }
+    let cases = [
+        Case {
+            name: "non-numeric value",
+            value: "abc",
+            valid: false,
+        },
+        Case {
+            name: "negative value",
+            value: "-1",
+            valid: false,
+        },
+        Case {
+            name: "empty value",
+            value: "",
+            valid: false,
+        },
+        Case {
+            name: "whitespace only",
+            value: "   ",
+            valid: false,
+        },
+        Case {
+            name: "u64 overflow",
+            value: "99999999999999999999999",
+            valid: false,
+        },
+        Case {
+            name: "comma-separated values",
+            value: "5, 5",
+            valid: false,
+        },
+        Case {
+            name: "valid integer",
+            value: "10",
+            valid: true,
+        },
+        Case {
+            name: "valid integer with optional whitespace",
+            value: " 10 ",
+            valid: true,
+        },
+    ];
+    for case in cases {
+        let mut a = state();
+        let v = write_head_core(&mut a.state, 200, hdrs(&[("content-length", case.value)]));
+        if case.valid {
+            assert_eq!(v, Verb::Ok, "{}", case.name);
+        } else {
+            assert!(matches!(v, Verb::BadField(_)), "{}: got {v:?}", case.name);
+            assert_eq!(
+                unsafe { write_trailers_core(&mut a.state) },
+                Verb::HeadNotWritten,
+                "{}: a rejected head commits nothing",
+                case.name
+            );
+        }
+    }
 }
 
 /// An interim head puts nothing on the wire and leaves the final-head slot open.

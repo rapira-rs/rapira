@@ -11,8 +11,8 @@ use tracing::{error, info, warn};
 
 use crate::callbacks::{fatal_error_recorded, guard};
 use crate::context::{
-    bind_server_context, clean_realpath_cache, ctx, populate_request_context, resolve_script,
-    script, unbind_server_context,
+    BoundContext, clean_realpath_cache, ctx, populate_request_context, resolve_script, script,
+    unbind_server_context,
 };
 use crate::diagnostics::{Severity, error_type_to_level};
 use crate::engine::Workers;
@@ -27,10 +27,10 @@ use crate::{
     RAPIRA_HANDLE_STOP, RAPIRA_OK, RAPIRA_THROW, SUCCESS, php_request_startup,
     rapira_ce_closed_exception, rapira_ce_timeout_exception, rapira_clear_last_error,
     rapira_current_plugin, rapira_eg, rapira_opcache_reset, rapira_opcache_state, rapira_pg,
-    rapira_receive_timed, rapira_receive_untimed, rapira_release_temporary_streams,
-    rapira_request_activate, rapira_request_shutdown, rapira_request_teardown, rapira_run_handler,
-    rapira_sg, rapira_stash_boot_shutdown_functions, rapira_unit_object, zend, zend_fcall_info,
-    zend_fcall_info_cache, zend_is_auto_global_str, zend_long, zval,
+    rapira_receive_timed, rapira_receive_untimed, rapira_request_activate, rapira_request_shutdown,
+    rapira_request_teardown, rapira_run_handler, rapira_sg, rapira_stash_boot_shutdown_functions,
+    rapira_unit_object, zend, zend_fcall_info, zend_fcall_info_cache, zend_is_auto_global_str,
+    zend_long, zval,
 };
 
 const CLOSED_MSG: &CStr = c"no more work for this app instance";
@@ -404,18 +404,18 @@ impl Worker {
     fn pull_timed(&self, wait: Wait) -> Pull {
         let mut disarmed = false;
         let got = self.pull_with(|w| {
-            if !matches!(wait, Wait::Never) {
-                let got = w.next_pull(Wait::Never);
-                if !matches!(got, Pull::NoUnit) {
-                    return got;
-                }
+            let got = w.next_pull(Wait::Never);
+            if !matches!(got, Pull::NoUnit) || matches!(wait, Wait::Never) {
+                return got;
             }
             unsafe { rapira_receive_untimed() };
             disarmed = true;
             w.next_pull(wait)
         });
-        if !matches!(got, Pull::Unit(_)) && !disarmed {
-            unsafe { rapira_receive_untimed() };
+        match got {
+            Pull::Closed | Pull::Reload if !disarmed => unsafe { rapira_receive_untimed() },
+            Pull::NoUnit if disarmed => unsafe { rapira_receive_timed() },
+            _ => {}
         }
         got
     }
@@ -435,7 +435,7 @@ impl Worker {
                             ctx.refuse(500);
                             true
                         } else {
-                            run_classic_unit(&mut ctx)
+                            run_classic_unit(ctx)
                         };
                         self.pool
                             .record_worker(self.index, Event::Handled { errored });
@@ -549,26 +549,30 @@ impl Worker {
             unsafe { rapira_stash_boot_shutdown_functions() };
         }
         log_and_clear_last_error();
-        let mut ctx = match self.pull_timed(Wait::Forever) {
+        let ctx = match self.pull_timed(Wait::Forever) {
             Pull::Unit(unit) => unit.into_cgi(),
             Pull::Closed | Pull::Reload | Pull::NoUnit => return RAPIRA_HANDLE_STOP,
         };
 
-        bind_server_context(&mut ctx);
+        let bound = BoundContext::bind(ctx);
         unsafe {
-            populate_request_context(&mut ctx);
-            rapira_release_temporary_streams();
+            bound.with_mut(|c| populate_request_context(c));
         }
         let mut outcome = unsafe { rapira_request_activate() };
         if outcome != RAPIRA_BAILOUT as c_int {
             unsafe {
-                crate::context::apply_proto_num(&ctx);
+                bound.with_mut(|c| crate::context::apply_proto_num(c));
                 outcome = rapira_run_handler(fci, fcc);
             }
         }
-        ctx.begin_teardown();
-        ctx.mark_errored(outcome != RAPIRA_OK as c_int);
+        unsafe {
+            bound.with_mut(|c| {
+                c.begin_teardown();
+                c.mark_errored(outcome != RAPIRA_OK as c_int);
+            });
+        }
         let teardown = unsafe { rapira_request_teardown() };
+        drop(bound);
 
         let recycle = [outcome, teardown].contains(&(RAPIRA_BAILOUT as c_int));
         let errored = recycle || [outcome, teardown].contains(&(RAPIRA_THROW as c_int));
@@ -687,30 +691,29 @@ fn log_and_clear_last_error() {
 }
 
 // `run_script` also returns false for exit() and die(), so only a recorded fatal error marks a failure.
-fn run_classic_unit(ctx: &mut CgiExchange) -> bool {
-    bind_server_context(ctx);
-    let errored = unsafe {
-        populate_request_context(ctx);
+fn run_classic_unit(ctx: Box<CgiExchange>) -> bool {
+    let bound = BoundContext::bind(ctx);
+    unsafe {
+        bound.with_mut(|c| populate_request_context(c));
         if php_request_startup() == FAILURE {
             // Refuse before shutdown so `php_header()` in RSHUTDOWN does not commit a 200 head first.
-            ctx.refuse(500);
+            bound.with_mut(|c| c.refuse(500));
             rapira_request_shutdown();
-            unbind_server_context();
             return true;
         }
-        crate::context::apply_proto_num(ctx);
+        bound.with_mut(|c| crate::context::apply_proto_num(c));
 
         let failed = !run_script(script().filename());
         let exec_err = failed && fatal_error_recorded();
-        ctx.begin_teardown();
-        ctx.mark_errored(exec_err);
+        bound.with_mut(|c| {
+            c.begin_teardown();
+            c.mark_errored(exec_err);
+        });
         rapira_request_shutdown();
         // RSHUTDOWN seals inside a zend_try; a bailout there leaves the seal to this call.
-        ctx.end(exec_err);
+        bound.with_mut(|c| c.end(exec_err));
         exec_err
-    };
-    unbind_server_context();
-    errored
+    }
 }
 
 /// Decides how an app boot reacts to OPcache state and the previous instance's `last_restart_time`.

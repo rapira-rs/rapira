@@ -25,6 +25,7 @@ extern bool rapira_rs_grpc_stream_send(const rapira_held *held,
                                        const char *message, size_t len);
 // throws nothing
 extern void rapira_rs_grpc_stream_end(const rapira_held *held);
+extern void rapira_rs_grpc_stream_leave(const rapira_held *held);
 
 // $entries is property slot 0 and the constructor always sets it.
 static zend_always_inline zval *
@@ -343,6 +344,8 @@ ZEND_METHOD(Rapira_Internal_Grpc_ServerStreamingCall, respond) {
     // host closed the call, so no outcome goes out.
     if (grpc_run_generator(messages, held)) {
         rapira_rs_grpc_stream_end(held);
+    } else {
+        rapira_rs_grpc_stream_leave(held);
     }
 }
 

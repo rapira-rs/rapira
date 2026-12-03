@@ -220,6 +220,20 @@ async fn server_streaming_outcomes() {
             }),
         },
         Case {
+            name: "a second respond() after a generator exception",
+            text: "throw-then-respond",
+            messages: &["1", "2"],
+            grpc_status: "0",
+            grpc_message: None,
+            headers: &[],
+            trailers: &[],
+            absent: &[],
+            record: Some(Record {
+                message: "recovered",
+                context: r#"{"class":"RuntimeException","finalized":false}"#,
+            }),
+        },
+        Case {
             name: "a value that is not a string",
             text: "bad-yield",
             messages: &["1"],
@@ -269,6 +283,20 @@ async fn server_streaming_outcomes() {
             absent: &[],
             record: Some(Record {
                 message: "second-respond",
+                context: r#"{"result":"Rapira\\Exception\\AlreadyFinalizedError"}"#,
+            }),
+        },
+        Case {
+            name: "a nested respond() inside a running generator",
+            text: "nested-respond",
+            messages: &["1", "2"],
+            grpc_status: "0",
+            grpc_message: None,
+            headers: &[],
+            trailers: &[],
+            absent: &[],
+            record: Some(Record {
+                message: "nested-respond",
                 context: r#"{"result":"Rapira\\Exception\\AlreadyFinalizedError"}"#,
             }),
         },

@@ -12,7 +12,7 @@ zend_class_entry *rapira_ce_grpc_service_info;
 zend_class_entry *rapira_ce_grpc_context;
 zend_class_entry *rapira_ce_grpc_exception;
 zend_class_entry *rapira_ce_grpc_headers_already_committed_error;
-// the unit classes; GrpcState::class returns the one of the method kind
+// the unit classes; CallState::class returns the one of the method kind
 // (src/php/call.rs)
 zend_class_entry *rapira_ce_grpc_unary_call;
 zend_class_entry *rapira_ce_grpc_server_streaming_call;

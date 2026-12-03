@@ -5,7 +5,21 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use rapira_http::multipart::{HeaderValues, Limits, MultipartBody, Parser, UploadedFile};
+use rapira_http::multipart::{HeaderRef, Limits, MultipartBody, Parser, UploadedFile};
+
+/// The field lines of one name in a part header section, in field line order.
+#[derive(Debug, PartialEq)]
+pub struct HeaderValues {
+    pub name: String,
+    pub values: Vec<Vec<u8>>,
+}
+
+pub fn header_values(h: HeaderRef<'_>) -> HeaderValues {
+    HeaderValues {
+        name: h.name().to_owned(),
+        values: h.values().map(<[u8]>::to_vec).collect(),
+    }
+}
 
 /// The largest input of connect_json and multipart_echo. The CI runs use the same -max_len.
 pub const MAX_LEN: usize = 4096;
@@ -59,9 +73,9 @@ pub fn assert_same_parse(
             assert_eq!(want.fields.len(), got.fields.len(), "field count: {ctx}");
             for (w, g) in want.fields.iter().zip(&got.fields) {
                 let wh: Vec<HeaderValues> =
-                    want.field_headers(w).map(|h| h.to_owned_values()).collect();
+                    want.field_headers(w).map(header_values).collect();
                 let gh: Vec<HeaderValues> =
-                    got.field_headers(g).map(|h| h.to_owned_values()).collect();
+                    got.field_headers(g).map(header_values).collect();
                 assert_eq!(
                     (want.field_name(w), want.field_value(w), wh),
                     (got.field_name(g), got.field_value(g), gh),
@@ -84,9 +98,9 @@ pub fn assert_same_parse(
                     "file: {ctx}"
                 );
                 let wh: Vec<HeaderValues> =
-                    want.file_headers(w).map(|h| h.to_owned_values()).collect();
+                    want.file_headers(w).map(header_values).collect();
                 let gh: Vec<HeaderValues> =
-                    got.file_headers(g).map(|h| h.to_owned_values()).collect();
+                    got.file_headers(g).map(header_values).collect();
                 assert_eq!((wh, w.size), (gh, g.size), "file headers and size: {ctx}");
                 let spooled = |f: &UploadedFile| std::fs::read(&f.file.path).expect("spooled file");
                 assert_eq!(spooled(w), spooled(g), "spooled bytes: {ctx}");

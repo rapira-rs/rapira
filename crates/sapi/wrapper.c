@@ -3,13 +3,15 @@
 #include <Zend/zend_smart_str.h>
 
 sapi_globals_struct *rapira_sg(void) {
-    return (sapi_globals_struct *)((char *)&SG(server_context) -
-                                   offsetof(sapi_globals_struct, server_context));
+    return (
+        sapi_globals_struct *)((char *)&SG(server_context) -
+                               offsetof(sapi_globals_struct, server_context));
 }
 
 zend_executor_globals *rapira_eg(void) {
-    return (zend_executor_globals *)((char *)&EG(exception) -
-                                     offsetof(zend_executor_globals, exception));
+    return (
+        zend_executor_globals *)((char *)&EG(exception) -
+                                 offsetof(zend_executor_globals, exception));
 }
 
 php_core_globals *rapira_pg(void) {
@@ -19,20 +21,15 @@ php_core_globals *rapira_pg(void) {
 
 zend_compiler_globals *rapira_cg(void) {
     return (zend_compiler_globals *)((char *)&CG(unclean_shutdown) -
-                                     offsetof(zend_compiler_globals, unclean_shutdown));
+                                     offsetof(zend_compiler_globals,
+                                              unclean_shutdown));
 }
 
-void rapira_array_init(zval *zv, uint32_t size) {
-    array_init_size(zv, size);
-}
+void rapira_array_init(zval *zv, uint32_t size) { array_init_size(zv, size); }
 
-void rapira_smart_str_free(smart_str *s) {
-    smart_str_free(s);
-}
+void rapira_smart_str_free(smart_str *s) { smart_str_free(s); }
 
-bool rapira_array_is_list(HashTable *ht) {
-    return zend_array_is_list(ht);
-}
+bool rapira_array_is_list(HashTable *ht) { return zend_array_is_list(ht); }
 
 void rapira_zval_enum_case(zval *dst, zend_class_entry *ce, const char *name) {
     ZVAL_OBJ_COPY(dst, zend_enum_get_case_cstr(ce, name));
@@ -68,7 +65,9 @@ void rapira_hash_update_stringl(HashTable *ht, zend_string *key,
     zend_hash_update(ht, key, &value);
 }
 
-// This immutable string stays valid until process exit. PHP can keep it in extension caches until module shutdown. https://github.com/php/php-src/blob/php-8.6.0/ext/pcre/php_pcre.c#L847-L863
+// This immutable string stays valid until process exit. PHP can keep it in
+// extension caches until module shutdown.
+// https://github.com/php/php-src/blob/php-8.6.0/ext/pcre/php_pcre.c#L847-L863
 zend_string *rapira_permanent_string(const char *s, size_t len) {
     zend_string *str = zend_string_init(s, len, true);
     zend_string_hash_val(str);

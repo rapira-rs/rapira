@@ -636,7 +636,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
         let chain = if case.use_short_mw {
             MiddlewareChain::new(vec![Arc::new(ShortCircuitMw)])
         } else {
-            MiddlewareChain::default()
+            MiddlewareChain::new(Vec::new())
         };
         let limits = IntakeLimits {
             superglobals: false,
@@ -794,7 +794,7 @@ fn multipart_upload_offloads_spool_io_from_shard_thread() {
     ];
 
     let shard_tid = std::thread::current().id();
-    let chain = MiddlewareChain::default();
+    let chain = MiddlewareChain::new(Vec::new());
     let local = tokio::task::LocalSet::new();
 
     rt.block_on(local.run_until(async {

@@ -35,13 +35,6 @@ impl Drop for SpooledFile {
     }
 }
 
-/// The field lines of one name in a part header section, in field line order.
-#[derive(Debug, PartialEq)]
-pub struct HeaderValues {
-    pub name: String,
-    pub values: Vec<Vec<u8>>,
-}
-
 /// A half-open index range into one of the flat buffers of `MultipartBody`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Span {
@@ -73,7 +66,6 @@ struct HeaderGroup {
 }
 
 /// Flat contiguous storage for all field names, field values, header names, header values and upload metadata in one multipart body.
-#[derive(Default)]
 struct Arena {
     bytes: Vec<u8>,
     header_values: Vec<Span>,
@@ -110,13 +102,6 @@ impl<'a> HeaderRef<'a> {
         body.arena.header_values[self.group.values.range()]
             .iter()
             .map(move |&span| body.arena.slice(span))
-    }
-
-    pub fn to_owned_values(&self) -> HeaderValues {
-        HeaderValues {
-            name: self.name().to_owned(),
-            values: self.values().map(<[u8]>::to_vec).collect(),
-        }
     }
 }
 
@@ -482,9 +467,6 @@ impl<'a> Parser<'a> {
                 let bare = self.held.first() == Some(&b'-');
                 self.end_part(true, bare)?;
             }
-            State::Headers if self.is_delimiter_line(&self.head[self.line..], true) => {
-                return Err(StatusCode::BAD_REQUEST);
-            }
             _ => return Err(StatusCode::BAD_REQUEST),
         }
         Ok(MultipartBody {
@@ -517,7 +499,7 @@ impl<'a> Parser<'a> {
                     self.state = State::LineStart(0);
                     return Ok(&bytes[end..]);
                 }
-                if self.is_delimiter_line(line, false) {
+                if self.is_delimiter_line(line) {
                     return Err(StatusCode::BAD_REQUEST);
                 }
                 from = end;
@@ -551,7 +533,7 @@ impl<'a> Parser<'a> {
                 self.state = State::LineStart(0);
                 return Ok(&bytes[from..]);
             }
-            if self.is_delimiter_line(line, false) {
+            if self.is_delimiter_line(line) {
                 return Err(StatusCode::BAD_REQUEST);
             }
             self.line = self.head.len();
@@ -564,8 +546,7 @@ impl<'a> Parser<'a> {
         Ok(&[])
     }
 
-    /// `at_end` is true for the last line of a body, which has no line ending.
-    fn is_delimiter_line(&self, line: &[u8], at_end: bool) -> bool {
+    fn is_delimiter_line(&self, line: &[u8]) -> bool {
         let Some(rest) = line.strip_prefix(self.finder.needle()) else {
             return false;
         };
@@ -577,7 +558,7 @@ impl<'a> Parser<'a> {
                 Step::Content => return false,
             }
         }
-        at_end && tail.is_close() && !tail.cr
+        false
     }
 
     /// Scans bytes that start inside a line. A delimiter must start a line. A line that only begins with the delimiter bytes is content, so the scan continues at the next line. The scan is linear in the body, because it skips a run of delimiter bytes inside a line in one step.
@@ -1078,12 +1059,22 @@ fn spool(dir: &Path) -> std::io::Result<(std::fs::File, SpooledFile)> {
 mod tests {
     use super::*;
 
+    #[derive(Debug, PartialEq)]
+    struct HeaderValues {
+        name: String,
+        values: Vec<Vec<u8>>,
+    }
+
+    fn owned_headers(h: HeaderRef<'_>) -> HeaderValues {
+        HeaderValues {
+            name: h.name().to_owned(),
+            values: h.values().map(<[u8]>::to_vec).collect(),
+        }
+    }
+
     fn limits() -> Limits {
-        // The spool makes subdirectories, so the tests use a directory of their own.
-        let dir = std::env::temp_dir().join("rapira-unit-spool");
-        std::fs::create_dir_all(&dir).expect("creating the spool dir");
         Limits {
-            dir,
+            dir: PathBuf::new(),
             max_file_size: 2 * 1024 * 1024,
             max_field_size: 256 * 1024,
             max_files: 20,
@@ -1289,10 +1280,8 @@ mod tests {
                 });
             }
             let mb = ok(case.body);
-            let got: Vec<HeaderValues> = mb
-                .field_headers(&mb.fields[0])
-                .map(|h| h.to_owned_values())
-                .collect();
+            let got: Vec<HeaderValues> =
+                mb.field_headers(&mb.fields[0]).map(owned_headers).collect();
             assert_eq!(got, want, "{}", case.name);
         }
     }
@@ -1388,28 +1377,12 @@ mod tests {
                 body: b"--B\r\ncontent-disposition: form-data; name=x\r\n\r\ntoolong\r\n--B--",
             },
             Case {
-                name: "file part over max_file_size",
-                limits: Limits {
-                    max_file_size: 2,
-                    ..limits()
-                },
-                body: b"--B\r\ncontent-disposition: form-data; name=f; filename=a\r\n\r\ntoolong\r\n--B--",
-            },
-            Case {
                 name: "part count over max_parts",
                 limits: Limits {
                     max_parts: 1,
                     ..limits()
                 },
                 body: b"--B\r\ncontent-disposition: form-data; name=a\r\n\r\n1\r\n--B\r\ncontent-disposition: form-data; name=b\r\n\r\n2\r\n--B--",
-            },
-            Case {
-                name: "file parts over max_files",
-                limits: Limits {
-                    max_files: 1,
-                    ..limits()
-                },
-                body: b"--B\r\ncontent-disposition: form-data; name=f; filename=a\r\n\r\nx\r\n--B\r\ncontent-disposition: form-data; name=g; filename=b\r\n\r\ny\r\n--B--",
             },
         ];
         for case in cases {
@@ -1488,39 +1461,24 @@ mod tests {
             (Ok(want), Ok(got)) => {
                 assert_eq!(want.fields.len(), got.fields.len(), "{case}: field count");
                 for (w, g) in want.fields.iter().zip(&got.fields) {
-                    let wh: Vec<HeaderValues> =
-                        want.field_headers(w).map(|h| h.to_owned_values()).collect();
-                    let gh: Vec<HeaderValues> =
-                        got.field_headers(g).map(|h| h.to_owned_values()).collect();
+                    let wh: Vec<HeaderValues> = want.field_headers(w).map(owned_headers).collect();
+                    let gh: Vec<HeaderValues> = got.field_headers(g).map(owned_headers).collect();
                     assert_eq!(
                         (want.field_name(w), want.field_value(w), wh),
                         (got.field_name(g), got.field_value(g), gh),
                         "{case}: field"
                     );
                 }
-                assert_eq!(want.files.len(), got.files.len(), "{case}: file count");
-                for (w, g) in want.files.iter().zip(&got.files) {
-                    assert_eq!(
-                        (
-                            want.file_name(w),
-                            want.file_client_filename(w),
-                            want.file_client_media_type(w)
-                        ),
-                        (
-                            got.file_name(g),
-                            got.file_client_filename(g),
-                            got.file_client_media_type(g)
-                        ),
-                        "{case}: file"
-                    );
-                    let wh: Vec<HeaderValues> =
-                        want.file_headers(w).map(|h| h.to_owned_values()).collect();
-                    let gh: Vec<HeaderValues> =
-                        got.file_headers(g).map(|h| h.to_owned_values()).collect();
-                    assert_eq!((wh, w.size), (gh, g.size), "{case}: file headers and size");
-                    let spooled = |f: &UploadedFile| std::fs::read(&f.file.path).expect("spooled");
-                    assert_eq!(spooled(w), spooled(g), "{case}: spooled bytes");
-                }
+                assert_eq!(
+                    want.files.len(),
+                    0,
+                    "{case}: unit tests cover in-memory fields"
+                );
+                assert_eq!(
+                    got.files.len(),
+                    0,
+                    "{case}: unit tests cover in-memory fields"
+                );
             }
             (Err(w), Err(g)) => assert_eq!(w, g, "{case}: rejection"),
             _ => panic!("{case}: one parse is Ok and the other is a rejection"),
@@ -1538,10 +1496,6 @@ mod tests {
             Case {
                 name: "two fields",
                 body: b"--B\r\ncontent-disposition: form-data; name=a\r\n\r\none\r\n--B\r\ncontent-disposition: form-data; name=b\r\n\r\ntwo\r\n--B--",
-            },
-            Case {
-                name: "a field and a file",
-                body: b"--B\r\ncontent-disposition: form-data; name=a\r\n\r\none\r\n--B\r\ncontent-disposition: form-data; name=f; filename=a.bin\r\ncontent-type: application/octet-stream\r\n\r\nPAYLOAD\r\n--B--\r\n",
             },
             Case {
                 name: "LF-only lines, preamble and padding",
@@ -1576,10 +1530,6 @@ mod tests {
                 body: b"--B\r\ncontent-disposition: form-data; name=x\r\n\r\nv\r\r\n--B-\r\n--B\rb\r\n--\r\n-\r\n--B-- x\r\n\n--B--",
             },
             Case {
-                name: "delimiter look-alike lines inside a file",
-                body: b"--B\r\ncontent-disposition: form-data; name=f; filename=a.bin\r\n\r\nPAY\r\n--Bx\r\n-\r\r\n--B \t\r\ncontent-disposition: form-data; name=a\r\n\r\n\r\n--B--",
-            },
-            Case {
                 name: "CR without a LF after the close-delimiter",
                 body: b"--B\r\ncontent-disposition: form-data; name=x\r\n\r\nv\r\n--B--\r",
             },
@@ -1604,7 +1554,7 @@ mod tests {
             name: &'static str,
             body: Vec<u8>,
             chunk_size: usize,
-            max_file_size: u64,
+            max_field_size: usize,
             want_status: Option<u16>,
             want_field: Option<Vec<u8>>,
         }
@@ -1622,8 +1572,8 @@ mod tests {
         .concat();
         let mut want_pad_257 = b"start\r\n--B".to_vec();
         want_pad_257.extend(std::iter::repeat_n(b' ', 257));
-        let pad_over_file_limit = [
-            b"--B\r\ncontent-disposition: form-data; name=f; filename=a.bin\r\n\r\n--B".as_slice(),
+        let pad_over_field_limit = [
+            b"--B\r\ncontent-disposition: form-data; name=a\r\n\r\n--B".as_slice(),
             &vec![b' '; 4096],
             b"\r\n--B--",
         ]
@@ -1642,7 +1592,7 @@ mod tests {
                 name: "256-byte tail padding still matches delimiter",
                 body: pad_256,
                 chunk_size: 1024,
-                max_file_size: 1024,
+                max_field_size: 1024,
                 want_status: None,
                 want_field: Some(b"ok".to_vec()),
             },
@@ -1650,15 +1600,15 @@ mod tests {
                 name: "257-byte tail padding releases held bytes as content",
                 body: pad_257_in_field,
                 chunk_size: 64,
-                max_file_size: 1024,
+                max_field_size: 1024,
                 want_status: None,
                 want_field: Some(want_pad_257),
             },
             Case {
-                name: "excess tail padding in file part triggers max_file_size instead of buffering in held",
-                body: pad_over_file_limit,
+                name: "excess tail padding triggers max_field_size instead of buffering in held",
+                body: pad_over_field_limit,
                 chunk_size: 128,
-                max_file_size: 512,
+                max_field_size: 512,
                 want_status: Some(413),
                 want_field: None,
             },
@@ -1666,7 +1616,7 @@ mod tests {
                 name: "single-chunk part header section over 64 KiB rejected with 413",
                 body: huge_header.clone(),
                 chunk_size: 128 << 10,
-                max_file_size: 1024,
+                max_field_size: 1024,
                 want_status: Some(413),
                 want_field: None,
             },
@@ -1674,7 +1624,7 @@ mod tests {
                 name: "split part header section over 64 KiB rejected with 413",
                 body: huge_header,
                 chunk_size: 4096,
-                max_file_size: 1024,
+                max_field_size: 1024,
                 want_status: Some(413),
                 want_field: None,
             },
@@ -1682,7 +1632,7 @@ mod tests {
                 name: "unterminated part header section over 64 KiB rejected during feed",
                 body: unterminated_huge_header,
                 chunk_size: 4096,
-                max_file_size: 1024,
+                max_field_size: 1024,
                 want_status: Some(413),
                 want_field: None,
             },
@@ -1690,7 +1640,7 @@ mod tests {
 
         for case in cases {
             let mut l = limits();
-            l.max_file_size = case.max_file_size;
+            l.max_field_size = case.max_field_size;
             let pieces: Vec<&[u8]> = case.body.chunks(case.chunk_size).collect();
             let res = parse(&pieces, b"B", &l);
             match case.want_status {

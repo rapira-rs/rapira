@@ -65,7 +65,19 @@ pub fn discover() -> anyhow::Result<Php> {
     let version: PhpVersion = parse_version(&php_config("--version")?)?;
     let env_override = env::var("RAPIRA_PHP_STATIC").ok();
     let lib_embed = php_config("--lib-embed").ok();
-    let link_kind = resolve_link_kind(env_override.as_deref(), lib_embed.as_deref(), &lib_dirs)?;
+    let has_static = lib_dirs
+        .iter()
+        .any(|dir| Path::new(dir).join("libphp.a").is_file());
+    let has_dynamic = lib_dirs.iter().any(|dir| {
+        let path = Path::new(dir);
+        path.join("libphp.so").is_file() || path.join("libphp.dylib").is_file()
+    });
+    let link_kind = resolve_link_kind(
+        env_override.as_deref(),
+        lib_embed.as_deref(),
+        has_static,
+        has_dynamic,
+    )?;
 
     let link_directives = if link_kind == LinkKind::Static {
         for dir in &lib_dirs {
@@ -178,11 +190,12 @@ impl Php {
     }
 }
 
-/// Selects dynamic or static linking from `RAPIRA_PHP_STATIC`, `php-config --lib-embed`, and files in `lib_dirs`.
+/// Selects dynamic or static linking from `RAPIRA_PHP_STATIC`, `php-config --lib-embed`, and archive/dylib presence.
 pub fn resolve_link_kind(
     env_override: Option<&str>,
     lib_embed: Option<&str>,
-    lib_dirs: &[String],
+    has_static: bool,
+    has_dynamic: bool,
 ) -> anyhow::Result<LinkKind> {
     if let Some(raw) = env_override {
         return match raw {
@@ -201,13 +214,6 @@ pub fn resolve_link_kind(
         }
     }
 
-    let has_static = lib_dirs
-        .iter()
-        .any(|dir| Path::new(dir).join("libphp.a").is_file());
-    let has_dynamic = lib_dirs.iter().any(|dir| {
-        let path = Path::new(dir);
-        path.join("libphp.so").is_file() || path.join("libphp.dylib").is_file()
-    });
     if has_static && !has_dynamic {
         Ok(LinkKind::Static)
     } else {
@@ -393,23 +399,7 @@ fn php_config(arg: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::*;
-
-    fn make_temp_dir(label: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock after epoch")
-            .as_nanos();
-        let dir = env::temp_dir().join(format!(
-            "rapira-php-build-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        dir
-    }
 
     #[test]
     fn resolve_link_kind_cases() {
@@ -417,7 +407,8 @@ mod tests {
             name: &'static str,
             env_override: Option<&'static str>,
             lib_embed: Option<&'static str>,
-            files: &'static [&'static str],
+            has_static: bool,
+            has_dynamic: bool,
             want: Result<LinkKind, &'static str>,
         }
 
@@ -426,89 +417,91 @@ mod tests {
                 name: "env 1 forces static over shared lib-embed and dylib",
                 env_override: Some("1"),
                 lib_embed: Some("libphp.so"),
-                files: &["libphp.so"],
+                has_static: false,
+                has_dynamic: true,
                 want: Ok(LinkKind::Static),
             },
             Case {
                 name: "env 0 forces dynamic over static lib-embed and archive",
                 env_override: Some("0"),
                 lib_embed: Some("libphp.a"),
-                files: &["libphp.a"],
+                has_static: true,
+                has_dynamic: false,
                 want: Ok(LinkKind::Dynamic),
             },
             Case {
                 name: "env invalid value fails validation",
                 env_override: Some("true"),
                 lib_embed: None,
-                files: &[],
+                has_static: false,
+                has_dynamic: false,
                 want: Err("RAPIRA_PHP_STATIC"),
             },
             Case {
                 name: "env empty string fails validation",
                 env_override: Some(""),
                 lib_embed: None,
-                files: &[],
+                has_static: false,
+                has_dynamic: false,
                 want: Err("RAPIRA_PHP_STATIC"),
             },
             Case {
                 name: "lib-embed static archive selects static",
                 env_override: None,
                 lib_embed: Some("libphp.a"),
-                files: &[],
+                has_static: false,
+                has_dynamic: false,
                 want: Ok(LinkKind::Static),
             },
             Case {
                 name: "lib-embed shared library selects dynamic",
                 env_override: None,
                 lib_embed: Some("libphp.so"),
-                files: &["libphp.a", "libphp.so"],
+                has_static: true,
+                has_dynamic: true,
                 want: Ok(LinkKind::Dynamic),
             },
             Case {
                 name: "lib-embed macOS dylib selects dynamic",
                 env_override: None,
                 lib_embed: Some("libphp.dylib"),
-                files: &["libphp.a", "libphp.dylib"],
+                has_static: true,
+                has_dynamic: true,
                 want: Ok(LinkKind::Dynamic),
             },
             Case {
-                name: "filesystem fallback selects static when only libphp.a exists",
+                name: "fallback selects static when only static archive exists",
                 env_override: None,
                 lib_embed: None,
-                files: &["libphp.a"],
+                has_static: true,
+                has_dynamic: false,
                 want: Ok(LinkKind::Static),
             },
             Case {
-                name: "filesystem fallback selects dynamic when both libphp.a and libphp.so exist",
+                name: "fallback selects dynamic when both static and shared exist",
                 env_override: None,
                 lib_embed: Some(""),
-                files: &["libphp.a", "libphp.so"],
+                has_static: true,
+                has_dynamic: true,
                 want: Ok(LinkKind::Dynamic),
             },
             Case {
-                name: "filesystem fallback selects dynamic when both libphp.a and libphp.dylib exist",
+                name: "fallback defaults to dynamic when neither library exists",
                 env_override: None,
                 lib_embed: None,
-                files: &["libphp.a", "libphp.dylib"],
-                want: Ok(LinkKind::Dynamic),
-            },
-            Case {
-                name: "filesystem fallback defaults to dynamic when lib dir is empty",
-                env_override: None,
-                lib_embed: None,
-                files: &[],
+                has_static: false,
+                has_dynamic: false,
                 want: Ok(LinkKind::Dynamic),
             },
         ];
 
         for case in cases {
-            let dir = make_temp_dir("kind");
-            for file in case.files {
-                fs::write(dir.join(file), b"").expect("write fixture file");
-            }
-            let lib_dirs = vec![dir.to_string_lossy().into_owned()];
-            let got = resolve_link_kind(case.env_override, case.lib_embed, &lib_dirs);
-            let _ = fs::remove_dir_all(&dir);
+            let got = resolve_link_kind(
+                case.env_override,
+                case.lib_embed,
+                case.has_static,
+                case.has_dynamic,
+            );
 
             match (got, case.want) {
                 (Ok(actual), Ok(expected)) => assert_eq!(actual, expected, "{}", case.name),

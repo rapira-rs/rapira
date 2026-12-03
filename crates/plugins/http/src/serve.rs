@@ -507,7 +507,7 @@ pub(crate) async fn serve(
 #[cfg(test)]
 mod tests {
     use std::io::{self, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::net::UnixStream;
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -601,8 +601,6 @@ mod tests {
 
         for case in cases {
             let (_queue, intake) = PoolQueue::new();
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-            let addr = listener.local_addr().expect("local addr");
             let (started_tx, started_rx) = std_mpsc::sync_channel(1);
             let (release_tx, release_rx) = std_mpsc::sync_channel(1);
             let middleware: Vec<Arc<dyn Middleware>> = if case.block_encode {
@@ -617,9 +615,9 @@ mod tests {
                 Vec::new()
             };
             let config = Config {
-                listen: ListenAddr::Tcp(addr),
+                listen: ListenAddr::Unix(PathBuf::from("test.sock")),
                 server_name: "localhost".to_owned(),
-                server_port: addr.port(),
+                server_port: 80,
                 max_body_size: 1024 * 1024,
                 superglobals: false,
                 write_timeout: Duration::from_secs(5),
@@ -631,12 +629,11 @@ mod tests {
             let serving = Serving::start(intake, config).expect("start serving");
 
             let _client = if case.block_encode {
-                let mut client = TcpStream::connect(addr).expect("connect loopback");
-                let (server_stream, peer) = listener.accept().expect("accept loopback");
+                let (mut client, server_stream) = UnixStream::pair().expect("unix socketpair");
                 server_stream
                     .set_nonblocking(true)
                     .expect("set_nonblocking");
-                serving.spawn_tcp(server_stream, peer);
+                serving.spawn_unix(server_stream, None);
                 client
                     .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
                     .expect("write request");
