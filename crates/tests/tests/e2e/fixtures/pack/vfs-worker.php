@@ -27,9 +27,50 @@ while (true) {
         continue;
     }
     if ($path === '/open-basedir') {
+        $tmpDir = realpath((string) getenv('RAPIRA_TEST_HOST_DIR'));
         ini_set('open_basedir', '/');
         $rootObdSet = ini_get('open_basedir') === '/';
         $rootAllowsVfs = $rootObdSet && is_array(@scandir('/app/public')) && file_exists('/app/worker.php');
+
+        ini_set('open_basedir', '/app/public' . PATH_SEPARATOR . $tmpDir);
+        chdir('/app/public');
+        $relIsFile = @is_file('asset.txt');
+        $relFilesize = @filesize('asset.txt');
+        $relIsDir = @is_dir('.');
+        $relStat = @stat('asset.txt');
+        $relStatSize = is_array($relStat) ? ($relStat['size'] ?? -1) : -1;
+        $copyDest = $tmpDir . '/vfs-copied.txt';
+        $relCopyOk = @copy('asset.txt', $copyDest) && @file_get_contents($copyDest) === 'embedded-static-asset';
+        @unlink($copyDest);
+        try {
+            $relSplIsFile = (new SplFileInfo('asset.txt'))->isFile();
+        } catch (Throwable) {
+            $relSplIsFile = false;
+        }
+        try {
+            $relSplSize = (new SplFileInfo('asset.txt'))->getSize();
+        } catch (Throwable) {
+            $relSplSize = -1;
+        }
+        try {
+            $relSplFileObj = trim((string) (new SplFileObject('asset.txt', 'r'))->fgets());
+        } catch (Throwable) {
+            $relSplFileObj = '';
+        }
+        $relLinkinfo = @linkinfo('asset.txt');
+        $relLinkinfoOk = is_int($relLinkinfo) && $relLinkinfo > 0;
+        error_clear_last();
+        $blockedIsFile = @is_file('/app/config/settings.ini') === false
+            && str_contains((string) (error_get_last()['message'] ?? ''), 'open_basedir');
+        $blockedCopySrc = @copy('/app/config/settings.ini', $tmpDir . '/vfs-blocked.txt') === false;
+        $blockedLinkinfo = @linkinfo('/app/downloads/sub/link.bin') === false;
+        try {
+            new SplFileObject('/app/config/settings.ini', 'r');
+            $blockedSplFileObj = false;
+        } catch (RuntimeException $e) {
+            $blockedSplFileObj = str_contains($e->getMessage(), 'open_basedir');
+        }
+
         ini_set('open_basedir', '/app/public');
         $publicObdSet = ini_get('open_basedir') === '/app/public';
         $blockedScandir = $publicObdSet && @scandir('/app/config') === false;
@@ -43,6 +84,19 @@ while (true) {
         $ex->writeHead(200, ['content-type' => ['application/json']]);
         $ex->writeBody(json_encode([
             'root_allows_vfs' => $rootAllowsVfs,
+            'rel_is_file' => $relIsFile,
+            'rel_filesize' => $relFilesize,
+            'rel_is_dir' => $relIsDir,
+            'rel_stat_size' => $relStatSize,
+            'rel_copy_ok' => $relCopyOk,
+            'rel_spl_is_file' => $relSplIsFile,
+            'rel_spl_size' => $relSplSize,
+            'rel_spl_fileobj' => $relSplFileObj,
+            'rel_linkinfo_ok' => $relLinkinfoOk,
+            'blocked_is_file' => $blockedIsFile,
+            'blocked_copy_src' => $blockedCopySrc,
+            'blocked_linkinfo' => $blockedLinkinfo,
+            'blocked_spl_fileobj' => $blockedSplFileObj,
             'blocked_scandir' => $blockedScandir,
             'allowed_scandir' => $allowedScandir,
             'blocked_glob' => $blockedGlob,

@@ -312,6 +312,19 @@ workers = 1
     let obd: Value = serde_json::from_slice(&body)
         .unwrap_or_else(|e| panic!("invalid JSON {e}: {}", String::from_utf8_lossy(&body)));
     assert_eq!(obd["root_allows_vfs"], true, "{obd}");
+    assert_eq!(obd["rel_is_file"], true, "{obd}");
+    assert_eq!(obd["rel_filesize"], 21, "{obd}");
+    assert_eq!(obd["rel_is_dir"], true, "{obd}");
+    assert_eq!(obd["rel_stat_size"], 21, "{obd}");
+    assert_eq!(obd["rel_copy_ok"], true, "{obd}");
+    assert_eq!(obd["rel_spl_is_file"], true, "{obd}");
+    assert_eq!(obd["rel_spl_size"], 21, "{obd}");
+    assert_eq!(obd["rel_spl_fileobj"], "embedded-static-asset", "{obd}");
+    assert_eq!(obd["rel_linkinfo_ok"], true, "{obd}");
+    assert_eq!(obd["blocked_is_file"], true, "{obd}");
+    assert_eq!(obd["blocked_copy_src"], true, "{obd}");
+    assert_eq!(obd["blocked_linkinfo"], true, "{obd}");
+    assert_eq!(obd["blocked_spl_fileobj"], true, "{obd}");
     assert_eq!(obd["blocked_scandir"], true, "{obd}");
     assert_eq!(obd["allowed_scandir"], true, "{obd}");
     assert_eq!(obd["blocked_glob"], true, "{obd}");
