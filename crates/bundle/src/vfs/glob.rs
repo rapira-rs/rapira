@@ -260,21 +260,24 @@ impl<'a> GlobWalker<'a> {
         if rest.is_empty() {
             self.stayed_in_mount = true;
             let effective_dir = if child.is_symlink {
-                let saved_canon = self.canon_buf.len();
-                self.canon_buf.push('/');
-                self.canon_buf.push_str(&child.name);
-                let lookup = self
-                    .vfs
-                    .lookup_with_hops(&self.canon_buf, None, true, hops)
-                    .0;
-                self.canon_buf.truncate(saved_canon);
-                match lookup {
-                    VfsLookup::Found {
-                        node: VfsNode::Dir { .. },
-                        ..
-                    } => true,
-                    VfsLookup::Loop => return,
-                    _ => false,
+                if !self.require_dir && !self.append_slash {
+                    false
+                } else {
+                    let saved_canon = self.canon_buf.len();
+                    self.canon_buf.push('/');
+                    self.canon_buf.push_str(&child.name);
+                    let lookup = self
+                        .vfs
+                        .lookup_with_hops(&self.canon_buf, None, true, hops)
+                        .0;
+                    self.canon_buf.truncate(saved_canon);
+                    matches!(
+                        lookup,
+                        VfsLookup::Found {
+                            node: VfsNode::Dir { .. },
+                            ..
+                        }
+                    )
                 }
             } else {
                 child.is_dir
@@ -975,5 +978,48 @@ mod tests {
             GlobLookup::TooComplex,
             "brace alternatives share the glob visit budget"
         );
+    }
+
+    #[test]
+    fn vfs_glob_symlink_loop_cases() {
+        let vfs = mem_vfs(&[
+            Spec::File("rapira.toml", b""),
+            Spec::Link("loop_a", "loop_b"),
+            Spec::Link("loop_b", "loop_a"),
+        ]);
+        struct Case {
+            name: &'static str,
+            pattern: &'static str,
+            flags: u32,
+            want: GlobLookup,
+        }
+        let cases = [
+            Case {
+                name: "plain glob includes symlink loops",
+                pattern: "/app/loop_*",
+                flags: 0,
+                want: GlobLookup::Matches(vec!["/app/loop_a".into(), "/app/loop_b".into()]),
+            },
+            Case {
+                name: "glob with GLOB_MARK does not append slash to symlink loop",
+                pattern: "/app/loop_*",
+                flags: GLOB_MARK,
+                want: GlobLookup::Matches(vec!["/app/loop_a".into(), "/app/loop_b".into()]),
+            },
+            Case {
+                name: "glob with GLOB_ONLYDIR excludes symlink loop",
+                pattern: "/app/loop_*",
+                flags: GLOB_ONLYDIR,
+                want: GlobLookup::Matches(vec![]),
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                vfs.glob(case.pattern, None, case.flags),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
     }
 }
