@@ -351,6 +351,16 @@ pub unsafe extern "C" fn rapira_rs_grpc_stream_end(held: *const HeldPtr) {
     });
 }
 
+/// Clears the active-generator flag when `respond(\Generator)` exits without finalizing. Throws nothing.
+/// # Safety
+/// `held` is the slot of a live call. The caller runs on a PHP thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rapira_rs_grpc_stream_leave(held: *const HeldPtr) {
+    guard((), || unsafe {
+        (*(*held).state::<CallState>()).leave();
+    });
+}
+
 /// Takes the three properties of a `Rapira\Grpc\Status`. `code` is the value of its StatusCode case. A detail that is not an ErrorDetail gives a TypeError before any state change.
 /// # Safety
 /// `held` is the slot of a live call. `message` and `details` are live. The engine is active.

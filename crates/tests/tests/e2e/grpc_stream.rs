@@ -273,6 +273,20 @@ async fn server_streaming_outcomes() {
             }),
         },
         Case {
+            name: "a nested respond() inside a running generator",
+            text: "nested-respond",
+            messages: &["1", "2"],
+            grpc_status: "0",
+            grpc_message: None,
+            headers: &[],
+            trailers: &[],
+            absent: &[],
+            record: Some(Record {
+                message: "nested-respond",
+                context: r#"{"result":"Rapira\\Exception\\AlreadyFinalizedError"}"#,
+            }),
+        },
+        Case {
             name: "a fatal error after two messages",
             text: "fatal",
             messages: &["1", "2"],

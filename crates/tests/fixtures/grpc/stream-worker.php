@@ -127,6 +127,21 @@ function serve(ServerStreamingCall $call): void
             }
             \Rapira\log('second-respond', context: ['result' => $second]);
             return;
+        case 'nested-respond':
+            $call->respond((function () use ($call) {
+                yield reply('1');
+                try {
+                    $call->respond((function () {
+                        yield reply('inner');
+                    })());
+                    $nested = 'none';
+                } catch (\Throwable $e) {
+                    $nested = $e::class;
+                }
+                \Rapira\log('nested-respond', context: ['result' => $nested]);
+                yield reply('2');
+            })());
+            return;
         case 'bad-yield':
             try {
                 $call->respond((function () {

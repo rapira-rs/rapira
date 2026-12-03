@@ -248,6 +248,7 @@ pub(crate) struct CallState {
     /// None after the outcome went out or the call was discarded. The call is then finalized.
     reply: Option<Reply>,
     discarded: bool,
+    streaming: bool,
     headers: Vec<MetadataField>,
     trailers: Vec<MetadataField>,
     /// Cached decoded metadata for `Context::$metadata` so Zend OOM bailout frames hold no `Drop` values.
@@ -261,6 +262,7 @@ impl CallState {
             req,
             reply: Some(reply),
             discarded: false,
+            streaming: false,
             headers: Vec::new(),
             trailers: Vec::new(),
             context_metadata: None,
@@ -315,6 +317,7 @@ impl CallState {
             return;
         }
         self.discarded = true;
+        self.streaming = false;
         self.reply = None;
         record(Event::Handled { errored: true });
     }
@@ -421,6 +424,7 @@ impl CallState {
         let Some(reply) = self.reply.take() else {
             return Verb::Finalized;
         };
+        self.streaming = false;
         let trailers = wire(&self.trailers);
         // The receiver can drop after the cancelled() check.
         let sent = match (reply, result) {
@@ -454,10 +458,16 @@ impl CallState {
             self.discard();
             return Verb::Discarded;
         }
-        if self.settled() {
+        if self.settled() || self.streaming {
             return Verb::Finalized;
         }
+        self.streaming = true;
         Verb::Ok
+    }
+
+    /// Clears the active-generator flag when `respond(\Generator)` exits without finalizing.
+    pub(crate) fn leave(&mut self) {
+        self.streaming = false;
     }
 
     /// Sends one message of a streaming response. The first message commits the head before it. Returns false when the message has no destination and discards the call.
@@ -470,7 +480,7 @@ impl CallState {
             self.discard();
             return false;
         }
-        // respond() or fail() inside the running generator finalized the call, so the generator gets the discard exception at its yield.
+        // fail() inside the running generator finalized the call, so the generator gets the discard exception at its yield.
         let Some(Reply::Stream(out)) = self.reply.as_mut() else {
             return false;
         };
@@ -492,6 +502,7 @@ impl CallState {
         &mut self,
         send_part: impl FnOnce(&mpsc::Sender<Part>, Part, Option<Instant>) -> bool,
     ) {
+        self.streaming = false;
         if self.cancelled() {
             self.discard();
             return;
