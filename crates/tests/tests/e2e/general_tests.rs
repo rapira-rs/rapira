@@ -314,3 +314,40 @@ fn client_disconnect_respects_ignore_user_abort() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn client_disconnect_before_uncaught_error_runs_shutdown_and_survives() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        mode: &'static str,
+        want_body: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "uncaught throw after client disconnect still runs shutdown functions",
+            mode: "throw",
+            want_body: "ok shutdown=1",
+        },
+        Case {
+            name: "bailout followed by shutdown throw after client disconnect does not crash",
+            mode: "bailout_shutdown_throw",
+            want_body: "ok shutdown=0",
+        },
+    ];
+    for case in cases {
+        let srv = Spawn::http(
+            Mode::Worker,
+            fixture("general_tests/abort-uncaught-worker.php"),
+        )
+        .php_ini("display_errors = 1\nignore_user_abort = 0\n")
+        .json_log()
+        .spawn();
+        let rx = submit(srv.addr, req(&format!("/?mode={}", case.mode)))?;
+        server_log::wait_app_record(&srv.log_file(), "held");
+        drop(rx);
+        let StatusBody { status, body } = drain(submit(srv.addr, req("/?mode=probe"))?);
+        assert_eq!(status, 200, "{}: worker must survive", case.name);
+        assert_eq!(body.trim(), case.want_body, "{}", case.name);
+    }
+    Ok(())
+}

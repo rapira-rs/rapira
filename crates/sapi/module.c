@@ -26,7 +26,8 @@ size_t rapira_ub_write(const char *str, size_t len) {
     } else if (aborted) {
         PG(connection_status) = PHP_CONNECTION_ABORTED;
         php_output_set_status(PHP_OUTPUT_DISABLED);
-        if (rapira_in_handler && !PG(ignore_user_abort) && !EG(exception)) {
+        if (rapira_in_handler && !PG(ignore_user_abort) && !EG(exception) &&
+            EG(current_execute_data) != NULL) {
             zend_throw_unwind_exit();
         }
     }
@@ -417,8 +418,13 @@ static bool rapira_report_uncaught(bool call_handler) {
             return false;
         }
     }
-    // the Throwable path uses E_DONT_BAIL and releases the object
+    // the Throwable path uses E_DONT_BAIL and releases the object. Clear
+    // rapira_in_handler so display_errors output on an aborted client does not
+    // inject UnwindExit after EG(exception) is cleared.
+    bool was_in_handler = rapira_in_handler;
+    rapira_in_handler = false;
     zend_exception_error(EG(exception), E_ERROR);
+    rapira_in_handler = was_in_handler;
     return true;
 }
 
