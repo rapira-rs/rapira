@@ -6,7 +6,8 @@ use std::path::Path;
 
 use anyhow::{Context, bail, ensure};
 use object::macho::{
-    self, LinkeditDataCommand, MachHeader64, Section64, SegmentCommand64, SymtabCommand,
+    self, CpuType, LinkeditDataCommand, LoadCommandType, MachHeader64, Section64, SegmentCommand64,
+    SymtabCommand,
 };
 use object::read::elf::ElfFile64;
 use object::read::macho::MachOFile64;
@@ -181,7 +182,10 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
         base_binary.len() >= MACHO_HEADER_SIZE,
         "Mach-O binary header is truncated"
     );
-    let cputype = read_u32_le(base_binary, offset_of!(MachHeader64<LittleEndian>, cputype))?;
+    let cputype = CpuType(read_u32_le(
+        base_binary,
+        offset_of!(MachHeader64<LittleEndian>, cputype),
+    )?);
     let ncmds = read_u32_le(base_binary, offset_of!(MachHeader64<LittleEndian>, ncmds))?;
     let sizeofcmds = read_u32_le(
         base_binary,
@@ -201,7 +205,7 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
     let mut off = MACHO_HEADER_SIZE;
     for _ in 0..ncmds {
         ensure!(off + 8 <= cmds_end, "Mach-O load command is truncated");
-        let cmd = read_u32_le(base_binary, off)?;
+        let cmd = LoadCommandType(read_u32_le(base_binary, off)?);
         let cmdsize = read_u32_le(base_binary, off + 4)? as usize;
         ensure!(
             cmdsize >= 8 && off + cmdsize <= cmds_end,
@@ -361,7 +365,7 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
             offset_of!(MachHeader64<LittleEndian>, sizeofcmds),
             (sizeofcmds + MACHO_LINKEDIT_DATA_SIZE) as u32,
         );
-        write_u32_le(&mut out, cs_cmd_off, macho::LC_CODE_SIGNATURE);
+        write_u32_le(&mut out, cs_cmd_off, macho::LC_CODE_SIGNATURE.0);
         write_u32_le(&mut out, cs_cmd_off + 4, MACHO_LINKEDIT_DATA_SIZE as u32);
     }
     write_u32_le(
@@ -491,7 +495,7 @@ fn macho_sig_offset_from_cmds(ncmds: u32, cmds: &[u8], file_len: u64) -> Option<
         if off + 8 > cmds.len() {
             return None;
         }
-        let cmd = read_u32_le(cmds, off).ok()?;
+        let cmd = LoadCommandType(read_u32_le(cmds, off).ok()?);
         let cmdsize = read_u32_le(cmds, off + 4).ok()? as usize;
         if cmdsize < 8 || off + cmdsize > cmds.len() {
             return None;
@@ -678,7 +682,7 @@ mod tests {
         elf
     }
 
-    fn minimal_macho64(cputype: u32, with_code_signature: bool) -> Vec<u8> {
+    fn minimal_macho64(cputype: CpuType, with_code_signature: bool) -> Vec<u8> {
         // Layout:
         // [0x0000..0x4000] __TEXT (Mach-O header + load commands + padding + dummy text)
         // [0x4000..0x4020] __LINKEDIT string table (32 bytes, 16-byte aligned)
@@ -704,8 +708,8 @@ mod tests {
 
         // MachHeader64
         write_u32_le(&mut buf, 0, macho::MH_MAGIC_64);
-        write_u32_le(&mut buf, 4, cputype);
-        write_u32_le(&mut buf, 12, macho::MH_EXECUTE);
+        write_u32_le(&mut buf, 4, cputype.0);
+        write_u32_le(&mut buf, 12, macho::MH_EXECUTE.0);
         write_u32_le(&mut buf, 16, ncmds);
         write_u32_le(&mut buf, 20, sizeofcmds);
 
@@ -713,7 +717,7 @@ mod tests {
 
         // 1. __TEXT segment with 1 section starting at 0x1000 (leaves header padding)
         let text_cmd_size = (MACHO_SEGMENT_SIZE + MACHO_SECTION_SIZE) as u32;
-        write_u32_le(&mut buf, off, macho::LC_SEGMENT_64);
+        write_u32_le(&mut buf, off, macho::LC_SEGMENT_64.0);
         write_u32_le(&mut buf, off + 4, text_cmd_size);
         buf[off + 8..off + 14].copy_from_slice(b"__TEXT");
         write_u64_le(&mut buf, off + 24, 0x1_0000_0000); // vmaddr
@@ -732,7 +736,7 @@ mod tests {
         off += text_cmd_size as usize;
 
         // 2. __LINKEDIT segment
-        write_u32_le(&mut buf, off, macho::LC_SEGMENT_64);
+        write_u32_le(&mut buf, off, macho::LC_SEGMENT_64.0);
         write_u32_le(&mut buf, off + 4, MACHO_SEGMENT_SIZE as u32);
         buf[off + 8..off + 18].copy_from_slice(b"__LINKEDIT");
         write_u64_le(&mut buf, off + 24, 0x1_0000_4000); // vmaddr
@@ -744,7 +748,7 @@ mod tests {
         off += MACHO_SEGMENT_SIZE;
 
         // 3. LC_SYMTAB pointing to the 32-byte string table at linkedit_off
-        write_u32_le(&mut buf, off, macho::LC_SYMTAB);
+        write_u32_le(&mut buf, off, macho::LC_SYMTAB.0);
         write_u32_le(&mut buf, off + 4, MACHO_SYMTAB_SIZE as u32);
         write_u32_le(&mut buf, off + 16, linkedit_off as u32); // stroff
         write_u32_le(&mut buf, off + 20, str_size as u32); // strsize
@@ -752,7 +756,7 @@ mod tests {
 
         // 4. Optional LC_CODE_SIGNATURE
         if with_code_signature {
-            write_u32_le(&mut buf, off, macho::LC_CODE_SIGNATURE);
+            write_u32_le(&mut buf, off, macho::LC_CODE_SIGNATURE.0);
             write_u32_le(&mut buf, off + 4, MACHO_LINKEDIT_DATA_SIZE as u32);
             write_u32_le(&mut buf, off + 8, old_sig_off as u32);
             write_u32_le(&mut buf, off + 12, old_sig_size as u32);
@@ -761,7 +765,7 @@ mod tests {
         buf
     }
 
-    fn verify_macho_code_signature(packed: &[u8], expected_cputype: u32) {
+    fn verify_macho_code_signature(packed: &[u8], expected_cputype: CpuType) {
         assert!(
             MachOFile64::<Endianness>::parse(packed).is_ok(),
             "packed Mach-O must remain valid for object::MachOFile64"
@@ -773,7 +777,7 @@ mod tests {
         let mut linkedit = None;
         let mut symtab = None;
         for _ in 0..ncmds {
-            let cmd = read_u32_le(packed, off).unwrap();
+            let cmd = LoadCommandType(read_u32_le(packed, off).unwrap());
             let cmdsize = read_u32_le(packed, off + 4).unwrap() as usize;
             match cmd {
                 macho::LC_CODE_SIGNATURE => {
@@ -877,7 +881,7 @@ mod tests {
             name: &'static str,
             base: Vec<u8>,
             payload_len: usize,
-            macho_cpu: Option<u32>,
+            macho_cpu: Option<CpuType>,
         }
         let cases = [
             Case {
@@ -962,7 +966,7 @@ mod tests {
         let ncmds = read_u32_le(&packed, 16).unwrap();
         let mut off = MACHO_HEADER_SIZE;
         for _ in 0..ncmds {
-            let cmd = read_u32_le(&packed, off).unwrap();
+            let cmd = LoadCommandType(read_u32_le(&packed, off).unwrap());
             let cmdsize = read_u32_le(&packed, off + 4).unwrap() as usize;
             if cmd == macho::LC_CODE_SIGNATURE {
                 write_u32_le(&mut packed, off + 12, larger_sig.len() as u32);
@@ -1037,7 +1041,7 @@ mod tests {
         let mut off = MACHO_HEADER_SIZE;
         let mut patched = false;
         for _ in 0..ncmds {
-            let cmd = read_u32_le(&base, off).unwrap();
+            let cmd = LoadCommandType(read_u32_le(&base, off).unwrap());
             let cmdsize = read_u32_le(&base, off + 4).unwrap() as usize;
             if cmd == macho::LC_SEGMENT_64 && segname_eq(&base[off + 8..off + 24], b"__LINKEDIT") {
                 let bad_off = base.len() as u64 + 65_536;
