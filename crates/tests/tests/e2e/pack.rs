@@ -127,6 +127,7 @@ if (is_string($out) && $out !== '') {
     fs::write(app.join("v2/inc_prio.php"), "<?php return 'from-vfs';\n").unwrap();
     fs::write(host_tmp.join("inc_prio.php"), "<?php return 'from-host';\n").unwrap();
     fs::write(host_tmp.join("outside-obd.txt"), "host-secret").unwrap();
+    fs::write(host_tmp.join("asset.txt"), "host-shadow-secret").unwrap();
     fs::copy(fixture_path("pack/vfs-worker.php"), app.join("worker.php")).unwrap();
 
     let packed_bin = work.join("my-app");
@@ -342,10 +343,6 @@ if (is_string($out) && $out !== '') {
     );
     assert_eq!(v["chdir_inc_1"], "v1", "{v}");
     assert_eq!(v["chdir_inc_2"], "v2", "{v}");
-    assert_eq!(v["parent_realpath"], "/", "{v}");
-    assert_eq!(v["parent_file_exists"], true, "{v}");
-    assert_eq!(v["parent_chdir_ok"], true, "{v}");
-    assert_eq!(v["cwd_after_parent"], "/", "{v}");
     assert_eq!(v["use_path_inc_wins"], "from-v2", "{v}");
     assert_eq!(v["inc_host_before_vfs"], "from-host", "{v}");
     assert_eq!(v["inc_empty_host_then_vfs"], "v2", "{v}");
@@ -400,7 +397,7 @@ if (is_string($out) && $out !== '') {
     assert_eq!(obd["blocked_copy_src"], true, "{obd}");
     assert_eq!(obd["blocked_linkinfo"], true, "{obd}");
     assert_eq!(obd["blocked_spl_fileobj"], true, "{obd}");
-    assert_eq!(obd["inc_wrapper_called"], true, "{obd}");
+    assert_eq!(obd["inc_wrapper_called"], false, "{obd}");
     assert_eq!(obd["inc_wrapper_leaked"], false, "{obd}");
     assert_eq!(obd["blocked_scandir"], true, "{obd}");
     assert_eq!(obd["allowed_scandir"], true, "{obd}");
@@ -414,11 +411,28 @@ if (is_string($out) && $out !== '') {
     assert_eq!(obd["allowed_glob_iter"], 1, "{obd}");
     assert_eq!(obd["blocked_readlink"], true, "{obd}");
     assert_eq!(obd["blocked_spl_realpath"], true, "{obd}");
+    assert_eq!(obd["shadow_line"], "embedded-static-asset", "{obd}");
+    assert_eq!(obd["shadow_pathname"], "asset.txt", "{obd}");
     assert_eq!(obd["file_wrapper_called"], true, "{obd}");
     assert_eq!(obd["file_wrapper_leaked"], false, "{obd}");
 
     srv.stop();
     drop(srv);
+
+    // 6. Relative open_basedir='.' must not widen to host '/' when virtual cwd is /app.
+    let mut srv_dot = Spawn::packed(&packed_bin, "http")
+        .work_dir(&run_dir)
+        .env("RAPIRA_TEST_HOST_DIR", host_tmp.to_str().unwrap())
+        .spawn();
+    let StatusBody { status, body } =
+        http_get(srv_dot.addr, "/open-basedir-dot", REQ).expect("GET /open-basedir-dot");
+    assert_eq!(status, 200, "{}", diagnostics(&srv_dot));
+    let dot_obd: Value = serde_json::from_slice(&body)
+        .unwrap_or_else(|e| panic!("invalid JSON {e}: {}", String::from_utf8_lossy(&body)));
+    assert_eq!(dot_obd["dot_set"], true, "{dot_obd}");
+    assert_eq!(dot_obd["dot_leaked"], false, "{dot_obd}");
+    srv_dot.stop();
+    drop(srv_dot);
     let _ = fs::remove_dir_all(&work);
 }
 

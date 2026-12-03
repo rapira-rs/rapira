@@ -58,6 +58,17 @@ while (true) {
         $ex->writeBody('routed-to-php');
         continue;
     }
+    if ($path === '/open-basedir-dot') {
+        $tmpDir = realpath((string) getenv('RAPIRA_TEST_HOST_DIR'));
+        $dotSet = ini_set('open_basedir', '.') !== false;
+        $dotLeaked = @file_get_contents($tmpDir . '/outside-obd.txt') !== false;
+        $ex->writeHead(200, ['content-type' => ['application/json']]);
+        $ex->writeBody(json_encode([
+            'dot_set' => $dotSet,
+            'dot_leaked' => $dotLeaked,
+        ], JSON_THROW_ON_ERROR));
+        continue;
+    }
     if ($path === '/open-basedir') {
         $tmpDir = realpath((string) getenv('RAPIRA_TEST_HOST_DIR'));
         ini_set('open_basedir', '/');
@@ -134,6 +145,19 @@ while (true) {
         $blockedReadlink = $publicObdSet && @readlink('/app/downloads/sub/link.bin') === false;
         $blockedSplRealpath = $publicObdSet && @(new SplFileInfo('/app/downloads/sub/link.bin'))->getRealPath() === false;
 
+        // Include-path shadow in a forbidden host dir must not bypass open_basedir.
+        $prevIncShadow = get_include_path();
+        set_include_path('/app/public' . PATH_SEPARATOR . $tmpDir);
+        try {
+            $shadowObj = new SplFileObject('asset.txt', 'r', true);
+            $shadowLine = trim((string) $shadowObj->fgets());
+            $shadowPathname = $shadowObj->getPathname();
+        } catch (Throwable) {
+            $shadowLine = '';
+            $shadowPathname = '';
+        }
+        set_include_path($prevIncShadow);
+
         // Userland file:// wrapper override must not run with open_basedir disabled.
         RapiraObdProbeWrapper::$target = $tmpDir . '/outside-obd.txt';
         RapiraObdProbeWrapper::$restoreFile = true;
@@ -175,6 +199,8 @@ while (true) {
             'allowed_glob_iter' => $allowedGlobIter,
             'blocked_readlink' => $blockedReadlink,
             'blocked_spl_realpath' => $blockedSplRealpath,
+            'shadow_line' => $shadowLine,
+            'shadow_pathname' => $shadowPathname,
             'file_wrapper_called' => $fileWrapperCalled,
             'file_wrapper_leaked' => $fileWrapperLeaked,
         ], JSON_THROW_ON_ERROR));
@@ -299,13 +325,6 @@ while (true) {
     $chdirInc2 = include 'cfg.php';
     chdir((string) $savedCwd);
 
-    // Relative parent path escaping /app must anchor to /app (not host launch CWD).
-    $parentRealpath = realpath('..');
-    $parentFileExists = file_exists('..' . $tmpDir);
-    $parentChdirOk = chdir('..');
-    $cwdAfterParent = getcwd();
-    chdir('/app');
-
     // include_path / USE_PATH precedence across virtual CWD, VFS, and host dirs.
     $savedInc = get_include_path();
     set_include_path('/app/v2');
@@ -419,10 +438,6 @@ while (true) {
         'opcache_validate_timestamps' => ini_get('opcache.validate_timestamps'),
         'chdir_inc_1' => $chdirInc1,
         'chdir_inc_2' => $chdirInc2,
-        'parent_realpath' => $parentRealpath,
-        'parent_file_exists' => $parentFileExists,
-        'parent_chdir_ok' => $parentChdirOk,
-        'cwd_after_parent' => $cwdAfterParent,
         'use_path_inc_wins' => $usePathIncWins,
         'inc_host_before_vfs' => $incHostBeforeVfs,
         'inc_empty_host_then_vfs' => $incEmptyHostThenVfs,

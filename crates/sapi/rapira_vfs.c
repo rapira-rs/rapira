@@ -135,9 +135,6 @@ void rapira_vfs_set_cwd_from_script(const char *script_path) {
         rapira_vfs_cwd_len = dir_len;
     }
     rapira_vfs_cwd_active = true;
-    // Anchor PHP's virtual working directory to "/" so relative paths that
-    // escape /app resolve against "/" instead of the launch directory.
-    (void)VCWD_CHDIR("/");
     // Prevent php_execute_script_ex from calling VCWD_CHDIR_FILE on the virtual
     // path.
     SG(options) |= SAPI_OPTION_NO_CHDIR;
@@ -1641,7 +1638,6 @@ static ZEND_NAMED_FUNCTION(rapira_vfs_chdir) {
     memcpy(rapira_vfs_cwd, canon, canon_len + 1);
     rapira_vfs_cwd_len = canon_len;
     rapira_vfs_cwd_active = true;
-    (void)VCWD_CHDIR("/");
     php_clear_stat_cache(false, NULL, 0);
     RETURN_TRUE;
 }
@@ -1953,43 +1949,6 @@ static ZEND_NAMED_FUNCTION(rapira_spl_get_type) {
                            FS_TYPE);
 }
 
-static bool rapira_is_scheme_char(unsigned char ch) {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-           (ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.';
-}
-
-// Returns true when PG(include_path) has a non-file stream wrapper entry that
-// php_resolve_path() can invoke while open_basedir is suspended.
-static bool rapira_include_path_has_non_plain_wrapper(void) {
-    const char *inc = PG(include_path);
-    if (inc == NULL || *inc == '\0') {
-        return false;
-    }
-    const char *ptr = inc;
-    while (*ptr != '\0') {
-        const char *p = ptr;
-        while (*p != '\0' && rapira_is_scheme_char((unsigned char)*p)) {
-            p++;
-        }
-        bool is_wrapper = false;
-        if ((p - ptr) > 1 && p[0] == ':' && p[1] == '/' && p[2] == '/' &&
-            !((p - ptr) == 2 && ptr[0] == '.' && ptr[1] == '.')) {
-            is_wrapper = true;
-            p += 3;
-        }
-        const char *end = strchr(p, DEFAULT_DIR_SEPARATOR);
-        size_t entry_len = end != NULL ? (size_t)(end - ptr) : strlen(ptr);
-        if (is_wrapper && rapira_rs_vfs_has_non_file_scheme(ptr, entry_len)) {
-            return true;
-        }
-        if (end == NULL) {
-            break;
-        }
-        ptr = end + 1;
-    }
-    return false;
-}
-
 static ZEND_NAMED_FUNCTION(rapira_spl_file_object_ctor) {
     zend_string *filename = NULL;
     zend_string *mode_str = NULL;
@@ -2074,25 +2033,20 @@ static ZEND_NAMED_FUNCTION(rapira_spl_file_object_ctor) {
     }
 
     // Keep PG(open_basedir) active unless the path resolves to the plain-files
-    // wrapper and include_path has no custom stream wrapper that
-    // php_resolve_path() could call while open_basedir is suspended.
-    if (PG(open_basedir) == NULL || *PG(open_basedir) == '\0' ||
-        php_stream_locate_url_wrapper(fn, NULL, 0) !=
-            &php_plain_files_wrapper ||
-        (use_include_path && rapira_include_path_has_non_plain_wrapper())) {
+    // wrapper. Bind the native constructor to the validated canonical VFS path
+    // with use_include_path disabled so PHP cannot re-resolve to a host file or
+    // invoke a custom include_path wrapper while open_basedir is suspended.
+    if (php_stream_locate_url_wrapper(fn, NULL, 0) !=
+        &php_plain_files_wrapper) {
         orig_spl_file_object_ctor(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
 
-    // VFS path is verified readable and within open_basedir. Replace any
-    // non-string arguments with already-parsed strings so __toString cannot run
-    // while PG(open_basedir) is suspended for php_stat() inside the ctor.
     zval *arg1 = ZEND_CALL_ARG(execute_data, 1);
     zval saved1 = *arg1;
-    bool swapped1 = Z_TYPE_P(arg1) != IS_STRING;
-    if (swapped1) {
-        ZVAL_STR_COPY(arg1, filename);
-    }
+    zend_string *canon_str = zend_string_init(canon, canon_len, false);
+    ZVAL_STR(arg1, canon_str);
+
     zval *arg2 = ZEND_NUM_ARGS() >= 2 ? ZEND_CALL_ARG(execute_data, 2) : NULL;
     zval saved2;
     ZVAL_UNDEF(&saved2);
@@ -2103,30 +2057,49 @@ static ZEND_NAMED_FUNCTION(rapira_spl_file_object_ctor) {
         ZVAL_STR_COPY(arg2, mode_str);
     }
 
+    zval *arg3 = ZEND_NUM_ARGS() >= 3 ? ZEND_CALL_ARG(execute_data, 3) : NULL;
+    zval saved3;
+    ZVAL_UNDEF(&saved3);
+    bool swapped3 = arg3 != NULL && use_include_path;
+    if (swapped3) {
+        saved3 = *arg3;
+        ZVAL_FALSE(arg3);
+    }
+
     char *saved_obd = PG(open_basedir);
     PG(open_basedir) = NULL;
     zend_try { orig_spl_file_object_ctor(INTERNAL_FUNCTION_PARAM_PASSTHRU); }
     zend_catch {
         PG(open_basedir) = saved_obd;
-        if (swapped1) {
-            zval_ptr_dtor(arg1);
-            *arg1 = saved1;
-        }
+        zval_ptr_dtor(arg1);
+        *arg1 = saved1;
         if (swapped2) {
             zval_ptr_dtor(arg2);
             *arg2 = saved2;
+        }
+        if (swapped3) {
+            *arg3 = saved3;
         }
         zend_bailout();
     }
     zend_end_try();
     PG(open_basedir) = saved_obd;
-    if (swapped1) {
-        zval_ptr_dtor(arg1);
-        *arg1 = saved1;
-    }
+    zval_ptr_dtor(arg1);
+    *arg1 = saved1;
     if (swapped2) {
         zval_ptr_dtor(arg2);
         *arg2 = saved2;
+    }
+    if (swapped3) {
+        *arg3 = saved3;
+    }
+
+    if (!EG(exception)) {
+        spl_filesystem_object *intern = rapira_spl_from_this(ZEND_THIS);
+        if (intern->file_name != NULL) {
+            zend_string_release(intern->file_name);
+        }
+        intern->file_name = zend_string_copy(filename);
     }
 }
 
