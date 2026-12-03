@@ -8,13 +8,15 @@ use anyhow::{Context, bail};
 use connectrpc::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use connectrpc::http::{HeaderMap, HeaderValue};
 use connectrpc::{ConnectError, Interceptor, RequestHead};
+use sha2::{Digest, Sha256};
+use subtle::{Choice, ConstantTimeEq};
 
 /// The gRPC health service. Kubernetes gRPC probes cannot send metadata, so it needs no token.
 const HEALTH: &str = "/grpc.health.v1.Health/";
 
 /// Accepts a call that carries one of the configured bearer tokens.
 pub struct Auth {
-    tokens: Vec<String>,
+    digests: Vec<[u8; 32]>,
 }
 
 impl Auth {
@@ -22,8 +24,12 @@ impl Auth {
         let path = settings.tokens_file.display();
         let text = rapira_bundle::read_to_string(&settings.tokens_file)
             .with_context(|| format!("reading grpc.auth.tokens_file `{path}`"))?;
-        let tokens = parse(&text).with_context(|| format!("grpc.auth.tokens_file `{path}`"))?;
-        Ok(Auth { tokens })
+        let digests = parse(&text)
+            .with_context(|| format!("grpc.auth.tokens_file `{path}`"))?
+            .into_iter()
+            .map(|token| token_digest(token.as_bytes()))
+            .collect();
+        Ok(Auth { digests })
     }
 
     /// True for exactly one `authorization` value `Bearer <token>` with a configured token.
@@ -35,7 +41,12 @@ impl Auth {
         let Some(token) = bearer_token(value.as_bytes()) else {
             return false;
         };
-        self.tokens.iter().any(|t| same(t.as_bytes(), token))
+        let got = token_digest(token);
+        let matched = self
+            .digests
+            .iter()
+            .fold(Choice::from(0u8), |acc, digest| acc | digest.ct_eq(&got));
+        bool::from(matched)
     }
 }
 
@@ -74,9 +85,9 @@ fn is_b64token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
-/// Compares every byte when the lengths are equal.
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+/// Hashes a token to a fixed-size digest so comparison reveals neither length nor position.
+fn token_digest(token: &[u8]) -> [u8; 32] {
+    Sha256::digest(token).into()
 }
 
 /// Reads one token per line and skips blank lines and `#` lines. An error names the line, never its text.
@@ -283,7 +294,7 @@ mod tests {
             },
         ];
         let auth = Auth {
-            tokens: vec!["alpha".into(), "beta==".into()],
+            digests: vec![token_digest(b"alpha"), token_digest(b"beta==")],
         };
         for case in cases {
             let mut headers = HeaderMap::new();
