@@ -73,10 +73,38 @@ mod tests {
 
     #[test]
     fn listen_rejects_invalid() {
-        for bad in ["8080", "", ":", "unix:", "localhost:8000"] {
+        struct Case {
+            name: &'static str,
+            input: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "bare port without colon",
+                input: "8080",
+            },
+            Case {
+                name: "empty string",
+                input: "",
+            },
+            Case {
+                name: "bare colon without port",
+                input: ":",
+            },
+            Case {
+                name: "unix prefix without path",
+                input: "unix:",
+            },
+            Case {
+                name: "hostname instead of ip address",
+                input: "localhost:8000",
+            },
+        ];
+        for case in cases {
             assert!(
-                bad.parse::<ListenAddr>().is_err(),
-                "`{bad}` should not parse"
+                case.input.parse::<ListenAddr>().is_err(),
+                "{}: `{}` should not parse",
+                case.name,
+                case.input
             );
         }
     }

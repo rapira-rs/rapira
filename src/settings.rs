@@ -7,13 +7,13 @@ use std::path::Path;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileConfig {
-    http: Option<rapira_http::config::Section>,
-    grpc: Option<rapira_grpc::config::Section>,
-    observability: Option<rapira_observability::config::Section>,
+    pub(crate) http: Option<rapira_http::config::Section>,
+    pub(crate) grpc: Option<rapira_grpc::config::Section>,
+    pub(crate) observability: Option<rapira_observability::config::Section>,
     #[serde(default)]
-    server: ServerSection,
+    pub(crate) server: ServerSection,
     #[serde(default)]
-    log: LogSettings,
+    pub(crate) log: LogSettings,
 }
 
 impl FileConfig {

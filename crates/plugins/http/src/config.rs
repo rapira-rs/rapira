@@ -89,7 +89,7 @@ pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
 }
 
 /// Returns the settings of `section`. It reads no file.
-fn settings(section: Section, dir: &Path) -> Result<Settings> {
+pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
     let listen = parse_listen(
         dir,
         "http",

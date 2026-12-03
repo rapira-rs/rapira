@@ -117,17 +117,61 @@ mod tests {
     /// The boundaries are a contract with `[log] level`; LOG_INFO maps below `Info` because php-src reports deprecations there.
     #[test]
     fn syslog_severities_keep_their_boundaries() {
-        for (priority, want) in [
-            (0, Level::ERROR),
-            (1, Level::ERROR),
-            (2, Level::ERROR),
-            (3, Level::ERROR),
-            (4, Level::WARN),
-            (5, Level::INFO),
-            (6, Level::DEBUG),
-            (7, Level::DEBUG),
-        ] {
-            assert_eq!(syslog_to_level(priority), want, "priority {priority}");
+        struct Case {
+            name: &'static str,
+            priority: i32,
+            want: Level,
+        }
+        let cases = [
+            Case {
+                name: "LOG_EMERG maps to ERROR",
+                priority: 0,
+                want: Level::ERROR,
+            },
+            Case {
+                name: "LOG_ALERT maps to ERROR",
+                priority: 1,
+                want: Level::ERROR,
+            },
+            Case {
+                name: "LOG_CRIT maps to ERROR",
+                priority: 2,
+                want: Level::ERROR,
+            },
+            Case {
+                name: "LOG_ERR maps to ERROR",
+                priority: 3,
+                want: Level::ERROR,
+            },
+            Case {
+                name: "LOG_WARNING maps to WARN",
+                priority: 4,
+                want: Level::WARN,
+            },
+            Case {
+                name: "LOG_NOTICE maps to INFO",
+                priority: 5,
+                want: Level::INFO,
+            },
+            Case {
+                name: "LOG_INFO maps to DEBUG",
+                priority: 6,
+                want: Level::DEBUG,
+            },
+            Case {
+                name: "LOG_DEBUG maps to DEBUG",
+                priority: 7,
+                want: Level::DEBUG,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                syslog_to_level(case.priority),
+                case.want,
+                "{} (priority {})",
+                case.name,
+                case.priority
+            );
         }
     }
 

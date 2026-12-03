@@ -325,8 +325,10 @@ fn or_exit<T>(result: Result<T>) -> T {
 mod tests {
     use std::path::Path;
 
+    use rapira_config::{resolve_log, resolve_server};
+
     use super::*;
-    use crate::settings::{FileConfig, settings as resolve_settings};
+    use crate::settings::FileConfig;
 
     #[test]
     fn nts_fallback_clamps_workers_and_refuses_two_pools() {
@@ -341,9 +343,9 @@ mod tests {
         let cases = [
             Case {
                 name: "zts keeps multiple pools and configured worker counts",
-                toml: "[http.pool]\nentrypoint = \"Cargo.toml\"\nworkers = 4\n\
-                       [grpc]\ndescriptor_set = \"Cargo.toml\"\n\
-                       [grpc.pool]\nentrypoint = \"Cargo.toml\"\nworkers = 3\n",
+                toml: "[http.pool]\nentrypoint = \"a.php\"\nworkers = 4\n\
+                       [grpc]\ndescriptor_set = \"a.binpb\"\n\
+                       [grpc.pool]\nentrypoint = \"g.php\"\nworkers = 3\n",
                 zts: true,
                 want_err: None,
                 want_http_workers: Some(4),
@@ -351,7 +353,7 @@ mod tests {
             },
             Case {
                 name: "nts accepts single http pool with one worker",
-                toml: "[http.pool]\nentrypoint = \"Cargo.toml\"\nworkers = 1\n",
+                toml: "[http.pool]\nentrypoint = \"a.php\"\nworkers = 1\n",
                 zts: false,
                 want_err: None,
                 want_http_workers: Some(1),
@@ -359,7 +361,7 @@ mod tests {
             },
             Case {
                 name: "nts clamps single http pool above one worker to one",
-                toml: "[http.pool]\nentrypoint = \"Cargo.toml\"\nworkers = 4\n",
+                toml: "[http.pool]\nentrypoint = \"a.php\"\nworkers = 4\n",
                 zts: false,
                 want_err: None,
                 want_http_workers: Some(1),
@@ -367,8 +369,8 @@ mod tests {
             },
             Case {
                 name: "nts clamps single grpc pool above one worker to one",
-                toml: "[grpc]\ndescriptor_set = \"Cargo.toml\"\n\
-                       [grpc.pool]\nentrypoint = \"Cargo.toml\"\nworkers = 3\n",
+                toml: "[grpc]\ndescriptor_set = \"a.binpb\"\n\
+                       [grpc.pool]\nentrypoint = \"g.php\"\nworkers = 3\n",
                 zts: false,
                 want_err: None,
                 want_http_workers: None,
@@ -376,9 +378,9 @@ mod tests {
             },
             Case {
                 name: "nts refuses two pools before binding listeners",
-                toml: "[http.pool]\nentrypoint = \"Cargo.toml\"\n\
-                       [grpc]\ndescriptor_set = \"Cargo.toml\"\n\
-                       [grpc.pool]\nentrypoint = \"Cargo.toml\"\n",
+                toml: "[http.pool]\nentrypoint = \"a.php\"\n\
+                       [grpc]\ndescriptor_set = \"a.binpb\"\n\
+                       [grpc.pool]\nentrypoint = \"g.php\"\n",
                 zts: false,
                 want_err: Some(
                     "NTS PHP supports one pool; build PHP with --enable-zts for multiple pools",
@@ -388,10 +390,24 @@ mod tests {
             },
         ];
 
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = Path::new("/w");
         for case in cases {
             let file: FileConfig = toml::from_str(case.toml).expect(case.name);
-            let mut settings = resolve_settings(file, dir).expect(case.name);
+            let mut settings = Settings {
+                http: file
+                    .http
+                    .map(|s| rapira_http::config::settings(s, dir))
+                    .transpose()
+                    .expect(case.name),
+                grpc: file
+                    .grpc
+                    .map(|s| rapira_grpc::config::settings(s, dir))
+                    .transpose()
+                    .expect(case.name),
+                observability: None,
+                server: resolve_server(file.server, dir).expect(case.name),
+                log: resolve_log(file.log).expect(case.name),
+            };
             let res = apply_nts_fallback(&mut settings, case.zts);
             match case.want_err {
                 Some(want) => {

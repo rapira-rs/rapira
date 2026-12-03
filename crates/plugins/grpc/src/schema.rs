@@ -65,11 +65,11 @@ fn download(url: &str) -> Result<Vec<u8>, ureq::Error> {
 
 /// The services of a FileDescriptorSet that rapira serves.
 pub struct Schema {
-    pool: Arc<DescriptorPool>,
+    pub(crate) pool: Arc<DescriptorPool>,
     /// The key is `package.Service/Method`, the request path without its leading slash.
-    methods: HashMap<String, Method>,
+    pub(crate) methods: HashMap<String, Method>,
     /// The configured services in configuration order.
-    services: Vec<ServiceIndex>,
+    pub(crate) services: Vec<ServiceIndex>,
 }
 
 thread_local! {
