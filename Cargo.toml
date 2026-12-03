@@ -65,8 +65,8 @@ hyper = "1"
 hyper-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-zstd = { version = "0.13", default-features = false }
-object = { version = "0.36", default-features = false, features = ["read_core", "elf", "macho"] }
+zstd = { version = "0.14", default-features = false }
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "macho"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
