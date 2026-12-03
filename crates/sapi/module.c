@@ -453,6 +453,7 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
 
     // a destructor sweep per unit would run __destruct on live objects
     php_call_shutdown_functions();
+    rapira_observer_end_to(observed_base);
     // the internal frame of handle_request is live, so zend_call_function
     // leaves a throw of a shutdown function pending (Zend/zend_execute_API.c)
     RAPIRA_GUARD(
@@ -460,6 +461,7 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
         observed_base);
     // the table release frees closure captures, which can run __destruct
     php_free_shutdown_functions();
+    rapira_observer_end_to(observed_base);
 
     // this must follow every step that runs app code, or the exception is
     // thrown again later. The release can run a __destruct that bails out
@@ -471,7 +473,7 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
 
     // only _zend_bailout sets it mid-request (zend.c:1264), and
     // rapira_request_init clears it per unit
-    if (outcome != RAPIRA_BAILOUT && CG(unclean_shutdown)) {
+    if (CG(unclean_shutdown)) {
         outcome = RAPIRA_BAILOUT;
         rapira_observer_end_to(observed_base);
     }
@@ -480,16 +482,17 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
 
 int rapira_request_activate(void) {
     int outcome = RAPIRA_OK;
-    zend_try {
-        php_output_activate();
-        sapi_activate();
-        rapira_modules_request(true);
-        rapira_request_init();
-        rapira_reset_super_global();
-        rapira_activate_auto_globals();
-    }
-    zend_catch { outcome = RAPIRA_BAILOUT; }
-    zend_end_try();
+    zend_execute_data *observed_base = EG(current_observed_frame);
+    RAPIRA_GUARD(
+        {
+            php_output_activate();
+            sapi_activate();
+            rapira_modules_request(true);
+            rapira_request_init();
+            rapira_reset_super_global();
+            rapira_activate_auto_globals();
+        },
+        outcome, observed_base);
 
     if (outcome == RAPIRA_BAILOUT) {
         gc_protect(false);
