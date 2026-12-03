@@ -27,8 +27,8 @@ use crate::{
     RAPIRA_HANDLE_STOP, RAPIRA_OK, RAPIRA_THROW, SUCCESS, php_request_startup,
     rapira_ce_closed_exception, rapira_ce_timeout_exception, rapira_clear_last_error,
     rapira_current_plugin, rapira_eg, rapira_opcache_reset, rapira_opcache_state, rapira_pg,
-    rapira_receive_timed, rapira_receive_untimed, rapira_release_temporary_streams,
-    rapira_request_activate, rapira_request_shutdown, rapira_request_teardown, rapira_run_handler,
+    rapira_receive_timed, rapira_receive_untimed, rapira_request_activate, rapira_request_shutdown,
+    rapira_request_teardown, rapira_run_handler,
     rapira_sg, rapira_stash_boot_shutdown_functions, rapira_unit_object, zend, zend_fcall_info,
     zend_fcall_info_cache, zend_is_auto_global_str, zend_long, zval,
 };
@@ -557,7 +557,6 @@ impl Worker {
         bind_server_context(&mut ctx);
         unsafe {
             populate_request_context(&mut ctx);
-            rapira_release_temporary_streams();
         }
         let mut outcome = unsafe { rapira_request_activate() };
         if outcome != RAPIRA_BAILOUT as c_int {

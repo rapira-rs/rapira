@@ -516,6 +516,8 @@ static void rapira_release_header_callback(void) {
 #endif
 }
 
+static void rapira_release_temporary_streams(void);
+
 // the per-request SAPI teardown (main/main.c:1985,2002,2031)
 int rapira_request_teardown(void) {
     int outcome = RAPIRA_OK;
@@ -550,6 +552,7 @@ int rapira_request_teardown(void) {
     RAPIRA_GUARD(php_output_deactivate(), outcome, observed_base);
     RAPIRA_GUARD(rapira_release_header_callback(), outcome, observed_base);
     RAPIRA_GUARD(sapi_deactivate(), outcome, observed_base);
+    RAPIRA_GUARD(rapira_release_temporary_streams(), outcome, observed_base);
 
     // The next unit re-arms the timer in rapira_request_init(), and next_unit()
     // disarms it before parking or stopping.
@@ -957,7 +960,7 @@ static const php_stream_wrapper rapira_php_wrapper = {
 // sapi_deactivate_module only sets the request body stream to NULL, and no code
 // frees the resource. The body is a rapira zero-copy stream (or memory/temp
 // stream from fallback paths).
-void rapira_release_temporary_streams(void) {
+static void rapira_release_temporary_streams(void) {
     zend_resource *val = NULL;
     int stream_type = php_file_le_stream();
     ZEND_HASH_FOREACH_PTR(&EG(regular_list), val) {

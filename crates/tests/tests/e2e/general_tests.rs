@@ -382,3 +382,26 @@ fn invalid_session_serializer_stays_disabled_across_worker_requests() -> anyhow:
     }
     Ok(())
 }
+
+#[test]
+fn worker_releases_post_body_stream_before_parking_idle() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Worker,
+        fixture("general_tests/post-stream-teardown-worker.php"),
+    )
+    .spawn();
+
+    let mut post = req("/");
+    *post.method_mut() = http::Method::POST;
+    *post.body_mut() = b"hello world".to_vec();
+    let StatusBody { status, body } = drain(submit(srv.addr, post)?);
+    assert_eq!((status, body.trim()), (200, "len=11"));
+
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/?probe=1"))?);
+    assert_eq!(
+        (status, body.trim()),
+        (200, "leaked=0"),
+        "temporary POST body stream must be freed during teardown before idle park"
+    );
+    Ok(())
+}
