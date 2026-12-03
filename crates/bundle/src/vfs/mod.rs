@@ -245,8 +245,20 @@ impl Vfs {
         if open_basedir.is_empty() {
             return true;
         }
-        let Some(target) = normalize_lexical(path, cwd) else {
-            return false;
+        let target: Cow<'_, str> = match self.lookup(path, cwd, true) {
+            VfsLookup::Found { canonical, .. } => Cow::Borrowed(canonical),
+            _ => match self.lookup(path, cwd, false) {
+                VfsLookup::Found { canonical, .. } => Cow::Borrowed(canonical),
+                _ => {
+                    let Some(stripped) = strip_file_scheme(path) else {
+                        return false;
+                    };
+                    let Some(norm) = normalize_lexical(stripped, cwd) else {
+                        return false;
+                    };
+                    Cow::Owned(norm)
+                }
+            },
         };
         for entry in open_basedir.split(':').filter(|s| !s.is_empty()) {
             let (base, allow_subpath): (Cow<'_, str>, bool) = match self.lookup(entry, cwd, true) {
@@ -255,7 +267,19 @@ impl Vfs {
                     matches!(node, VfsNode::Dir { .. }) || entry.ends_with('/'),
                 ),
                 _ => {
-                    let Some(norm) = normalize_lexical(entry, cwd) else {
+                    if entry.ends_with('/') {
+                        let trimmed = entry.trim_end_matches('/');
+                        if matches!(
+                            self.lookup(trimmed, cwd, true),
+                            VfsLookup::Found { node, .. } if !matches!(node, VfsNode::Dir { .. })
+                        ) {
+                            continue;
+                        }
+                    }
+                    let Some(stripped) = strip_file_scheme(entry) else {
+                        continue;
+                    };
+                    let Some(norm) = normalize_lexical(stripped, cwd) else {
                         continue;
                     };
                     (Cow::Owned(norm), true)
@@ -598,6 +622,14 @@ fn normalize_lexical(raw: &str, cwd: Option<&str>) -> Option<String> {
     })
 }
 
+fn strip_file_scheme(raw: &str) -> Option<&str> {
+    match split_scheme(raw) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => Some(rest),
+        Some(_) => None,
+        None => Some(raw),
+    }
+}
+
 /// Splits a PHP stream wrapper prefix (`scheme://rest`) matching `php_stream_locate_url_wrapper`.
 /// Scheme must have at least 2 characters in `[A-Za-z0-9+.-]` and must not be `..`.
 pub(super) fn split_scheme(raw: &str) -> Option<(&str, &str)> {
@@ -878,7 +910,10 @@ pub(super) mod tests {
     fn vfs_open_basedir_cases() {
         let vfs = mem_vfs(&[
             Spec::File("rapira.toml", b""),
+            Spec::File("worker.php", b"<?php"),
             Spec::Dir("src"),
+            Spec::File("src/a.php", b"<?php"),
+            Spec::Link("alias", "src"),
             Spec::Dir("secret"),
             Spec::Link("src/escape", "../secret/key.txt"),
             Spec::File("secret/key.txt", b"secret"),
@@ -911,6 +946,18 @@ pub(super) mod tests {
                 want: true,
             },
             Case {
+                name: "file scheme path inside subdir is allowed",
+                raw: "file:///app/src/a.php",
+                open_basedir: "/app/src",
+                want: true,
+            },
+            Case {
+                name: "symlinked parent directory resolves inside subdir",
+                raw: "/app/alias/a.php",
+                open_basedir: "/app/src",
+                want: true,
+            },
+            Case {
                 name: "subdir blocks sibling directory",
                 raw: "/app/secret/key.txt",
                 open_basedir: "/app/src",
@@ -920,6 +967,12 @@ pub(super) mod tests {
                 name: "subdir blocks symlink target resolved outside subdir",
                 raw: "/app/src/escape",
                 open_basedir: "/app/src",
+                want: false,
+            },
+            Case {
+                name: "trailing slash on regular file entry does not match file",
+                raw: "/app/worker.php",
+                open_basedir: "/app/worker.php/",
                 want: false,
             },
             Case {
@@ -937,11 +990,7 @@ pub(super) mod tests {
         ];
 
         for case in cases {
-            let target = match vfs.lookup(case.raw, None, true) {
-                VfsLookup::Found { canonical, .. } => canonical,
-                _ => case.raw,
-            };
-            let got = vfs.check_open_basedir(target, case.open_basedir, None);
+            let got = vfs.check_open_basedir(case.raw, case.open_basedir, None);
             assert_eq!(got, case.want, "{}", case.name);
         }
     }
