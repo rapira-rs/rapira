@@ -652,10 +652,33 @@ static int rapira_vfs_try_join_stat(const char *dir, size_t dir_len,
                               NULL, canon, canon_cap, canon_len);
 }
 
+static bool rapira_vfs_host_file_exists(const char *dir, size_t dir_len,
+                                        const char *filename, size_t flen) {
+    char trypath[MAXPATHLEN];
+    if (dir == NULL || dir_len == 0) {
+        if (flen >= sizeof(trypath)) {
+            return false;
+        }
+        memcpy(trypath, filename, flen);
+        trypath[flen] = '\0';
+    } else {
+        if (dir_len + 1 + flen >= sizeof(trypath)) {
+            return false;
+        }
+        memcpy(trypath, dir, dir_len);
+        trypath[dir_len] = '/';
+        memcpy(trypath + dir_len + 1, filename, flen);
+        trypath[dir_len + 1 + flen] = '\0';
+    }
+    zend_stat_t sb = {0};
+    return VCWD_STAT(trypath, &sb) == 0 && !S_ISDIR(sb.st_mode);
+}
+
 static int rapira_vfs_resolve_in_include_path(const char *filename, size_t flen,
                                               char *canon, size_t canon_cap,
                                               size_t *canon_len,
-                                              bool *saw_host_dir) {
+                                              bool *saw_host_dir,
+                                              bool *host_matched) {
     const char *cwd = NULL;
     size_t cwd_len = 0;
     rapira_vfs_current_cwd(&cwd, &cwd_len);
@@ -667,11 +690,22 @@ static int rapira_vfs_resolve_in_include_path(const char *filename, size_t flen,
             const char *sep = strchr(ptr, DEFAULT_DIR_SEPARATOR);
             size_t entry_len = sep ? (size_t)(sep - ptr) : strlen(ptr);
             if (entry_len == 1 && ptr[0] == '.') {
-                if (rapira_vfs_cwd_active &&
-                    rapira_rs_vfs_stat(filename, flen, cwd, cwd_len, true, NULL,
-                                       canon, canon_cap,
-                                       canon_len) == RAPIRA_VFS_FOUND) {
-                    return RAPIRA_VFS_FOUND;
+                if (rapira_vfs_cwd_active) {
+                    if (rapira_rs_vfs_stat(filename, flen, cwd, cwd_len, true,
+                                           NULL, canon, canon_cap,
+                                           canon_len) == RAPIRA_VFS_FOUND) {
+                        return RAPIRA_VFS_FOUND;
+                    }
+                } else {
+                    if (saw_host_dir != NULL) {
+                        *saw_host_dir = true;
+                    }
+                    if (rapira_vfs_host_file_exists(NULL, 0, filename, flen)) {
+                        if (host_matched != NULL) {
+                            *host_matched = true;
+                        }
+                        return RAPIRA_VFS_OUTSIDE;
+                    }
                 }
             } else if (entry_len > 0) {
                 int rc = rapira_vfs_try_join_stat(ptr, entry_len, filename,
@@ -680,8 +714,17 @@ static int rapira_vfs_resolve_in_include_path(const char *filename, size_t flen,
                 if (rc == RAPIRA_VFS_FOUND) {
                     return RAPIRA_VFS_FOUND;
                 }
-                if (rc == RAPIRA_VFS_OUTSIDE && saw_host_dir != NULL) {
-                    *saw_host_dir = true;
+                if (rc == RAPIRA_VFS_OUTSIDE) {
+                    if (saw_host_dir != NULL) {
+                        *saw_host_dir = true;
+                    }
+                    if (rapira_vfs_host_file_exists(ptr, entry_len, filename,
+                                                    flen)) {
+                        if (host_matched != NULL) {
+                            *host_matched = true;
+                        }
+                        return RAPIRA_VFS_OUTSIDE;
+                    }
                 }
             }
             if (!sep) {
@@ -779,26 +822,29 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
     rapira_vfs_file_t file = {0};
     char canon[MAXPATHLEN];
     size_t canon_len = 0;
-    int rc = rapira_rs_vfs_open(path, path_len, cwd, cwd_len, &file, canon,
-                                sizeof(canon), &canon_len);
 
     bool explicit_dot =
         path_len >= 2 && path[0] == '.' &&
         (path[1] == '/' || (path_len >= 3 && path[1] == '.' && path[2] == '/'));
-    if (rc != RAPIRA_VFS_FOUND && (options & USE_PATH) && path_len > 0 &&
-        path[0] != '/' && !explicit_dot &&
-        !rapira_rs_vfs_has_non_file_scheme(path, path_len)) {
+    bool use_inc = (options & USE_PATH) && path_len > 0 && path[0] != '/' &&
+                   !explicit_dot &&
+                   !rapira_rs_vfs_has_non_file_scheme(path, path_len);
+
+    int rc = RAPIRA_VFS_OUTSIDE;
+    bool host_matched = false;
+    if (use_inc) {
         char inc_canon[MAXPATHLEN];
         size_t inc_len = 0;
-        bool saw_host_dir = false;
         if (rapira_vfs_resolve_in_include_path(
-                path, path_len, inc_canon, sizeof(inc_canon), &inc_len,
-                &saw_host_dir) == RAPIRA_VFS_FOUND) {
+                path, path_len, inc_canon, sizeof(inc_canon), &inc_len, NULL,
+                &host_matched) == RAPIRA_VFS_FOUND) {
             rc = rapira_rs_vfs_open(inc_canon, inc_len, NULL, 0, &file, canon,
                                     sizeof(canon), &canon_len);
-        } else if (rc == RAPIRA_VFS_NOT_FOUND && saw_host_dir) {
-            rc = RAPIRA_VFS_OUTSIDE;
         }
+    }
+    if (rc != RAPIRA_VFS_FOUND && !host_matched) {
+        rc = rapira_rs_vfs_open(path, path_len, cwd, cwd_len, &file, canon,
+                                sizeof(canon), &canon_len);
     }
 
     if (rc == RAPIRA_VFS_OUTSIDE) {
@@ -996,12 +1042,13 @@ static zend_string *rapira_vfs_resolve_path(zend_string *filename) {
     }
 
     bool saw_host_dir = false;
+    bool host_matched = false;
     if (rapira_vfs_resolve_in_include_path(fn, flen, canon, sizeof(canon),
-                                           &canon_len,
-                                           &saw_host_dir) == RAPIRA_VFS_FOUND) {
+                                           &canon_len, &saw_host_dir,
+                                           &host_matched) == RAPIRA_VFS_FOUND) {
         return zend_string_init(canon, canon_len, false);
     }
-    return (saw_host_dir || !rapira_vfs_cwd_active)
+    return (host_matched || saw_host_dir || !rapira_vfs_cwd_active)
                ? rapira_orig_resolve_path(filename)
                : NULL;
 }

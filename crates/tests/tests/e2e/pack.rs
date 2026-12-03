@@ -91,6 +91,10 @@ workers = 1
     fs::copy(fixture_path("pack/inc.php"), app.join("src/inc.php")).unwrap();
     fs::write(app.join("v1/cfg.php"), "<?php return 'v1';\n").unwrap();
     fs::write(app.join("v2/cfg.php"), "<?php return 'v2';\n").unwrap();
+    fs::write(app.join("v2/both.txt"), "from-v2").unwrap();
+    fs::write(app.join("both.txt"), "from-cwd").unwrap();
+    fs::write(app.join("v2/inc_prio.php"), "<?php return 'from-vfs';\n").unwrap();
+    fs::write(host_tmp.join("inc_prio.php"), "<?php return 'from-host';\n").unwrap();
     fs::copy(fixture_path("pack/vfs-worker.php"), app.join("worker.php")).unwrap();
 
     let packed_bin = work.join("my-app");
@@ -262,6 +266,9 @@ workers = 1
     );
     assert_eq!(v["chdir_inc_1"], "v1", "{v}");
     assert_eq!(v["chdir_inc_2"], "v2", "{v}");
+    assert_eq!(v["use_path_inc_wins"], "from-v2", "{v}");
+    assert_eq!(v["inc_host_before_vfs"], "from-host", "{v}");
+    assert_eq!(v["inc_empty_host_then_vfs"], "v2", "{v}");
     assert_eq!(v["op_enabled"], true, "OPcache must be enabled: {v}");
     assert_eq!(
         v["op_has_worker"], true,

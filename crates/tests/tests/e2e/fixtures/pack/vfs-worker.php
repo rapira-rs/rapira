@@ -162,6 +162,15 @@ while (true) {
     $chdirInc2 = include 'cfg.php';
     chdir((string) $savedCwd);
 
+    // include_path / USE_PATH precedence across virtual CWD, VFS, and host dirs.
+    $savedInc = get_include_path();
+    set_include_path('/app/v2');
+    $usePathIncWins = trim((string) @file_get_contents('both.txt', true));
+    set_include_path($tmpDir . PATH_SEPARATOR . '/app/v2');
+    $incHostBeforeVfs = include 'inc_prio.php';
+    $incEmptyHostThenVfs = include 'cfg.php';
+    set_include_path($savedInc);
+
     // OPcache and JIT status.
     $op = function_exists('opcache_get_status') ? opcache_get_status(true) : false;
     $opEnabled = is_array($op) && ($op['opcache_enabled'] ?? false) === true;
@@ -268,6 +277,9 @@ while (true) {
         'opcache_validate_timestamps' => ini_get('opcache.validate_timestamps'),
         'chdir_inc_1' => $chdirInc1,
         'chdir_inc_2' => $chdirInc2,
+        'use_path_inc_wins' => $usePathIncWins,
+        'inc_host_before_vfs' => $incHostBeforeVfs,
+        'inc_empty_host_then_vfs' => $incEmptyHostThenVfs,
         'op_enabled' => $opEnabled,
         'op_has_worker' => in_array('/app/worker.php', $opScripts, true),
         'op_has_helper' => in_array('/app/src/helper.php', $opScripts, true),
