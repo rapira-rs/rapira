@@ -186,7 +186,10 @@ if (is_string($out) && $out !== '') {
         .unwrap_or_else(|e| panic!("preload.json missing: {e}\n{}", diagnostics(&srv)));
     let preload: Value = serde_json::from_str(&preload_raw).expect("valid preload.json");
     assert_eq!(preload["file_exists"], true, "{preload}");
-    assert_eq!(preload["realpath"], "/app/downloads/report.bin", "{preload}");
+    assert_eq!(
+        preload["realpath"], "/app/downloads/report.bin",
+        "{preload}"
+    );
     assert_eq!(
         preload["glob"],
         serde_json::json!(["/app/config/packages/a.yaml"]),
@@ -807,11 +810,7 @@ fn pack_cli_terminates_on_sigterm() {
         "[http.pool]\nentrypoint = \"worker.php\"\n",
     )
     .unwrap();
-    fs::copy(
-        fixture_path("pack/noop-worker.php"),
-        app.join("worker.php"),
-    )
-    .unwrap();
+    fs::copy(fixture_path("pack/noop-worker.php"), app.join("worker.php")).unwrap();
 
     // A FIFO with no writer blocks `fs::read(&base_path)` until a signal interrupts it.
     let fifo = work.join("base.fifo");

@@ -1280,10 +1280,8 @@ mod tests {
                 });
             }
             let mb = ok(case.body);
-            let got: Vec<HeaderValues> = mb
-                .field_headers(&mb.fields[0])
-                .map(owned_headers)
-                .collect();
+            let got: Vec<HeaderValues> =
+                mb.field_headers(&mb.fields[0]).map(owned_headers).collect();
             assert_eq!(got, want, "{}", case.name);
         }
     }
@@ -1463,18 +1461,24 @@ mod tests {
             (Ok(want), Ok(got)) => {
                 assert_eq!(want.fields.len(), got.fields.len(), "{case}: field count");
                 for (w, g) in want.fields.iter().zip(&got.fields) {
-                    let wh: Vec<HeaderValues> =
-                        want.field_headers(w).map(owned_headers).collect();
-                    let gh: Vec<HeaderValues> =
-                        got.field_headers(g).map(owned_headers).collect();
+                    let wh: Vec<HeaderValues> = want.field_headers(w).map(owned_headers).collect();
+                    let gh: Vec<HeaderValues> = got.field_headers(g).map(owned_headers).collect();
                     assert_eq!(
                         (want.field_name(w), want.field_value(w), wh),
                         (got.field_name(g), got.field_value(g), gh),
                         "{case}: field"
                     );
                 }
-                assert_eq!(want.files.len(), 0, "{case}: unit tests cover in-memory fields");
-                assert_eq!(got.files.len(), 0, "{case}: unit tests cover in-memory fields");
+                assert_eq!(
+                    want.files.len(),
+                    0,
+                    "{case}: unit tests cover in-memory fields"
+                );
+                assert_eq!(
+                    got.files.len(),
+                    0,
+                    "{case}: unit tests cover in-memory fields"
+                );
             }
             (Err(w), Err(g)) => assert_eq!(w, g, "{case}: rejection"),
             _ => panic!("{case}: one parse is Ok and the other is a rejection"),

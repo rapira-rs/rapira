@@ -514,14 +514,12 @@ impl VfsBackend {
         root: &Path,
         forbid: Arc<[String]>,
     ) -> Self {
-        let canon_root = root
-            .to_str()
-            .and_then(|s| match vfs.lookup(s, None, true) {
-                rapira_bundle::VfsLookup::Found { canonical, node } if node.meta().is_dir => {
-                    Some(Arc::new(PathBuf::from(canonical)))
-                }
-                _ => None,
-            });
+        let canon_root = root.to_str().and_then(|s| match vfs.lookup(s, None, true) {
+            rapira_bundle::VfsLookup::Found { canonical, node } if node.meta().is_dir => {
+                Some(Arc::new(PathBuf::from(canonical)))
+            }
+            _ => None,
+        });
         Self {
             vfs,
             canon_root,

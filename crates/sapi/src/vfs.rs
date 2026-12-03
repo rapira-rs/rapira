@@ -86,8 +86,7 @@ unsafe fn slice_str<'a>(ptr: *const c_char, len: usize) -> Option<&'a str> {
 
 fn split_scheme_bytes(raw: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut i = 0;
-    while i < raw.len()
-        && (raw[i].is_ascii_alphanumeric() || matches!(raw[i], b'+' | b'-' | b'.'))
+    while i < raw.len() && (raw[i].is_ascii_alphanumeric() || matches!(raw[i], b'+' | b'-' | b'.'))
     {
         i += 1;
     }

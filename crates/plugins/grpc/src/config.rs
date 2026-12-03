@@ -538,9 +538,10 @@ mod tests {
             },
         ];
         for case in cases {
-            let section: Section =
-                toml::from_str("descriptor_set = \"unused.binpb\"\n[pool]\nentrypoint = \"a.php\"\n")
-                    .unwrap();
+            let section: Section = toml::from_str(
+                "descriptor_set = \"unused.binpb\"\n[pool]\nentrypoint = \"a.php\"\n",
+            )
+            .unwrap();
             let mut cfg = settings(section, Path::new("/")).unwrap();
             cfg.interceptors = case.interceptors;
             cfg.auth = None;

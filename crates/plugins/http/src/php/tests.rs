@@ -385,11 +385,7 @@ fn invalid_content_length_is_a_bad_field() {
         if case.valid {
             assert_eq!(v, Verb::Ok, "{}", case.name);
         } else {
-            assert!(
-                matches!(v, Verb::BadField(_)),
-                "{}: got {v:?}",
-                case.name
-            );
+            assert!(matches!(v, Verb::BadField(_)), "{}: got {v:?}", case.name);
             assert_eq!(
                 unsafe { write_trailers_core(&mut a.state) },
                 Verb::HeadNotWritten,

@@ -503,7 +503,12 @@ fn try_receive_and_timeout_keep_the_execution_budget() -> anyhow::Result<()> {
         .spawn();
 
         let first = drain(submit(srv.addr, req(c.target))?);
-        assert_eq!((first.status, first.body.as_str()), (200, "ok"), "{}", c.name);
+        assert_eq!(
+            (first.status, first.body.as_str()),
+            (200, "ok"),
+            "{}",
+            c.name
+        );
         server_log::wait_app_record(&srv.log_file(), "spinning");
 
         let second = drain(submit(srv.addr, req("/?mode=probe"))?);
