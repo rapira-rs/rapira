@@ -65,7 +65,13 @@ pub(super) fn split_framing(mut headers: HeaderMap) -> Result<SplitHead, &'stati
         if lines.next().is_some() {
             return Err(c"content-length may not repeat");
         }
-        first.and_then(|v| crate::intake::parse_content_length(v.as_bytes().trim_ascii()))
+        match first {
+            Some(v) => Some(
+                crate::intake::parse_content_length(v.as_bytes().trim_ascii())
+                    .ok_or(c"content-length must be a non-negative integer")?,
+            ),
+            None => None,
+        }
     };
     headers.remove(&http::header::CONTENT_LENGTH);
     Ok(SplitHead {
