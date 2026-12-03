@@ -1721,6 +1721,8 @@ void rapira_vfs_minit(void) {
                                  ZEND_STRL("0"));
     rapira_set_startup_ini_entry(ZEND_STRL("opcache.file_update_protection"),
                                  ZEND_STRL("0"));
+    rapira_set_startup_ini_entry(ZEND_STRL("opcache.revalidate_path"),
+                                 ZEND_STRL("1"));
 
     rapira_orig_plain_wops = php_plain_files_wrapper.wops;
     rapira_vfs_plain_wops = *rapira_orig_plain_wops;

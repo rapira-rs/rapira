@@ -39,6 +39,8 @@ fn packed_binary_serves_http_vfs_opcache_static_and_sendfile() {
     fs::create_dir_all(app.join("downloads/sub")).unwrap();
     fs::create_dir_all(app.join("config/packages")).unwrap();
     fs::create_dir_all(app.join("src")).unwrap();
+    fs::create_dir_all(app.join("v1")).unwrap();
+    fs::create_dir_all(app.join("v2")).unwrap();
     fs::create_dir_all(&host_tmp).unwrap();
 
     fs::write(
@@ -87,6 +89,8 @@ workers = 1
     fs::write(app.join(".env"), "APP_ENV=prod\n").unwrap();
     fs::copy(fixture_path("pack/helper.php"), app.join("src/helper.php")).unwrap();
     fs::copy(fixture_path("pack/inc.php"), app.join("src/inc.php")).unwrap();
+    fs::write(app.join("v1/cfg.php"), "<?php return 'v1';\n").unwrap();
+    fs::write(app.join("v2/cfg.php"), "<?php return 'v2';\n").unwrap();
     fs::copy(fixture_path("pack/vfs-worker.php"), app.join("worker.php")).unwrap();
 
     let packed_bin = work.join("my-app");
@@ -256,6 +260,8 @@ workers = 1
         v["opcache_validate_timestamps"], "0",
         "mandatory VFS override must apply globally even after trailing [PATH=...]: {v}"
     );
+    assert_eq!(v["chdir_inc_1"], "v1", "{v}");
+    assert_eq!(v["chdir_inc_2"], "v2", "{v}");
     assert_eq!(v["op_enabled"], true, "OPcache must be enabled: {v}");
     assert_eq!(
         v["op_has_worker"], true,

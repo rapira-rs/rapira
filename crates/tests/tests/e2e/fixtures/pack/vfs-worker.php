@@ -154,6 +154,14 @@ while (true) {
         fclose($lockFp);
     }
 
+    // Relative include across virtual chdir() must not serve stale OPcache entries.
+    $savedCwd = getcwd();
+    chdir('/app/v1');
+    $chdirInc1 = include 'cfg.php';
+    chdir('/app/v2');
+    $chdirInc2 = include 'cfg.php';
+    chdir((string) $savedCwd);
+
     // OPcache and JIT status.
     $op = function_exists('opcache_get_status') ? opcache_get_status(true) : false;
     $opEnabled = is_array($op) && ($op['opcache_enabled'] ?? false) === true;
@@ -258,6 +266,8 @@ while (true) {
         'host_inc_read' => $hostIncRead,
         'precision' => ini_get('precision'),
         'opcache_validate_timestamps' => ini_get('opcache.validate_timestamps'),
+        'chdir_inc_1' => $chdirInc1,
+        'chdir_inc_2' => $chdirInc2,
         'op_enabled' => $opEnabled,
         'op_has_worker' => in_array('/app/worker.php', $opScripts, true),
         'op_has_helper' => in_array('/app/src/helper.php', $opScripts, true),
