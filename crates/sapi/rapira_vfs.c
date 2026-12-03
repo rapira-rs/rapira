@@ -1,5 +1,6 @@
 #include "rapira_sapi.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -440,7 +441,7 @@ static const php_stream_ops rapira_vfs_file_stream_ops = {
     "rapira_vfs",
     rapira_vfs_file_seek,
     NULL,
-    /* cast */ rapira_vfs_file_stat,
+    /* stat */ rapira_vfs_file_stat,
     rapira_vfs_file_set_option,
 };
 
@@ -481,9 +482,7 @@ static ssize_t rapira_vfs_dir_read(php_stream *stream, char *buf,
     h->pos++;
     memcpy(ent->d_name, name, name_len);
     ent->d_name[name_len] = '\0';
-#ifdef HAVE_STRUCT_DIRENT_D_TYPE
     ent->d_type = is_symlink ? DT_LNK : (is_dir ? DT_DIR : DT_REG);
-#endif
     return (ssize_t)sizeof(php_stream_dirent);
 }
 
@@ -613,9 +612,7 @@ static ssize_t rapira_vfs_glob_read(php_stream *stream, char *buf,
     }
     memcpy(ent->d_name, base, base_len);
     ent->d_name[base_len] = '\0';
-#ifdef HAVE_STRUCT_DIRENT_D_TYPE
     ent->d_type = DT_UNKNOWN;
-#endif
     return (ssize_t)sizeof(php_stream_dirent);
 }
 
