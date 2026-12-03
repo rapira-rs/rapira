@@ -4,7 +4,7 @@ use rapira_config::Mode;
 use tests::wire::submit;
 use tests::{StatusBody, drain, drain_resp, fixture, req, server_log};
 
-use crate::harness::{Server, Spawn, slot_line, wait_serving};
+use crate::harness::{Server, Spawn, scratch_dir, slot_line, wait_serving};
 
 fn post(body: Vec<u8>) -> http::Request<Vec<u8>> {
     let mut r = req("/");
@@ -335,19 +335,26 @@ fn client_disconnect_before_uncaught_error_runs_shutdown_and_survives() -> anyho
         },
     ];
     for case in cases {
+        let dir = scratch_dir();
+        let gate = dir.join("release");
         let srv = Spawn::http(
             Mode::Worker,
             fixture("general_tests/abort-uncaught-worker.php"),
         )
         .php_ini("display_errors = 1\nignore_user_abort = 0\n")
+        .env("RAPIRA_TEST_GATE", gate.to_str().unwrap())
         .json_log()
         .spawn();
         let rx = submit(srv.addr, req(&format!("/?mode={}", case.mode)))?;
         server_log::wait_app_record(&srv.log_file(), "held");
         drop(rx);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&gate, "go")?;
         let StatusBody { status, body } = drain(submit(srv.addr, req("/?mode=probe"))?);
         assert_eq!(status, 200, "{}: worker must survive", case.name);
         assert_eq!(body.trim(), case.want_body, "{}", case.name);
+        drop(srv);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     Ok(())
 }

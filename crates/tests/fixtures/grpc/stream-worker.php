@@ -104,6 +104,22 @@ function serve(ServerStreamingCall $call): void
             }
             $call->fail(new Status(StatusCode::NotFound, 'no invoice'));
             return;
+        case 'throw-then-respond':
+            try {
+                $call->respond((function () {
+                    yield reply('1');
+                    throw new \RuntimeException('boom');
+                })());
+            } catch (\RuntimeException $e) {
+                \Rapira\log('recovered', context: [
+                    'class' => $e::class,
+                    'finalized' => $call->isFinalized(),
+                ]);
+            }
+            $call->respond((function () {
+                yield reply('2');
+            })());
+            return;
         case 'fail-inside':
             $call->respond((function () use ($call) {
                 yield reply('1');
