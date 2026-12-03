@@ -60,8 +60,6 @@ fn main() -> anyhow::Result<()> {
         // SAFETY: main() runs on one thread before server::serve spawns worker or Tokio threads.
         unsafe { std::env::set_var("SSL_CERT_FILE", bundle) };
     }
-    let signals = signals::Signals::block()?;
-    rapira_sapi::block_timer_signal()?;
     // Transparent huge pages increase the resident size of allocator regions. https://man7.org/linux/man-pages/man2/PR_SET_THP_DISABLE.2const.html
     #[cfg(target_os = "linux")]
     // SAFETY: prctl with integer arguments only; the kernel reads all four as unsigned long.
@@ -85,7 +83,7 @@ fn main() -> anyhow::Result<()> {
             }
             let settings = settings::resolve(&args.config)?;
             logging::init(&settings.log);
-            server::serve(settings, signals, rapira_sapi::PhpIni::Default)
+            server::serve(settings, rapira_sapi::PhpIni::Default)
         }
         Some(Commands::Pack(args)) => {
             if cli.extract_dir.is_some() {
@@ -129,7 +127,7 @@ fn main() -> anyhow::Result<()> {
                 };
                 let settings = settings::resolve(&config_path)?;
                 logging::init(&settings.log);
-                return server::serve(settings, signals, php_ini);
+                return server::serve(settings, php_ini);
             }
             if cli.extract_dir.is_some() {
                 bail!("--extract-dir requires an embedded application bundle");

@@ -1,10 +1,13 @@
 //! Standalone `rapira pack` executable tests: in-memory VFS, OPcache and JIT, static middleware,
 //! `sendFile()`, gRPC embedded descriptors and auth, and `--extract-dir` / `RAPIRA_EXTRACT_DIR`.
 
+use std::ffi::CString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::Method;
 use serde_json::Value;
@@ -764,5 +767,73 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
         );
     }
 
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn pack_cli_terminates_on_sigterm() {
+    let work = scratch_dir();
+    let app = work.join("app");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(
+        app.join("rapira.toml"),
+        "[http.pool]\nentrypoint = \"worker.php\"\n",
+    )
+    .unwrap();
+    fs::copy(
+        fixture_path("pack/noop-worker.php"),
+        app.join("worker.php"),
+    )
+    .unwrap();
+
+    // A FIFO with no writer blocks `fs::read(&base_path)` until a signal interrupts it.
+    let fifo = work.join("base.fifo");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_fifo` is a NUL-terminated path for `mkfifo`.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let mut child = Command::new(rapira_bin())
+        .args([
+            "pack",
+            app.to_str().unwrap(),
+            "--base",
+            fifo.to_str().unwrap(),
+            "--output",
+            work.join("out").to_str().unwrap(),
+        ])
+        .spawn()
+        .expect("spawn rapira pack");
+
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "rapira pack exited before SIGTERM"
+    );
+
+    // SAFETY: `child.id()` is the live child process pid.
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&work);
+            panic!("rapira pack ignored SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGTERM),
+        "expected SIGTERM termination, got {status:?}"
+    );
     let _ = fs::remove_dir_all(&work);
 }

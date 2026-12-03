@@ -124,7 +124,10 @@ fn apply_nts_fallback(settings: &mut Settings, zts: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn serve(mut settings: Settings, signals: Signals, php_ini: rapira_sapi::PhpIni) -> Result<()> {
+pub fn serve(mut settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
+    // Block server and timer signals before spawning any threads so every child thread inherits the mask.
+    let signals = Signals::block()?;
+    rapira_sapi::block_timer_signal()?;
     info!(target: "rapira", "rapira_core v{} starting", env!("CARGO_PKG_VERSION"));
     apply_nts_fallback(&mut settings, rapira_sapi::zts())?;
 
