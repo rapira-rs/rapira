@@ -404,18 +404,18 @@ impl Worker {
     fn pull_timed(&self, wait: Wait) -> Pull {
         let mut disarmed = false;
         let got = self.pull_with(|w| {
-            if !matches!(wait, Wait::Never) {
-                let got = w.next_pull(Wait::Never);
-                if !matches!(got, Pull::NoUnit) {
-                    return got;
-                }
+            let got = w.next_pull(Wait::Never);
+            if !matches!(got, Pull::NoUnit) || matches!(wait, Wait::Never) {
+                return got;
             }
             unsafe { rapira_receive_untimed() };
             disarmed = true;
             w.next_pull(wait)
         });
-        if !matches!(got, Pull::Unit(_)) && !disarmed {
-            unsafe { rapira_receive_untimed() };
+        match got {
+            Pull::Closed | Pull::Reload if !disarmed => unsafe { rapira_receive_untimed() },
+            Pull::NoUnit if disarmed => unsafe { rapira_receive_timed() },
+            _ => {}
         }
         got
     }
