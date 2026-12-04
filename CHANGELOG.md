@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.1](https://github.com/rapira-rs/rapira/compare/v0.10.0...v0.10.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **grpc:** enable float_roundtrip and bound Connect JSON decode memory ([9ecae4b](https://github.com/rapira-rs/rapira/commit/9ecae4be73e5d84f6e2ccf0e6ab44386bd6396ef))
+* **grpc:** preserve Connect JSON float precision and bound decode memory ([eab7ffa](https://github.com/rapira-rs/rapira/commit/eab7ffaebd18b2fa8ee945f8df2dd823b6cd70d4))
+* **grpc:** track per-field Connect JSON budget and recursion depth ([e881a37](https://github.com/rapira-rs/rapira/commit/e881a37a61af9261a297f740b1be76e1e778c7e1))
+
 ## [0.10.0](https://github.com/rapira-rs/rapira/compare/v0.9.2...v0.10.0) (2026-12-03)
 
 ### ⚠️ Breaking Changes
