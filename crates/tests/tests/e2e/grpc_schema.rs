@@ -310,6 +310,11 @@ async fn json_transcodes_by_descriptor() {
     // grpc/wire-worker.php replies with this many elements when the x-reply value is many-ids.
     const IDS: usize = 600_000;
     let many_ids_json = format!(r#"{{"ids":[{}1]}}"#, "1,".repeat(IDS - 1));
+    let mut exact_double_wire = vec![(4 << 3) | 1];
+    exact_double_wire.extend_from_slice(&3.849739777176018e96_f64.to_le_bytes());
+    let mut max_float_wire = vec![(5 << 3) | 5];
+    max_float_wire.extend_from_slice(&f32::MAX.to_le_bytes());
+    let oversized_value_json = format!(r#"{{"payload":[{}[]]}}"#, "[],".repeat(24_999));
     struct Case<'a> {
         name: &'static str,
         /// The `x-reply` value that selects the bytes PHP replies with. None means that PHP echoes the message.
@@ -393,6 +398,30 @@ async fn json_transcodes_by_descriptor() {
             status: 200,
             sent: Some(HI),
             reply: Some(many_ids_json.as_bytes()),
+        },
+        Case {
+            name: "17-digit double stays exact",
+            answer: None,
+            request: br#"{"doubleValue":3.849739777176018e96}"#,
+            status: 200,
+            sent: Some(&exact_double_wire),
+            reply: Some(br#"{"doubleValue":3.849739777176018e+96}"#),
+        },
+        Case {
+            name: "f32 max round trips without precision loss",
+            answer: None,
+            request: br#"{"floatValue":3.4028234663852886e38}"#,
+            status: 200,
+            sent: Some(&max_float_wire),
+            reply: Some(br#"{"floatValue":3.4028234663852886e+38}"#),
+        },
+        Case {
+            name: "Value list above the memory budget gets 400 before PHP",
+            answer: None,
+            request: oversized_value_json.as_bytes(),
+            status: 400,
+            sent: None,
+            reply: None,
         },
     ];
 

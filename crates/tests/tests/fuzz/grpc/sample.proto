@@ -1,8 +1,12 @@
 // Run this command from crates/tests/tests/fuzz/grpc to build the set: go run github.com/bufbuild/buf/cmd/buf@v1.73.0 build . --as-file-descriptor-set -o sample.binpb
-// This file has one field of each kind for the Connect JSON fuzz target and no well-known types.
+// This file has one field of each kind and well-known JSON types for the Connect JSON fuzz target.
 syntax = "proto3";
 
 package rapira.test.fuzz.v1;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/struct.proto";
 
 enum Kind {
   KIND_UNSPECIFIED = 0;
@@ -46,6 +50,10 @@ message Sample {
     int64 choice_number = 26;
   }
   optional int32 optional_int32 = 27;
+  google.protobuf.Value dynamic_value = 28;
+  google.protobuf.Struct dynamic_struct = 29;
+  google.protobuf.FieldMask field_mask = 30;
+  google.protobuf.Any any_value = 31;
 }
 
 service FuzzService {

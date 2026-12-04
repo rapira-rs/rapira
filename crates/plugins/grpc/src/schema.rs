@@ -15,6 +15,8 @@ use buffa_descriptor::{
 use connectrpc::MethodKind;
 use ureq::tls::{RootCerts, TlsConfig};
 
+use crate::json_budget::decode_json_bounded;
+
 /// Where `grpc.descriptor_set` points.
 #[derive(Debug, PartialEq)]
 pub enum Source {
@@ -220,11 +222,15 @@ impl Schema {
         self.methods.get(path)
     }
 
-    /// Drops unknown fields. An unknown enum value name fails the decode.
+    /// Drops unknown fields, bounds decoded memory to `buffa::DEFAULT_ELEMENT_MEMORY_LIMIT`, and bounds nesting to `buffa::RECURSION_LIMIT`. An unknown enum value name fails the decode.
     pub fn json_to_proto(&self, m: &Method, json: &[u8]) -> anyhow::Result<Vec<u8>> {
         let json = std::str::from_utf8(json)?;
-        let msg =
-            DynamicMessage::from_json_ignoring_unknown(Arc::clone(&self.pool), m.input, json)?;
+        let msg = decode_json_bounded(
+            Arc::clone(&self.pool),
+            m.input,
+            json,
+            buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+        )?;
         Ok(msg.encode_to_vec())
     }
 
@@ -324,6 +330,174 @@ mod tests {
         ];
         for case in cases {
             assert_eq!(case.source.to_string(), case.expected, "{}", case.name);
+        }
+    }
+
+    fn schema_from_files(
+        files: Vec<buffa_descriptor::generated::descriptor::FileDescriptorProto>,
+    ) -> Schema {
+        use buffa_descriptor::generated::descriptor::FileDescriptorSet;
+        let pool = DescriptorPool::new(FileDescriptorSet {
+            file: files,
+            ..Default::default()
+        })
+        .expect("valid test descriptor set");
+        let mut methods = HashMap::new();
+        let mut services = Vec::new();
+        for service in pool.services() {
+            add_routes(service, &mut methods);
+            services.push(
+                pool.service_index(service.full_name())
+                    .expect("service index"),
+            );
+        }
+        Schema {
+            pool: Arc::new(pool),
+            methods,
+            services,
+        }
+    }
+
+    /// Expected values: IEEE-754 round-to-nearest-even for JSON numbers in proto3 JSON mapping.
+    /// https://protobuf.dev/programming-guides/json/
+    #[test]
+    fn json_transcode_preserves_exact_float_and_double_bits() {
+        use buffa_descriptor::generated::descriptor::field_descriptor_proto::{Label, Type};
+        use buffa_descriptor::generated::descriptor::{
+            DescriptorProto, FieldDescriptorProto, FileDescriptorProto, MethodDescriptorProto,
+            ServiceDescriptorProto,
+        };
+        use buffa_descriptor::reflect::Value;
+
+        let schema = schema_from_files(vec![FileDescriptorProto {
+            name: Some("floats.proto".into()),
+            package: Some("test.v1".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![DescriptorProto {
+                name: Some("Floats".into()),
+                field: vec![
+                    FieldDescriptorProto {
+                        name: Some("float_value".into()),
+                        json_name: Some("floatValue".into()),
+                        number: Some(1),
+                        label: Some(Label::LABEL_OPTIONAL),
+                        r#type: Some(Type::TYPE_FLOAT),
+                        ..Default::default()
+                    },
+                    FieldDescriptorProto {
+                        name: Some("double_value".into()),
+                        json_name: Some("doubleValue".into()),
+                        number: Some(2),
+                        label: Some(Label::LABEL_OPTIONAL),
+                        r#type: Some(Type::TYPE_DOUBLE),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            service: vec![ServiceDescriptorProto {
+                name: Some("FloatService".into()),
+                method: vec![MethodDescriptorProto {
+                    name: Some("Echo".into()),
+                    input_type: Some(".test.v1.Floats".into()),
+                    output_type: Some(".test.v1.Floats".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }]);
+        let method = *schema
+            .method("test.v1.FloatService/Echo")
+            .expect("Echo route");
+
+        struct Case {
+            name: &'static str,
+            json: &'static [u8],
+            want_f32: Option<u32>,
+            want_f64: Option<u64>,
+        }
+        let cases = [
+            Case {
+                name: "17-digit double stays exact",
+                json: br#"{"doubleValue":3.849739777176018e96}"#,
+                want_f32: None,
+                want_f64: Some((3.849739777176018e96_f64).to_bits()),
+            },
+            Case {
+                name: "short double 7e-250 stays exact",
+                json: br#"{"doubleValue":7e-250}"#,
+                want_f32: None,
+                want_f64: Some((7e-250_f64).to_bits()),
+            },
+            Case {
+                name: "short double -9.854147004151705e-250 stays exact",
+                json: br#"{"doubleValue":-9.854147004151705e-250}"#,
+                want_f32: None,
+                want_f64: Some((-9.854147004151705e-250_f64).to_bits()),
+            },
+            Case {
+                name: "f64 max round trips",
+                json: br#"{"doubleValue":1.7976931348623157e308}"#,
+                want_f32: None,
+                want_f64: Some(f64::MAX.to_bits()),
+            },
+            Case {
+                name: "subnormal f64 round trips",
+                json: br#"{"doubleValue":5e-324}"#,
+                want_f32: None,
+                want_f64: Some(f64::from_bits(1).to_bits()),
+            },
+            Case {
+                name: "f32 max round trips through proto_to_json and json_to_proto",
+                json: br#"{"floatValue":"3.4028235e38"}"#,
+                want_f32: Some(f32::MAX.to_bits()),
+                want_f64: None,
+            },
+            Case {
+                name: "negative f32 max round trips through proto_to_json and json_to_proto",
+                json: br#"{"floatValue":"-3.4028235e38"}"#,
+                want_f32: Some((-f32::MAX).to_bits()),
+                want_f64: None,
+            },
+            Case {
+                name: "negative zero round trips",
+                json: br#"{"floatValue":-0.0,"doubleValue":-0.0}"#,
+                want_f32: Some((-0.0_f32).to_bits()),
+                want_f64: Some((-0.0_f64).to_bits()),
+            },
+        ];
+
+        for case in cases {
+            let p1 = schema
+                .json_to_proto(&method, case.json)
+                .unwrap_or_else(|e| panic!("{}: first json_to_proto failed: {e}", case.name));
+            let j1 = schema
+                .proto_to_json(&method, &p1)
+                .unwrap_or_else(|e| panic!("{}: proto_to_json failed: {e}", case.name));
+            let p2 = schema.json_to_proto(&method, &j1).unwrap_or_else(|e| {
+                panic!(
+                    "{}: second json_to_proto of {} failed: {e}",
+                    case.name,
+                    String::from_utf8_lossy(&j1)
+                )
+            });
+            assert_eq!(p1, p2, "{}: round trip changed wire bytes", case.name);
+
+            let msg = DynamicMessage::decode(Arc::clone(schema.pool()), method.input, &p2)
+                .expect("decode round-tripped message");
+            if let Some(bits) = case.want_f32 {
+                match msg.field_by_number(1) {
+                    Some(Value::F32(f)) => assert_eq!(f.to_bits(), bits, "{}: f32 bits", case.name),
+                    other => panic!("{}: expected F32, got {other:?}", case.name),
+                }
+            }
+            if let Some(bits) = case.want_f64 {
+                match msg.field_by_number(2) {
+                    Some(Value::F64(f)) => assert_eq!(f.to_bits(), bits, "{}: f64 bits", case.name),
+                    other => panic!("{}: expected F64, got {other:?}", case.name),
+                }
+            }
         }
     }
 }

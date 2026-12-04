@@ -1097,6 +1097,7 @@ dependencies = [
  "rapira_php_build",
  "rapira_sapi",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-util",
  "toml",
