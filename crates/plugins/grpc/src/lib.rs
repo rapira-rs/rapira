@@ -15,6 +15,7 @@ pub mod call;
 pub mod config;
 mod dispatch;
 mod health;
+mod json_budget;
 mod php;
 pub mod schema;
 mod serve;
