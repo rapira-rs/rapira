@@ -4,17 +4,24 @@ syntax = "proto3";
 package rapira.test.v1;
 
 import "dep.proto";
+import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 
 message EchoRequest {
   string text = 1;
   google.protobuf.Timestamp at = 2;
+  double double_value = 4;
+  float float_value = 5;
+  google.protobuf.Value payload = 6;
 }
 
 message EchoResponse {
   string text = 1;
   google.protobuf.Timestamp at = 2;
   repeated int32 ids = 3;
+  double double_value = 4;
+  float float_value = 5;
+  google.protobuf.Value payload = 6;
 }
 
 service EchoService {
