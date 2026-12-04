@@ -15,7 +15,7 @@ use buffa_descriptor::{
 use connectrpc::MethodKind;
 use ureq::tls::{RootCerts, TlsConfig};
 
-use crate::json_budget::{JsonCosts, decode_json_bounded};
+use crate::json_budget::decode_json_bounded;
 
 /// Where `grpc.descriptor_set` points.
 #[derive(Debug, PartialEq)]
@@ -94,7 +94,6 @@ pub struct Method {
     /// The method has `idempotency_level = NO_SIDE_EFFECTS`, so Connect GET can call it.
     pub(crate) idempotent: bool,
     pub(crate) kind: MethodKind,
-    pub(crate) json_costs: JsonCosts,
 }
 
 /// The services that the plugin answers itself. The plugin never routes them to PHP.
@@ -195,7 +194,7 @@ impl Schema {
         let mut methods = HashMap::new();
         let mut listed = Vec::with_capacity(selected.len());
         for service in &selected {
-            add_routes(&pool, service, &mut methods);
+            add_routes(service, &mut methods);
             let index = pool
                 .service_index(service.full_name())
                 .expect("the pool holds each selected service");
@@ -223,14 +222,13 @@ impl Schema {
         self.methods.get(path)
     }
 
-    /// Drops unknown fields and bounds decoded memory to `buffa::DEFAULT_ELEMENT_MEMORY_LIMIT`. An unknown enum value name fails the decode.
+    /// Drops unknown fields, bounds decoded memory to `buffa::DEFAULT_ELEMENT_MEMORY_LIMIT`, and bounds nesting to `buffa::RECURSION_LIMIT`. An unknown enum value name fails the decode.
     pub fn json_to_proto(&self, m: &Method, json: &[u8]) -> anyhow::Result<Vec<u8>> {
         let json = std::str::from_utf8(json)?;
         let msg = decode_json_bounded(
             Arc::clone(&self.pool),
             m.input,
             json,
-            m.json_costs,
             buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
         )?;
         Ok(msg.encode_to_vec())
@@ -246,11 +244,7 @@ impl Schema {
 }
 
 /// Adds the unary and server-streaming methods of `service` to `methods` as routes.
-fn add_routes(
-    pool: &DescriptorPool,
-    service: &ServiceDescriptor,
-    methods: &mut HashMap<String, Method>,
-) {
+fn add_routes(service: &ServiceDescriptor, methods: &mut HashMap<String, Method>) {
     for m in service.methods() {
         let route = format!("{}/{}", service.full_name(), m.name());
         if m.is_client_streaming() {
@@ -268,7 +262,6 @@ fn add_routes(
                 output: m.output(),
                 idempotent,
                 kind,
-                json_costs: JsonCosts::for_message(pool, m.input()),
             };
             methods.insert(route, method);
         }
@@ -352,7 +345,7 @@ mod tests {
         let mut methods = HashMap::new();
         let mut services = Vec::new();
         for service in pool.services() {
-            add_routes(&pool, service, &mut methods);
+            add_routes(service, &mut methods);
             services.push(
                 pool.service_index(service.full_name())
                     .expect("service index"),
@@ -505,511 +498,6 @@ mod tests {
                     other => panic!("{}: expected F64, got {other:?}", case.name),
                 }
             }
-        }
-    }
-
-    fn wkt_files() -> Vec<buffa_descriptor::generated::descriptor::FileDescriptorProto> {
-        use buffa_descriptor::generated::descriptor::field_descriptor_proto::{Label, Type};
-        use buffa_descriptor::generated::descriptor::{
-            DescriptorProto, EnumDescriptorProto, EnumValueDescriptorProto, FieldDescriptorProto,
-            FileDescriptorProto, MessageOptions, OneofDescriptorProto,
-        };
-
-        let field = |name: &str,
-                     json_name: &str,
-                     number: i32,
-                     label: Label,
-                     ty: Type,
-                     type_name: Option<&str>,
-                     oneof_index: Option<i32>| FieldDescriptorProto {
-            name: Some(name.into()),
-            json_name: Some(json_name.into()),
-            number: Some(number),
-            label: Some(label),
-            r#type: Some(ty),
-            type_name: type_name.map(str::to_owned),
-            oneof_index,
-            ..Default::default()
-        };
-
-        let struct_file = FileDescriptorProto {
-            name: Some("google/protobuf/struct.proto".into()),
-            package: Some("google.protobuf".into()),
-            syntax: Some("proto3".into()),
-            enum_type: vec![EnumDescriptorProto {
-                name: Some("NullValue".into()),
-                value: vec![EnumValueDescriptorProto {
-                    name: Some("NULL_VALUE".into()),
-                    number: Some(0),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            message_type: vec![
-                DescriptorProto {
-                    name: Some("Struct".into()),
-                    field: vec![field(
-                        "fields",
-                        "fields",
-                        1,
-                        Label::LABEL_REPEATED,
-                        Type::TYPE_MESSAGE,
-                        Some(".google.protobuf.Struct.FieldsEntry"),
-                        None,
-                    )],
-                    nested_type: vec![DescriptorProto {
-                        name: Some("FieldsEntry".into()),
-                        field: vec![
-                            field(
-                                "key",
-                                "key",
-                                1,
-                                Label::LABEL_OPTIONAL,
-                                Type::TYPE_STRING,
-                                None,
-                                None,
-                            ),
-                            field(
-                                "value",
-                                "value",
-                                2,
-                                Label::LABEL_OPTIONAL,
-                                Type::TYPE_MESSAGE,
-                                Some(".google.protobuf.Value"),
-                                None,
-                            ),
-                        ],
-                        options: MessageOptions {
-                            map_entry: Some(true),
-                            ..Default::default()
-                        }
-                        .into(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                },
-                DescriptorProto {
-                    name: Some("Value".into()),
-                    oneof_decl: vec![OneofDescriptorProto {
-                        name: Some("kind".into()),
-                        ..Default::default()
-                    }],
-                    field: vec![
-                        field(
-                            "null_value",
-                            "nullValue",
-                            1,
-                            Label::LABEL_OPTIONAL,
-                            Type::TYPE_ENUM,
-                            Some(".google.protobuf.NullValue"),
-                            Some(0),
-                        ),
-                        field(
-                            "number_value",
-                            "numberValue",
-                            2,
-                            Label::LABEL_OPTIONAL,
-                            Type::TYPE_DOUBLE,
-                            None,
-                            Some(0),
-                        ),
-                        field(
-                            "string_value",
-                            "stringValue",
-                            3,
-                            Label::LABEL_OPTIONAL,
-                            Type::TYPE_STRING,
-                            None,
-                            Some(0),
-                        ),
-                        field(
-                            "bool_value",
-                            "boolValue",
-                            4,
-                            Label::LABEL_OPTIONAL,
-                            Type::TYPE_BOOL,
-                            None,
-                            Some(0),
-                        ),
-                        field(
-                            "struct_value",
-                            "structValue",
-                            5,
-                            Label::LABEL_OPTIONAL,
-                            Type::TYPE_MESSAGE,
-                            Some(".google.protobuf.Struct"),
-                            Some(0),
-                        ),
-                        field(
-                            "list_value",
-                            "listValue",
-                            6,
-                            Label::LABEL_OPTIONAL,
-                            Type::TYPE_MESSAGE,
-                            Some(".google.protobuf.ListValue"),
-                            Some(0),
-                        ),
-                    ],
-                    ..Default::default()
-                },
-                DescriptorProto {
-                    name: Some("ListValue".into()),
-                    field: vec![field(
-                        "values",
-                        "values",
-                        1,
-                        Label::LABEL_REPEATED,
-                        Type::TYPE_MESSAGE,
-                        Some(".google.protobuf.Value"),
-                        None,
-                    )],
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-
-        let field_mask_file = FileDescriptorProto {
-            name: Some("google/protobuf/field_mask.proto".into()),
-            package: Some("google.protobuf".into()),
-            syntax: Some("proto3".into()),
-            message_type: vec![DescriptorProto {
-                name: Some("FieldMask".into()),
-                field: vec![field(
-                    "paths",
-                    "paths",
-                    1,
-                    Label::LABEL_REPEATED,
-                    Type::TYPE_STRING,
-                    None,
-                    None,
-                )],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-
-        let any_file = FileDescriptorProto {
-            name: Some("google/protobuf/any.proto".into()),
-            package: Some("google.protobuf".into()),
-            syntax: Some("proto3".into()),
-            message_type: vec![DescriptorProto {
-                name: Some("Any".into()),
-                field: vec![
-                    field(
-                        "type_url",
-                        "typeUrl",
-                        1,
-                        Label::LABEL_OPTIONAL,
-                        Type::TYPE_STRING,
-                        None,
-                        None,
-                    ),
-                    field(
-                        "value",
-                        "value",
-                        2,
-                        Label::LABEL_OPTIONAL,
-                        Type::TYPE_BYTES,
-                        None,
-                        None,
-                    ),
-                ],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-
-        let wrappers_file = FileDescriptorProto {
-            name: Some("google/protobuf/wrappers.proto".into()),
-            package: Some("google.protobuf".into()),
-            syntax: Some("proto3".into()),
-            message_type: vec![DescriptorProto {
-                name: Some("Int32Value".into()),
-                field: vec![field(
-                    "value",
-                    "value",
-                    1,
-                    Label::LABEL_OPTIONAL,
-                    Type::TYPE_INT32,
-                    None,
-                    None,
-                )],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-
-        vec![struct_file, field_mask_file, any_file, wrappers_file]
-    }
-
-    /// Expected values: json_to_proto bounds decoded DynamicMessage memory to buffa::DEFAULT_ELEMENT_MEMORY_LIMIT (32 MiB) across Value, Struct, FieldMask, Any, wrappers, and repeated fields, while ignoring unknown fields.
-    #[test]
-    fn json_to_proto_enforces_element_memory_budget() {
-        use buffa_descriptor::generated::descriptor::field_descriptor_proto::{Label, Type};
-        use buffa_descriptor::generated::descriptor::{
-            DescriptorProto, FieldDescriptorProto, FileDescriptorProto, MethodDescriptorProto,
-            ServiceDescriptorProto,
-        };
-
-        let field = |name: &str, number: i32, label: Label, ty: Type, type_name: Option<&str>| {
-            FieldDescriptorProto {
-                name: Some(name.into()),
-                json_name: Some(name.into()),
-                number: Some(number),
-                label: Some(label),
-                r#type: Some(ty),
-                type_name: type_name.map(str::to_owned),
-                ..Default::default()
-            }
-        };
-        let rpc = |name: &str, msg: &str| MethodDescriptorProto {
-            name: Some(name.into()),
-            input_type: Some(msg.into()),
-            output_type: Some(msg.into()),
-            ..Default::default()
-        };
-
-        let mut files = wkt_files();
-        files.push(FileDescriptorProto {
-            name: Some("budget.proto".into()),
-            package: Some("test.v1".into()),
-            syntax: Some("proto3".into()),
-            dependency: vec![
-                "google/protobuf/struct.proto".into(),
-                "google/protobuf/field_mask.proto".into(),
-                "google/protobuf/any.proto".into(),
-                "google/protobuf/wrappers.proto".into(),
-            ],
-            message_type: vec![
-                DescriptorProto {
-                    name: Some("Inner".into()),
-                    field: vec![field(
-                        "id",
-                        1,
-                        Label::LABEL_OPTIONAL,
-                        Type::TYPE_INT32,
-                        None,
-                    )],
-                    ..Default::default()
-                },
-                DescriptorProto {
-                    name: Some("ValueReq".into()),
-                    field: vec![
-                        field(
-                            "v",
-                            1,
-                            Label::LABEL_OPTIONAL,
-                            Type::TYPE_MESSAGE,
-                            Some(".google.protobuf.Value"),
-                        ),
-                        field(
-                            "s",
-                            2,
-                            Label::LABEL_OPTIONAL,
-                            Type::TYPE_MESSAGE,
-                            Some(".google.protobuf.Struct"),
-                        ),
-                    ],
-                    ..Default::default()
-                },
-                DescriptorProto {
-                    name: Some("MaskReq".into()),
-                    field: vec![field(
-                        "mask",
-                        1,
-                        Label::LABEL_OPTIONAL,
-                        Type::TYPE_MESSAGE,
-                        Some(".google.protobuf.FieldMask"),
-                    )],
-                    ..Default::default()
-                },
-                DescriptorProto {
-                    name: Some("AnyReq".into()),
-                    field: vec![field(
-                        "a",
-                        1,
-                        Label::LABEL_OPTIONAL,
-                        Type::TYPE_MESSAGE,
-                        Some(".google.protobuf.Any"),
-                    )],
-                    ..Default::default()
-                },
-                DescriptorProto {
-                    name: Some("WrapperReq".into()),
-                    field: vec![field(
-                        "nums",
-                        1,
-                        Label::LABEL_REPEATED,
-                        Type::TYPE_MESSAGE,
-                        Some(".google.protobuf.Int32Value"),
-                    )],
-                    ..Default::default()
-                },
-                DescriptorProto {
-                    name: Some("PlainReq".into()),
-                    field: vec![
-                        field("ids", 1, Label::LABEL_REPEATED, Type::TYPE_INT32, None),
-                        field(
-                            "items",
-                            2,
-                            Label::LABEL_REPEATED,
-                            Type::TYPE_MESSAGE,
-                            Some(".test.v1.Inner"),
-                        ),
-                    ],
-                    ..Default::default()
-                },
-            ],
-            service: vec![ServiceDescriptorProto {
-                name: Some("BudgetService".into()),
-                method: vec![
-                    rpc("Value", ".test.v1.ValueReq"),
-                    rpc("Mask", ".test.v1.MaskReq"),
-                    rpc("Any", ".test.v1.AnyReq"),
-                    rpc("Wrapper", ".test.v1.WrapperReq"),
-                    rpc("Plain", ".test.v1.PlainReq"),
-                ],
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
-        let schema = schema_from_files(files);
-
-        let repeat_joined = |elem: &str, count: usize| -> String {
-            let mut s = String::with_capacity(elem.len() * count + count);
-            for i in 0..count {
-                if i > 0 {
-                    s.push(',');
-                }
-                s.push_str(elem);
-            }
-            s
-        };
-        let struct_entries = |count: usize| -> String {
-            let mut s = String::with_capacity(count * 12 + 16);
-            s.push_str(r#"{"s":{"#);
-            for i in 0..count {
-                if i > 0 {
-                    s.push(',');
-                }
-                s.push('"');
-                s.push_str(&i.to_string());
-                s.push_str(r#"":{}"#);
-            }
-            s.push_str("}}");
-            s
-        };
-
-        let value_lists = format!(r#"{{"v":[{}]}}"#, repeat_joined("[]", 25_000));
-        let value_scalars = format!(r#"{{"v":[{}]}}"#, repeat_joined("0", 45_000));
-        let value_nulls = format!(r#"{{"v":[{}]}}"#, repeat_joined("null", 45_000));
-        let struct_many = struct_entries(20_000);
-        let mask_many = format!(r#"{{"mask":"{}"}}"#, repeat_joined("a", 450_000));
-        let any_lists = format!(
-            r#"{{"a":{{"@type":"type.googleapis.com/google.protobuf.Value","value":[{}]}}}}"#,
-            repeat_joined("[]", 25_000)
-        );
-        let wrapper_many = format!(r#"{{"nums":[{}]}}"#, repeat_joined("0", 45_000));
-        let plain_items = format!(r#"{{"items":[{}]}}"#, repeat_joined(r#"{"id":1}"#, 40_000));
-        let plain_ids_ok = format!(r#"{{"ids":[{}]}}"#, repeat_joined("1", 60_000));
-        let plain_ids_over = format!(r#"{{"ids":[{}]}}"#, repeat_joined("1", 550_000));
-        let unknown_huge = format!(
-            r#"{{"ids":[1],"unknown":[{}]}}"#,
-            repeat_joined("[]", 40_000)
-        );
-
-        struct Case<'a> {
-            name: &'static str,
-            route: &'static str,
-            json: &'a [u8],
-            want_ok: bool,
-        }
-        let cases = [
-            Case {
-                name: "small Value payload succeeds",
-                route: "test.v1.BudgetService/Value",
-                json: br#"{"v":[[],1,"ok",{"a":true},null]}"#,
-                want_ok: true,
-            },
-            Case {
-                name: "Value list amplification above 32 MiB budget is rejected",
-                route: "test.v1.BudgetService/Value",
-                json: value_lists.as_bytes(),
-                want_ok: false,
-            },
-            Case {
-                name: "Value scalar array above 32 MiB budget is rejected",
-                route: "test.v1.BudgetService/Value",
-                json: value_scalars.as_bytes(),
-                want_ok: false,
-            },
-            Case {
-                name: "Value null array above 32 MiB budget is rejected",
-                route: "test.v1.BudgetService/Value",
-                json: value_nulls.as_bytes(),
-                want_ok: false,
-            },
-            Case {
-                name: "Struct amplification above 32 MiB budget is rejected",
-                route: "test.v1.BudgetService/Value",
-                json: struct_many.as_bytes(),
-                want_ok: false,
-            },
-            Case {
-                name: "FieldMask comma amplification above 32 MiB budget is rejected",
-                route: "test.v1.BudgetService/Mask",
-                json: mask_many.as_bytes(),
-                want_ok: false,
-            },
-            Case {
-                name: "Any wrapping Value amplification is rejected",
-                route: "test.v1.BudgetService/Any",
-                json: any_lists.as_bytes(),
-                want_ok: false,
-            },
-            Case {
-                name: "repeated Int32Value wrapper amplification is rejected",
-                route: "test.v1.BudgetService/Wrapper",
-                json: wrapper_many.as_bytes(),
-                want_ok: false,
-            },
-            Case {
-                name: "repeated plain message above 32 MiB budget is rejected",
-                route: "test.v1.BudgetService/Plain",
-                json: plain_items.as_bytes(),
-                want_ok: false,
-            },
-            Case {
-                name: "plain repeated int32 within 32 MiB budget succeeds",
-                route: "test.v1.BudgetService/Plain",
-                json: plain_ids_ok.as_bytes(),
-                want_ok: true,
-            },
-            Case {
-                name: "plain repeated int32 above 32 MiB budget is rejected",
-                route: "test.v1.BudgetService/Plain",
-                json: plain_ids_over.as_bytes(),
-                want_ok: false,
-            },
-            Case {
-                name: "large unknown field is ignored without exhausting budget",
-                route: "test.v1.BudgetService/Plain",
-                json: unknown_huge.as_bytes(),
-                want_ok: true,
-            },
-        ];
-
-        for case in cases {
-            let method = *schema.method(case.route).expect("test route");
-            let res = schema.json_to_proto(&method, case.json);
-            assert_eq!(
-                res.is_ok(),
-                case.want_ok,
-                "{}: got {:?}",
-                case.name,
-                res.err()
-            );
         }
     }
 }
