@@ -5,10 +5,9 @@
 // rust glue (src/php/values.rs); returns false with a PHP exception pending
 extern bool rapira_rs_ctor_grpc_metadata(zend_object *obj, zval *entries);
 
-// rust glue (src/php/call.rs); message returns a plain value, and the
-// others return false with a PHP exception pending
+// rust glue (src/php/call.rs); each returns false with a PHP exception pending
 extern bool rapira_rs_grpc_services(zval *rv);
-extern const char *rapira_rs_grpc_message(const rapira_held *held, size_t *len);
+extern bool rapira_rs_grpc_message(const rapira_held *held, zval *memo);
 extern bool rapira_rs_grpc_context(const rapira_held *held, zval *memo);
 extern bool rapira_rs_grpc_respond(const rapira_held *held, const char *message,
                                    size_t len);
@@ -240,9 +239,8 @@ ZEND_METHOD(Rapira_Internal_Grpc_UnaryCall, getMessage) {
     ZEND_PARSE_PARAMETERS_NONE();
     rapira_unit_obj *call = rapira_unit_from(Z_OBJ_P(ZEND_THIS));
     if (Z_ISUNDEF(call->memos[0])) {
-        size_t len = 0;
-        const char *message = rapira_rs_grpc_message(&call->held, &len);
-        ZVAL_STRINGL(&call->memos[0], message, len);
+        RAPIRA_RETURN_THROWS_UNLESS(
+            rapira_rs_grpc_message(&call->held, &call->memos[0]), "getMessage");
     }
     RETURN_COPY(&call->memos[0]);
 }
@@ -292,18 +290,38 @@ static bool grpc_run_generator(zend_object *generator,
     zend_generator *gen = (zend_generator *)generator;
     bool open = true;
 
+    if (UNEXPECTED(!gen->execute_data)) {
+        return true;
+    }
+    // Reject a generator already running on another fiber before reading a
+    // stale yielded value from it.
+    zend_generator *current = zend_generator_get_current(gen);
+    if (UNEXPECTED(EG(exception))) {
+        return false;
+    }
+    if (UNEXPECTED(current->flags & ZEND_GENERATOR_CURRENTLY_RUNNING)) {
+        zend_throw_error(NULL, "Cannot resume an already running generator");
+        return false;
+    }
+
     // A generator that has not run advances to its first yield, as
     // zend_generator_ensure_initialized does:
     // https://github.com/php/php-src/blob/php-8.5.12/Zend/zend_generators.c#L908-L914
     if (Z_TYPE(gen->value) == IS_UNDEF && gen->execute_data &&
         gen->node.parent == NULL) {
         zend_generator_resume(gen);
-        gen->flags |= ZEND_GENERATOR_AT_FIRST_YIELD;
+        if (!EG(exception)) {
+            gen->flags |= ZEND_GENERATOR_AT_FIRST_YIELD;
+        }
     }
     while (!EG(exception) && gen->execute_data) {
         if (open) {
             // During a yield from, the current generator holds the value.
-            zval *value = &zend_generator_get_current(gen)->value;
+            current = zend_generator_get_current(gen);
+            if (UNEXPECTED(EG(exception) || !gen->execute_data)) {
+                break;
+            }
+            zval *value = &current->value;
             ZVAL_DEREF(value);
             if (grpc_stream_send(held, value)) {
                 zend_generator_resume(gen);

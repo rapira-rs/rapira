@@ -255,9 +255,12 @@ unsafe fn build_request_impl(held: *const HeldPtr, memo: *mut zval) -> bool {
         let mut server: zval = std::mem::zeroed();
         build_address(&mut server, &req.server);
         let mut mp: zval = std::mem::zeroed();
-        if let Some(body) = &st.multipart {
+        let has_multipart = if let Multipart::Parsed(body) = &st.multipart {
             build_multipart(keys, &mut mp, body);
-        }
+            true
+        } else {
+            false
+        };
 
         let [
             method_slot,
@@ -297,9 +300,10 @@ unsafe fn build_request_impl(held: *const HeldPtr, memo: *mut zval) -> bool {
         zend::slot_str_or_null(o, authority_slot, authority);
         zend::slot_stringl(o, protocol_slot, req.protocol.as_bytes());
         zend::slot_init(o, headers_slot, &headers);
-        match &st.multipart {
-            None => zend::slot_string_from_chunks(o, body_slot, &req.body),
-            Some(_) => zend::slot_init(o, body_slot, &mp),
+        if has_multipart {
+            zend::slot_init(o, body_slot, &mp);
+        } else {
+            zend::slot_string_from_chunks(o, body_slot, &req.body);
         }
         zend::slot_init(o, remote_slot, &remote);
         zend::slot_init(o, server_slot, &server);
@@ -307,7 +311,7 @@ unsafe fn build_request_impl(held: *const HeldPtr, memo: *mut zval) -> bool {
         zend::slot_double(o, received_at_slot, req.received_at);
 
         *memo = reqz;
-        st.req.body = Default::default();
+        st.release_request_body();
         true
     }
 }

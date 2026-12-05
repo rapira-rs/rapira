@@ -20,7 +20,7 @@ use rapira_sapi::{
     zend_class_entry, zval,
 };
 
-use crate::multipart::{HeaderRef, MultipartBody, UploadedFile};
+use crate::multipart::{HeaderRef, MultipartBody, SpooledFile, UploadedFile};
 use crate::responder::HttpResponder;
 
 mod headers;
@@ -126,9 +126,16 @@ pub fn uri_abs(req: &Request) -> String {
     out
 }
 
+/// Multipart storage for an exchange: full parsed body until `getRequest()` copies it into PHP, then only spooled upload files until finalize or drop.
+enum Multipart {
+    None,
+    Parsed(Box<MultipartBody>),
+    Spools(Vec<SpooledFile>),
+}
+
 pub struct ExchangeState {
     // The multipart field comes before responder, so the drop in declaration order unlinks the spool files before the responder signals completion.
-    multipart: Option<Box<MultipartBody>>,
+    multipart: Multipart,
     req: Request,
     responder: Option<HttpResponder>,
     /// The first `getRequest()` fills it. The state keeps the owned `$uri` because a Zend OOM bailout longjmps through the builder frame, so that frame holds no values with Drop glue.
@@ -152,7 +159,7 @@ impl ExchangeState {
         let bodiless = req.method == "HEAD";
 
         Self {
-            multipart,
+            multipart: multipart.map_or(Multipart::None, Multipart::Parsed),
             req,
             responder: Some(responder),
             uri_abs: None,
@@ -165,22 +172,40 @@ impl ExchangeState {
     }
 
     fn unlink_spools(&mut self) {
-        if let Some(body) = &mut self.multipart {
-            for f in &mut body.files {
-                f.file.unlink();
+        match &mut self.multipart {
+            Multipart::None => {}
+            Multipart::Parsed(body) => {
+                for f in &mut body.files {
+                    f.file.unlink();
+                }
+            }
+            Multipart::Spools(files) => {
+                for f in files {
+                    f.unlink();
+                }
             }
         }
     }
 
-    /// The seal of a unit that PHP does not answer. Sends `status` when no head was sent, else truncates the wire stream.
+    /// Drops Rust request body buffers and releases the pool body budget after `getRequest()` copies them into PHP.
+    pub(super) fn release_request_body(&mut self) {
+        self.req.body = Default::default();
+        if let Multipart::Parsed(body) = std::mem::replace(&mut self.multipart, Multipart::None) {
+            let spools = body.into_spools();
+            if !spools.is_empty() {
+                self.multipart = Multipart::Spools(spools);
+            }
+        }
+        self.budget = None;
+    }
+
+    /// Seals a unit that PHP did not answer. Sends `status` before the head goes out; after that, dropping the responder aborts the stream without blocking.
     fn fail(&mut self, status: u16) {
         self.unlink_spools();
         let Some(mut responder) = self.responder.take() else {
             return;
         };
-        if matches!(self.phase, Phase::Sent) {
-            unsafe { responder.finish(true) };
-        } else {
+        if !matches!(self.phase, Phase::Sent) {
             responder.send_error(status);
         }
     }

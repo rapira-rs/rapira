@@ -273,18 +273,17 @@ unsafe fn read_details(
     }
 }
 
-/// The state keeps the message; the C shell copies it once per call object.
+/// Copies the request message into `memo` and releases the Rust buffer and pool body budget.
 /// # Safety
-/// `held` is the slot of a live call. `len` is writable.
+/// `held` is the slot of a live call. `memo` is writable and IS_UNDEF. The engine is active.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_grpc_message(
-    held: *const HeldPtr,
-    len: *mut usize,
-) -> *const c_char {
-    guard(c"".as_ptr(), || unsafe {
-        let message = &(*(*held).state::<CallState>()).request().message;
-        *len = message.len();
-        zend::ptr_or_empty(message)
+pub unsafe extern "C" fn rapira_rs_grpc_message(held: *const HeldPtr, memo: *mut zval) -> bool {
+    guard(false, || unsafe {
+        let st = &mut *(*held).state::<CallState>();
+        let message = &st.request().message;
+        rapira_sapi::rapira_zval_stringl(memo, zend::ptr_or_empty(message), message.len());
+        st.release_message();
+        true
     })
 }
 

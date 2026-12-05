@@ -635,3 +635,50 @@ fn declared_content_length_underrun_preserves_length_and_aborts() {
     assert_eq!(cap.body, b"abc");
     assert!(cap.aborted);
 }
+
+/// Losing a streamed exchange whose channel is full aborts the stream without blocking.
+#[test]
+fn lost_mid_stream_with_full_channel_aborts_without_blocking() {
+    let mut a = state();
+    {
+        let _enter = a.rt.enter();
+        for _ in 0..16 {
+            assert_eq!(
+                unsafe { write_body_core(&mut a.state, b"x", false) },
+                Verb::Ok
+            );
+        }
+    }
+    // Call lost() outside the Tokio runtime so any blocking channel send would panic or stall.
+    a.state.lost();
+    let cap = a.build_and_collect();
+    assert_eq!(cap.body, vec![b'x'; 16]);
+    assert!(cap.aborted);
+}
+
+/// `release_request_body()` drops buffered request bytes and field-only multipart arenas.
+#[test]
+fn release_request_body_drops_body_and_multipart_arena() {
+    let mut req = base_req();
+    req.body = Chunks::single(Bytes::from_static(b"payload"));
+    let limits = crate::multipart::Limits {
+        dir: std::path::PathBuf::new(),
+        max_file_size: 1024,
+        max_field_size: 1024,
+        max_files: 4,
+        max_parts: 8,
+        max_part_headers: 16,
+    };
+    let mut parser = crate::multipart::Parser::new(b"B", &limits, None);
+    parser
+        .feed(b"--B\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nvalue\r\n--B--")
+        .unwrap();
+    let mp = parser.finish().unwrap();
+    let (responder, _slot) = HttpResponder::pair(false);
+    let mut st = ExchangeState::new(req, Some(Box::new(mp)), responder);
+    assert!(!st.req.body.is_empty());
+    assert!(matches!(st.multipart, Multipart::Parsed(_)));
+    st.release_request_body();
+    assert!(st.req.body.is_empty());
+    assert!(matches!(st.multipart, Multipart::None));
+}

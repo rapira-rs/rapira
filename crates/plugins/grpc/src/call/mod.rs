@@ -319,6 +319,11 @@ impl CallState {
         self.req.metadata.clear();
     }
 
+    pub(crate) fn release_message(&mut self) {
+        self.req.message = Bytes::new();
+        self.budget = None;
+    }
+
     /// Marks an open call discarded, drops its reply channel, and records an errored pool outcome once.
     pub(crate) fn discard(&mut self) {
         if self.settled() {
