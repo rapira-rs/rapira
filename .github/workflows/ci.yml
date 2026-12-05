@@ -17,7 +17,7 @@ jobs:
             - run: cargo fmt --all --check
 
     test:
-        name: ${{ matrix.os }} PHP ${{ matrix.php }} ${{ matrix.model }}
+        name: ${{ matrix.os }} PHP ${{ matrix.php }}
         runs-on: ${{ matrix.os }}
         timeout-minutes: 60
         strategy:
@@ -25,9 +25,6 @@ jobs:
             matrix:
                 os: [ubuntu-26.04, ubuntu-26.04-arm, macos-latest]
                 php: ["8.4", "8.5", "8.6"]
-                model: [zts]
-                include:
-                    - { os: ubuntu-26.04, php: "8.5", model: nts }
         env:
             RUST_BACKTRACE: "1"
             DDTRACE_VERSION: "2.0.0"
@@ -38,10 +35,9 @@ jobs:
             - uses: ./.github/actions/php-embed
               with:
                   version: ${{ matrix.php }}
-                  model: ${{ matrix.model }}
 
             - name: Install the Datadog ZTS tracer
-              if: runner.os == 'Linux' && matrix.model == 'zts'
+              if: runner.os == 'Linux'
               run: |
                   set -euo pipefail
                   arch=$(uname -m)
@@ -66,7 +62,7 @@ jobs:
               with: { components: clippy }
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
               with:
-                  key: ${{ matrix.php }}-${{ matrix.model }}
+                  key: ${{ matrix.php }}
                   cache-on-failure: true
             - run: cargo clippy --workspace --all-targets -- -D warnings
             - run: cargo clippy -p tests --features e2e --tests -- -D warnings

@@ -5,46 +5,6 @@ use tests::wire::submit;
 use tests::{StatusBody, drain_resp, poll, req, server_log};
 
 #[test]
-#[cfg_attr(php_zts, ignore = "needs NTS PHP")]
-fn nts_uses_one_worker_and_warns_when_four_are_configured() {
-    let srv = Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
-        .workers(4)
-        .json_log()
-        .spawn();
-    wait_serving(&srv, "http", 1);
-    pool_line(&srv, "http", "workers=1 ");
-    assert!(
-        server_log::records(&srv.log_file()).iter().any(|record| {
-            record.level == tracing::Level::WARN && record.message.contains("--enable-zts")
-        }),
-        "no NTS worker limit warning\n{}",
-        diagnostics(&srv)
-    );
-    assert_eq!(http_get(srv.addr, "/", BOOT).expect("GET /").status, 200);
-}
-
-#[test]
-#[cfg_attr(php_zts, ignore = "needs NTS PHP")]
-fn nts_refuses_two_pools() {
-    let preload = fixture_path("lifecycle/preload-marker.php");
-    let mut ini = format!(
-        "opcache.enable = 1\nopcache.preload = \"{}\"\n",
-        preload.display()
-    );
-    if unsafe { libc::geteuid() } == 0 {
-        ini.push_str("opcache.preload_user = root\n");
-    }
-    let Exited { status, log } =
-        Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
-            .with_grpc(fixture_path("grpc/echo-worker.php"))
-            .php_ini(&ini)
-            .boot_failure();
-    assert_eq!(status.code(), Some(1), "{log}");
-    assert!(log.contains("NTS PHP supports one pool"), "{log}");
-    assert!(!log.contains("preload ran"), "{log}");
-}
-
-#[test]
 fn usr1_reports_the_current_worker_counters() {
     struct Case {
         name: &'static str,
@@ -402,7 +362,6 @@ fn an_unreadable_entrypoint_refuses_to_boot() {
 
 /// One worker waits at boot. The other reaches the limit before the pool can serve.
 #[test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 fn a_boot_failure_limit_in_one_worker_stops_a_pool_that_never_served() {
     let mut srv = Spawn::http(
         Mode::Dispatcher,
@@ -426,7 +385,6 @@ fn a_boot_failure_limit_in_one_worker_stops_a_pool_that_never_served() {
 
 /// One worker serves each request while the other retries past the boot failure limit.
 #[test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 fn a_failing_worker_retries_next_to_a_serving_worker() {
     let observability = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let srv = Spawn::http(

@@ -39,7 +39,7 @@ Repository administrators can find the activation requirements in [the Vouch set
 
 CI builds PHP directly from `php-src` on Linux and macOS. The version jobs use the release branches until all three minors have a release with the OPcache fix. The `master` jobs enable PHP debug checks. [The CI action](.github/actions/php-embed/action.yml) lists the system packages. [The shared configure flags](.github/php-configure-flags.txt) select the release extensions.
 
-For a local release build, run `make php PHP_SRC=/path/to/php-src` with a dedicated PHP source checkout. The target builds the checked-out revision and installs it under `$HOME/.local/share/php-zts`. It uses ZTS, the shared embed library and the compiler and extension settings of the [official PHP CLI image](https://github.com/docker-library/php/blob/3b25f4162a9bd144d3f447d03cb8fe16c0d2c9cc/8.6/trixie/cli/Dockerfile#L141-L181), with native library paths. Install the PHP build dependencies and the Argon2 and readline development packages. The target enables sodium in the install prefix's `etc/php/conf.d`. Distribution NTS embed packages also work for one pool with one worker.
+For a local release build, run `make php PHP_SRC=/path/to/php-src` with a dedicated PHP source checkout. The target builds the checked-out revision and installs it under `$HOME/.local/share/php-zts`. It uses ZTS, the shared embed library and the compiler and extension settings of the [official PHP CLI image](https://github.com/docker-library/php/blob/3b25f4162a9bd144d3f447d03cb8fe16c0d2c9cc/8.6/trixie/cli/Dockerfile#L141-L181), with native library paths. Install the PHP build dependencies and the Argon2 and readline development packages. The target enables sodium in the install prefix's `etc/php/conf.d`.
 
 For a local debug build, run `make php-debug PHP_SRC=/path/to/php-src`. The target enables `--enable-debug`, compiles with `-g3 -O0 -fno-omit-frame-pointer`, and installs under `$HOME/.local/share/php-zts-debug`.
 
@@ -69,7 +69,7 @@ make test
 ```
 
 - `make test_unit` runs the workspace unit tests.
-- `make test_e2e` builds the server and runs the end-to-end suite serially. Tests start a server and drive it through HTTP, gRPC and signals. `make test` runs both suites in order. Use `PHP_CONFIG=/path/to/nts/php-config CARGO_TARGET_DIR=target/nts make test` to test the NTS fallback separately.
+- `make test_e2e` builds the server and runs the end-to-end suite serially. Tests start a server and drive it through HTTP, gRPC and signals. `make test` runs both suites in order.
 - `cargo fuzz run --fuzz-dir crates/tests/tests/fuzz -s none multipart_raw crates/tests/tests/fuzz/corpus/multipart_raw crates/tests/tests/fuzz/seeds/multipart_raw -- -dict=crates/tests/tests/fuzz/dict/multipart_raw.dict -create_missing_dirs=1` - runs one fuzz target with its seeds and its dictionary until it finds a crash or you stop it. It needs `cargo install --locked cargo-fuzz@0.13.2`. The targets, their seeds and their dictionaries are in `crates/tests/tests/fuzz/`. The `Fuzz` workflow runs each target with its seeds and its dictionary for 60 s on each pull request, and for 30 min twice a week.
 - `make coverage` - writes the line coverage of the unit and e2e suites to `lcov.info`. It needs `cargo install --locked cargo-llvm-cov@0.9.1` and `rustup component add llvm-tools-preview`.
 - `make stubs` - maintainers only: regenerates each `*_arginfo.h` header under `crates/` from the `*.stub.php` stub next to it with PHP's `gen_stub.php`. Never edit the generated headers by hand.

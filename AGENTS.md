@@ -1,6 +1,6 @@
 ## Settled, do not reopen
 
-- Unix only. One server process runs all pools. A ZTS pool has one PHP interpreter per worker thread. NTS supports one pool with one worker.
+- Unix only. One server process runs all pools. Every pool uses ZTS PHP with one PHP interpreter per worker thread.
 - Each pool has one intake. Plugins share the IO runtime. Observability runs on a separate thread.
 - Run MINIT once on the main thread. Join every PHP worker before module shutdown. A recycle starts a new app instance on the same worker.
 - Foreground only, no daemonize. Pidfile stays.

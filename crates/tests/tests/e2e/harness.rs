@@ -122,11 +122,6 @@ pub fn php_version() -> String {
     php_config("--version").expect("run php-config --version")
 }
 
-/// The thread safety setting of the PHP build that `php-config` names.
-pub fn is_zts() -> bool {
-    cfg!(php_zts)
-}
-
 /// The `listen` value of a TCP pool on `port`.
 fn tcp(port: u16) -> String {
     format!("127.0.0.1:{port}")

@@ -54,6 +54,20 @@ pub fn discover() -> anyhow::Result<Php> {
     {
         println!("cargo:rerun-if-changed={}", config.display());
     }
+    let main_header = includes
+        .iter()
+        .map(|dir| Path::new(dir).join("main/php_main.h"))
+        .find(|path| path.is_file())
+        .context("main/php_main.h not found in php-config --includes")?;
+    println!("cargo:rerun-if-changed={}", main_header.display());
+    let macros = cc::Build::new()
+        .includes(&includes)
+        .file(&main_header)
+        .flag("-dM")
+        .try_expand()
+        .context("expanding PHP headers to check ZTS")?;
+    let macros = str::from_utf8(&macros).context("decoding PHP header macros")?;
+    ensure_zts(macros)?;
     let prefix: String = php_config("--prefix")?;
     let mut lib_dirs = vec![format!("{prefix}/lib"), format!("{prefix}/lib64")];
     if let Ok(lib_dir) = php_config("--lib-dir")
@@ -374,6 +388,23 @@ pub fn rerun_if_changed(files: &[&str]) {
     }
 }
 
+fn ensure_zts(macros: &str) -> anyhow::Result<()> {
+    let value = macros.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("#define") && parts.next() == Some("PHP_ZTS") {
+            let val = parts.next()?;
+            parts.next().is_none().then_some(val)
+        } else {
+            None
+        }
+    });
+    match value {
+        Some("1") => Ok(()),
+        Some("0") => bail!("Rapira requires ZTS PHP (--enable-zts)"),
+        other => bail!("expected PHP_ZTS to be 0 or 1 in PHP headers, got {other:?}"),
+    }
+}
+
 fn parse_version(v: &str) -> anyhow::Result<PhpVersion> {
     let mut it = v.trim().split('.');
     let major: u32 = it.next().context("php version missing major")?.parse()?;
@@ -400,6 +431,66 @@ fn php_config(arg: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensure_zts_cases() {
+        struct Case {
+            name: &'static str,
+            macros: &'static str,
+            want: Result<(), &'static str>,
+        }
+
+        let cases = [
+            Case {
+                name: "accepts PHP_ZTS 1",
+                macros: "#define ZTS 1\n#define PHP_ZTS 1\n",
+                want: Ok(()),
+            },
+            Case {
+                name: "accepts PHP_ZTS 1 with tab whitespace",
+                macros: "#define\tPHP_ZTS\t1\n",
+                want: Ok(()),
+            },
+            Case {
+                name: "rejects PHP_ZTS 0 with ZTS requirement error",
+                macros: "#define PHP_ZTS 0\n",
+                want: Err("Rapira requires ZTS PHP (--enable-zts)"),
+            },
+            Case {
+                name: "ignores similarly named macros before PHP_ZTS 0",
+                macros: "#define PHP_ZTS_EXTRA 1\n#define PHP_ZTS 0\n",
+                want: Err("Rapira requires ZTS PHP (--enable-zts)"),
+            },
+            Case {
+                name: "rejects missing PHP_ZTS macro",
+                macros: "#define ZTS 1\n",
+                want: Err("expected PHP_ZTS to be 0 or 1 in PHP headers"),
+            },
+            Case {
+                name: "rejects unexpected PHP_ZTS value",
+                macros: "#define PHP_ZTS 2\n",
+                want: Err("expected PHP_ZTS to be 0 or 1 in PHP headers"),
+            },
+            Case {
+                name: "rejects PHP_ZTS with trailing tokens",
+                macros: "#define PHP_ZTS 1 0\n",
+                want: Err("expected PHP_ZTS to be 0 or 1 in PHP headers"),
+            },
+        ];
+
+        for case in cases {
+            let got = ensure_zts(case.macros);
+            match (got, case.want) {
+                (Ok(()), Ok(())) => {}
+                (Err(err), Err(needle)) => assert!(
+                    err.to_string().contains(needle),
+                    "{}: expected error containing {needle:?}, got {err:?}",
+                    case.name
+                ),
+                (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
+            }
+        }
+    }
 
     #[test]
     fn resolve_link_kind_cases() {

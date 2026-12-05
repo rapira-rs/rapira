@@ -162,7 +162,7 @@ fn max_execution_time_fires_on_rearmed_units() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A socket wait times out under static-file load. NTS counts the CPU time of the IO threads. ZTS counts wall-clock time. After the fatal error the worker recycles the app and returns to the idle state.
+/// A socket wait times out under static-file load because the execution timer counts wall-clock time. After the fatal error the worker recycles the app and returns to the idle state.
 #[test]
 fn socket_wait_under_static_load_keeps_the_worker() -> anyhow::Result<()> {
     let backend = TcpListener::bind("127.0.0.1:0")?;
@@ -181,7 +181,7 @@ fn socket_wait_under_static_load_keeps_the_worker() -> anyhow::Result<()> {
     .spawn();
     wait_serving(&srv, "http", 1);
 
-    // The backend answers after the 1 s budget plus the 2 s hard timeout of PHP.
+    // The backend answers after the 1 s budget expires.
     let answer = std::thread::spawn(move || -> std::io::Result<()> {
         let (mut conn, _) = backend.accept()?;
         std::thread::sleep(Duration::from_secs(5));
@@ -416,8 +416,8 @@ fn execution_clock_selects_the_time_that_uses_the_budget() -> anyhow::Result<()>
 /// Checks that a cpu pool gives a classic request its full budget when the request waits before its script starts. With session.auto_start, the RINIT of the session extension opens the session, and the second request waits there for the session lock of the first request. The budget is 1 s, and the wait is longer.
 #[test]
 #[cfg_attr(
-    not(all(php_zts, php_execution_timers)),
-    ignore = "needs ZTS PHP with per-thread execution timers"
+    not(php_execution_timers),
+    ignore = "needs per-thread execution timers"
 )]
 fn a_wait_before_the_script_does_not_use_the_cpu_budget() -> anyhow::Result<()> {
     let sessions = scratch_dir();

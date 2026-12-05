@@ -307,7 +307,7 @@ pub(crate) fn script() -> ScriptPaths {
 
 /// Empties the realpath cache of PHP, so a path through a switched symlink resolves again. A cache entry lives `realpath_cache_ttl` seconds, 120 by default.
 pub(crate) fn clean_realpath_cache() {
-    // SAFETY: the PHP thread calls it. The realpath cache is per thread on ZTS, and on NTS only the PHP thread uses it.
+    // SAFETY: the PHP thread calls it. The realpath cache is per thread on ZTS.
     unsafe { realpath_cache_clean() };
 }
 

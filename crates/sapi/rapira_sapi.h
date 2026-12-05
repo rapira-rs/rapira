@@ -12,6 +12,10 @@
 #include <main/php_variables.h>
 // clang-format on
 
+#ifndef ZTS
+#error "Rapira requires ZTS PHP (--enable-zts)"
+#endif
+
 #ifdef HAVE_PHP_SESSION
 #include <ext/session/php_session.h>
 #endif
@@ -54,8 +58,8 @@ void rapira_hash_update_stringl(HashTable *ht, zend_string *key,
 // Returns a permanent interned string, which PHP never refcounts or frees.
 zend_string *rapira_permanent_string(const char *s, size_t len);
 
-// The PHP globals struct of the calling thread. The code reads each global
-// through these accessors, so one body fits NTS and ZTS.
+// The PHP globals struct of the calling thread. Rust reads each ZTS global
+// through these accessors because SG, EG, PG and CG are thread-local macros.
 sapi_globals_struct *rapira_sg(void);
 zend_executor_globals *rapira_eg(void);
 php_core_globals *rapira_pg(void);
@@ -122,7 +126,6 @@ typedef struct {
     zend_class_entry *info;
 } rapira_plugin;
 
-bool rapira_zts(void);
 bool rapira_has_execution_timers(void);
 void rapira_set_startup_ini_entry(const char *name, size_t name_len,
                                   const char *value, size_t value_len);

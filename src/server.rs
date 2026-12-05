@@ -9,7 +9,7 @@ use rapira_sapi::plugin::Plugin;
 use rapira_sapi::pool::Pool;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 use crate::pidfile::PidFile;
 use crate::settings::Settings;
@@ -95,41 +95,11 @@ impl Supervisor {
 
 type Wake = Arc<(Mutex<Supervisor>, Condvar)>;
 
-/// Enforces NTS single-pool and single-worker limits before any listener binds or spool dir sweeps.
-fn apply_nts_fallback(settings: &mut Settings, zts: bool) -> Result<()> {
-    if zts {
-        return Ok(());
-    }
-    let mut active: Option<(&'static str, &mut PoolSettings)> = None;
-    if let Some(http) = &mut settings.http {
-        active = Some(("http", &mut http.pool));
-    }
-    if let Some(grpc) = &mut settings.grpc {
-        ensure!(
-            active.is_none(),
-            "NTS PHP supports one pool; build PHP with --enable-zts for multiple pools"
-        );
-        active = Some(("grpc", &mut grpc.pool));
-    }
-    if let Some((name, pool)) = active
-        && pool.workers > 1
-    {
-        warn!(
-            target: "rapira",
-            "{name}.pool.workers = {}: NTS PHP runs one worker; build PHP with --enable-zts for multiple workers",
-            pool.workers
-        );
-        pool.workers = 1;
-    }
-    Ok(())
-}
-
-pub fn serve(mut settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
+pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     // Block server and timer signals before spawning any threads so every child thread inherits the mask.
     let signals = Signals::block()?;
     rapira_sapi::block_timer_signal()?;
     info!(target: "rapira", "rapira_core v{} starting", env!("CARGO_PKG_VERSION"));
-    apply_nts_fallback(&mut settings, rapira_sapi::zts())?;
 
     let obs = settings
         .observability
@@ -323,115 +293,7 @@ fn or_exit<T>(result: Result<T>) -> T {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use rapira_config::{resolve_log, resolve_server};
-
     use super::*;
-    use crate::settings::FileConfig;
-
-    #[test]
-    fn nts_fallback_clamps_workers_and_refuses_two_pools() {
-        struct Case {
-            name: &'static str,
-            toml: &'static str,
-            zts: bool,
-            want_err: Option<&'static str>,
-            want_http_workers: Option<usize>,
-            want_grpc_workers: Option<usize>,
-        }
-        let cases = [
-            Case {
-                name: "zts keeps multiple pools and configured worker counts",
-                toml: "[http.pool]\nentrypoint = \"a.php\"\nworkers = 4\n\
-                       [grpc]\ndescriptor_set = \"a.binpb\"\n\
-                       [grpc.pool]\nentrypoint = \"g.php\"\nworkers = 3\n",
-                zts: true,
-                want_err: None,
-                want_http_workers: Some(4),
-                want_grpc_workers: Some(3),
-            },
-            Case {
-                name: "nts accepts single http pool with one worker",
-                toml: "[http.pool]\nentrypoint = \"a.php\"\nworkers = 1\n",
-                zts: false,
-                want_err: None,
-                want_http_workers: Some(1),
-                want_grpc_workers: None,
-            },
-            Case {
-                name: "nts clamps single http pool above one worker to one",
-                toml: "[http.pool]\nentrypoint = \"a.php\"\nworkers = 4\n",
-                zts: false,
-                want_err: None,
-                want_http_workers: Some(1),
-                want_grpc_workers: None,
-            },
-            Case {
-                name: "nts clamps single grpc pool above one worker to one",
-                toml: "[grpc]\ndescriptor_set = \"a.binpb\"\n\
-                       [grpc.pool]\nentrypoint = \"g.php\"\nworkers = 3\n",
-                zts: false,
-                want_err: None,
-                want_http_workers: None,
-                want_grpc_workers: Some(1),
-            },
-            Case {
-                name: "nts refuses two pools before binding listeners",
-                toml: "[http.pool]\nentrypoint = \"a.php\"\n\
-                       [grpc]\ndescriptor_set = \"a.binpb\"\n\
-                       [grpc.pool]\nentrypoint = \"g.php\"\n",
-                zts: false,
-                want_err: Some(
-                    "NTS PHP supports one pool; build PHP with --enable-zts for multiple pools",
-                ),
-                want_http_workers: None,
-                want_grpc_workers: None,
-            },
-        ];
-
-        let dir = Path::new("/w");
-        for case in cases {
-            let file: FileConfig = toml::from_str(case.toml).expect(case.name);
-            let mut settings = Settings {
-                http: file
-                    .http
-                    .map(|s| rapira_http::config::settings(s, dir))
-                    .transpose()
-                    .expect(case.name),
-                grpc: file
-                    .grpc
-                    .map(|s| rapira_grpc::config::settings(s, dir))
-                    .transpose()
-                    .expect(case.name),
-                observability: None,
-                server: resolve_server(file.server, dir).expect(case.name),
-                log: resolve_log(file.log).expect(case.name),
-            };
-            let res = apply_nts_fallback(&mut settings, case.zts);
-            match case.want_err {
-                Some(want) => {
-                    let err = res.expect_err(case.name).to_string();
-                    assert_eq!(err, want, "{}", case.name);
-                }
-                None => {
-                    res.expect(case.name);
-                    assert_eq!(
-                        settings.http.as_ref().map(|h| h.pool.workers),
-                        case.want_http_workers,
-                        "{}",
-                        case.name
-                    );
-                    assert_eq!(
-                        settings.grpc.as_ref().map(|g| g.pool.workers),
-                        case.want_grpc_workers,
-                        "{}",
-                        case.name
-                    );
-                }
-            }
-        }
-    }
 
     #[test]
     fn supervisor_transitions_for_run_drain_and_failure() {

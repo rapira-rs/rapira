@@ -165,7 +165,6 @@ fn session_reset_survives_bailing_save_handler() -> anyhow::Result<()> {
 
 /// A second worker reads the unlocked session store as soon as the client gets the writer's response.
 #[test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 fn the_next_request_reads_the_session_of_the_previous_response() -> anyhow::Result<()> {
     struct Case {
         name: &'static str,

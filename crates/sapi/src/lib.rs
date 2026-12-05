@@ -27,7 +27,7 @@ use std::ffi::c_int;
 
 pub use bindings::*;
 pub use context::HttpIdentity;
-pub use engine::{Engine, PhpIni, linked_php_version, zts};
+pub use engine::{Engine, PhpIni, linked_php_version};
 pub use types::{Addr, CgiExchange, CgiResponder, Request};
 pub use watchdog::block_timer_signal;
 

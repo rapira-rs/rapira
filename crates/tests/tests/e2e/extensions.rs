@@ -84,7 +84,6 @@ fn get_browser_uses_browscap_and_isolates_user_agent_requests() {
 
 /// Each worker reads the same browser table across requests.
 #[test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 fn browscap_table_is_shared_and_stable_across_workers() {
     const WORKERS: usize = 3;
     let srv = Spawn::http(Mode::Worker, fixture_path("browscap/browscap-worker.php"))

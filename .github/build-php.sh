@@ -2,10 +2,8 @@
 # Run in the PHP source directory. PHP_PREFIX is the install directory.
 set -eu
 minor=$1
-model=${2:-zts}
 set -- --prefix="$PHP_PREFIX"
 while IFS= read -r flag; do
-    if [ "$model" = nts ] && [ "$flag" = --enable-zts ]; then flag=--disable-zts; fi
     set -- "$@" "$flag"
 done < "$(dirname "$0")/php-configure-flags.txt"
 case "$minor" in

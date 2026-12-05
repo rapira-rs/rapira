@@ -1,4 +1,4 @@
-//! Each APM suite loads its agent through its own php.ini and skips when the library is absent. Linux ZTS CI installs the Datadog tracer.
+//! Each APM suite loads its agent through its own php.ini and skips when the library is absent. Linux CI installs the Datadog tracer.
 
 use std::collections::BTreeSet;
 use std::process::Command;
@@ -8,7 +8,7 @@ use rapira_config::Mode;
 use tests::{StatusBody, poll};
 
 use crate::harness::{
-    Server, Spawn, diagnostics, fan_out, fixture_path, http_get, is_zts, php_extension, slot_line,
+    Server, Spawn, diagnostics, fan_out, fixture_path, http_get, php_extension, slot_line,
     wait_log_contains, wait_serving,
 };
 
@@ -99,7 +99,7 @@ fn assert_no_daemon(srv: &Server) {
 /// Every newrelic MINIT branch returns SUCCESS and all newrelic_* functions register unconditionally, so the pool must keep serving with no daemon and a dummy license.
 #[test]
 fn newrelic_loads_and_the_pool_keeps_serving() {
-    let workers = if is_zts() { 2 } else { 1 };
+    let workers = 2;
     let Some(srv) = newrelic_srv(workers, "") else {
         return;
     };
@@ -248,7 +248,7 @@ fn ddtrace_self_disables_under_the_rapira_sapi() {
 /// The disabled tracer must stay disabled across requests and workers, keep the pool serving, and start no sidecar process.
 #[test]
 fn ddtrace_keeps_the_pool_serving_without_a_sidecar() {
-    let workers = if is_zts() { 2 } else { 1 };
+    let workers = 2;
     let Some(srv) = ddtrace_srv(workers) else {
         return;
     };

@@ -55,13 +55,13 @@ fn a_process_timer_can_only_run_with_one_worker() -> anyhow::Result<()> {
         Case {
             name: "two workers use separate timers",
             workers: 2,
-            run: cfg!(all(php_zts, php_execution_timers)),
+            run: cfg!(php_execution_timers),
             disabled: false,
         },
         Case {
             name: "two workers cannot enable the process timer",
             workers: 2,
-            run: cfg!(all(php_zts, not(php_execution_timers))),
+            run: cfg!(not(php_execution_timers)),
             disabled: true,
         },
     ];
