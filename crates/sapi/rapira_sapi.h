@@ -4,6 +4,7 @@
 // clang-format off
 #include <Zend/zend_exceptions.h>
 #include <Zend/zend_enum.h>
+#include <Zend/zend_fibers.h>
 #include <Zend/zend_interfaces.h>
 #include <main/php.h>
 #include <ext/standard/basic_functions.h>
@@ -82,11 +83,27 @@ typedef struct itimerspec rapira_timer;
 #else
 typedef struct itimerval rapira_timer;
 #endif
-// Stops the timer and writes its old value to saved. Returns true only for a
-// timer with time left. Call it on a PHP thread.
-bool rapira_timer_pause(rapira_timer *saved);
+// Return values of rapira_timer_pause().
+enum {
+    RAPIRA_TIMER_UNARMED = 0,
+    RAPIRA_TIMER_PAUSED = 1,
+    RAPIRA_TIMER_EXPIRED = 2,
+};
+// Stops the timer and writes its old value to saved. Returns
+// RAPIRA_TIMER_PAUSED when time remains, RAPIRA_TIMER_EXPIRED when a positive
+// timeout already hit zero, or RAPIRA_TIMER_UNARMED when no timeout is active.
+int rapira_timer_pause(rapira_timer *saved);
 // Arms the timer again with the value that rapira_timer_pause saved.
 void rapira_timer_resume(const rapira_timer *saved);
+// Returns the remaining time in saved, in nanoseconds.
+uint64_t rapira_timer_remaining_ns(const rapira_timer *saved);
+// Arms the timer again with remaining_ns nanoseconds (clamped to at least 1
+// timer tick when non-zero). Call it on a PHP thread.
+void rapira_timer_resume_ns(uint64_t remaining_ns);
+// Returns true when EG(timed_out) is set on this PHP thread.
+bool rapira_timed_out(void);
+// Returns true when this worker pool uses execution_clock = "cpu".
+bool rapira_is_cpu_clock(void);
 // Moves the execution timer of this thread to the CPU clock of the thread, if
 // the pool of the thread uses the cpu clock. RINIT calls it.
 void rapira_timer_use_cpu_clock(void);
@@ -103,8 +120,6 @@ enum {
 typedef struct {
     zend_class_entry *dispatcher;
     zend_class_entry *info;
-    // the error of receive() and tryReceive() while a unit is unfinalized
-    const char *busy;
 } rapira_plugin;
 
 bool rapira_zts(void);
@@ -122,8 +137,6 @@ void rapira_thread_end(void);
 void rapira_set_dispatcher(int mode, const rapira_plugin *plugin,
                            const char *name, size_t name_len);
 int rapira_current_mode(void);
-// The record is NULL outside dispatcher mode.
-const rapira_plugin *rapira_current_plugin(void);
 // A plugin register function calls it after it assigns the classes of the
 // record. It gives the shared handlers to the Dispatcher and DispatcherInfo
 // classes.

@@ -305,14 +305,14 @@ const OUTCOME_CASES: &[OutcomeCase] = &[
         }),
     },
     OutcomeCase {
-        name: "receive while a call is open",
+        name: "receive(0) while a call is open times out",
         steps: &[Step {
             message: "busy",
             want: Want::Ok("busy"),
         }],
         log: Some(AppResult {
             message: "busy",
-            text: "this worker holds one unit at a time, and its call is unfinalized",
+            text: "Rapira\\Exception\\TimeoutException",
         }),
     },
     OutcomeCase {
@@ -331,7 +331,7 @@ const OUTCOME_CASES: &[OutcomeCase] = &[
         }],
         log: Some(AppResult {
             message: "keep-md",
-            text: "this worker holds one unit at a time, and its call is unfinalized",
+            text: "active=1",
         }),
     },
     OutcomeCase {

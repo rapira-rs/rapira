@@ -8,7 +8,7 @@ use connectrpc::{ConnectError, ErrorCode, ErrorDetail, Protocol};
 use rapira_sapi::callbacks::guard;
 use rapira_sapi::exchange::{add_list, build_address};
 use rapira_sapi::stream;
-use rapira_sapi::work::{Held, HeldPtr};
+use rapira_sapi::work::{BudgetLease, Held, HeldPtr};
 use rapira_sapi::{
     HashTable, IS_OBJECT, IS_STRING, add_next_index_object, object_init_ex, rapira_array_init,
     rapira_ce_already_finalized_error, rapira_ce_work_discarded_exception, rapira_zval_enum_case,
@@ -58,6 +58,10 @@ impl Held for CallState {
                 rapira_ce_grpc_unary_call
             }
         }
+    }
+
+    fn attach_budget(&mut self, lease: BudgetLease) {
+        CallState::attach_budget(self, lease);
     }
 }
 
@@ -269,18 +273,17 @@ unsafe fn read_details(
     }
 }
 
-/// The state keeps the message; the C shell copies it once per call object.
+/// Copies the request message into `memo` and releases the Rust buffer and pool body budget.
 /// # Safety
-/// `held` is the slot of a live call. `len` is writable.
+/// `held` is the slot of a live call. `memo` is writable and IS_UNDEF. The engine is active.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_grpc_message(
-    held: *const HeldPtr,
-    len: *mut usize,
-) -> *const c_char {
-    guard(c"".as_ptr(), || unsafe {
-        let message = &(*(*held).state::<CallState>()).request().message;
-        *len = message.len();
-        zend::ptr_or_empty(message)
+pub unsafe extern "C" fn rapira_rs_grpc_message(held: *const HeldPtr, memo: *mut zval) -> bool {
+    guard(false, || unsafe {
+        let st = &mut *(*held).state::<CallState>();
+        let message = &st.request().message;
+        rapira_sapi::rapira_zval_stringl(memo, zend::ptr_or_empty(message), message.len());
+        st.release_message();
+        true
     })
 }
 

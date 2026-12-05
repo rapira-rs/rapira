@@ -27,6 +27,7 @@ mod lifecycle;
 mod listeners;
 mod logging;
 mod mode;
+mod multi_unit;
 mod objects;
 mod observability;
 mod observer_teardown_tests;

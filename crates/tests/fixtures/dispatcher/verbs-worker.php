@@ -38,15 +38,6 @@ try {
             $ex->writeBody(implode(';', $out));
             continue;
         }
-        if ($probe === 'busy') {
-            try {
-                $d->receive(0);
-            } catch (\Error $e) {
-                $out[] = 'busy:' . $e->getMessage();
-            }
-            $ex->writeBody(implode(';', $out));
-            continue;
-        }
         if ($probe === 'value-errors') {
             foreach ([99, 600] as $code) {
                 try {
@@ -90,10 +81,13 @@ try {
             continue;
         }
         if ($probe === 'verb-edges') {
+            if ($d->tryReceive() === null) {
+                $out[] = 'try-null';
+            }
             try {
-                $d->tryReceive();
-            } catch (\Error) {
-                $out[] = 'try-busy';
+                $d->receive(0);
+            } catch (\Rapira\Exception\TimeoutException $e) {
+                $out[] = $e::class;
             }
             try {
                 $d->receive(-2);

@@ -84,6 +84,13 @@ impl Unit {
         clear_interrupt
     }
 
+    /// Updates `since` only when currently active; never clears interrupted or blocked state.
+    fn refresh(&mut self, last_activity_ms: u64) {
+        if let Self::Active(since) = self {
+            *since = last_activity_ms;
+        }
+    }
+
     /// Evaluates deadline escalation at `(now_ms, now)` without side effects on signals or process exit.
     fn check_deadline(
         &mut self,
@@ -115,6 +122,7 @@ struct Worker {
     index: usize,
     timeout: Duration,
     interrupt: Interrupt,
+    thread: thread::Thread,
     wake: watch::Sender<bool>,
     unit: Unit,
 }
@@ -156,6 +164,7 @@ pub(crate) unsafe fn enter(pool: Arc<Pool>, index: usize, timeout: Duration) -> 
             timeout,
             // SAFETY: called on this PHP thread after `rapira_thread_start`, before `Guard` drops.
             interrupt: unsafe { rapira_watchdog_capture() },
+            thread: thread::current(),
             wake: watch::Sender::new(false),
             unit: Unit::Idle,
         }));
@@ -185,6 +194,15 @@ impl Drop for Guard {
 
 pub(crate) fn arm(last_activity_ms: u64) {
     set_unit(Unit::Active(last_activity_ms));
+}
+
+/// Extends an active watchdog deadline on multi-unit progress without clearing pending interrupts.
+pub(crate) fn refresh(last_activity_ms: u64) {
+    LOCAL.with_borrow(|slot| {
+        if let Some(slot) = slot {
+            slot.lock().unwrap().unit.refresh(last_activity_ms);
+        }
+    });
 }
 
 pub(crate) fn clear() {
@@ -225,6 +243,7 @@ impl Worker {
                 // SAFETY: `self` is locked under `WORKERS`, so the target worker thread has not exited `Guard::drop`.
                 unsafe { rapira_watchdog_fire(&self.interrupt) };
                 self.wake.send_replace(true);
+                self.thread.unpark();
                 warn!(target: "rapira", "{pool}.pool.request_terminate_timeout_secs exceeded on worker {index} ({timeout:?}); interrupting the request");
             }
             Escalation::Blocked { all_blocked } => {
@@ -419,5 +438,44 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn refresh_extends_only_active_units_and_keeps_interrupts() {
+        let t0 = Instant::now();
+        let blocked = AtomicUsize::new(0);
+
+        let mut active = Unit::Active(1_000);
+        active.refresh(2_500);
+        assert_eq!(
+            active.check_deadline(4_000, t0, Duration::from_secs(2), &blocked, 1),
+            Escalation::None,
+            "refreshed active unit should not time out before new deadline"
+        );
+        assert_eq!(
+            active.check_deadline(4_500, t0, Duration::from_secs(2), &blocked, 1),
+            Escalation::Interrupt,
+            "refreshed active unit should time out at new deadline"
+        );
+
+        let mut interrupted = Unit::Interrupted(t0);
+        interrupted.refresh(9_999);
+        assert!(interrupted.interrupted());
+        assert_eq!(
+            interrupted.check_deadline(9_999, t0 + GRACE, Duration::from_secs(2), &blocked, 2),
+            Escalation::Blocked { all_blocked: false },
+            "refresh must not clear an interrupted unit"
+        );
+
+        let mut stuck = Unit::Blocked;
+        stuck.refresh(9_999);
+        assert!(stuck.interrupted());
+
+        let mut idle = Unit::Idle;
+        idle.refresh(9_999);
+        assert_eq!(
+            idle.check_deadline(99_999, t0, Duration::from_secs(1), &blocked, 1),
+            Escalation::None
+        );
     }
 }
