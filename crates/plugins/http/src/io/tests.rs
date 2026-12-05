@@ -432,13 +432,19 @@ async fn track_body_and_request_scope_lifecycle() {
                 chunk_tx
                     .try_send(Chunk::Data(Bytes::from_static(b"hello")))
                     .unwrap();
-                let (cl, truncated) = match case.kind {
-                    Kind::StreamExactLen => (Some(5), false),
-                    Kind::StreamEndClean => (None, false),
-                    Kind::StreamAbort => (None, true),
+                let cl = match case.kind {
+                    Kind::StreamExactLen => {
+                        chunk_tx.try_send(Chunk::End).unwrap();
+                        Some(5)
+                    }
+                    Kind::StreamEndClean => {
+                        chunk_tx.try_send(Chunk::End).unwrap();
+                        None
+                    }
+                    Kind::StreamAbort => None,
                     _ => unreachable!(),
                 };
-                chunk_tx.try_send(Chunk::End { truncated }).unwrap();
+                drop(chunk_tx);
                 let mut head = ResponseHead::new(200);
                 head.known_len = cl;
                 let res = build_php_response(

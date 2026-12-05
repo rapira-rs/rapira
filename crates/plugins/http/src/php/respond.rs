@@ -321,7 +321,7 @@ pub(super) unsafe fn seal(st: &mut ExchangeState) {
     st.phase = Phase::Sealed;
     record(Event::Handled { errored: false });
     if let Some(mut responder) = st.responder.take() {
-        unsafe { responder.finish(false) };
+        unsafe { responder.finish() };
     }
 }
 

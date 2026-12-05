@@ -19,7 +19,7 @@
     "rapira_sapi_getenv",
     "rapira_vfs_set_cwd_from_script", "rapira_vfs_get_stat",
     // Each worker reads its dispatcher record. The engine writes the register functions before MINIT.
-    "rapira_plugin", "rapira_current_plugin",
+    "rapira_plugin",
     "rapira_plugin_registers", "rapira_plugin_register_count",
     // the FOREACH macros are header-only, so the array walk uses the exported position API
     "zend_hash_internal_pointer_reset_ex", "zend_hash_get_current_key_ex",
@@ -38,7 +38,10 @@
     // SG, EG, PG and CG are macros that read a thread-local struct on ZTS, so wrapper.c has accessors
     "rapira_sg", "rapira_eg", "rapira_pg", "rapira_cg",
     // A park pauses the execution timer through these functions (module.c). rapira_timer is the native timer type of the build.
+    "RAPIRA_TIMER_UNARMED", "RAPIRA_TIMER_PAUSED", "RAPIRA_TIMER_EXPIRED",
     "rapira_timer", "rapira_timer_pause", "rapira_timer_resume",
+    "rapira_timer_remaining_ns", "rapira_timer_resume_ns",
+    "rapira_timed_out", "rapira_is_cpu_clock",
     // array_init_size is a macro, so wrapper.c has the rapira_array_init shim
     "rapira_array_init",
     // zend_array_is_list is inline, so wrapper.c has the rapira_array_is_list shim

@@ -1,7 +1,7 @@
 use super::*;
-use crate::work::Held;
+use crate::work::{BudgetLease, Held};
 
-struct Probe;
+struct Probe(Option<BudgetLease>);
 
 impl Held for Probe {
     fn settled(&self) -> bool {
@@ -16,10 +16,13 @@ impl Held for Probe {
     fn class(&self) -> *mut crate::zend_class_entry {
         std::ptr::null_mut()
     }
+    fn attach_budget(&mut self, lease: BudgetLease) {
+        self.0 = Some(lease);
+    }
 }
 
 fn probe() -> Unit {
-    Unit::Dispatcher(Box::new(Probe))
+    Unit::Dispatcher(Box::new(Probe(None)))
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -403,4 +406,226 @@ fn pull_to_shed_respects_readiness_reload_and_close() {
             case.name
         );
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dispatcher_budget_lease_holds_budget_until_unit_drops() {
+    let (queue, intake) = PoolQueue::new();
+    let slot = queue.worker_slot();
+
+    intake.submit(probe(), BODY_BUDGET).await.unwrap();
+    let pulled = slot.recv(Duration::ZERO);
+    assert!(matches!(pulled, Pull::Unit(_)));
+
+    // Budget stays reserved while the pulled dispatcher unit still holds its lease.
+    assert_eq!(intake.submit(probe(), 1).await, Err(Refused::OverBudget));
+
+    drop(pulled);
+    assert_eq!(intake.submit(probe(), BODY_BUDGET).await, Ok(()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn poll_control_and_is_closed_track_reload_and_intake_drain() {
+    let (queue, intake) = PoolQueue::new();
+    let slot = queue.worker_slot();
+    assert!(slot.poll_control().is_none());
+    assert!(!slot.is_closed());
+
+    intake.submit(probe(), 0).await.unwrap();
+    drop(intake);
+    // Intake is closed, but one queued unit remains.
+    assert!(slot.poll_control().is_none());
+    assert!(!slot.is_closed());
+
+    queue.reload();
+    assert!(matches!(slot.poll_control(), Some(Pull::Reload)));
+    assert!(slot.poll_control().is_none());
+
+    assert!(matches!(slot.recv(Duration::ZERO), Pull::Unit(_)));
+    assert!(matches!(slot.poll_control(), Some(Pull::Closed)));
+    assert!(slot.is_closed());
+
+    let (queue2, _intake2) = PoolQueue::new();
+    let slot2 = queue2.worker_slot();
+    queue2.close();
+    assert!(matches!(slot2.poll_control(), Some(Pull::Closed)));
+    assert!(slot2.is_closed());
+}
+
+#[test]
+fn try_recv_busy_yields_to_idle_peers_until_queue_exceeds_peers() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (queue, intake) = PoolQueue::new();
+    let busy = queue.worker_slot();
+    let idle = queue.worker_slot();
+    let (got_tx, got_rx) = bounded(1);
+
+    let peer = thread::spawn(move || {
+        let pull = idle.recv(Duration::from_secs(2));
+        let _ = got_tx.send(matches!(pull, Pull::Unit(_)));
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while queue.idle_or_waking.0.load(Ordering::Acquire) < 1 {
+        assert!(Instant::now() < deadline, "peer worker never entered idle");
+        thread::yield_now();
+    }
+
+    // With 1 idle peer and 1 queued unit, busy worker yields and lets the idle peer take it.
+    rt.block_on(intake.submit(probe(), 0)).unwrap();
+    assert!(matches!(busy.try_recv_busy(), Pull::NoUnit));
+    assert_eq!(
+        got_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    peer.join().unwrap();
+
+    // With 1 idle peer and 2 queued units (queued > peers > 0), busy worker takes one and wakes the peer for the other.
+    let idle2 = queue.worker_slot();
+    let (got2_tx, got2_rx) = bounded(1);
+    let peer2 = thread::spawn(move || {
+        let pull = idle2.recv(Duration::from_secs(2));
+        let _ = got2_tx.send(matches!(pull, Pull::Unit(_)));
+    });
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while queue.idle_or_waking.0.load(Ordering::Acquire) < 1 {
+        assert!(
+            Instant::now() < deadline2,
+            "second peer worker never entered idle"
+        );
+        thread::yield_now();
+    }
+    rt.block_on(intake.submit(probe(), 0)).unwrap();
+    rt.block_on(intake.submit(probe(), 0)).unwrap();
+    // Wait briefly so at most one unit was taken by peer2 before busy tries, or push two while peer2 is waking.
+    let busy_pull = busy.try_recv_busy();
+    assert_eq!(
+        got2_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    peer2.join().unwrap();
+    if matches!(busy_pull, Pull::NoUnit) {
+        // Peer woke and drained first; drain the remaining unit directly.
+        assert!(matches!(busy.try_recv_busy(), Pull::Unit(_)));
+    } else {
+        assert!(matches!(busy_pull, Pull::Unit(_)));
+    }
+
+    // With 0 idle peers, busy worker pulls immediately.
+    rt.block_on(intake.submit(probe(), 0)).unwrap();
+    assert!(matches!(busy.try_recv_busy(), Pull::Unit(_)));
+
+    // Control events (Reload) preempt peer yielding even when an idle peer is parked.
+    let idle3 = queue.worker_slot();
+    let (reload_tx, reload_rx) = bounded(1);
+    let peer3 = thread::spawn(move || {
+        let _ = reload_tx.send(matches!(idle3.recv(Duration::from_secs(2)), Pull::Reload));
+    });
+    let deadline3 = Instant::now() + Duration::from_secs(2);
+    while queue.idle_or_waking.0.load(Ordering::Acquire) < 1 {
+        assert!(Instant::now() < deadline3, "third peer never entered idle");
+        thread::yield_now();
+    }
+    queue.reload();
+    assert!(matches!(busy.try_recv_busy(), Pull::Reload));
+    assert_eq!(
+        reload_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    peer3.join().unwrap();
+}
+
+#[test]
+fn recv_interruptible_returns_no_unit_on_timeout_expiry() {
+    let (queue, _intake) = PoolQueue::new();
+    let slot = queue.worker_slot();
+    assert!(matches!(
+        slot.recv_interruptible(Duration::from_millis(20), || false),
+        Pull::NoUnit
+    ));
+    assert_eq!(queue.waiter_count.0.load(Ordering::Relaxed), 0);
+    assert_eq!(queue.idle_or_waking.0.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn recv_interruptible_wakes_on_unpark_and_clears_waiter_lists() {
+    let (queue, _intake) = PoolQueue::new();
+    let slot = queue.worker_slot();
+    let flag = Arc::new(AtomicBool::new(false));
+    let flag_bg = Arc::clone(&flag);
+    let (tid_tx, tid_rx) = bounded(1);
+    let (res_tx, res_rx) = bounded(1);
+
+    let worker = thread::spawn(move || {
+        let _ = tid_tx.send(thread::current());
+        let pull =
+            slot.recv_interruptible(Duration::from_secs(5), || flag_bg.load(Ordering::Acquire));
+        let _ = res_tx.send(matches!(pull, Pull::Interrupted));
+    });
+    let handle = tid_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while queue.waiter_count.0.load(Ordering::Relaxed) < 1 {
+        assert!(Instant::now() < deadline, "worker never parked");
+        thread::yield_now();
+    }
+
+    flag.store(true, Ordering::Release);
+    handle.unpark();
+
+    assert_eq!(
+        res_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    worker.join().unwrap();
+    assert_eq!(queue.waiter_count.0.load(Ordering::Relaxed), 0);
+    assert_eq!(queue.idle_or_waking.0.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn recv_interruptible_hands_off_queued_unit_to_idle_peer() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (queue, intake) = PoolQueue::new();
+    let idle = queue.worker_slot();
+    let busy = queue.worker_slot();
+    let flag = Arc::new(AtomicBool::new(false));
+    let flag_bg = Arc::clone(&flag);
+    let (idle_tx, idle_rx) = bounded(1);
+    let (busy_tx, busy_rx) = bounded(1);
+
+    let idle_thread = thread::spawn(move || {
+        let _ = idle_tx.send(matches!(idle.recv(Duration::from_secs(2)), Pull::Unit(_)));
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while queue.waiter_count.0.load(Ordering::Relaxed) < 1 {
+        assert!(Instant::now() < deadline, "idle peer never parked");
+        thread::yield_now();
+    }
+
+    // LIFO stack places busy above idle so submit wakes busy first.
+    let busy_thread = thread::spawn(move || {
+        let pull =
+            busy.recv_interruptible(Duration::from_secs(5), || flag_bg.load(Ordering::Acquire));
+        let _ = busy_tx.send(matches!(pull, Pull::Interrupted));
+    });
+    while queue.waiter_count.0.load(Ordering::Relaxed) < 2 {
+        assert!(Instant::now() < deadline, "busy waiter never parked");
+        thread::yield_now();
+    }
+
+    flag.store(true, Ordering::Release);
+    rt.block_on(intake.submit(probe(), 0)).unwrap();
+
+    assert_eq!(
+        busy_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    assert_eq!(
+        idle_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    busy_thread.join().unwrap();
+    idle_thread.join().unwrap();
 }

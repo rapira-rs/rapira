@@ -168,6 +168,11 @@ impl MultipartBody {
             .iter()
             .map(move |&group| HeaderRef { body: self, group })
     }
+
+    /// Drops parsed field bytes and metadata, returning only the spooled upload files to keep alive until finalize or drop.
+    pub(crate) fn into_spools(self) -> Vec<SpooledFile> {
+        self.files.into_iter().map(|f| f.file).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

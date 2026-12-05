@@ -46,6 +46,20 @@ pub(crate) enum Pull {
     Closed,
     /// No unit arrived within the wait.
     NoUnit,
+    /// A timeout or watchdog interrupt ended a wait while units remain unsettled.
+    Interrupted,
+}
+
+/// Keeps reserved `BODY_BUDGET` bytes accounted until unread Rust request bytes drop or copy into PHP.
+pub struct BudgetLease {
+    queue: Arc<PoolQueue>,
+    bytes: u32,
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        self.queue.limits.release_budget(self.bytes);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,10 +176,9 @@ impl Limits {
         }
     }
 
-    /// Releases one slot and `budget_bytes` after a worker removes an entry from the channel.
+    /// Releases one queue slot after a worker removes an entry from the channel.
     #[inline]
-    fn release(&self, budget_bytes: u32) {
-        self.release_budget(budget_bytes);
+    fn release_slot(&self) {
         self.slots_avail.0.fetch_add(1, Ordering::SeqCst);
         if self.slot_waiters.0.load(Ordering::SeqCst) > 0 {
             self.slot_notify.0.notify_one();
@@ -251,6 +264,8 @@ pub struct PoolQueue {
     limits: Limits,
     /// Total parked threads (`idle.len() + shedders.len()`). Checked lock-free after a `SeqCst` fence on submit.
     waiter_count: CachePadded<AtomicUsize>,
+    /// Idle or waking worker threads (`idle.len() + waking`, excluding failed-boot shedders).
+    idle_or_waking: CachePadded<AtomicUsize>,
     waiters: CachePadded<Mutex<Waiters>>,
 }
 
@@ -267,6 +282,7 @@ impl PoolQueue {
             pool_ready: AtomicBool::new(false),
             limits: Limits::new(),
             waiter_count: CachePadded(AtomicUsize::new(0)),
+            idle_or_waking: CachePadded(AtomicUsize::new(0)),
             waiters: CachePadded(Mutex::new(Waiters::default())),
         });
         let intake = Intake {
@@ -340,6 +356,9 @@ impl PoolQueue {
             waiters.idle.len() + waiters.shedders.len(),
             Ordering::Relaxed,
         );
+        self.idle_or_waking
+            .0
+            .store(waiters.idle.len() + waiters.waking, Ordering::Release);
     }
 
     fn enter(&self, kind: WaitKind, worker: &Thread) {
@@ -367,6 +386,7 @@ impl PoolQueue {
             }
             None if matches!(kind, WaitKind::Idle) => {
                 waiters.waking = waiters.waking.saturating_sub(1);
+                self.update_waiter_count(&waiters);
             }
             None => {}
         }
@@ -478,10 +498,70 @@ pub(crate) struct WorkerSlot {
 impl WorkerSlot {
     #[inline]
     fn try_recv_unit(&self) -> Result<Unit, TryRecvError> {
-        self.rx.try_recv().map(|entry| {
-            self.queue.limits.release(entry.budget_bytes);
+        self.rx.try_recv().map(|mut entry| {
+            self.queue.limits.release_slot();
+            if entry.budget_bytes > 0 {
+                match &mut entry.unit {
+                    Unit::Cgi(_) => self.queue.limits.release_budget(entry.budget_bytes),
+                    Unit::Dispatcher(held) => held.attach_budget(BudgetLease {
+                        queue: Arc::clone(&self.queue),
+                        bytes: entry.budget_bytes,
+                    }),
+                }
+            }
             entry.unit
         })
+    }
+
+    /// Checks closed and reload control state without removing a unit from the channel.
+    #[inline]
+    pub(crate) fn poll_control(&self) -> Option<Pull> {
+        if self.queue.force_closed.load(Ordering::Acquire) {
+            return Some(Pull::Closed);
+        }
+        let reload = self.queue.reload_gen.load(Ordering::Acquire);
+        if reload > self.seen_reload.get() {
+            self.seen_reload.set(reload);
+            self.handoff_remaining();
+            return Some(Pull::Reload);
+        }
+        if self.queue.intake_closed.load(Ordering::Acquire) && self.rx.is_empty() {
+            return Some(Pull::Closed);
+        }
+        None
+    }
+
+    /// True when no more units can ever arrive from this queue.
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.queue.force_closed.load(Ordering::Acquire)
+            || (self.queue.intake_closed.load(Ordering::Acquire) && self.rx.is_empty())
+    }
+
+    /// Non-blocking pull for a worker that already holds unsettled units: yields to idle or waking peers so bursts spread across ZTS threads first.
+    #[inline]
+    pub(crate) fn try_recv_busy(&self) -> Pull {
+        if let Some(ctrl) = self.poll_control() {
+            return ctrl;
+        }
+        let peers = self.queue.idle_or_waking.0.load(Ordering::Acquire);
+        if peers > 0 {
+            let queued = self.rx.len();
+            if queued <= peers {
+                if queued > 0 {
+                    self.queue.wake_for_unit(queued);
+                }
+                return Pull::NoUnit;
+            }
+        }
+        match self.try_recv_unit() {
+            Ok(unit) => {
+                self.handoff_remaining();
+                Pull::Unit(unit)
+            }
+            Err(TryRecvError::Disconnected) => Pull::Closed,
+            Err(TryRecvError::Empty) => Pull::NoUnit,
+        }
     }
 
     /// Checks control state, then takes a queued unit if ready. When `SHED` is true, pulls units only while no worker is ready.
@@ -529,8 +609,27 @@ impl WorkerSlot {
             return Pull::NoUnit;
         }
         idle_wait(timeout, |t| {
-            self.wait_loop::<false>(Instant::now().checked_add(t))
+            self.wait_loop::<false>(Instant::now().checked_add(t), &|| false)
         })
+    }
+
+    /// Pulls the next event while the worker holds unsettled units, returning `Pull::Interrupted` when `interrupted` becomes true.
+    pub(crate) fn recv_interruptible(
+        &self,
+        timeout: Duration,
+        interrupted: impl Fn() -> bool,
+    ) -> Pull {
+        if interrupted() {
+            return Pull::Interrupted;
+        }
+        if let Some(pull) = self.take::<false>() {
+            self.handoff_remaining();
+            return pull;
+        }
+        if timeout.is_zero() {
+            return Pull::NoUnit;
+        }
+        self.wait_loop::<false>(Instant::now().checked_add(timeout), &interrupted)
     }
 
     /// Waits during a failed-boot backoff window, pulling queued units to shed only while no peer worker is ready.
@@ -544,18 +643,30 @@ impl WorkerSlot {
             return Pull::NoUnit;
         }
         idle_wait(rem, |t| {
-            self.wait_loop::<true>(Some(deadline.min(Instant::now() + t)))
+            self.wait_loop::<true>(Some(deadline.min(Instant::now() + t)), &|| false)
         })
     }
 
     #[cold]
-    fn wait_loop<const SHED: bool>(&self, deadline: Option<Instant>) -> Pull {
+    fn wait_loop<const SHED: bool>(
+        &self,
+        deadline: Option<Instant>,
+        interrupted: &impl Fn() -> bool,
+    ) -> Pull {
         let kind = if SHED { WaitKind::Shed } else { WaitKind::Idle };
         let me = thread::current();
         loop {
+            if !SHED && interrupted() {
+                self.handoff_remaining();
+                return Pull::Interrupted;
+            }
             self.queue.enter(kind, &me);
-            // A unit, reload, or readiness change can arrive between the last check and entering the waiter list.
-            let mut got = self.take::<SHED>();
+            // A unit, reload, readiness change, or interrupt can arrive between the last check and entering the waiter list.
+            let mut got = if !SHED && interrupted() {
+                Some(Pull::Interrupted)
+            } else {
+                self.take::<SHED>()
+            };
             let mut expired = false;
             if got.is_none() {
                 match deadline {
@@ -573,7 +684,11 @@ impl WorkerSlot {
             }
             self.queue.leave(kind, &me);
             if got.is_none() {
-                got = self.take::<SHED>();
+                got = if !SHED && interrupted() {
+                    Some(Pull::Interrupted)
+                } else {
+                    self.take::<SHED>()
+                };
             }
             match got {
                 Some(pull) => {

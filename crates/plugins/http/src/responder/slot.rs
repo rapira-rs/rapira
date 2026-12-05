@@ -289,7 +289,7 @@ pub(crate) enum Start {
 pub(crate) enum Chunk {
     Data(Bytes),
     File { file: File, offset: u64, len: u64 },
-    End { truncated: bool },
+    End,
 }
 
 /// PHP-side response sink for both dispatcher mode (`ExchangeState`) and classic/worker mode (`CgiResponder`).
@@ -403,9 +403,9 @@ impl HttpResponder {
 
     /// # Safety
     /// Must run on a PHP worker thread inside the Tokio handle context (`rapira_sapi::stream::send`).
-    pub(crate) unsafe fn finish(&mut self, truncated: bool) {
+    pub(crate) unsafe fn finish(&mut self) {
         if let Some(tx) = self.stream.take() {
-            let _ = unsafe { rapira_sapi::stream::send(&tx, Chunk::End { truncated }, None) };
+            let _ = unsafe { rapira_sapi::stream::send(&tx, Chunk::End, None) };
         }
     }
 

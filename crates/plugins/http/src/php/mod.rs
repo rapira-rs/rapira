@@ -13,14 +13,14 @@ use rapira_sapi::callbacks::guard;
 use rapira_sapi::exchange::{build_address, ip_text};
 use rapira_sapi::pool::{Event, record};
 use rapira_sapi::types::{Addr, Request};
-use rapira_sapi::work::{Held, HeldPtr};
+use rapira_sapi::work::{BudgetLease, Held, HeldPtr};
 use rapira_sapi::{
     HashTable, IS_ARRAY, IS_STRING, add_next_index_object, object_init_ex, rapira_array_init,
     rapira_ce_already_finalized_error, rapira_ce_work_discarded_exception, rapira_plugin, zend,
     zend_class_entry, zval,
 };
 
-use crate::multipart::{HeaderRef, MultipartBody, UploadedFile};
+use crate::multipart::{HeaderRef, MultipartBody, SpooledFile, UploadedFile};
 use crate::responder::HttpResponder;
 
 mod headers;
@@ -126,13 +126,23 @@ pub fn uri_abs(req: &Request) -> String {
     out
 }
 
+/// Multipart storage for an exchange: full parsed body until `getRequest()` copies it into PHP, then only spooled upload files until finalize or drop.
+enum Multipart {
+    None,
+    Parsed(Box<MultipartBody>),
+    Spools(Vec<SpooledFile>),
+}
+
 pub struct ExchangeState {
     // The multipart field comes before responder, so the drop in declaration order unlinks the spool files before the responder signals completion.
-    multipart: Option<Box<MultipartBody>>,
-    req: Request,
+    multipart: Multipart,
+    /// Cleared after `getRequest()` memoizes the PHP `Request` object.
+    req: Option<Request>,
     responder: Option<HttpResponder>,
     /// The first `getRequest()` fills it. The state keeps the owned `$uri` because a Zend OOM bailout longjmps through the builder frame, so that frame holds no values with Drop glue.
     uri_abs: Option<String>,
+    /// Reserved pool body-budget bytes held until `getRequest()` copies into PHP or the unit drops.
+    budget: Option<BudgetLease>,
     phase: Phase,
     declared_cl: Option<u64>,
     /// The bytes accepted toward `declared_cl`. Bodiless units count too, so a HEAD handler gets the same errors.
@@ -150,10 +160,11 @@ impl ExchangeState {
         let bodiless = req.method == "HEAD";
 
         Self {
-            multipart,
-            req,
+            multipart: multipart.map_or(Multipart::None, Multipart::Parsed),
+            req: Some(req),
             responder: Some(responder),
             uri_abs: None,
+            budget: None,
             phase: Phase::Open,
             declared_cl: None,
             sent_body: 0,
@@ -162,22 +173,41 @@ impl ExchangeState {
     }
 
     fn unlink_spools(&mut self) {
-        if let Some(body) = &mut self.multipart {
-            for f in &mut body.files {
-                f.file.unlink();
+        match &mut self.multipart {
+            Multipart::None => {}
+            Multipart::Parsed(body) => {
+                for f in &mut body.files {
+                    f.file.unlink();
+                }
+            }
+            Multipart::Spools(files) => {
+                for f in files {
+                    f.unlink();
+                }
             }
         }
     }
 
-    /// The seal of a unit that PHP does not answer. Sends `status` when no head was sent, else truncates the wire stream.
+    /// Drops Rust request storage and releases the pool body budget after `getRequest()` copies them into PHP.
+    pub(super) fn release_request(&mut self) {
+        self.req = None;
+        self.uri_abs = None;
+        if let Multipart::Parsed(body) = std::mem::replace(&mut self.multipart, Multipart::None) {
+            let spools = body.into_spools();
+            if !spools.is_empty() {
+                self.multipart = Multipart::Spools(spools);
+            }
+        }
+        self.budget = None;
+    }
+
+    /// Seals a unit that PHP did not answer. Sends `status` before the head goes out; after that, dropping the responder aborts the stream without blocking.
     fn fail(&mut self, status: u16) {
         self.unlink_spools();
         let Some(mut responder) = self.responder.take() else {
             return;
         };
-        if matches!(self.phase, Phase::Sent) {
-            unsafe { responder.finish(true) };
-        } else {
+        if !matches!(self.phase, Phase::Sent) {
             responder.send_error(status);
         }
     }
@@ -214,5 +244,9 @@ impl Held for ExchangeState {
     fn class(&self) -> *mut zend_class_entry {
         // SAFETY: MINIT sets the class entry before any worker starts.
         unsafe { rapira_ce_http_exchange }
+    }
+
+    fn attach_budget(&mut self, lease: BudgetLease) {
+        self.budget = Some(lease);
     }
 }

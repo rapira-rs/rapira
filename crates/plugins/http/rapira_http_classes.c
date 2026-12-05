@@ -13,10 +13,7 @@ zend_class_entry *rapira_ce_http_file_not_sendable_exception;
 zend_class_entry *rapira_ce_http_exchange;
 
 // The plugin record. Plugin::dispatcher() returns its address (src/lib.rs).
-rapira_plugin rapira_http_plugin = {
-    .busy = "this worker holds one unit at a time, and its "
-            "Rapira\\Http\\Exchange is unfinalized; finalize it first",
-};
+rapira_plugin rapira_http_plugin;
 
 ZEND_METHOD(Rapira_Internal_Http_DispatcherInfo, serverName) {
     ZEND_PARSE_PARAMETERS_NONE();

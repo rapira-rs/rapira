@@ -137,6 +137,14 @@ impl Pool {
         self.queue.sync_ready(|| self.ready());
     }
 
+    /// Refreshes worker activity timestamp and active watchdog deadline without clearing pending interrupts.
+    #[inline]
+    pub(crate) fn refresh_activity(&self, index: usize) {
+        let now = now_millis();
+        crate::watchdog::refresh(now);
+        self.workers[index].last_activity_ms.store(now, Relaxed);
+    }
+
     /// Records an event for worker `index` directly without reading thread-local state.
     #[inline]
     pub(crate) fn record_worker(&self, index: usize, event: Event) {
@@ -257,11 +265,15 @@ pub enum Event {
 
 /// Records an event of the worker that runs on the calling thread.
 pub fn record(event: Event) {
+    let settled = matches!(event, Event::Handled { .. });
     BOUND.with_borrow(|bound| {
         if let Some(Bound { pool, index }) = bound {
             pool.record_worker(*index, event);
         }
     });
+    if settled {
+        crate::worker::on_unit_settled();
+    }
 }
 
 /// Monotonic milliseconds from the first call in this process.
