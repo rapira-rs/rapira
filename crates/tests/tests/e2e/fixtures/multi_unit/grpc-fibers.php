@@ -88,6 +88,7 @@ try {
                     $first->respond($gen);
                 });
                 $fiber->start();
+                \Rapira\log("guard-ready-{$cmd}");
 
                 // Pull the second streaming call while the first generator is suspended inside $fiber.
                 $second = $d->receive();

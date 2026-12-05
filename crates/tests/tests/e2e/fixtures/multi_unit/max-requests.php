@@ -24,7 +24,8 @@ try {
                 usleep(1_000);
             }
         }
-        // Wait until request #4 is queued, then confirm tryReceive() throws ClosedException at quota 3.
+        // Signal readiness once all 3 quota units are held, then wait for request #4 to queue.
+        \Rapira\log('held-3');
         $deadline = microtime(true) + 5.0;
         while ($d->getInfo()->pendingCount() < 1 && microtime(true) < $deadline) {
             usleep(1_000);

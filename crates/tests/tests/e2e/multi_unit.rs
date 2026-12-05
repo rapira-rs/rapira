@@ -1,14 +1,20 @@
+#[cfg(not(target_os = "macos"))]
 use std::io::{Read, Write};
+#[cfg(not(target_os = "macos"))]
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_os = "macos"))]
+use std::time::Instant;
 
 use http::Method;
 use rapira_config::Mode;
 use serde_json::Value;
 use tests::grpc::{Conn as GrpcConn, ECHO_PATH, Fields, WATCH_PATH, Wire, envelope, envelopes};
 use tests::wire::submit;
-use tests::{StatusBody, drain, drain_resp_deadline, fixture, poll, req, server_log};
+use tests::{StatusBody, drain, poll, req, server_log};
+#[cfg(not(target_os = "macos"))]
+use tests::{drain_resp_deadline, fixture};
 
 use crate::harness::{
     Conn, Head, Server, Spawn, diagnostics, fixture_path, http_get, listen, signal, slot_line,
@@ -75,8 +81,11 @@ fn count_fiber_stack_vmas(pid: u32) -> usize {
             continue;
         };
         let size = end.saturating_sub(start);
-        // An anonymous mapping has 5 whitespace fields (no pathname column).
-        let is_anon = parts.nth(3).is_none();
+        // Linux 5.17+ labels Fiber C stacks with `[anon:zend_fiber_stack]`.
+        let is_anon = match parts.nth(3) {
+            None => true,
+            Some(name) => name.starts_with("[anon:"),
+        };
         if is_anon && perms == "rw-p" && prev_guard_end == Some(start) && size >= (2 << 20) {
             count += 1;
         }
@@ -207,8 +216,11 @@ async fn concurrent_grpc_fibers_and_running_generator_guard() -> anyhow::Result<
             conn.send(Method::POST, WATCH_PATH, GRPC, &envelope(&echo_proto(cmd)))
                 .await
         });
-        // Give the first call a head start so it enters Fiber::suspend() before the second arrives.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Wait until the first streaming Fiber suspended inside its generator before sending the second call.
+        let log_file = srv.log_file();
+        let ready_tag = format!("guard-ready-{cmd}");
+        tokio::task::spawn_blocking(move || server_log::wait_app_record(&log_file, &ready_tag))
+            .await?;
         let second = tokio::spawn(async move {
             let mut conn = GrpcConn::open(&a2, Wire::H2).await?;
             conn.send(
@@ -333,12 +345,14 @@ fn max_requests_with_concurrent_units_respects_quota_and_recycles() -> anyhow::R
         fixture_path("multi_unit/max-requests.php"),
     )
     .http_pool("max_requests = 2")
+    .json_log()
     .spawn();
 
     let r1 = submit(srv.addr, req("/?i=1"))?;
     let r2 = submit(srv.addr, req("/?i=2"))?;
     let r3 = submit(srv.addr, req("/?i=3"))?;
-    // Queue request #4 while 1..3 are held in cycle 1; cycle 1 must throw ClosedException instead of pulling #4.
+    // Wait until all 3 quota units are held before queuing request #4 so #4 cannot race #1..#3.
+    server_log::wait_app_record(&srv.log_file(), "held-3");
     let r4 = submit(srv.addr, req("/?single=1"))?;
 
     let b1 = drain(r1);
@@ -751,6 +765,13 @@ fn busy_blocking_receive_handles_timeout_arrival_cpu_clock_and_reload() -> anyho
     // Timeout expiry restores the remaining wall-clock budget so a subsequent spin still times out.
     let mut spin_rx = submit(srv.addr, req("/?mode=busy-timed-timeout&spin=1"))?;
     server_log::wait_app_record(&srv.log_file(), "timed-out");
+    let timed_contexts = server_log::app_contexts(&srv.log_file(), "timed-out");
+    assert_eq!(timed_contexts.len(), 1, "got {timed_contexts:?}");
+    assert!(
+        timed_contexts[0].contains(r#""timedOut":true"#),
+        "expected TimeoutException before spin, got {:?}",
+        timed_contexts[0]
+    );
     let spin_resp =
         drain_resp_deadline(&mut spin_rx, Instant::now() + WAIT).expect("spin after timed receive");
     assert!(spin_resp.status() == 502 && spin_resp.ended);

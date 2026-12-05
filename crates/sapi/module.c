@@ -187,8 +187,8 @@ void rapira_receive_timed(void) {
     rapira_arm_timeout(rapira_unit_timeout);
 }
 
-// Refreshes the timer on multi-unit progress without overwriting a live
-// set_time_limit() change or clearing a pending EG(timed_out).
+// Refreshes the kernel timer on multi-unit progress without overwriting a live
+// set_time_limit() change or touching EG(timed_out).
 void rapira_extend_timeout(void) {
     if (rapira_timed_out()) {
         return;
@@ -197,7 +197,32 @@ void rapira_extend_timeout(void) {
     if (limit <= 0) {
         return;
     }
-    rapira_arm_timeout(limit);
+    int64_t now_ms = rapira_coarse_ms();
+    int64_t rearm_ms = limit > 10 ? 100 : limit * 10;
+    if (rapira_timer_armed && (now_ms - rapira_timer_armed_ms) < rearm_ms) {
+        return;
+    }
+#if defined(ZEND_MAX_EXECUTION_TIMERS)
+    if (!EG(pid)) {
+        return;
+    }
+    struct itimerspec spec = {0};
+    spec.it_value.tv_sec = (time_t)limit;
+    if (timer_settime(EG(max_execution_timer_timer), 0, &spec, NULL) == 0) {
+        rapira_timer_armed = true;
+        rapira_timer_armed_ms = now_ms;
+    }
+#elif defined(HAVE_SETITIMER)
+    if (rapira_timeouts_disabled) {
+        return;
+    }
+    struct itimerval val = {0};
+    val.it_value.tv_sec = (time_t)limit;
+    if (setitimer(RAPIRA_ZEND_ITIMER, &val, NULL) == 0) {
+        rapira_timer_armed = true;
+        rapira_timer_armed_ms = now_ms;
+    }
+#endif
 }
 
 static bool rapira_timeouts_disabled;
@@ -324,8 +349,10 @@ void rapira_timer_resume_ns(uint64_t remaining_ns) {
 
 // True when the pool of this thread sets execution_clock to cpu.
 ZEND_TLS bool rapira_cpu_clock = false;
+// True when the current request actually installed a thread CPU-time timer.
+ZEND_TLS bool rapira_cpu_timer_active = false;
 
-bool rapira_is_cpu_clock(void) { return rapira_cpu_clock; }
+bool rapira_is_cpu_clock(void) { return rapira_cpu_timer_active; }
 
 // Zend creates the execution timer of this thread on a wall clock in each
 // request startup.
@@ -333,6 +360,7 @@ bool rapira_is_cpu_clock(void) { return rapira_cpu_clock; }
 // For a pool with the cpu clock, this function moves the timer to the CPU clock
 // of the thread. https://man7.org/linux/man-pages/man2/timer_create.2.html
 void rapira_timer_use_cpu_clock(void) {
+    rapira_cpu_timer_active = false;
     if (!rapira_cpu_clock) {
         return;
     }
@@ -348,6 +376,7 @@ void rapira_timer_use_cpu_clock(void) {
     if (timer_create(CLOCK_THREAD_CPUTIME_ID, &sev, &cpu) == 0) {
         timer_delete(EG(max_execution_timer_timer));
         EG(max_execution_timer_timer) = cpu;
+        rapira_cpu_timer_active = true;
         // Arms the full budget of php_request_startup on the new timer, and
         // clears a timeout that the wall clock recorded before RINIT.
         // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_execute_API.c#L1724-L1730
@@ -1289,6 +1318,7 @@ int rapira_request_shutdown(void) {
     rapira_unit_timeout = -1;
     rapira_timer_armed = false;
     rapira_timer_armed_ms = 0;
+    rapira_cpu_timer_active = false;
     // The putenv() writes end with the PHP request, after every RSHUTDOWN.
     rapira_rs_env_clear();
     rapira_dispatcher_forget();
