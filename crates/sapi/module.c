@@ -187,6 +187,8 @@ void rapira_receive_timed(void) {
     rapira_arm_timeout(rapira_unit_timeout);
 }
 
+static bool rapira_timeouts_disabled;
+
 // Refreshes the kernel timer on multi-unit progress without overwriting a live
 // set_time_limit() change or touching EG(timed_out).
 void rapira_extend_timeout(void) {
@@ -224,8 +226,6 @@ void rapira_extend_timeout(void) {
     }
 #endif
 }
-
-static bool rapira_timeouts_disabled;
 
 int rapira_timer_pause(rapira_timer *saved) {
 #if defined(ZEND_MAX_EXECUTION_TIMERS)
