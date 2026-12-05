@@ -239,7 +239,10 @@ unsafe fn build_request_impl(held: *const HeldPtr, memo: *mut zval) -> bool {
     unsafe {
         let ce: *mut zend_class_entry = rapira_ce_http_request;
         let st = &mut *(*held).state::<ExchangeState>();
-        let req = &st.req;
+        let req = st
+            .req
+            .as_ref()
+            .expect("getRequest() memoizes on first call");
         let authority = req.authority_bytes();
         let mut uri_buf = [0u8; 256];
         let uri_bytes: &[u8] = match uri_abs_inline(req, authority, &mut uri_buf) {
@@ -311,7 +314,7 @@ unsafe fn build_request_impl(held: *const HeldPtr, memo: *mut zval) -> bool {
         zend::slot_double(o, received_at_slot, req.received_at);
 
         *memo = reqz;
-        st.release_request_body();
+        st.release_request();
         true
     }
 }

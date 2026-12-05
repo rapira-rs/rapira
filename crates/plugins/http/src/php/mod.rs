@@ -136,7 +136,8 @@ enum Multipart {
 pub struct ExchangeState {
     // The multipart field comes before responder, so the drop in declaration order unlinks the spool files before the responder signals completion.
     multipart: Multipart,
-    req: Request,
+    /// Cleared after `getRequest()` memoizes the PHP `Request` object.
+    req: Option<Request>,
     responder: Option<HttpResponder>,
     /// The first `getRequest()` fills it. The state keeps the owned `$uri` because a Zend OOM bailout longjmps through the builder frame, so that frame holds no values with Drop glue.
     uri_abs: Option<String>,
@@ -160,7 +161,7 @@ impl ExchangeState {
 
         Self {
             multipart: multipart.map_or(Multipart::None, Multipart::Parsed),
-            req,
+            req: Some(req),
             responder: Some(responder),
             uri_abs: None,
             budget: None,
@@ -187,9 +188,10 @@ impl ExchangeState {
         }
     }
 
-    /// Drops Rust request body buffers and releases the pool body budget after `getRequest()` copies them into PHP.
-    pub(super) fn release_request_body(&mut self) {
-        self.req.body = Default::default();
+    /// Drops Rust request storage and releases the pool body budget after `getRequest()` copies them into PHP.
+    pub(super) fn release_request(&mut self) {
+        self.req = None;
+        self.uri_abs = None;
         if let Multipart::Parsed(body) = std::mem::replace(&mut self.multipart, Multipart::None) {
             let spools = body.into_spools();
             if !spools.is_empty() {

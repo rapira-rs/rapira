@@ -95,6 +95,43 @@ try {
             continue;
         }
 
+        if ($mode === 'busy-timed-timeout') {
+            $timedOut = false;
+            try {
+                $d->receive(150_000);
+            } catch (\Rapira\Exception\TimeoutException) {
+                $timedOut = true;
+            }
+            if (($q['spin'] ?? '0') === '1') {
+                \Rapira\log('timed-out', context: ['timedOut' => $timedOut]);
+                while (true) {
+                }
+            }
+            $ex->writeBody($timedOut ? 'timeout-ok' : 'no-timeout');
+            continue;
+        }
+
+        if ($mode === 'busy-timed-hit') {
+            \Rapira\log('waiting-second');
+            $second = $d->receive(5_000_000);
+            $second->writeBody('hit-second');
+            $ex->writeBody('hit-first');
+            continue;
+        }
+
+        if ($mode === 'busy-reload') {
+            \Rapira\log('parked-for-reload');
+            try {
+                $d->receive();
+                $ex->writeBody('unexpected-unit');
+            } catch (ClosedException) {
+                \Rapira\log('busy-reloaded');
+                $ex->writeBody('reloaded-ok');
+                return;
+            }
+            continue;
+        }
+
         if ($mode === 'watchdog-stream') {
             \Rapira\log('stream-waiting-second');
             $second = null;

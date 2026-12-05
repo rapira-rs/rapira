@@ -715,3 +715,92 @@ fn shutdown_function_pull_throws_closed_exception() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Timed blocking `receive(timeout > 0)` and reload while another unit is unsettled: throws `TimeoutException` and restores the remaining execution budget, returns an arriving unit, handles `execution_clock = "cpu"`, and wakes on `SIGUSR2`.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn busy_blocking_receive_handles_timeout_arrival_cpu_clock_and_reload() -> anyhow::Result<()> {
+    // 1. Timed receive(150ms) with wall clock: arrival succeeds, expiry restores remaining budget, SIGUSR2 wakes parked busy receive().
+    let srv = Spawn::http(
+        Mode::Dispatcher,
+        fixture_path("multi_unit/concurrency-timers.php"),
+    )
+    .php_ini(&timeout_ini())
+    .json_log()
+    .spawn();
+
+    // Arrival before timeout returns the second unit.
+    let first = submit(srv.addr, req("/?mode=busy-timed-hit"))?;
+    server_log::wait_app_record(&srv.log_file(), "waiting-second");
+    let second = submit(srv.addr, req("/?mode=ok"))?;
+    assert_eq!(
+        drain(second),
+        StatusBody {
+            status: 200,
+            body: "hit-second".to_owned()
+        }
+    );
+    assert_eq!(
+        drain(first),
+        StatusBody {
+            status: 200,
+            body: "hit-first".to_owned()
+        }
+    );
+
+    // Timeout expiry restores the remaining wall-clock budget so a subsequent spin still times out.
+    let mut spin_rx = submit(srv.addr, req("/?mode=busy-timed-timeout&spin=1"))?;
+    server_log::wait_app_record(&srv.log_file(), "timed-out");
+    let spin_resp =
+        drain_resp_deadline(&mut spin_rx, Instant::now() + WAIT).expect("spin after timed receive");
+    assert!(spin_resp.status() == 502 && spin_resp.ended);
+    assert!(
+        server_log::records(&srv.log_file())
+            .iter()
+            .any(|e| e.target == "php" && e.message.contains("Maximum execution time"))
+    );
+
+    // SIGUSR2 wakes a worker parked in blocking receive(-1) with an open unit.
+    let reload_rx = submit(srv.addr, req("/?mode=busy-reload"))?;
+    server_log::wait_app_record(&srv.log_file(), "parked-for-reload");
+    signal(srv.pid(), libc::SIGUSR2);
+    assert_eq!(
+        drain(reload_rx),
+        StatusBody {
+            status: 200,
+            body: "reloaded-ok".to_owned()
+        }
+    );
+    server_log::wait_app_record(&srv.log_file(), "busy-reloaded");
+    assert_eq!(
+        drain(submit(srv.addr, req("/?mode=ok"))?),
+        StatusBody {
+            status: 200,
+            body: "ok".to_owned()
+        }
+    );
+
+    // 2. Timed receive(150ms) under execution_clock = "cpu" exercises rapira_timer_resume().
+    if cfg!(php_execution_timers) {
+        let cpu_srv = Spawn::http(
+            Mode::Dispatcher,
+            fixture_path("multi_unit/concurrency-timers.php"),
+        )
+        .http_pool("execution_clock = \"cpu\"")
+        .php_ini(&timeout_ini())
+        .json_log()
+        .spawn();
+        let cpu_resp = drain(submit(
+            cpu_srv.addr,
+            req("/?mode=busy-timed-timeout&spin=0"),
+        )?);
+        assert_eq!(
+            cpu_resp,
+            StatusBody {
+                status: 200,
+                body: "timeout-ok".to_owned()
+            }
+        );
+    }
+    Ok(())
+}

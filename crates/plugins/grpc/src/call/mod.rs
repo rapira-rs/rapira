@@ -316,7 +316,7 @@ impl CallState {
 
     pub(crate) fn release_context(&mut self) {
         self.context_metadata = None;
-        self.req.metadata.clear();
+        self.req.metadata = HeaderMap::new();
     }
 
     pub(crate) fn release_message(&mut self) {

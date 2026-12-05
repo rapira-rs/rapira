@@ -656,9 +656,9 @@ fn lost_mid_stream_with_full_channel_aborts_without_blocking() {
     assert!(cap.aborted);
 }
 
-/// `release_request_body()` drops buffered request bytes and field-only multipart arenas.
+/// `release_request()` drops `Request`, `uri_abs`, and field-only multipart arenas.
 #[test]
-fn release_request_body_drops_body_and_multipart_arena() {
+fn release_request_drops_request_and_multipart_arena() {
     let mut req = base_req();
     req.body = Chunks::single(Bytes::from_static(b"payload"));
     let limits = crate::multipart::Limits {
@@ -676,9 +676,11 @@ fn release_request_body_drops_body_and_multipart_arena() {
     let mp = parser.finish().unwrap();
     let (responder, _slot) = HttpResponder::pair(false);
     let mut st = ExchangeState::new(req, Some(Box::new(mp)), responder);
-    assert!(!st.req.body.is_empty());
+    st.uri_abs = Some("http://example.test/".to_owned());
+    assert!(st.req.is_some());
     assert!(matches!(st.multipart, Multipart::Parsed(_)));
-    st.release_request_body();
-    assert!(st.req.body.is_empty());
+    st.release_request();
+    assert!(st.req.is_none());
+    assert!(st.uri_abs.is_none());
     assert!(matches!(st.multipart, Multipart::None));
 }
