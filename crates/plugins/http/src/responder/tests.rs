@@ -364,7 +364,7 @@ async fn compressed_declared_under_run_aborts() {
             let (tx, rx) = mpsc::channel(4);
             tx.try_send(Chunk::Data(Bytes::from(vec![b'x'; case.body_len])))
                 .unwrap();
-            tx.try_send(Chunk::End { truncated: false }).unwrap();
+            tx.try_send(Chunk::End).unwrap();
             Start::Stream { head, rx }
         } else {
             Start::Complete {
@@ -636,7 +636,7 @@ async fn unified_normalizer_and_stream_invariants() {
                 let (tx, rx) = mpsc::channel(4);
                 tx.try_send(Chunk::Data(Bytes::from_static(b"hello")))
                     .unwrap();
-                tx.try_send(Chunk::End { truncated: false }).unwrap();
+                tx.try_send(Chunk::End).unwrap();
                 let mut head = ResponseHead::new(case.status);
                 head.known_len = case.declared_len;
                 build_php_response(

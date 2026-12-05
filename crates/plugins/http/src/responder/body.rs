@@ -141,7 +141,7 @@ impl Drop for ActiveFile {
 
 enum StreamEvent {
     Chunk(Bytes),
-    End { truncated: bool },
+    End,
     Abort,
 }
 
@@ -202,8 +202,8 @@ impl StreamSource {
                             *active_file = Some(ActiveFile::new(file, offset, len));
                         }
                     }
-                    Poll::Ready(Some(Chunk::End { truncated })) => {
-                        return Poll::Ready(StreamEvent::End { truncated });
+                    Poll::Ready(Some(Chunk::End)) => {
+                        return Poll::Ready(StreamEvent::End);
                     }
                 }
             },
@@ -215,13 +215,13 @@ impl StreamSource {
                     return Poll::Ready(StreamEvent::Chunk(chunk));
                 }
                 let Some(stream) = rest.as_mut() else {
-                    return Poll::Ready(StreamEvent::End { truncated: false });
+                    return Poll::Ready(StreamEvent::End);
                 };
                 match Pin::new(stream.as_mut()).poll_next_chunk(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(None) => {
                         *rest = None;
-                        return Poll::Ready(StreamEvent::End { truncated: false });
+                        return Poll::Ready(StreamEvent::End);
                     }
                     Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
                     Poll::Ready(Some(Ok(chunk))) => {
@@ -384,8 +384,8 @@ impl Body for StreamBody {
                         return Poll::Ready(Some(Ok(Frame::data(encoded))));
                     }
                 }
-                Poll::Ready(StreamEvent::End { truncated }) => {
-                    if truncated || this.declared_len.is_some_and(|cl| this.sent_raw < cl) {
+                Poll::Ready(StreamEvent::End) => {
+                    if this.declared_len.is_some_and(|cl| this.sent_raw < cl) {
                         return this.trigger_abort(cx);
                     }
                     let tail = if this.encoders.is_empty() {
