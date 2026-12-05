@@ -153,10 +153,7 @@ static void rapira_arm_timeout(zend_long limit) {
     // (capped at 100 ms) has elapsed, avoiding kernel sighand->siglock
     // contention across worker threads on fast requests.
     int64_t now_ms = rapira_coarse_ms();
-    int64_t rearm_ms = limit * 10;
-    if (rearm_ms > 100) {
-        rearm_ms = 100;
-    }
+    int64_t rearm_ms = limit > 10 ? 100 : limit * 10;
     if (rapira_timer_armed && EG(timeout_seconds) == limit &&
         rapira_timer_armed_sec == limit &&
         (now_ms - rapira_timer_armed_ms) < rearm_ms) {
@@ -301,7 +298,8 @@ void rapira_timer_resume_ns(uint64_t remaining_ns) {
     spec.it_value.tv_nsec = (long)(remaining_ns % 1000000000ULL);
     timer_settime(EG(max_execution_timer_timer), 0, &spec, NULL);
 #elif defined(HAVE_SETITIMER)
-    uint64_t usec = (remaining_ns + 999ULL) / 1000ULL;
+    uint64_t usec =
+        remaining_ns / 1000ULL + (remaining_ns % 1000ULL != 0 ? 1ULL : 0ULL);
     if (usec == 0) {
         usec = 1;
     }

@@ -475,7 +475,10 @@ fn try_recv_busy_yields_to_idle_peers_until_queue_exceeds_peers() {
     // With 1 idle peer and 1 queued unit, busy worker yields and lets the idle peer take it.
     rt.block_on(intake.submit(probe(), 0)).unwrap();
     assert!(matches!(busy.try_recv_busy(), Pull::NoUnit));
-    assert_eq!(got_rx.recv_timeout(Duration::from_millis(500)).ok(), Some(true));
+    assert_eq!(
+        got_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
     peer.join().unwrap();
 
     // With 0 idle peers, busy worker pulls immediately.
@@ -494,9 +497,8 @@ fn recv_interruptible_wakes_on_unpark_and_clears_waiter_lists() {
 
     let worker = thread::spawn(move || {
         let _ = tid_tx.send(thread::current());
-        let pull = slot.recv_interruptible(Duration::from_secs(5), || {
-            flag_bg.load(Ordering::Acquire)
-        });
+        let pull =
+            slot.recv_interruptible(Duration::from_secs(5), || flag_bg.load(Ordering::Acquire));
         let _ = res_tx.send(matches!(pull, Pull::Interrupted));
     });
     let handle = tid_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -509,8 +511,59 @@ fn recv_interruptible_wakes_on_unpark_and_clears_waiter_lists() {
     flag.store(true, Ordering::Release);
     handle.unpark();
 
-    assert_eq!(res_rx.recv_timeout(Duration::from_millis(500)).ok(), Some(true));
+    assert_eq!(
+        res_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
     worker.join().unwrap();
     assert_eq!(queue.waiter_count.0.load(Ordering::Relaxed), 0);
     assert_eq!(queue.idle_or_waking.0.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn recv_interruptible_hands_off_queued_unit_to_idle_peer() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (queue, intake) = PoolQueue::new();
+    let idle = queue.worker_slot();
+    let busy = queue.worker_slot();
+    let flag = Arc::new(AtomicBool::new(false));
+    let flag_bg = Arc::clone(&flag);
+    let (idle_tx, idle_rx) = bounded(1);
+    let (busy_tx, busy_rx) = bounded(1);
+
+    let idle_thread = thread::spawn(move || {
+        let _ = idle_tx.send(matches!(idle.recv(Duration::from_secs(2)), Pull::Unit(_)));
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while queue.waiter_count.0.load(Ordering::Relaxed) < 1 {
+        assert!(Instant::now() < deadline, "idle peer never parked");
+        thread::yield_now();
+    }
+
+    // LIFO stack places busy above idle so submit wakes busy first.
+    let busy_thread = thread::spawn(move || {
+        let pull =
+            busy.recv_interruptible(Duration::from_secs(5), || flag_bg.load(Ordering::Acquire));
+        let _ = busy_tx.send(matches!(pull, Pull::Interrupted));
+    });
+    while queue.waiter_count.0.load(Ordering::Relaxed) < 2 {
+        assert!(Instant::now() < deadline, "busy waiter never parked");
+        thread::yield_now();
+    }
+
+    flag.store(true, Ordering::Release);
+    rt.block_on(intake.submit(probe(), 0)).unwrap();
+
+    assert_eq!(
+        busy_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    assert_eq!(
+        idle_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    busy_thread.join().unwrap();
+    idle_thread.join().unwrap();
 }

@@ -40,7 +40,7 @@ pub(crate) const MAX_CONCURRENT_UNITS: usize = 128;
 
 const CLOSED_MSG: &CStr = c"no more work for this app instance";
 const TIMEOUT_MSG: &CStr = c"no work became available within the timeout";
-const CAPACITY_MSG: &CStr = c"this worker reached its concurrent unit limit of 128; finalize a unit before calling receive()";
+const CAPACITY_MSG: &CStr = c"this worker reached its concurrent unit limit of 128; finalize or release a unit before calling receive()";
 
 /// Flags returned by `rapira_opcache_state()`.
 const OPCACHE_ON: c_int = 1;
@@ -381,36 +381,36 @@ impl Worker {
         got
     }
 
-    /// Pulls the next ready event, skipping cancelled units and keeping one deadline across OPcache polls.
-    #[inline]
-    fn next_pull(&self, wait: Wait) -> Pull {
-        let deadline = match wait {
-            Wait::For(t) => Some(Instant::now() + t),
-            _ => None,
-        };
+    /// Repeatedly pulls via `step` until a non-cancelled unit, control event, interrupt, or `deadline` expiry arrives.
+    fn pull_loop(
+        &self,
+        deadline: Option<Instant>,
+        nonblocking: bool,
+        mut step: impl FnMut(Duration) -> Pull,
+    ) -> Pull {
         loop {
             if self.opcache_restart_ran() {
                 info!(target: "rapira", "the OPcache restart has run; restarting the app");
                 self.mark_end(End::Recycle);
                 return Pull::Closed;
             }
-            let got = if matches!(wait, Wait::Never) {
-                self.slot.recv(Duration::ZERO)
+            let timeout = if nonblocking {
+                Duration::ZERO
             } else {
                 let left = deadline.map_or(Duration::MAX, |d| {
                     d.saturating_duration_since(Instant::now())
                 });
-                let timeout = if self.opcache_wait.get().is_some() {
+                if self.opcache_wait.get().is_some() {
                     left.min(OPCACHE_POLL)
                 } else {
                     left
-                };
-                self.slot.recv(timeout)
+                }
             };
+            let got = step(timeout);
             match &got {
                 Pull::Unit(unit) if unit.cancelled() => {
                     self.pool.record_worker(self.index, Event::Shed);
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                    if !nonblocking && deadline.is_some_and(|d| Instant::now() >= d) {
                         return Pull::NoUnit;
                     }
                     continue;
@@ -418,48 +418,37 @@ impl Worker {
                 Pull::Unit(_) => self.received.set(true),
                 Pull::Reload => self.mark_end(End::Recycle),
                 Pull::Closed => self.mark_end(End::Stop),
-                Pull::NoUnit
-                    if !matches!(wait, Wait::Never)
-                        && deadline.is_none_or(|d| Instant::now() < d) =>
-                {
+                Pull::NoUnit if !nonblocking && deadline.is_none_or(|d| Instant::now() < d) => {
                     continue;
                 }
-                Pull::NoUnit => {}
-                Pull::Interrupted => {}
-            }
-            return got;
-        }
-    }
-
-    /// Non-blocking pull for a worker with active units: yields to idle peers and skips cancelled units.
-    fn next_pull_busy_try(&self) -> Pull {
-        loop {
-            if self.opcache_restart_ran() {
-                info!(target: "rapira", "the OPcache restart has run; restarting the app");
-                self.mark_end(End::Recycle);
-                return Pull::Closed;
-            }
-            let got = self.slot.try_recv_busy();
-            match &got {
-                Pull::Unit(unit) if unit.cancelled() => {
-                    self.pool.record_worker(self.index, Event::Shed);
-                    continue;
-                }
-                Pull::Unit(_) => self.received.set(true),
-                Pull::Reload => self.mark_end(End::Recycle),
-                Pull::Closed => self.mark_end(End::Stop),
                 Pull::NoUnit | Pull::Interrupted => {}
             }
             return got;
         }
     }
 
+    /// Pulls the next ready event, skipping cancelled units and keeping one deadline across OPcache polls.
+    #[inline]
+    fn next_pull(&self, wait: Wait) -> Pull {
+        let deadline = match wait {
+            Wait::For(t) => Some(Instant::now() + t),
+            _ => None,
+        };
+        self.pull_loop(deadline, matches!(wait, Wait::Never), |t| self.slot.recv(t))
+    }
+
+    /// Non-blocking pull for a worker with active units: yields to idle peers and skips cancelled units.
+    #[inline]
+    fn next_pull_busy_try(&self) -> Pull {
+        self.pull_loop(None, true, |_| self.slot.try_recv_busy())
+    }
+
     /// Pulls for a blocking `receive()` while active units exist: pauses the execution timer across the park so
     /// macOS `SIGALRM` cannot longjmp across Rust frames, and honors watchdog interrupts and wall-clock budget.
-    fn pull_busy_interruptible(&self, wait: Wait) -> (Pull, bool) {
+    fn pull_busy_interruptible(&self, wait: Wait) -> Pull {
         let fast = self.next_pull(Wait::Never);
         if !matches!(fast, Pull::NoUnit) {
-            return (fast, false);
+            return fast;
         }
         let mut saved = MaybeUninit::<crate::rapira_timer>::uninit();
         // SAFETY: called on an active PHP worker thread.
@@ -472,7 +461,7 @@ impl Worker {
             None
         };
         if wall_budget == Some(Duration::ZERO) {
-            return (Pull::Interrupted, true);
+            return Pull::Interrupted;
         }
         let park_start = Instant::now();
         let budget_deadline = wall_budget.map(|b| park_start + b);
@@ -482,50 +471,18 @@ impl Worker {
         };
         let deadline = match (user_deadline, budget_deadline) {
             (Some(u), Some(b)) => Some(u.min(b)),
-            (Some(u), None) => Some(u),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+            (u, b) => u.or(b),
         };
 
-        let got = loop {
-            if self.opcache_restart_ran() {
-                info!(target: "rapira", "the OPcache restart has run; restarting the app");
-                self.mark_end(End::Recycle);
-                break Pull::Closed;
-            }
-            let left = deadline.map_or(Duration::MAX, |d| {
-                d.saturating_duration_since(Instant::now())
-            });
-            let timeout = if self.opcache_wait.get().is_some() {
-                left.min(OPCACHE_POLL)
-            } else {
-                left
-            };
-            let got = self
-                .slot
-                .recv_interruptible(timeout, || unsafe { crate::rapira_timed_out() });
-            match &got {
-                Pull::Unit(unit) if unit.cancelled() => {
-                    self.pool.record_worker(self.index, Event::Shed);
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        break Pull::NoUnit;
-                    }
-                    continue;
-                }
-                Pull::Unit(_) => self.received.set(true),
-                Pull::Reload => self.mark_end(End::Recycle),
-                Pull::Closed => self.mark_end(End::Stop),
-                Pull::NoUnit if deadline.is_none_or(|d| Instant::now() < d) => continue,
-                Pull::NoUnit | Pull::Interrupted => {}
-            }
-            break got;
-        };
+        let got = self.pull_loop(deadline, false, |t| {
+            self.slot
+                .recv_interruptible(t, || unsafe { crate::rapira_timed_out() })
+        });
 
         if matches!(got, Pull::Interrupted)
-            || (matches!(got, Pull::NoUnit)
-                && budget_deadline.is_some_and(|b| Instant::now() >= b))
+            || (matches!(got, Pull::NoUnit) && budget_deadline.is_some_and(|b| Instant::now() >= b))
         {
-            return (Pull::Interrupted, true);
+            return Pull::Interrupted;
         }
         if paused {
             if let Some(budget) = wall_budget {
@@ -535,7 +492,7 @@ impl Worker {
                         // The unit already left the queue; arm 1 ns so PHP times out cleanly after handover.
                         unsafe { crate::rapira_timer_resume_ns(1) };
                     } else {
-                        return (Pull::Interrupted, true);
+                        return Pull::Interrupted;
                     }
                 } else {
                     unsafe {
@@ -547,7 +504,7 @@ impl Worker {
                 unsafe { crate::rapira_timer_resume(saved.as_ptr()) };
             }
         }
-        (got, false)
+        got
     }
 
     /// Probes non-blockingly first while keeping the execution timer armed; disarms only before parking or stopping.
@@ -752,26 +709,27 @@ impl Worker {
             unsafe { zend::throw_exception(rapira_ce_closed_exception, CLOSED_MSG) };
             return false;
         }
-        self.reload_for_opcache_restart();
-        let has_active = unsafe { self.compact_live() } > 0;
-        if !self.ended() && self.opcache_restart_ran() {
-            info!(target: "rapira", "the OPcache restart has run; restarting the app");
-            self.mark_end(End::Recycle);
-        }
-        if self.ended() {
-            if !has_active {
-                self.pool.record_worker(self.index, Event::Idle);
-                unsafe { rapira_receive_untimed() };
+        if unsafe { crate::rapira_timed_out() } {
+            if !timed_out.is_null() {
+                unsafe { *timed_out = true };
             }
-            unsafe { zend::throw_exception(rapira_ce_closed_exception, CLOSED_MSG) };
             return false;
         }
-        if let Some(ctrl) = self.slot.poll_control() {
-            match ctrl {
-                Pull::Reload => self.mark_end(End::Recycle),
-                Pull::Closed => self.mark_end(End::Stop),
-                _ => {}
+        self.reload_for_opcache_restart();
+        let has_active = unsafe { self.compact_live() } > 0;
+        if !self.ended() {
+            if self.opcache_restart_ran() {
+                info!(target: "rapira", "the OPcache restart has run; restarting the app");
+                self.mark_end(End::Recycle);
+            } else if let Some(ctrl) = self.slot.poll_control() {
+                match ctrl {
+                    Pull::Reload => self.mark_end(End::Recycle),
+                    Pull::Closed => self.mark_end(End::Stop),
+                    _ => {}
+                }
             }
+        }
+        if self.ended() {
             if !has_active {
                 self.pool.record_worker(self.index, Event::Idle);
                 unsafe { rapira_receive_untimed() };
@@ -800,61 +758,59 @@ impl Worker {
 
         let got = if has_active {
             match mode {
-                RecvMode::Try => self.next_pull_busy_try(),
-                RecvMode::Wait(0) => self.next_pull(Wait::Never),
-                RecvMode::Wait(_) => {
-                    let (pull, hit_timeout) = self.pull_busy_interruptible(wait);
-                    if hit_timeout {
-                        if !timed_out.is_null() {
-                            unsafe { *timed_out = true };
-                        }
-                        return false;
-                    }
-                    pull
-                }
+                RecvMode::Try | RecvMode::Wait(0) => self.next_pull_busy_try(),
+                RecvMode::Wait(_) => self.pull_busy_interruptible(wait),
             }
         } else if matches!(wait, Wait::Never) {
             let pull = self.next_pull(Wait::Never);
-            match &pull {
-                Pull::Unit(_) => {
-                    self.pool.record_worker(self.index, Event::Active);
-                    unsafe { rapira_receive_timed() };
+            if unsafe { crate::rapira_timed_out() } {
+                Pull::Interrupted
+            } else {
+                match &pull {
+                    Pull::Unit(_) => {
+                        self.pool.record_worker(self.index, Event::Active);
+                        unsafe { rapira_receive_timed() };
+                    }
+                    Pull::NoUnit => {
+                        // Keep max_execution_time armed while marking the worker idle for readiness and watchdog.
+                        self.pool.record_worker(self.index, Event::Idle);
+                    }
+                    Pull::Closed | Pull::Reload | Pull::Interrupted => {
+                        self.pool.record_worker(self.index, Event::Idle);
+                        unsafe { rapira_receive_untimed() };
+                    }
                 }
-                Pull::NoUnit => {
-                    // Keep max_execution_time armed while marking the worker idle for readiness and watchdog.
-                    self.pool.record_worker(self.index, Event::Idle);
-                }
-                Pull::Closed | Pull::Reload | Pull::Interrupted => {
-                    self.pool.record_worker(self.index, Event::Idle);
-                    unsafe { rapira_receive_untimed() };
-                }
+                pull
             }
-            pull
         } else {
             let fast = self.next_pull(Wait::Never);
-            match fast {
-                Pull::NoUnit => {
-                    self.pool.record_worker(self.index, Event::Idle);
-                    unsafe { rapira_receive_untimed() };
-                    let pull = self.next_pull(wait);
-                    match &pull {
-                        Pull::Unit(_) | Pull::NoUnit => {
-                            self.pool.record_worker(self.index, Event::Active);
-                            unsafe { rapira_receive_timed() };
+            if unsafe { crate::rapira_timed_out() } {
+                Pull::Interrupted
+            } else {
+                match fast {
+                    Pull::NoUnit => {
+                        self.pool.record_worker(self.index, Event::Idle);
+                        unsafe { rapira_receive_untimed() };
+                        let pull = self.next_pull(wait);
+                        match &pull {
+                            Pull::Unit(_) | Pull::NoUnit => {
+                                self.pool.record_worker(self.index, Event::Active);
+                                unsafe { rapira_receive_timed() };
+                            }
+                            Pull::Closed | Pull::Reload | Pull::Interrupted => {}
                         }
-                        Pull::Closed | Pull::Reload | Pull::Interrupted => {}
+                        pull
                     }
-                    pull
-                }
-                Pull::Unit(unit) => {
-                    self.pool.record_worker(self.index, Event::Active);
-                    unsafe { rapira_receive_timed() };
-                    Pull::Unit(unit)
-                }
-                other => {
-                    self.pool.record_worker(self.index, Event::Idle);
-                    unsafe { rapira_receive_untimed() };
-                    other
+                    Pull::Unit(unit) => {
+                        self.pool.record_worker(self.index, Event::Active);
+                        unsafe { rapira_receive_timed() };
+                        Pull::Unit(unit)
+                    }
+                    other => {
+                        self.pool.record_worker(self.index, Event::Idle);
+                        unsafe { rapira_receive_untimed() };
+                        other
+                    }
                 }
             }
         };

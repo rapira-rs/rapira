@@ -130,8 +130,6 @@ void rapira_thread_end(void);
 void rapira_set_dispatcher(int mode, const rapira_plugin *plugin,
                            const char *name, size_t name_len);
 int rapira_current_mode(void);
-// The record is NULL outside dispatcher mode.
-const rapira_plugin *rapira_current_plugin(void);
 // A plugin register function calls it after it assigns the classes of the
 // record. It gives the shared handlers to the Dispatcher and DispatcherInfo
 // classes.

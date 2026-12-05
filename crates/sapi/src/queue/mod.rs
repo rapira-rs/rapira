@@ -650,6 +650,7 @@ impl WorkerSlot {
         let me = thread::current();
         loop {
             if !SHED && interrupted() {
+                self.handoff_remaining();
                 return Pull::Interrupted;
             }
             self.queue.enter(kind, &me);
@@ -676,14 +677,15 @@ impl WorkerSlot {
             }
             self.queue.leave(kind, &me);
             if got.is_none() {
-                if !SHED && interrupted() {
-                    return Pull::Interrupted;
-                }
-                got = self.take::<SHED>();
+                got = if !SHED && interrupted() {
+                    Some(Pull::Interrupted)
+                } else {
+                    self.take::<SHED>()
+                };
             }
             match got {
                 Some(pull) => {
-                    if !SHED && !matches!(pull, Pull::Interrupted) {
+                    if !SHED {
                         self.handoff_remaining();
                     }
                     return pull;

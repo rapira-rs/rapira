@@ -28,10 +28,6 @@ void rapira_set_dispatcher(int mode, const rapira_plugin *plugin,
 
 int rapira_current_mode(void) { return rapira_mode; }
 
-const rapira_plugin *rapira_current_plugin(void) {
-    return rapira_plugin_current;
-}
-
 // the memoized plugin Dispatcher of this cycle; RSHUTDOWN releases it
 ZEND_TLS zval rapira_dispatcher_memo;
 
@@ -245,6 +241,9 @@ ZEND_FUNCTION(rapira_sapi_receive) {
         zend_argument_value_error(1, "must be greater than or equal to -1");
         RETURN_THROWS();
     }
+    if (rapira_timed_out()) {
+        zend_timeout();
+    }
     bool timed_out = false;
     bool ok = rapira_rs_receive((int64_t)timeout, return_value, &timed_out);
     if (timed_out || rapira_timed_out()) {
@@ -255,7 +254,14 @@ ZEND_FUNCTION(rapira_sapi_receive) {
 
 ZEND_FUNCTION(rapira_sapi_try_receive) {
     ZEND_PARSE_PARAMETERS_NONE();
-    if (!rapira_rs_try_receive(return_value)) {
+    if (rapira_timed_out()) {
+        zend_timeout();
+    }
+    bool ok = rapira_rs_try_receive(return_value);
+    if (rapira_timed_out()) {
+        zend_timeout();
+    }
+    if (!ok) {
         if (EG(exception)) {
             RETURN_THROWS();
         }
