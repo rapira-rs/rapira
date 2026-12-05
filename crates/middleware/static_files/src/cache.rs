@@ -173,12 +173,21 @@ struct Entry {
     checked: Instant,
 }
 
+struct CachedRoot {
+    path: Arc<Path>,
+    dev: u64,
+    ino: u64,
+    checked: Instant,
+}
+
 #[derive(Default)]
 struct Store {
     map: HashMap<PathBuf, Entry>,
     bytes: usize,
     /// No resident entry can expire before this time.
     next_expiry: Option<Instant>,
+    /// Last canonical path and inode identity of the static root.
+    canon_root: Option<CachedRoot>,
 }
 
 enum Lookup<'a> {
@@ -194,6 +203,13 @@ impl Store {
             Some(_) => Lookup::Stale,
             None => Lookup::Absent,
         }
+    }
+
+    fn fresh_root(&self, dev: u64, ino: u64, now: Instant) -> Option<Arc<Path>> {
+        self.canon_root
+            .as_ref()
+            .filter(|r| r.dev == dev && r.ino == ino && now.duration_since(r.checked) < TTL)
+            .map(|r| Arc::clone(&r.path))
     }
 
     fn take(&mut self, path: &Path) {
@@ -320,13 +336,43 @@ impl CachingBackend {
         self.store.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Resolves `path` and `self.root` canonically on every miss so symlinks cannot escape the
-    /// static root or target dotfiles or forbidden extensions, including across symlink deploys.
-    fn resolve_allowed(&self, path: &Path) -> io::Result<PathBuf> {
+    /// Resolves `path` canonically and checks that it stays inside the canonical static root
+    /// without dot-segments or forbidden suffixes. Reuses the cached canonical root when the
+    /// root `(dev, ino)` still matches within `TTL` and refreshes it on identity or prefix
+    /// mismatch so atomic symlink deploys and rollbacks take effect immediately.
+    fn resolve_allowed(&self, path: &Path, now: Instant) -> io::Result<PathBuf> {
         let canon_target = std::fs::canonicalize(path)?;
-        let canon_root = std::fs::canonicalize(self.root.as_ref())
-            .map_err(|_| io::Error::from(io::ErrorKind::NotFound))?;
-        let Ok(rel) = canon_target.strip_prefix(&canon_root) else {
+        let Ok(root_meta) = std::fs::metadata(self.root.as_ref()) else {
+            if self.read().canon_root.is_some() {
+                self.write().canon_root = None;
+            }
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        };
+        let cached = self
+            .read()
+            .fresh_root(root_meta.dev(), root_meta.ino(), now);
+        let root = match cached {
+            Some(root) if canon_target.starts_with(root.as_ref()) => root,
+            _ => {
+                let Ok(fresh) = std::fs::canonicalize(self.root.as_ref()) else {
+                    self.write().canon_root = None;
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                };
+                let Ok(fresh_meta) = std::fs::metadata(&fresh) else {
+                    self.write().canon_root = None;
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                };
+                let fresh: Arc<Path> = Arc::from(fresh.as_path());
+                self.write().canon_root = Some(CachedRoot {
+                    path: Arc::clone(&fresh),
+                    dev: fresh_meta.dev(),
+                    ino: fresh_meta.ino(),
+                    checked: now,
+                });
+                fresh
+            }
+        };
+        let Ok(rel) = canon_target.strip_prefix(root.as_ref()) else {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         };
         if !is_allowed_target(rel, &self.forbid) {
@@ -341,14 +387,17 @@ impl CachingBackend {
         }
     }
 
-    fn stat_disk(&self, path: &Path) -> io::Result<CachedMeta> {
+    fn stat_disk(&self, path: &Path, now: Instant) -> io::Result<CachedMeta> {
         let probe = std::fs::metadata(path)?;
         // ServeDir sets append_index_html_on_directories(false) and returns 404 for every
         // directory without calling open, so directories skip canonicalization.
         if probe.is_dir() {
             return Ok(CachedMeta::new(&probe));
         }
-        let canon = self.resolve_allowed(path)?;
+        if !probe.is_file() {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        let canon = self.resolve_allowed(path, now)?;
         let meta = std::fs::metadata(&canon)?;
         Ok(CachedMeta::new(&meta))
     }
@@ -360,7 +409,7 @@ impl CachingBackend {
             Lookup::Stale => true,
             Lookup::Absent => false,
         };
-        let meta = match self.stat_disk(path) {
+        let meta = match self.stat_disk(path, now) {
             Ok(meta) => meta,
             Err(err) => {
                 self.evict_if_present(path, present);
@@ -377,12 +426,15 @@ impl CachingBackend {
         Ok(meta)
     }
 
-    fn open_disk(&self, path: &Path) -> io::Result<(std::fs::File, CachedMeta)> {
+    fn open_disk(&self, path: &Path, now: Instant) -> io::Result<(std::fs::File, CachedMeta)> {
         let probe = std::fs::metadata(path)?;
         if probe.is_dir() {
             return Err(io::Error::from(io::ErrorKind::IsADirectory));
         }
-        let canon = self.resolve_allowed(path)?;
+        if !probe.is_file() {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        let canon = self.resolve_allowed(path, now)?;
         let file = std::fs::File::open(&canon)?;
         let meta = CachedMeta::new(&file.metadata()?);
 
@@ -482,7 +534,7 @@ impl Backend for CachingBackend {
             Lookup::Stale => true,
             Lookup::Absent => false,
         };
-        let (file, meta) = match self.open_disk(&path) {
+        let (file, meta) = match self.open_disk(&path, now) {
             Ok(pair) => pair,
             Err(err) => {
                 self.evict_if_present(&path, present);
@@ -900,6 +952,78 @@ mod tests {
                 Lookup::Absent => State::Absent,
             };
             assert_eq!(got, case.want, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn fresh_root_requires_matching_identity_and_ttl() {
+        struct Case {
+            name: &'static str,
+            cached: Option<&'static str>,
+            dev: u64,
+            ino: u64,
+            elapsed_ms: u64,
+            want: Option<&'static str>,
+        }
+        let anchor = Instant::now();
+        let cases = [
+            Case {
+                name: "empty root cache returns none",
+                cached: None,
+                dev: 1,
+                ino: 100,
+                elapsed_ms: 0,
+                want: None,
+            },
+            Case {
+                name: "matching identity within ttl is fresh",
+                cached: Some("/srv/releases/r1"),
+                dev: 1,
+                ino: 100,
+                elapsed_ms: 999,
+                want: Some("/srv/releases/r1"),
+            },
+            Case {
+                name: "different device invalidates cached root",
+                cached: Some("/srv/releases/r1"),
+                dev: 2,
+                ino: 100,
+                elapsed_ms: 0,
+                want: None,
+            },
+            Case {
+                name: "different inode invalidates cached root",
+                cached: Some("/srv/releases/r1"),
+                dev: 1,
+                ino: 200,
+                elapsed_ms: 0,
+                want: None,
+            },
+            Case {
+                name: "matching identity at ttl boundary is expired",
+                cached: Some("/srv/releases/r1"),
+                dev: 1,
+                ino: 100,
+                elapsed_ms: 1000,
+                want: None,
+            },
+        ];
+        for case in cases {
+            let store = Store {
+                canon_root: case.cached.map(|p| CachedRoot {
+                    path: Arc::from(Path::new(p)),
+                    dev: 1,
+                    ino: 100,
+                    checked: anchor,
+                }),
+                ..Store::default()
+            };
+            let got = store.fresh_root(
+                case.dev,
+                case.ino,
+                anchor + Duration::from_millis(case.elapsed_ms),
+            );
+            assert_eq!(got.as_deref(), case.want.map(Path::new), "{}", case.name);
         }
     }
 }

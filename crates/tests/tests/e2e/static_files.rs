@@ -177,6 +177,76 @@ fn static_files_reject_symlinks_outside_root_or_to_forbidden_targets() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
+#[test]
+fn static_files_follow_atomic_root_symlink_deploy_and_block_old_release() {
+    let work = scratch_dir();
+    let r1 = work.join("r1");
+    let r2 = work.join("r2");
+    let r3 = work.join("r3");
+    for dir in [&r1, &r2, &r3] {
+        std::fs::create_dir_all(dir).expect("create release dir");
+    }
+    std::fs::write(r1.join("a.css"), "v1").expect("write r1 a.css");
+    std::fs::write(r1.join("old.txt"), "old-secret").expect("write r1 old.txt");
+    std::fs::write(r2.join("new.css"), "v2").expect("write r2 new.css");
+    std::fs::create_dir_all(r2.join("a.css")).expect("create r2 a.css dir");
+    std::os::unix::fs::symlink("../r1/old.txt", r2.join("escape-old.txt"))
+        .expect("symlink escape-old");
+    std::os::unix::fs::symlink("../r2/new.css", r3.join("escape-r2.txt"))
+        .expect("symlink escape-r2");
+
+    let current = work.join("current");
+    std::os::unix::fs::symlink(&r1, &current).expect("symlink current -> r1");
+
+    let swap_root = |target: &std::path::Path| {
+        let tmp = work.join("current.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(target, &tmp).expect("symlink current.tmp");
+        std::fs::rename(&tmp, &current).expect("atomic swap current");
+    };
+
+    let srv = spawn_echo_loop(&current, None);
+
+    // Warm cached entry and cached canonical root on r1.
+    let raw = http_get_raw(srv.addr, "/a.css", &[], T).expect("GET /a.css on r1");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(body, b"v1");
+
+    // Atomic deploy swap to r2 serves a new file immediately without waiting for TTL.
+    swap_root(&r2);
+    let raw = http_get_raw(srv.addr, "/new.css", &[], T).expect("GET /new.css on r2");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(head_field(&raw, "x-rapira-target"), "");
+    assert_eq!(body, b"v2");
+
+    // Symlink in r2 pointing back to r1 must miss to PHP.
+    let raw = http_get_raw(srv.addr, "/escape-old.txt", &[], T).expect("GET /escape-old.txt");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(head_field(&raw, "x-rapira-target"), "/escape-old.txt");
+    assert_eq!(body, b"method=GET body=");
+
+    // After TTL, a cached file replaced by a directory must evict and miss to PHP.
+    std::thread::sleep(Duration::from_millis(1100));
+    let raw = http_get_raw(srv.addr, "/a.css", &[], T).expect("GET /a.css dir on r2");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(head_field(&raw, "x-rapira-target"), "/a.css");
+    assert_eq!(body, b"method=GET body=");
+
+    // Swap to r3 without requesting any file in r3 first; a symlink back to r2 misses immediately.
+    swap_root(&r3);
+    let raw = http_get_raw(srv.addr, "/escape-r2.txt", &[], T).expect("GET /escape-r2.txt");
+    let StatusBody { status, body } = split_response(&raw);
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(head_field(&raw, "x-rapira-target"), "/escape-r2.txt");
+    assert_eq!(body, b"method=GET body=");
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// The client sees no sign of the cache. A second request gives the same validators. A
 /// conditional request gives 304 from the entry. A new version of the file appears after the
 /// freshness window ends.
