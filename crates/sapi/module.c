@@ -1,9 +1,11 @@
 #include "rapira_sapi.h"
 
 #if PHP_VERSION_ID < 80700
+#include <Zend/zend_atomic.h>
 #include <main/php_content_types.h>
 #else
 #include <ctype.h>
+#include <stdatomic.h>
 #endif
 #include <time.h>
 #ifdef __linux__
@@ -104,10 +106,20 @@ static void rapira_observer_end_to(zend_execute_data *base) {
 // rewrites the live field.
 ZEND_TLS zend_long rapira_unit_timeout = -1;
 // True when the kernel execution timer is currently armed for
-// rapira_unit_timeout.
+// rapira_timer_armed_sec.
 ZEND_TLS bool rapira_timer_armed = false;
+// Budget value (seconds) that the kernel execution timer was last armed with.
+ZEND_TLS zend_long rapira_timer_armed_sec = 0;
 // Coarse monotonic timestamp (ms) when the kernel timer was last armed.
 ZEND_TLS int64_t rapira_timer_armed_ms = 0;
+
+bool rapira_timed_out(void) {
+#if PHP_VERSION_ID >= 80700
+    return atomic_load(&EG(timed_out));
+#else
+    return zend_atomic_bool_load_ex(&EG(timed_out));
+#endif
+}
 
 static int64_t rapira_coarse_ms(void) {
     struct timespec ts;
@@ -132,14 +144,38 @@ void rapira_receive_untimed(void) {
         zend_unset_timeout();
         EG(timeout_seconds) = 0;
         rapira_timer_armed = false;
+        rapira_timer_armed_sec = 0;
     }
 }
 
-// zend_set_timeout sets EG(timeout_seconds) itself (zend_execute_API.c).
-// receive() calls this without rapira_receive_untimed() when a unit is queued.
-// Callers: receive() for each pulled unit, and rapira_request_init for each
-// worker-mode unit.
+static void rapira_arm_timeout(zend_long limit) {
+    // Skip redundant timer_settime() calls until at least 1% of the budget
+    // (capped at 100 ms) has elapsed, avoiding kernel sighand->siglock
+    // contention across worker threads on fast requests.
+    int64_t now_ms = rapira_coarse_ms();
+    int64_t rearm_ms = limit * 10;
+    if (rearm_ms > 100) {
+        rearm_ms = 100;
+    }
+    if (rapira_timer_armed && EG(timeout_seconds) == limit &&
+        rapira_timer_armed_sec == limit &&
+        (now_ms - rapira_timer_armed_ms) < rearm_ms) {
+        return;
+    }
+    zend_set_timeout(limit, false);
+    rapira_timer_armed = true;
+    rapira_timer_armed_sec = limit;
+    rapira_timer_armed_ms = now_ms;
+}
+
+// zend_set_timeout sets EG(timeout_seconds) itself (zend_execute_API.c) and
+// clears EG(timed_out), so do not call it when a timeout is already pending.
+// Callers: receive() on an active 0 -> 1 transition, and rapira_request_init
+// for each worker-mode unit.
 void rapira_receive_timed(void) {
+    if (rapira_timed_out()) {
+        return;
+    }
     if (rapira_unit_timeout < 0) {
         rapira_unit_timeout = EG(timeout_seconds);
     }
@@ -148,25 +184,24 @@ void rapira_receive_timed(void) {
             zend_unset_timeout();
             EG(timeout_seconds) = 0;
             rapira_timer_armed = false;
+            rapira_timer_armed_sec = 0;
         }
         return;
     }
-    // Re-arm on the first unit, after an idle wait, after set_time_limit(), or
-    // once at least 1% of the budget (capped at 100 ms) has elapsed. Skipping
-    // redundant timer_settime() calls avoids kernel sighand->siglock contention
-    // across worker threads on fast requests.
-    int64_t now_ms = rapira_coarse_ms();
-    int64_t rearm_ms = rapira_unit_timeout * 10;
-    if (rearm_ms > 100) {
-        rearm_ms = 100;
-    }
-    if (rapira_timer_armed && EG(timeout_seconds) == rapira_unit_timeout &&
-        (now_ms - rapira_timer_armed_ms) < rearm_ms) {
+    rapira_arm_timeout(rapira_unit_timeout);
+}
+
+// Refreshes the timer on multi-unit progress without overwriting a live
+// set_time_limit() change or clearing a pending EG(timed_out).
+void rapira_extend_timeout(void) {
+    if (rapira_timed_out()) {
         return;
     }
-    zend_set_timeout(rapira_unit_timeout, false);
-    rapira_timer_armed = true;
-    rapira_timer_armed_ms = now_ms;
+    zend_long limit = EG(timeout_seconds);
+    if (limit <= 0) {
+        return;
+    }
+    rapira_arm_timeout(limit);
 }
 
 static bool rapira_timeouts_disabled;
@@ -225,12 +260,57 @@ bool rapira_timer_pause(rapira_timer *saved) {
 void rapira_timer_resume(const rapira_timer *saved) {
     // Force the next unit to re-arm its full budget after a paused write.
     rapira_timer_armed = false;
+    rapira_timer_armed_sec = 0;
 #if defined(ZEND_MAX_EXECUTION_TIMERS)
     timer_settime(EG(max_execution_timer_timer), 0, saved, NULL);
 #elif defined(HAVE_SETITIMER)
     setitimer(RAPIRA_ZEND_ITIMER, saved, NULL);
 #else
     (void)saved;
+#endif
+}
+
+uint64_t rapira_timer_remaining_ns(const rapira_timer *saved) {
+#if defined(ZEND_MAX_EXECUTION_TIMERS)
+    if (saved->it_value.tv_sec < 0 || saved->it_value.tv_nsec < 0) {
+        return 0;
+    }
+    return (uint64_t)saved->it_value.tv_sec * 1000000000ULL +
+           (uint64_t)saved->it_value.tv_nsec;
+#elif defined(HAVE_SETITIMER)
+    if (saved->it_value.tv_sec < 0 || saved->it_value.tv_usec < 0) {
+        return 0;
+    }
+    return (uint64_t)saved->it_value.tv_sec * 1000000000ULL +
+           (uint64_t)saved->it_value.tv_usec * 1000ULL;
+#else
+    (void)saved;
+    return 0;
+#endif
+}
+
+void rapira_timer_resume_ns(uint64_t remaining_ns) {
+    rapira_timer_armed = false;
+    rapira_timer_armed_sec = 0;
+    if (remaining_ns == 0) {
+        return;
+    }
+#if defined(ZEND_MAX_EXECUTION_TIMERS)
+    struct itimerspec spec = {0};
+    spec.it_value.tv_sec = (time_t)(remaining_ns / 1000000000ULL);
+    spec.it_value.tv_nsec = (long)(remaining_ns % 1000000000ULL);
+    timer_settime(EG(max_execution_timer_timer), 0, &spec, NULL);
+#elif defined(HAVE_SETITIMER)
+    uint64_t usec = (remaining_ns + 999ULL) / 1000ULL;
+    if (usec == 0) {
+        usec = 1;
+    }
+    struct itimerval val = {0};
+    val.it_value.tv_sec = (time_t)(usec / 1000000ULL);
+    val.it_value.tv_usec = (suseconds_t)(usec % 1000000ULL);
+    setitimer(RAPIRA_ZEND_ITIMER, &val, NULL);
+#else
+    (void)remaining_ns;
 #endif
 }
 
@@ -244,6 +324,8 @@ void rapira_timer_resume(const rapira_timer *saved) {
 
 // True when the pool of this thread sets execution_clock to cpu.
 ZEND_TLS bool rapira_cpu_clock = false;
+
+bool rapira_is_cpu_clock(void) { return rapira_cpu_clock; }
 
 // Zend creates the execution timer of this thread on a wall clock in each
 // request startup.
@@ -1185,6 +1267,7 @@ int rapira_request_shutdown(void) {
     }
     rapira_unit_timeout = -1; // the next cycle captures its budget again
     rapira_timer_armed = false;
+    rapira_timer_armed_sec = 0;
     rapira_timer_armed_ms = 0;
 #ifdef HAVE_PHP_SESSION
     // left set, it makes RSHUTDOWN skip the handler's close() (mod_user.c:29)
@@ -1202,6 +1285,11 @@ int rapira_request_shutdown(void) {
         zend_end_try();
     }
     zend_end_try();
+    // Shutdown hooks or destructors cannot leave timer state for the next cycle.
+    rapira_unit_timeout = -1;
+    rapira_timer_armed = false;
+    rapira_timer_armed_sec = 0;
+    rapira_timer_armed_ms = 0;
     // The putenv() writes end with the PHP request, after every RSHUTDOWN.
     rapira_rs_env_clear();
     rapira_dispatcher_forget();

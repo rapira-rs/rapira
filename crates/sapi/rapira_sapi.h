@@ -4,6 +4,7 @@
 // clang-format off
 #include <Zend/zend_exceptions.h>
 #include <Zend/zend_enum.h>
+#include <Zend/zend_fibers.h>
 #include <Zend/zend_interfaces.h>
 #include <main/php.h>
 #include <ext/standard/basic_functions.h>
@@ -87,6 +88,15 @@ typedef struct itimerval rapira_timer;
 bool rapira_timer_pause(rapira_timer *saved);
 // Arms the timer again with the value that rapira_timer_pause saved.
 void rapira_timer_resume(const rapira_timer *saved);
+// Returns the remaining time in saved, in nanoseconds.
+uint64_t rapira_timer_remaining_ns(const rapira_timer *saved);
+// Arms the timer again with remaining_ns nanoseconds (clamped to at least 1
+// timer tick when non-zero). Call it on a PHP thread.
+void rapira_timer_resume_ns(uint64_t remaining_ns);
+// Returns true when EG(timed_out) is set on this PHP thread.
+bool rapira_timed_out(void);
+// Returns true when this worker pool uses execution_clock = "cpu".
+bool rapira_is_cpu_clock(void);
 // Moves the execution timer of this thread to the CPU clock of the thread, if
 // the pool of the thread uses the cpu clock. RINIT calls it.
 void rapira_timer_use_cpu_clock(void);

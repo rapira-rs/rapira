@@ -39,6 +39,8 @@
     "rapira_sg", "rapira_eg", "rapira_pg", "rapira_cg",
     // A park pauses the execution timer through these functions (module.c). rapira_timer is the native timer type of the build.
     "rapira_timer", "rapira_timer_pause", "rapira_timer_resume",
+    "rapira_timer_remaining_ns", "rapira_timer_resume_ns",
+    "rapira_timed_out", "rapira_is_cpu_clock",
     // array_init_size is a macro, so wrapper.c has the rapira_array_init shim
     "rapira_array_init",
     // zend_array_is_list is inline, so wrapper.c has the rapira_array_is_list shim

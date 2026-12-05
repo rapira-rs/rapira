@@ -784,9 +784,14 @@ pub extern "C" fn rapira_rs_finish_response() {
 }
 
 /// # Safety
-/// `timeout_us >= -1`. `rv` is the return value of the receive shell, and the engine is active on this thread.
+/// `timeout_us >= -1`. `rv` is the return value of the receive shell, `timed_out` is writable, and the engine is active on this thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_receive(timeout_us: i64, rv: *mut zval) -> bool {
+pub unsafe extern "C" fn rapira_rs_receive(
+    timeout_us: i64,
+    rv: *mut zval,
+    timed_out: *mut bool,
+) -> bool {
+    unsafe { *timed_out = false };
     guard(false, || {
         with_active(|w| unsafe { w.receive_into(rv, RecvMode::Wait(timeout_us)) }).unwrap_or_else(
             || {

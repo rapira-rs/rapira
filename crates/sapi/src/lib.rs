@@ -45,9 +45,10 @@ unsafe extern "C" {
     // Registers the default post reader and the activate hook that give PHP the buffered body. It runs after MINIT (module.c).
     pub(crate) fn rapira_register_post_reader();
     pub(crate) fn rapira_request_shutdown() -> c_int;
-    // rapira_receive_untimed disarms the execution timer while the app waits in receive(). rapira_receive_timed arms it again with the captured per-cycle budget when the host hands out a unit (module.c).
+    // rapira_receive_untimed disarms the execution timer while the app waits in receive(). rapira_receive_timed arms it again with the captured per-cycle budget when the host hands out a unit, and rapira_extend_timeout refreshes the live budget on multi-unit progress (module.c).
     pub(crate) fn rapira_receive_untimed();
     pub(crate) fn rapira_receive_timed();
+    pub(crate) fn rapira_extend_timeout();
     // Creates the object of a unit in rv and returns the address of its held word, a rapira_held (rapira_dispatcher.c).
     pub(crate) fn rapira_unit_object(
         rv: *mut zval,

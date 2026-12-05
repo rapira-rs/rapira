@@ -5,7 +5,7 @@
 // throw
 extern void rapira_rs_log_call(zend_string *message, zend_object *level,
                                HashTable *context);
-extern bool rapira_rs_receive(int64_t timeout_us, zval *rv);
+extern bool rapira_rs_receive(int64_t timeout_us, zval *rv, bool *timed_out);
 extern bool rapira_rs_try_receive(zval *rv);
 extern void rapira_rs_dispatcher_counts(zend_long *pending, zend_long *active);
 extern bool rapira_rs_held_is_finalized(const rapira_held *held);
@@ -245,8 +245,12 @@ ZEND_FUNCTION(rapira_sapi_receive) {
         zend_argument_value_error(1, "must be greater than or equal to -1");
         RETURN_THROWS();
     }
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_receive((int64_t)timeout, return_value), "receive");
+    bool timed_out = false;
+    bool ok = rapira_rs_receive((int64_t)timeout, return_value, &timed_out);
+    if (timed_out || rapira_timed_out()) {
+        zend_timeout();
+    }
+    RAPIRA_RETURN_THROWS_UNLESS(ok, "receive");
 }
 
 ZEND_FUNCTION(rapira_sapi_try_receive) {
