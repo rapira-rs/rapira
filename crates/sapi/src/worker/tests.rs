@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
-use crate::queue::PoolQueue;
+use crate::queue::{BudgetLease, PoolQueue};
 use crate::work::Unit;
 
 #[derive(Default)]
@@ -12,29 +12,44 @@ struct StubState {
     dropped: AtomicUsize,
 }
 
-struct StubHeld(Arc<StubState>);
+struct StubHeld {
+    state: Arc<StubState>,
+    budget: Option<BudgetLease>,
+}
+
+impl StubHeld {
+    fn new(state: Arc<StubState>) -> Self {
+        Self {
+            state,
+            budget: None,
+        }
+    }
+}
 
 impl Held for StubHeld {
     fn settled(&self) -> bool {
-        self.0.settled.load(Ordering::Relaxed)
+        self.state.settled.load(Ordering::Relaxed)
     }
     fn cancelled(&self) -> bool {
-        self.0.cancelled.load(Ordering::Relaxed)
+        self.state.cancelled.load(Ordering::Relaxed)
     }
     fn discard(&mut self) {
-        self.0.discarded.fetch_add(1, Ordering::Relaxed);
-        self.0.settled.store(true, Ordering::Relaxed);
+        self.state.discarded.fetch_add(1, Ordering::Relaxed);
+        self.state.settled.store(true, Ordering::Relaxed);
     }
     fn lost(&mut self) {}
     fn shed(self: Box<Self>) {}
     fn class(&self) -> *mut crate::zend_class_entry {
         null_mut()
     }
+    fn attach_budget(&mut self, lease: BudgetLease) {
+        self.budget = Some(lease);
+    }
 }
 
 impl Drop for StubHeld {
     fn drop(&mut self) {
-        self.0.dropped.fetch_add(1, Ordering::Relaxed);
+        self.state.dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -58,7 +73,7 @@ fn attach_held(worker: &Worker, settled: bool, cancelled: bool) -> (*mut dyn Hel
         cancelled: AtomicBool::new(cancelled),
         ..StubState::default()
     });
-    let ptr = Box::into_raw(Box::new(StubHeld(Arc::clone(&state))) as Box<dyn Held>);
+    let ptr = Box::into_raw(Box::new(StubHeld::new(Arc::clone(&state))) as Box<dyn Held>);
     worker.current_unit.set(Some(ptr));
     worker.current_unit_counted.set(false);
     (ptr, state)
@@ -436,13 +451,13 @@ async fn timed_pull_stops_when_cancelled_unit_consumes_deadline() {
                 ..StubState::default()
             });
             intake
-                .submit(Unit::Dispatcher(Box::new(StubHeld(cancelled))), 0)
+                .submit(Unit::Dispatcher(Box::new(StubHeld::new(cancelled))), 0)
                 .await
                 .unwrap();
         }
         let live = Arc::new(StubState::default());
         intake
-            .submit(Unit::Dispatcher(Box::new(StubHeld(live))), 0)
+            .submit(Unit::Dispatcher(Box::new(StubHeld::new(live))), 0)
             .await
             .unwrap();
 

@@ -1285,7 +1285,8 @@ int rapira_request_shutdown(void) {
         zend_end_try();
     }
     zend_end_try();
-    // Shutdown hooks or destructors cannot leave timer state for the next cycle.
+    // Shutdown hooks or destructors cannot leave timer state for the next
+    // cycle.
     rapira_unit_timeout = -1;
     rapira_timer_armed = false;
     rapira_timer_armed_sec = 0;

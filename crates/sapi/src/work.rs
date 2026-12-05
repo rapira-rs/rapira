@@ -6,7 +6,7 @@ use crate::pool::{Event, record};
 use crate::types::CgiExchange;
 use crate::zend_class_entry;
 
-pub use crate::queue::{Intake, Refused};
+pub use crate::queue::{BudgetLease, Intake, Refused};
 
 /// A dispatcher-mode unit from submit to free_obj. It is the plugin state behind the object that receive() hands to PHP.
 pub trait Held: Send + 'static {
@@ -21,23 +21,13 @@ pub trait Held: Send + 'static {
     fn shed(self: Box<Self>);
     /// The class of the object that receive() creates for this unit. The plugin registered it in MINIT, so it is never null.
     fn class(&self) -> *mut zend_class_entry;
+    /// Attaches the pool body-budget lease for unread request bytes until the plugin drops or copies them to PHP.
+    fn attach_budget(&mut self, lease: BudgetLease);
 
     /// Work::isFinalized() returns this value.
     fn is_finalized(&self) -> bool {
         self.settled() || self.cancelled()
     }
-}
-
-/// Reclaims the Box that receive() handed out: clears the cycle slot if it still points here, and counts an unsettled unit as handled.
-/// # Safety
-/// `ptr` came from `Box::leak` in receive and was not reclaimed before.
-unsafe fn release(ptr: *mut dyn Held) -> Box<dyn Held> {
-    crate::worker::forget_held(ptr.cast::<()>());
-    let st = unsafe { Box::from_raw(ptr) };
-    if !st.settled() {
-        record(Event::Handled { errored: true });
-    }
-    st
 }
 
 /// The unit behind a Work object. It is the first field of the C prefix of every unit class (rapira_held in rapira_sapi.h). zend_object_alloc zeroes the prefix, so a fresh object holds None.
@@ -94,9 +84,21 @@ pub unsafe extern "C" fn rapira_rs_held_drop(held: *mut HeldPtr) {
         let Some(ptr) = (*held).0.take() else {
             return;
         };
-        let mut held = release(ptr.as_ptr());
-        if !held.settled() && !(*crate::rapira_cg()).unclean_shutdown {
-            held.lost();
+        crate::worker::forget_held(ptr.as_ptr().cast::<()>());
+        let mut st = Box::from_raw(ptr.as_ptr());
+        if !st.settled() {
+            if !(*crate::rapira_cg()).unclean_shutdown {
+                if st.cancelled() {
+                    tracing::debug!(
+                        target: "rapira",
+                        "discarded an unfinalized unit whose client left"
+                    );
+                    st.discard();
+                    return;
+                }
+                st.lost();
+            }
+            record(Event::Handled { errored: true });
         }
     })
 }

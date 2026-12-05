@@ -116,6 +116,9 @@ pub(crate) fn forget_held(ptr: *const ()) {
     let _ = with_active(|w| w.forget_held(ptr));
 }
 
+/// Refreshes worker execution progress when a dispatcher unit settles.
+pub(crate) fn on_unit_settled() {}
+
 /// Per-worker state owning Cycle, Pull, quota, OPcache wait/reload, and active Dispatcher Unit.
 pub(crate) struct Worker {
     slot: WorkerSlot,
@@ -394,6 +397,7 @@ impl Worker {
                     continue;
                 }
                 Pull::NoUnit => {}
+                Pull::Interrupted => {}
             }
             return got;
         }
@@ -446,7 +450,7 @@ impl Worker {
                         info!(target: "rapira", "reload requested; resolving the entrypoint again");
                         break;
                     }
-                    Pull::Closed | Pull::NoUnit => return,
+                    Pull::Closed | Pull::NoUnit | Pull::Interrupted => return,
                 }
             }
         }
@@ -531,7 +535,7 @@ impl Worker {
                         unit.shed();
                         self.pool.record_worker(self.index, Event::Shed);
                     }
-                    Pull::Reload | Pull::NoUnit => break,
+                    Pull::Reload | Pull::NoUnit | Pull::Interrupted => break,
                 }
             }
         }
@@ -551,7 +555,9 @@ impl Worker {
         log_and_clear_last_error();
         let ctx = match self.pull_timed(Wait::Forever) {
             Pull::Unit(unit) => unit.into_cgi(),
-            Pull::Closed | Pull::Reload | Pull::NoUnit => return RAPIRA_HANDLE_STOP,
+            Pull::Closed | Pull::Reload | Pull::NoUnit | Pull::Interrupted => {
+                return RAPIRA_HANDLE_STOP;
+            }
         };
 
         let bound = BoundContext::bind(ctx);
@@ -621,7 +627,7 @@ impl Worker {
                     false
                 }
                 Pull::NoUnit if matches!(mode, RecvMode::Try) => false,
-                Pull::NoUnit => {
+                Pull::NoUnit | Pull::Interrupted => {
                     zend::throw_exception(rapira_ce_timeout_exception, TIMEOUT_MSG);
                     false
                 }

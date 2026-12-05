@@ -13,7 +13,7 @@ use rapira_sapi::callbacks::guard;
 use rapira_sapi::exchange::{build_address, ip_text};
 use rapira_sapi::pool::{Event, record};
 use rapira_sapi::types::{Addr, Request};
-use rapira_sapi::work::{Held, HeldPtr};
+use rapira_sapi::work::{BudgetLease, Held, HeldPtr};
 use rapira_sapi::{
     HashTable, IS_ARRAY, IS_STRING, add_next_index_object, object_init_ex, rapira_array_init,
     rapira_ce_already_finalized_error, rapira_ce_work_discarded_exception, rapira_plugin, zend,
@@ -133,6 +133,8 @@ pub struct ExchangeState {
     responder: Option<HttpResponder>,
     /// The first `getRequest()` fills it. The state keeps the owned `$uri` because a Zend OOM bailout longjmps through the builder frame, so that frame holds no values with Drop glue.
     uri_abs: Option<String>,
+    /// Reserved pool body-budget bytes held until `getRequest()` copies into PHP or the unit drops.
+    budget: Option<BudgetLease>,
     phase: Phase,
     declared_cl: Option<u64>,
     /// The bytes accepted toward `declared_cl`. Bodiless units count too, so a HEAD handler gets the same errors.
@@ -154,6 +156,7 @@ impl ExchangeState {
             req,
             responder: Some(responder),
             uri_abs: None,
+            budget: None,
             phase: Phase::Open,
             declared_cl: None,
             sent_body: 0,
@@ -214,5 +217,9 @@ impl Held for ExchangeState {
     fn class(&self) -> *mut zend_class_entry {
         // SAFETY: MINIT sets the class entry before any worker starts.
         unsafe { rapira_ce_http_exchange }
+    }
+
+    fn attach_budget(&mut self, lease: BudgetLease) {
+        self.budget = Some(lease);
     }
 }

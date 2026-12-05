@@ -16,6 +16,7 @@ use connectrpc::http::header::{HeaderMap, HeaderName, HeaderValue};
 use connectrpc::{ConnectError, ErrorDetail, Protocol};
 use rapira_sapi::pool::{Event, record};
 use rapira_sapi::types::Addr;
+use rapira_sapi::work::BudgetLease;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Copy)]
@@ -253,6 +254,8 @@ pub(crate) struct CallState {
     trailers: Vec<MetadataField>,
     /// Cached decoded metadata for `Context::$metadata` so Zend OOM bailout frames hold no `Drop` values.
     context_metadata: Option<Vec<MetadataField>>,
+    /// Reserved pool body-budget bytes held until `getMessage()` copies into PHP or the call drops.
+    budget: Option<BudgetLease>,
 }
 
 impl CallState {
@@ -266,7 +269,12 @@ impl CallState {
             headers: Vec::new(),
             trailers: Vec::new(),
             context_metadata: None,
+            budget: None,
         }
+    }
+
+    pub(crate) fn attach_budget(&mut self, lease: BudgetLease) {
+        self.budget = Some(lease);
     }
 
     pub(crate) fn request(&self) -> &Call {

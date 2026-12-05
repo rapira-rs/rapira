@@ -8,7 +8,7 @@ use connectrpc::{ConnectError, ErrorCode, ErrorDetail, Protocol};
 use rapira_sapi::callbacks::guard;
 use rapira_sapi::exchange::{add_list, build_address};
 use rapira_sapi::stream;
-use rapira_sapi::work::{Held, HeldPtr};
+use rapira_sapi::work::{BudgetLease, Held, HeldPtr};
 use rapira_sapi::{
     HashTable, IS_OBJECT, IS_STRING, add_next_index_object, object_init_ex, rapira_array_init,
     rapira_ce_already_finalized_error, rapira_ce_work_discarded_exception, rapira_zval_enum_case,
@@ -58,6 +58,10 @@ impl Held for CallState {
                 rapira_ce_grpc_unary_call
             }
         }
+    }
+
+    fn attach_budget(&mut self, lease: BudgetLease) {
+        CallState::attach_budget(self, lease);
     }
 }
 
