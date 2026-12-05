@@ -125,6 +125,11 @@ impl StaticFiles {
     /// The check runs on the decoded path because ServeDir percent-decodes before it reads
     /// the filesystem. A match on the raw path would accept `%2Ephp`.
     fn eligible(&self, path: &str) -> bool {
+        // ServeDir sets append_index_html_on_directories(false), so trailing-slash URLs
+        // never resolve to a static file.
+        if path.ends_with('/') {
+            return false;
+        }
         let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() else {
             return false;
         };
@@ -133,11 +138,13 @@ impl StaticFiles {
         }
         // The last non-empty segment is the served file. The component walk drops trailing
         // separators, so /index.php%2F still names index.php here.
-        let file = decoded
+        let Some(file) = decoded
             .rsplit('/')
             .find(|s| !s.is_empty())
-            .unwrap_or_default()
-            .as_bytes();
+            .map(str::as_bytes)
+        else {
+            return false;
+        };
         !self.forbid.iter().any(|ext| {
             let start = file.len().saturating_sub(ext.len());
             file[start..].eq_ignore_ascii_case(ext.as_bytes())
@@ -358,6 +365,66 @@ mod tests {
     fn an_undecodable_path_is_never_eligible() {
         let st = StaticFiles::new(PathBuf::from("/"), vec![".php".into()]);
         assert!(!st.eligible("/%FF.css"));
+    }
+
+    #[test]
+    fn trailing_slash_and_empty_paths_are_not_eligible() {
+        struct Case {
+            name: &'static str,
+            path: &'static str,
+            eligible: bool,
+        }
+        let cases = [
+            Case {
+                name: "root slash",
+                path: "/",
+                eligible: false,
+            },
+            Case {
+                name: "directory trailing slash",
+                path: "/assets/",
+                eligible: false,
+            },
+            Case {
+                name: "file path with trailing slash",
+                path: "/style.css/",
+                eligible: false,
+            },
+            Case {
+                name: "repeated slashes",
+                path: "///",
+                eligible: false,
+            },
+            Case {
+                name: "percent-encoded slash only",
+                path: "/%2F",
+                eligible: false,
+            },
+            Case {
+                name: "empty path",
+                path: "",
+                eligible: false,
+            },
+            Case {
+                name: "forbidden suffix with percent-encoded trailing slash",
+                path: "/index.php%2F",
+                eligible: false,
+            },
+            Case {
+                name: "allowed file with percent-encoded trailing slash",
+                path: "/style.css%2F",
+                eligible: true,
+            },
+            Case {
+                name: "allowed file",
+                path: "/style.css",
+                eligible: true,
+            },
+        ];
+        let st = StaticFiles::new(PathBuf::from("/"), vec![".php".into()]);
+        for case in cases {
+            assert_eq!(st.eligible(case.path), case.eligible, "{}", case.name);
+        }
     }
 
     struct TempDir(PathBuf);
