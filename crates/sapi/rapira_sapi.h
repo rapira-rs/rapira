@@ -83,9 +83,16 @@ typedef struct itimerspec rapira_timer;
 #else
 typedef struct itimerval rapira_timer;
 #endif
-// Stops the timer and writes its old value to saved. Returns true only for a
-// timer with time left. Call it on a PHP thread.
-bool rapira_timer_pause(rapira_timer *saved);
+// Return values of rapira_timer_pause().
+enum {
+    RAPIRA_TIMER_UNARMED = 0,
+    RAPIRA_TIMER_PAUSED = 1,
+    RAPIRA_TIMER_EXPIRED = 2,
+};
+// Stops the timer and writes its old value to saved. Returns
+// RAPIRA_TIMER_PAUSED when time remains, RAPIRA_TIMER_EXPIRED when a positive
+// timeout already hit zero, or RAPIRA_TIMER_UNARMED when no timeout is active.
+int rapira_timer_pause(rapira_timer *saved);
 // Arms the timer again with the value that rapira_timer_pause saved.
 void rapira_timer_resume(const rapira_timer *saved);
 // Returns the remaining time in saved, in nanoseconds.

@@ -481,9 +481,71 @@ fn try_recv_busy_yields_to_idle_peers_until_queue_exceeds_peers() {
     );
     peer.join().unwrap();
 
+    // With 1 idle peer and 2 queued units (queued > peers > 0), busy worker takes one and wakes the peer for the other.
+    let idle2 = queue.worker_slot();
+    let (got2_tx, got2_rx) = bounded(1);
+    let peer2 = thread::spawn(move || {
+        let pull = idle2.recv(Duration::from_secs(2));
+        let _ = got2_tx.send(matches!(pull, Pull::Unit(_)));
+    });
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while queue.idle_or_waking.0.load(Ordering::Acquire) < 1 {
+        assert!(
+            Instant::now() < deadline2,
+            "second peer worker never entered idle"
+        );
+        thread::yield_now();
+    }
+    rt.block_on(intake.submit(probe(), 0)).unwrap();
+    rt.block_on(intake.submit(probe(), 0)).unwrap();
+    // Wait briefly so at most one unit was taken by peer2 before busy tries, or push two while peer2 is waking.
+    let busy_pull = busy.try_recv_busy();
+    assert_eq!(
+        got2_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    peer2.join().unwrap();
+    if matches!(busy_pull, Pull::NoUnit) {
+        // Peer woke and drained first; drain the remaining unit directly.
+        assert!(matches!(busy.try_recv_busy(), Pull::Unit(_)));
+    } else {
+        assert!(matches!(busy_pull, Pull::Unit(_)));
+    }
+
     // With 0 idle peers, busy worker pulls immediately.
     rt.block_on(intake.submit(probe(), 0)).unwrap();
     assert!(matches!(busy.try_recv_busy(), Pull::Unit(_)));
+
+    // Control events (Reload) preempt peer yielding even when an idle peer is parked.
+    let idle3 = queue.worker_slot();
+    let (reload_tx, reload_rx) = bounded(1);
+    let peer3 = thread::spawn(move || {
+        let _ = reload_tx.send(matches!(idle3.recv(Duration::from_secs(2)), Pull::Reload));
+    });
+    let deadline3 = Instant::now() + Duration::from_secs(2);
+    while queue.idle_or_waking.0.load(Ordering::Acquire) < 1 {
+        assert!(Instant::now() < deadline3, "third peer never entered idle");
+        thread::yield_now();
+    }
+    queue.reload();
+    assert!(matches!(busy.try_recv_busy(), Pull::Reload));
+    assert_eq!(
+        reload_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    peer3.join().unwrap();
+}
+
+#[test]
+fn recv_interruptible_returns_no_unit_on_timeout_expiry() {
+    let (queue, _intake) = PoolQueue::new();
+    let slot = queue.worker_slot();
+    assert!(matches!(
+        slot.recv_interruptible(Duration::from_millis(20), || false),
+        Pull::NoUnit
+    ));
+    assert_eq!(queue.waiter_count.0.load(Ordering::Relaxed), 0);
+    assert_eq!(queue.idle_or_waking.0.load(Ordering::Acquire), 0);
 }
 
 #[test]

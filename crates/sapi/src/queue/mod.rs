@@ -554,7 +554,14 @@ impl WorkerSlot {
                 return Pull::NoUnit;
             }
         }
-        self.recv(Duration::ZERO)
+        match self.try_recv_unit() {
+            Ok(unit) => {
+                self.handoff_remaining();
+                Pull::Unit(unit)
+            }
+            Err(TryRecvError::Disconnected) => Pull::Closed,
+            Err(TryRecvError::Empty) => Pull::NoUnit,
+        }
     }
 
     /// Checks control state, then takes a queued unit if ready. When `SHED` is true, pulls units only while no worker is ready.

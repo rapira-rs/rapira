@@ -45,11 +45,12 @@ pub unsafe fn send<T>(tx: &mpsc::Sender<T>, item: T, until: Option<Instant>) -> 
         Err(mpsc::error::TrySendError::Full(item)) => item,
     };
     let mut saved = MaybeUninit::<crate::rapira_timer>::uninit();
-    // SAFETY: the caller runs on a PHP thread. A successful pause initializes saved.
-    let live = unsafe { crate::rapira_timer_pause(saved.as_mut_ptr()) };
+    // SAFETY: the caller runs on a PHP thread. `RAPIRA_TIMER_PAUSED` initializes `saved`.
+    let live = unsafe { crate::rapira_timer_pause(saved.as_mut_ptr()) }
+        == crate::RAPIRA_TIMER_PAUSED as std::ffi::c_int;
     let sent = Handle::current().block_on(send_parked(tx, item, until, crate::watchdog::wake()));
     if live {
-        // SAFETY: `rapira_timer_pause` returned true, so `saved` is initialized for this PHP thread.
+        // SAFETY: `rapira_timer_pause` returned `RAPIRA_TIMER_PAUSED`, so `saved` is initialized for this PHP thread.
         unsafe { crate::rapira_timer_resume(saved.as_ptr()) };
     }
     sent

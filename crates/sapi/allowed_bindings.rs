@@ -38,6 +38,7 @@
     // SG, EG, PG and CG are macros that read a thread-local struct on ZTS, so wrapper.c has accessors
     "rapira_sg", "rapira_eg", "rapira_pg", "rapira_cg",
     // A park pauses the execution timer through these functions (module.c). rapira_timer is the native timer type of the build.
+    "RAPIRA_TIMER_UNARMED", "RAPIRA_TIMER_PAUSED", "RAPIRA_TIMER_EXPIRED",
     "rapira_timer", "rapira_timer_pause", "rapira_timer_resume",
     "rapira_timer_remaining_ns", "rapira_timer_resume_ns",
     "rapira_timed_out", "rapira_is_cpu_clock",

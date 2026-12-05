@@ -299,10 +299,16 @@ impl Worker {
     /// # Safety
     /// Must not be called while a plugin holds an active `&mut` to any `Held` unit.
     unsafe fn active_count(&self) -> usize {
+        if self.unsettled.get() == 0 {
+            return 0;
+        }
         self.live
             .borrow()
             .iter()
-            .filter(|&&ptr| unsafe { !(*ptr).is_finalized() })
+            .filter(|&&ptr| {
+                // SAFETY: every pointer in `live` owns a leaked `Held` box until `forget_held` or `reclaim_all`, and no plugin holds `&mut` here.
+                unsafe { !(*ptr).is_finalized() }
+            })
             .count()
     }
 
@@ -452,17 +458,19 @@ impl Worker {
         }
         let mut saved = MaybeUninit::<crate::rapira_timer>::uninit();
         // SAFETY: called on an active PHP worker thread.
-        let paused = unsafe { crate::rapira_timer_pause(saved.as_mut_ptr()) };
+        let pause = unsafe { crate::rapira_timer_pause(saved.as_mut_ptr()) };
+        if pause == crate::RAPIRA_TIMER_EXPIRED as c_int {
+            return Pull::Interrupted;
+        }
+        let paused = pause == crate::RAPIRA_TIMER_PAUSED as c_int;
+        // SAFETY: `rapira_is_cpu_clock` reads per-thread SAPI TLS on this PHP worker thread.
         let wall_budget = if paused && !unsafe { crate::rapira_is_cpu_clock() } {
-            // SAFETY: `rapira_timer_pause` returned true, initializing `saved`.
+            // SAFETY: `rapira_timer_pause` returned `RAPIRA_TIMER_PAUSED`, initializing `saved`.
             let ns = unsafe { crate::rapira_timer_remaining_ns(saved.as_ptr()) };
             Some(Duration::from_nanos(ns))
         } else {
             None
         };
-        if wall_budget == Some(Duration::ZERO) {
-            return Pull::Interrupted;
-        }
         let park_start = Instant::now();
         let budget_deadline = wall_budget.map(|b| park_start + b);
         let user_deadline = match wait {
@@ -475,8 +483,10 @@ impl Worker {
         };
 
         let got = self.pull_loop(deadline, false, |t| {
-            self.slot
-                .recv_interruptible(t, || unsafe { crate::rapira_timed_out() })
+            self.slot.recv_interruptible(t, || {
+                // SAFETY: `rapira_timed_out` reads the atomic `EG(timed_out)` flag of this PHP worker thread.
+                unsafe { crate::rapira_timed_out() }
+            })
         });
 
         if matches!(got, Pull::Interrupted)
@@ -489,18 +499,19 @@ impl Worker {
                 let rem = budget.saturating_sub(park_start.elapsed());
                 if rem.is_zero() {
                     if matches!(got, Pull::Unit(_)) {
-                        // The unit already left the queue; arm 1 ns so PHP times out cleanly after handover.
+                        // SAFETY: active PHP worker thread; arm 1 ns so PHP times out cleanly after handover.
                         unsafe { crate::rapira_timer_resume_ns(1) };
                     } else {
                         return Pull::Interrupted;
                     }
                 } else {
+                    // SAFETY: active PHP worker thread; restores the remaining wall-clock budget.
                     unsafe {
                         crate::rapira_timer_resume_ns(rem.as_nanos().min(u64::MAX as u128) as u64);
                     }
                 }
             } else {
-                // SAFETY: `rapira_timer_pause` initialized `saved`.
+                // SAFETY: `rapira_timer_pause` returned `RAPIRA_TIMER_PAUSED`, initializing `saved`.
                 unsafe { crate::rapira_timer_resume(saved.as_ptr()) };
             }
         }
@@ -709,14 +720,24 @@ impl Worker {
             unsafe { zend::throw_exception(rapira_ce_closed_exception, CLOSED_MSG) };
             return false;
         }
+        // SAFETY: `rapira_timed_out` reads the atomic `EG(timed_out)` flag on this PHP worker thread.
         if unsafe { crate::rapira_timed_out() } {
             if !timed_out.is_null() {
+                // SAFETY: caller guarantees non-null `timed_out` is writable.
                 unsafe { *timed_out = true };
             }
             return false;
         }
         self.reload_for_opcache_restart();
-        let has_active = unsafe { self.compact_live() } > 0;
+        if self.live.borrow().len() >= MAX_CONCURRENT_UNITS {
+            // SAFETY: no plugin holds `&mut Held` during `receive_into`.
+            unsafe { self.compact_live() };
+        }
+        let has_active = self.unsettled.get() > 0
+            && self.live.borrow().iter().any(|&ptr| {
+                // SAFETY: every pointer in `live` owns a leaked `Held` box until `forget_held` or `reclaim_all`, and no plugin holds `&mut` here.
+                unsafe { !(*ptr).is_finalized() }
+            });
         if !self.ended() {
             if self.opcache_restart_ran() {
                 info!(target: "rapira", "the OPcache restart has run; restarting the app");
@@ -730,7 +751,8 @@ impl Worker {
             }
         }
         if self.ended() {
-            if !has_active {
+            // SAFETY: active PHP worker thread; preserve any pending timeout state.
+            if !has_active && !unsafe { crate::rapira_timed_out() } {
                 self.pool.record_worker(self.index, Event::Idle);
                 unsafe { rapira_receive_untimed() };
             }
@@ -761,36 +783,30 @@ impl Worker {
                 RecvMode::Try | RecvMode::Wait(0) => self.next_pull_busy_try(),
                 RecvMode::Wait(_) => self.pull_busy_interruptible(wait),
             }
-        } else if matches!(wait, Wait::Never) {
-            let pull = self.next_pull(Wait::Never);
-            if unsafe { crate::rapira_timed_out() } {
-                Pull::Interrupted
-            } else {
-                match &pull {
-                    Pull::Unit(_) => {
+        } else {
+            match self.next_pull(Wait::Never) {
+                Pull::Unit(unit) => {
+                    // SAFETY: active PHP worker thread; skip arming if a timeout already fired so `Unit::Interrupted` stays intact.
+                    if !unsafe { crate::rapira_timed_out() } {
                         self.pool.record_worker(self.index, Event::Active);
                         unsafe { rapira_receive_timed() };
                     }
-                    Pull::NoUnit => {
-                        // Keep max_execution_time armed while marking the worker idle for readiness and watchdog.
-                        self.pool.record_worker(self.index, Event::Idle);
-                    }
-                    Pull::Closed | Pull::Reload | Pull::Interrupted => {
-                        self.pool.record_worker(self.index, Event::Idle);
-                        unsafe { rapira_receive_untimed() };
-                    }
+                    Pull::Unit(unit)
                 }
-                pull
-            }
-        } else {
-            let fast = self.next_pull(Wait::Never);
-            if unsafe { crate::rapira_timed_out() } {
-                Pull::Interrupted
-            } else {
-                match fast {
-                    Pull::NoUnit => {
+                // SAFETY: `rapira_timed_out` reads the atomic `EG(timed_out)` flag on this PHP worker thread.
+                Pull::NoUnit if unsafe { crate::rapira_timed_out() } => Pull::Interrupted,
+                Pull::NoUnit if matches!(wait, Wait::Never) => {
+                    // Keep max_execution_time armed while marking the worker idle for readiness and watchdog.
+                    self.pool.record_worker(self.index, Event::Idle);
+                    Pull::NoUnit
+                }
+                Pull::NoUnit => {
+                    // SAFETY: active PHP worker thread; `rapira_receive_untimed` leaves a pending timeout untouched.
+                    unsafe { rapira_receive_untimed() };
+                    if unsafe { crate::rapira_timed_out() } {
+                        Pull::Interrupted
+                    } else {
                         self.pool.record_worker(self.index, Event::Idle);
-                        unsafe { rapira_receive_untimed() };
                         let pull = self.next_pull(wait);
                         match &pull {
                             Pull::Unit(_) | Pull::NoUnit => {
@@ -801,12 +817,12 @@ impl Worker {
                         }
                         pull
                     }
-                    Pull::Unit(unit) => {
-                        self.pool.record_worker(self.index, Event::Active);
-                        unsafe { rapira_receive_timed() };
-                        Pull::Unit(unit)
-                    }
-                    other => {
+                }
+                other => {
+                    // SAFETY: active PHP worker thread; preserve any pending timeout.
+                    if unsafe { crate::rapira_timed_out() } {
+                        Pull::Interrupted
+                    } else {
                         self.pool.record_worker(self.index, Event::Idle);
                         unsafe { rapira_receive_untimed() };
                         other
@@ -1035,7 +1051,7 @@ pub unsafe extern "C" fn rapira_rs_try_receive(rv: *mut zval) -> bool {
 
 /// Writes the two counts of a `DispatcherInfo` object: intake depth and unfinalized units held by this worker.
 /// # Safety
-/// `pending` and `active` are writable, and the engine is active on this thread.
+/// `pending` and `active` are writable, the engine is active on this thread, and no plugin holds `&mut Held`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_dispatcher_counts(pending: *mut i64, active: *mut i64) {
     guard((), || unsafe {
