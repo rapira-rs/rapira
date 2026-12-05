@@ -181,11 +181,19 @@ struct Store {
     next_expiry: Option<Instant>,
 }
 
+enum Lookup<'a> {
+    Fresh(&'a Entry),
+    Stale,
+    Absent,
+}
+
 impl Store {
-    fn fresh(&self, path: &Path, now: Instant) -> Option<&Entry> {
-        self.map
-            .get(path)
-            .filter(|e| now.duration_since(e.checked) < TTL)
+    fn lookup(&self, path: &Path, now: Instant) -> Lookup<'_> {
+        match self.map.get(path) {
+            Some(entry) if now.duration_since(entry.checked) < TTL => Lookup::Fresh(entry),
+            Some(_) => Lookup::Stale,
+            None => Lookup::Absent,
+        }
     }
 
     fn take(&mut self, path: &Path) {
@@ -327,60 +335,55 @@ impl CachingBackend {
         Ok(canon_target)
     }
 
+    fn evict_if_present(&self, path: &Path, present: bool) {
+        if present {
+            self.write().take(path);
+        }
+    }
+
+    fn stat_disk(&self, path: &Path) -> io::Result<CachedMeta> {
+        let probe = std::fs::metadata(path)?;
+        // ServeDir sets append_index_html_on_directories(false) and returns 404 for every
+        // directory without calling open, so directories skip canonicalization.
+        if probe.is_dir() {
+            return Ok(CachedMeta::new(&probe));
+        }
+        let canon = self.resolve_allowed(path)?;
+        let meta = std::fs::metadata(&canon)?;
+        Ok(CachedMeta::new(&meta))
+    }
+
     fn stat(&self, path: &Path) -> io::Result<CachedMeta> {
         let now = Instant::now();
-        if let Some(entry) = self.read().fresh(path, now) {
-            return Ok(entry.meta);
+        let present = match self.read().lookup(path, now) {
+            Lookup::Fresh(entry) => return Ok(entry.meta),
+            Lookup::Stale => true,
+            Lookup::Absent => false,
+        };
+        let meta = match self.stat_disk(path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                self.evict_if_present(path, present);
+                return Err(err);
+            }
+        };
+        if present {
+            if meta.is_dir {
+                self.write().take(path);
+            } else {
+                self.write().revalidate(path, &meta, now);
+            }
         }
-        let canon = match self.resolve_allowed(path) {
-            Ok(canon) => canon,
-            Err(err) => {
-                self.write().take(path);
-                return Err(err);
-            }
-        };
-        let meta = match std::fs::metadata(&canon) {
-            Ok(meta) => CachedMeta::new(&meta),
-            Err(err) => {
-                self.write().take(path);
-                return Err(err);
-            }
-        };
-        self.write().revalidate(path, &meta, now);
         Ok(meta)
     }
 
-    fn hit(&self, path: &Path) -> Option<CachedFile> {
-        let store = self.read();
-        let entry = store.fresh(path, Instant::now())?;
-        Some(CachedFile::Memory {
-            cursor: Cursor::new(entry.body.clone()),
-            meta: entry.meta,
-        })
-    }
-
-    fn stream(file: std::fs::File, meta: CachedMeta) -> CachedFile {
-        CachedFile::Disk {
-            file: tokio::fs::File::from_std(file),
-            meta,
+    fn open_disk(&self, path: &Path) -> io::Result<(std::fs::File, CachedMeta)> {
+        let probe = std::fs::metadata(path)?;
+        if probe.is_dir() {
+            return Err(io::Error::from(io::ErrorKind::IsADirectory));
         }
-    }
-
-    async fn fill(self, path: PathBuf) -> io::Result<CachedFile> {
-        let canon = match self.resolve_allowed(&path) {
-            Ok(canon) => canon,
-            Err(err) => {
-                self.write().take(&path);
-                return Err(err);
-            }
-        };
-        let file = match std::fs::File::open(&canon) {
-            Ok(file) => file,
-            Err(err) => {
-                self.write().take(&path);
-                return Err(err);
-            }
-        };
+        let canon = self.resolve_allowed(path)?;
+        let file = std::fs::File::open(&canon)?;
         let meta = CachedMeta::new(&file.metadata()?);
 
         // The path became a directory between the stat and the open. On Unix, open succeeds
@@ -390,12 +393,22 @@ impl CachingBackend {
         if meta.is_dir {
             return Err(io::Error::from(io::ErrorKind::IsADirectory));
         }
+        Ok((file, meta))
+    }
 
-        // ServeDir streams a file that the cache cannot store.
-        if meta.len > MAX_FILE || !self.write().make_room(&path, meta.len, Instant::now()) {
-            return Ok(Self::stream(file, meta));
+    fn stream(file: std::fs::File, meta: CachedMeta) -> CachedFile {
+        CachedFile::Disk {
+            file: tokio::fs::File::from_std(file),
+            meta,
         }
+    }
 
+    async fn fill(
+        self,
+        path: PathBuf,
+        file: std::fs::File,
+        meta: CachedMeta,
+    ) -> io::Result<CachedFile> {
         let (mut file, buf, reread) = tokio::task::spawn_blocking(move || {
             let mut buf = Vec::with_capacity(meta.len as usize);
             // The size check above used the stat from before the read. A bounded read stops
@@ -426,7 +439,7 @@ impl CachingBackend {
     }
 }
 
-/// Inline ready future for cache hits and boxed future for disk fills.
+/// Inline ready future for cache hits, misses, and disk streams; boxed future for cache fills.
 pub(crate) enum CachingOpenFuture {
     Ready(Option<io::Result<CachedFile>>),
     Fill(Pin<Box<dyn Future<Output = io::Result<CachedFile>> + Send>>),
@@ -458,10 +471,29 @@ impl Backend for CachingBackend {
     }
 
     fn open(&self, path: PathBuf) -> Self::OpenFuture {
-        if let Some(file) = self.hit(&path) {
-            return CachingOpenFuture::Ready(Some(Ok(file)));
+        let now = Instant::now();
+        let present = match self.read().lookup(&path, now) {
+            Lookup::Fresh(entry) => {
+                return CachingOpenFuture::Ready(Some(Ok(CachedFile::Memory {
+                    cursor: Cursor::new(entry.body.clone()),
+                    meta: entry.meta,
+                })));
+            }
+            Lookup::Stale => true,
+            Lookup::Absent => false,
+        };
+        let (file, meta) = match self.open_disk(&path) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.evict_if_present(&path, present);
+                return CachingOpenFuture::Ready(Some(Err(err)));
+            }
+        };
+        // ServeDir streams a file that the cache cannot store.
+        if meta.len > MAX_FILE || !self.write().make_room(&path, meta.len, now) {
+            return CachingOpenFuture::Ready(Some(Ok(Self::stream(file, meta))));
         }
-        CachingOpenFuture::Fill(Box::pin(self.clone().fill(path)))
+        CachingOpenFuture::Fill(Box::pin(self.clone().fill(path, file, meta)))
     }
 }
 
@@ -807,6 +839,67 @@ mod tests {
                 ino: 2,
             });
             assert_eq!(meta.modified, case.want, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn lookup_distinguishes_fresh_stale_and_absent() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum State {
+            Fresh,
+            Stale,
+            Absent,
+        }
+        struct Case {
+            name: &'static str,
+            path: &'static str,
+            elapsed_ms: u64,
+            want: State,
+        }
+        let anchor = Instant::now();
+        let mut store = Store::default();
+        store.put(
+            PathBuf::from("app.css"),
+            Bytes::from_static(b"body{}"),
+            CachedMeta {
+                is_dir: false,
+                modified: Some(UNIX_EPOCH),
+                len: 6,
+                dev: 0,
+                ino: 1,
+            },
+            anchor,
+        );
+        let cases = [
+            Case {
+                name: "resident entry within ttl is fresh",
+                path: "app.css",
+                elapsed_ms: 999,
+                want: State::Fresh,
+            },
+            Case {
+                name: "resident entry at ttl boundary is stale",
+                path: "app.css",
+                elapsed_ms: 1000,
+                want: State::Stale,
+            },
+            Case {
+                name: "missing path is absent",
+                path: "missing.css",
+                elapsed_ms: 0,
+                want: State::Absent,
+            },
+        ];
+        for case in cases {
+            let got = match store.lookup(
+                Path::new(case.path),
+                anchor + Duration::from_millis(case.elapsed_ms),
+            ) {
+                Lookup::Fresh(_) => State::Fresh,
+                Lookup::Stale => State::Stale,
+                Lookup::Absent => State::Absent,
+            };
+            assert_eq!(got, case.want, "{}", case.name);
         }
     }
 }
