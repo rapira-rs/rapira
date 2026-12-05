@@ -213,7 +213,7 @@ fn empty_non_eos_chunk_does_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verb edges: `tryReceive()` with a unit out is the single-flight `\Error`, a timeout below -1 is `\ValueError` with the argument message, and `writeHead()` after eos is `HeadAlreadyWrittenError`.
+/// Verb edges: `tryReceive()` returns null and `receive(0)` throws `TimeoutException` when another unit is open and the intake is empty, a timeout below -1 is `\ValueError` with the argument message, and `writeHead()` after eos is `HeadAlreadyWrittenError`.
 #[test]
 fn verb_edges_throw_their_documented_classes() -> anyhow::Result<()> {
     let mut srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php"))
@@ -224,7 +224,7 @@ fn verb_edges_throw_their_documented_classes() -> anyhow::Result<()> {
         (status, body.as_str()),
         (
             200,
-            r"try-busy;ValueError: Rapira\Internal\Http\Dispatcher::receive(): Argument #1 ($timeout) must be greater than or equal to -1"
+            r"try-null;Rapira\Exception\TimeoutException;ValueError: Rapira\Internal\Http\Dispatcher::receive(): Argument #1 ($timeout) must be greater than or equal to -1"
         )
     );
     srv.stop();
@@ -311,20 +311,6 @@ fn multi_value_and_reference_headers_flatten() -> anyhow::Result<()> {
     assert_eq!(multi, ["a", "b"], "one field line per list value, in order");
     assert_eq!(resp.header("x-ref").as_deref(), Some("r1"));
     assert_eq!(resp.header("x-vref").as_deref(), Some("c1"));
-    Ok(())
-}
-
-/// `receive()` while a unit is unfinalized throws the single-flight `\Error`, so the worker does not deadlock on itself.
-#[test]
-fn receive_while_unfinalized_throws() -> anyhow::Result<()> {
-    let StatusBody { status, body } = verbs_probe("/?probe=busy")?;
-    assert_eq!(status, 200);
-    assert!(
-        body.contains(
-            "busy:this worker holds one unit at a time, and its Rapira\\Http\\Exchange is unfinalized"
-        ),
-        "single-flight error must surface: {body:?}"
-    );
     Ok(())
 }
 

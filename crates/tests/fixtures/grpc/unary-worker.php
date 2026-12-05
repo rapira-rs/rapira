@@ -70,8 +70,8 @@ function serve(GrpcDispatcher $d, UnaryCall $call): void
         case 'busy':
             try {
                 $d->receive(0);
-            } catch (\Error $e) {
-                \Rapira\log('busy', context: ['result' => $e->getMessage()]);
+            } catch (\Rapira\Exception\TimeoutException $e) {
+                \Rapira\log('busy', context: ['result' => $e::class]);
             }
             $call->respond('busy');
             return;
@@ -81,11 +81,7 @@ function serve(GrpcDispatcher $d, UnaryCall $call): void
         case 'keep-md':
             $md = $call->getResponseMetadata();
             unset($call);
-            try {
-                $d->tryReceive();
-            } catch (\Error $e) {
-                \Rapira\log('keep-md', context: ['result' => $e->getMessage()]);
-            }
+            \Rapira\log('keep-md', context: ['result' => 'active=' . $d->getInfo()->activeCount()]);
             return; // the return frees $md, the last reference to the call, so the call is lost
         case 'throw':
             throw new \RuntimeException('uncaught');
