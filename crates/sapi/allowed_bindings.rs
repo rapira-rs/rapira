@@ -19,7 +19,7 @@
     "rapira_sapi_getenv",
     "rapira_vfs_set_cwd_from_script", "rapira_vfs_get_stat",
     // Each worker reads its dispatcher record. The engine writes the register functions before MINIT.
-    "rapira_plugin", "rapira_current_plugin",
+    "rapira_plugin",
     "rapira_plugin_registers", "rapira_plugin_register_count",
     // the FOREACH macros are header-only, so the array walk uses the exported position API
     "zend_hash_internal_pointer_reset_ex", "zend_hash_get_current_key_ex",

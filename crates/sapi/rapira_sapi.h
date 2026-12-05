@@ -113,8 +113,6 @@ enum {
 typedef struct {
     zend_class_entry *dispatcher;
     zend_class_entry *info;
-    // the error of receive() and tryReceive() while a unit is unfinalized
-    const char *busy;
 } rapira_plugin;
 
 bool rapira_zts(void);

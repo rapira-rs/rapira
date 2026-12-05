@@ -74,8 +74,10 @@ fn attach_held(worker: &Worker, settled: bool, cancelled: bool) -> (*mut dyn Hel
         ..StubState::default()
     });
     let ptr = Box::into_raw(Box::new(StubHeld::new(Arc::clone(&state))) as Box<dyn Held>);
-    worker.current_unit.set(Some(ptr));
-    worker.current_unit_counted.set(false);
+    worker.live.borrow_mut().push(ptr);
+    if !settled {
+        worker.unsettled.set(worker.unsettled.get() + 1);
+    }
     (ptr, state)
 }
 
@@ -224,128 +226,89 @@ fn opcache_boot_follows_the_opcache_state() {
 }
 
 #[test]
-fn dispatcher_unit_accounting_counts_once_and_reclaims_unsettled() {
-    struct Case {
-        name: &'static str,
-        settled: bool,
-        cancelled: bool,
-        forget_first: bool,
-        reclaim_instead_of_forget: bool,
-        want_can_receive: bool,
-        want_discarded: usize,
-        want_served: u64,
-        want_errors: u64,
-    }
-    let cases = [
-        Case {
-            name: "settled unit counts once across repeat settle and later forget_held",
-            settled: true,
-            cancelled: false,
-            forget_first: false,
-            reclaim_instead_of_forget: false,
-            want_can_receive: true,
-            want_discarded: 0,
-            want_served: 1,
-            want_errors: 0,
-        },
-        Case {
-            name: "early forget_held counts once and leaves slot empty for next receive",
-            settled: true,
-            cancelled: false,
-            forget_first: true,
-            reclaim_instead_of_forget: false,
-            want_can_receive: true,
-            want_discarded: 0,
-            want_served: 1,
-            want_errors: 0,
-        },
-        Case {
-            name: "unsettled live unit blocks next receive without counting quota",
-            settled: false,
-            cancelled: false,
-            forget_first: false,
-            reclaim_instead_of_forget: false,
-            want_can_receive: false,
-            want_discarded: 0,
-            want_served: 0,
-            want_errors: 0,
-        },
-        Case {
-            name: "unsettled cancelled unit is discarded and counted once",
-            settled: false,
-            cancelled: true,
-            forget_first: false,
-            reclaim_instead_of_forget: false,
-            want_can_receive: true,
-            want_discarded: 1,
-            want_served: 1,
-            want_errors: 0,
-        },
-        Case {
-            name: "leaked unsettled unit is reclaimed and recorded as errored at cycle end",
-            settled: false,
-            cancelled: false,
-            forget_first: false,
-            reclaim_instead_of_forget: true,
-            want_can_receive: false,
-            want_discarded: 0,
-            want_served: 1,
-            want_errors: 1,
-        },
-    ];
+fn multi_unit_registry_compacts_retires_and_reclaims_all() {
+    let (worker, pool) = test_worker(4);
+    let (p_open, s_open) = attach_held(&worker, false, false);
+    let (p_settled, s_settled) = attach_held(&worker, true, false);
+    let (p_cancelled, s_cancelled) = attach_held(&worker, false, true);
 
-    for case in cases {
-        let (worker, pool) = test_worker(1);
-        let (ptr, state) = attach_held(&worker, case.settled, case.cancelled);
+    assert_eq!(worker.unsettled.get(), 2, "open + cancelled are unsettled");
+    assert_eq!(
+        unsafe { worker.active_count() },
+        1,
+        "only non-finalized open unit counts as active"
+    );
 
-        if case.forget_first {
-            worker.forget_held(ptr.cast::<()>());
-            drop(unsafe { Box::from_raw(ptr) });
-        }
+    // compact_live moves both settled and cancelled units out of live into retired.
+    assert_eq!(unsafe { worker.compact_live() }, 1);
+    assert_eq!(worker.live.borrow().len(), 1);
+    assert_eq!(worker.retired.borrow().len(), 2);
+    assert_eq!(
+        worker.unsettled.get(),
+        2,
+        "compaction never drops unsettled count for cancelled units"
+    );
 
-        let can_receive = worker.settle_previous_unit();
-        assert_eq!(can_receive, case.want_can_receive, "{}", case.name);
-        // Calling settle_previous_unit again (as after an empty tryReceive) must never double-count.
-        assert_eq!(
-            worker.settle_previous_unit(),
-            case.want_can_receive,
-            "{}",
-            case.name
-        );
+    // Dropping a retired settled unit removes it in O(1) without touching live units.
+    worker.forget_held(p_settled.cast::<()>());
+    drop(unsafe { Box::from_raw(p_settled) });
+    assert_eq!(worker.retired.borrow().len(), 1);
+    assert_eq!(s_settled.dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(unsafe { worker.active_count() }, 1);
 
-        if case.reclaim_instead_of_forget {
-            worker.reclaim_current();
-            assert!(!worker.has_active_unit(), "{}", case.name);
-        } else if !case.forget_first {
-            // If still unsettled, free directly without ticking via forget_held so served stays 0.
-            if case.want_can_receive {
-                worker.forget_held(ptr.cast::<()>());
-            } else {
-                worker.current_unit.set(None);
-            }
-            drop(unsafe { Box::from_raw(ptr) });
-        }
+    // Stale forget_held on already removed pointer is a safe no-op.
+    worker.forget_held(p_settled.cast::<()>());
+    assert_eq!(worker.live.borrow().len(), 1);
+    assert_eq!(worker.retired.borrow().len(), 1);
 
-        assert_eq!(
-            state.discarded.load(Ordering::Relaxed),
-            case.want_discarded,
-            "{}",
-            case.name
-        );
-        assert_eq!(state.dropped.load(Ordering::Relaxed), 1, "{}", case.name);
-        assert_eq!(worker.served.get(), case.want_served, "{}", case.name);
-        assert_eq!(worker.ended(), case.want_served >= 1, "{}", case.name);
-        assert_eq!(
-            pool.snapshot().workers[0].errors,
-            case.want_errors,
-            "{}",
-            case.name
-        );
-    }
+    // reclaim_all frees both live and retired boxes and records unsettled ones as errored.
+    let _ = (p_open, p_cancelled);
+    worker.reclaim_all();
+    assert_eq!(worker.live.borrow().len(), 0);
+    assert_eq!(worker.retired.borrow().len(), 0);
+    assert_eq!(worker.unsettled.get(), 0);
+    assert_eq!(s_open.dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(s_cancelled.dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.snapshot().workers[0].errors, 2);
 }
 
 #[test]
-fn stale_forget_held_and_host_reset_hook_flags_keep_isolation() {
+fn on_unit_settled_decrements_unsettled_without_touching_timers_out_of_script() {
+    let (worker, _pool) = test_worker(0);
+    worker.unsettled.set(2);
+    worker.in_script.set(false);
+    worker.on_unit_settled();
+    assert_eq!(worker.unsettled.get(), 1);
+    worker.on_unit_settled();
+    assert_eq!(worker.unsettled.get(), 0);
+    // Saturates cleanly at zero.
+    worker.on_unit_settled();
+    assert_eq!(worker.unsettled.get(), 0);
+}
+
+#[test]
+fn outcome_converts_recycle_to_stop_when_intake_closed_during_drain() {
+    let (queue, intake) = PoolQueue::new();
+    let pool = Arc::new(Pool::new("test", 1, Arc::clone(&queue)));
+    let worker = Worker::new(
+        queue.worker_slot(),
+        Arc::clone(&pool),
+        0,
+        Arc::<Workers>::default(),
+        Arc::<OpcacheCoordinator>::default(),
+        1,
+    );
+
+    worker.received.set(true);
+    worker.tick_quota();
+    assert_eq!(worker.outcome(), Some(End::Recycle));
+
+    drop(intake);
+    assert_eq!(worker.outcome(), Some(End::Stop));
+}
+
+#[test]
+fn forget_held_and_host_reset_hook_flags_keep_isolation() {
     struct Case {
         name: &'static str,
         host_reset: bool,
@@ -367,9 +330,8 @@ fn stale_forget_held_and_host_reset_hook_flags_keep_isolation() {
         let (worker, _pool) = test_worker(2);
         let (p1, _s1) = attach_held(&worker, true, false);
         let (p2, _s2) = attach_held(&worker, false, false);
-        // Stale forget_held(p1) must not disturb p2 or tick quota.
         worker.forget_held(p1.cast::<()>());
-        assert!(worker.has_active_unit(), "{}", case.name);
+        assert_eq!(unsafe { worker.active_count() }, 1, "{}", case.name);
         assert_eq!(worker.served.get(), 0, "{}", case.name);
 
         worker.host_reset.set(case.host_reset);
@@ -381,7 +343,7 @@ fn stale_forget_held_and_host_reset_hook_flags_keep_isolation() {
             case.name
         );
 
-        worker.current_unit.set(None);
+        worker.forget_held(p2.cast::<()>());
         drop(unsafe { Box::from_raw(p1) });
         drop(unsafe { Box::from_raw(p2) });
     }

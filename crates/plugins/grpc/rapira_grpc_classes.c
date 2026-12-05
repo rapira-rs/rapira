@@ -18,10 +18,7 @@ zend_class_entry *rapira_ce_grpc_unary_call;
 zend_class_entry *rapira_ce_grpc_server_streaming_call;
 
 // the plugin record; Plugin::dispatcher() returns its address (src/lib.rs)
-rapira_plugin rapira_grpc_plugin = {
-    .busy = "this worker holds one unit at a time, and its call is "
-            "unfinalized; finalize it first",
-};
+rapira_plugin rapira_grpc_plugin;
 
 void rapira_grpc_register_classes(void) {
     rapira_ce_grpc_status_code = register_class_Rapira_Grpc_StatusCode();
