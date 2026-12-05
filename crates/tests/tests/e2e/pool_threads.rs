@@ -54,7 +54,6 @@ fn assert_two_apps(srv: &Server, first: &Value, second: &Value) {
 }
 
 #[tokio::test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 async fn a_free_worker_answers_a_second_http_connection() -> anyhow::Result<()> {
     let srv = two_http_workers();
     let held = get(srv.addr, "/hold").await?;
@@ -71,7 +70,6 @@ async fn a_free_worker_answers_a_second_http_connection() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 async fn the_worker_that_waited_last_answers_the_next_request() -> anyhow::Result<()> {
     let obs = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let srv = Spawn::http(Mode::Dispatcher, fixture("pool_threads/overlap/http.php"))
@@ -115,7 +113,6 @@ async fn the_worker_that_waited_last_answers_the_next_request() -> anyhow::Resul
 }
 
 #[tokio::test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 async fn pending_is_per_pool_and_active_is_per_worker() -> anyhow::Result<()> {
     let srv = two_http_workers();
     let log = srv.log_file();
@@ -143,7 +140,6 @@ async fn pending_is_per_pool_and_active_is_per_worker() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 async fn two_grpc_calls_overlap_on_one_http2_connection() -> anyhow::Result<()> {
     let srv = Spawn::grpc(fixture("pool_threads/overlap/grpc.php"))
         .workers(2)
@@ -208,7 +204,6 @@ async fn echo_view(conn: &mut Conn, headers: &[(&str, &str)]) -> anyhow::Result<
 }
 
 #[tokio::test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 async fn http_and_grpc_keep_their_pool_settings_in_one_process() -> anyhow::Result<()> {
     struct Case {
         name: &'static str,
@@ -274,8 +269,8 @@ async fn http_and_grpc_keep_their_pool_settings_in_one_process() -> anyhow::Resu
 /// Checks that each pool has its own execution clock. The budget is 1 s, and each unit sleeps for 2 s. A sleep uses wall-clock time and no CPU time.
 #[tokio::test]
 #[cfg_attr(
-    not(all(php_zts, php_execution_timers)),
-    ignore = "needs ZTS PHP with per-thread execution timers"
+    not(php_execution_timers),
+    ignore = "needs per-thread execution timers"
 )]
 async fn http_and_grpc_keep_their_execution_clocks_in_one_process() -> anyhow::Result<()> {
     struct Case {

@@ -34,12 +34,6 @@ unsafe extern "C" {
     fn rapira_process_shutdown();
 }
 
-/// True when this PHP build supports one interpreter per thread.
-pub fn zts() -> bool {
-    // SAFETY: the shim returns a build constant.
-    unsafe { rapira_zts() }
-}
-
 /// The version string of the linked libphp.
 pub fn linked_php_version() -> String {
     // SAFETY: php_version returns a static C string before and after startup.

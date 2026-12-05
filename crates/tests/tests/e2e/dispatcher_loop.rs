@@ -13,8 +13,8 @@ use tests::wire::{Frame, submit};
 use tests::{StatusBody, drain, drain_resp, fixture, poll, req, server_log};
 
 use crate::harness::{
-    Server, Spawn, fixture_path, is_zts, parse_status_and_body, patterned, pool_line, scratch_dir,
-    signal, slot_line, wait_log_contains,
+    Server, Spawn, fixture_path, parse_status_and_body, patterned, pool_line, scratch_dir, signal,
+    slot_line, wait_log_contains,
 };
 
 /// The read timeout of a raw socket exchange.
@@ -1309,7 +1309,7 @@ fn get_info_reports_the_server_identity() -> anyhow::Result<()> {
 /// Every worker reads the server identity at boot, before its first `receive()`. The first boot of each worker sees the configured values, and no boot fails on them.
 #[test]
 fn get_info_reports_the_server_identity_at_boot() -> anyhow::Result<()> {
-    let workers = if is_zts() { 16 } else { 1 };
+    let workers = 16;
     let mut srv = Spawn::http(
         Mode::Dispatcher,
         fixture_path("lifecycle/boot-identity-worker.php"),

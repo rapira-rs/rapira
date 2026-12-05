@@ -182,7 +182,7 @@ pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
 }
 
 fn resolve_uploads(section: UploadsSection, config_dir: &Path) -> Result<Limits> {
-    // TMPDIR can be relative, and the cwd of the process changes when PHP enters the entrypoint directory on NTS.
+    // TMPDIR can be relative; resolve it once at startup so the upload directory is always absolute.
     let dir = match opt_path(config_dir, section.dir.as_deref())? {
         Some(dir) => dir,
         None => std::path::absolute(std::env::temp_dir())?,

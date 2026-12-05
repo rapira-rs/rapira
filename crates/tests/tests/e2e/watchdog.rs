@@ -73,14 +73,12 @@ fn a_request_timeout_recycles_the_app_and_the_next_request_succeeds() -> io::Res
 
 #[test]
 fn a_pool_with_no_worker_left_after_the_grace_exits_124() -> io::Result<()> {
-    let mut spawn = Spawn::http(Mode::Worker, fixture("watchdog/worker.php"))
+    let mut srv = Spawn::http(Mode::Worker, fixture("watchdog/worker.php"))
+        .with_grpc(fixture_path("grpc/echo-worker.php"))
         .http_pool("request_terminate_timeout_secs = 1")
-        .php_ini("max_execution_time = 4\nmax_input_time = -1\nhard_timeout = 0")
-        .json_log();
-    if cfg!(php_zts) {
-        spawn = spawn.with_grpc(fixture_path("grpc/echo-worker.php"));
-    }
-    let mut srv = spawn.spawn();
+        .php_ini("max_execution_time = 4\nmax_input_time = -1")
+        .json_log()
+        .spawn();
     let _peer = UnixListener::bind(srv.dir.join("peer.sock"))?;
     let mut conn = Conn::open(srv.addr, WAIT)?;
     let start = Instant::now();
@@ -114,7 +112,6 @@ fn a_pool_with_no_worker_left_after_the_grace_exits_124() -> io::Result<()> {
 }
 
 #[tokio::test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 async fn a_blocked_worker_recovers_while_its_sibling_and_another_pool_serve() -> anyhow::Result<()>
 {
     use tests::grpc::{Conn as Grpc, ECHO_PATH, HI_FRAME, Wire};

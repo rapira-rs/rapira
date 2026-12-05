@@ -11,7 +11,7 @@ use tokio::sync::mpsc::Receiver;
 /// SIGUSR2 recycles every app while the listener continues to serve requests.
 #[test]
 fn usr2_reload_restarts_the_apps_while_serving() {
-    let workers = if is_zts() { 3 } else { 1 };
+    let workers = 3;
     let srv = Spawn::http(
         Mode::Dispatcher,
         fixture_path("lifecycle/boot-log-worker.php"),
@@ -421,7 +421,7 @@ fn the_first_classic_request_after_a_reload_runs_the_new_release() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A chdir() of a worker app stays for the next units of the same app instance. After a reload the next app instance starts in the entrypoint directory. A proc_open() child without a cwd starts in the PHP cwd on NTS and in the launch directory of the server on ZTS.
+/// A chdir() of a worker app stays for the next units of the same app instance. After a reload the next app instance starts in the entrypoint directory. A proc_open() child without a cwd starts in the launch directory of the server.
 #[test]
 fn a_worker_chdir_lasts_until_the_reload() {
     let srv = Spawn::http(Mode::Worker, fixture_path("lifecycle/cwd-worker.php"))
@@ -461,19 +461,14 @@ fn a_worker_chdir_lasts_until_the_reload() {
         "the chdir() of the previous unit still holds\n{}",
         diagnostics(&srv)
     );
-    // proc_open() without a cwd starts the child in the cwd of the process. On ZTS the PHP cwd is per thread, and the process stays in its launch directory. On NTS the chdir() moves the process.
+    // proc_open() without a cwd starts the child in the cwd of the process. The ZTS PHP cwd is per thread, so the process stays in its launch directory.
     let launch_dir = std::fs::canonicalize(&srv.dir)
         .expect("canonicalize the scratch dir")
         .display()
         .to_string();
-    let child = cwd("/child");
-    let want = match child.split_once(' ') {
-        Some(("1", _)) => format!("1 {launch_dir}"),
-        _ => format!("0 {temp_dir}"),
-    };
     assert_eq!(
-        child,
-        want,
+        cwd("/child"),
+        launch_dir,
         "the directory of a proc_open() child\n{}",
         diagnostics(&srv)
     );
@@ -623,7 +618,7 @@ fn a_reload_after_a_failed_boot_runs_the_fixed_release() {
 /// A boot that fails for a cause outside OPcache, then a reload of a release that also changes cached files. Every worker then runs every file of the new release, also with opcache.validate_timestamps = 0.
 #[test]
 fn a_reload_after_a_failed_boot_runs_every_file_of_the_new_release() {
-    let workers = if is_zts() { 2 } else { 1 };
+    let workers = 2;
     let shared = std::fs::read_to_string(tests::fixture("ini/shared/php.ini"))
         .expect("read the shared php.ini");
     let ini = format!("{shared}\nopcache.enable = 1\nopcache.validate_timestamps = 0\n");
@@ -775,7 +770,6 @@ const OPCACHE_ON: &str = "enabled=true pending=false";
 
 /// The second reload arrives after one app ends but while another request still holds the old code. Both requests finish. Both new apps must have OPcache enabled with no restart pending.
 #[test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 fn two_reloads_during_long_requests_leave_opcache_on_in_every_worker() {
     let shared = std::fs::read_to_string(tests::fixture("ini/shared/php.ini"))
         .expect("read the shared php.ini");
@@ -820,7 +814,7 @@ fn an_opcache_restart_runs_and_every_app_gets_opcache_back() {
         /// A grpc pool runs next to the http pool. Its apps hold OPcache too.
         grpc: bool,
     }
-    let workers = if is_zts() { 2 } else { 1 };
+    let workers = 2;
     let cases = [
         Case {
             name: "opcache_reset()",
@@ -852,9 +846,6 @@ fn an_opcache_restart_runs_and_every_app_gets_opcache_back() {
          opcache.revalidate_freq = 0\n"
     );
     for case in cases {
-        if case.grpc && workers == 1 {
-            continue;
-        }
         let mut spawn = Spawn::http(
             Mode::Worker,
             fixture_path("lifecycle/opcache-restart-worker.php"),
@@ -874,7 +865,7 @@ fn an_opcache_restart_runs_and_every_app_gets_opcache_back() {
             return;
         }
         let before = serving_apps(&srv, workers, OPCACHE_ON);
-        let held = (workers > 1).then(|| hold(&srv, "reader"));
+        let (reply, app) = hold(&srv, "reader");
         let trigger = drain(submit(srv.addr, req(case.trigger)).expect("submit the restart"));
         assert_eq!(trigger.status, 200, "{}: {trigger:?}", case.name);
         assert!(
@@ -882,21 +873,19 @@ fn an_opcache_restart_runs_and_every_app_gets_opcache_back() {
             "{}: {trigger:?}",
             case.name
         );
-        if let Some((reply, app)) = held {
-            assert!(
-                !trigger.body.starts_with(&app),
-                "the trigger runs on another worker"
-            );
-            // The request stays active past opcache.force_restart_timeout.
-            std::thread::sleep(Duration::from_secs(3));
-            std::fs::write(srv.dir.join("http/release-reader"), "").expect("release the reader");
-            assert_eq!(
-                drain(reply).status,
-                200,
-                "{}: the held request completes",
-                case.name
-            );
-        }
+        assert!(
+            !trigger.body.starts_with(&app),
+            "the trigger runs on another worker"
+        );
+        // The request stays active past opcache.force_restart_timeout.
+        std::thread::sleep(Duration::from_secs(3));
+        std::fs::write(srv.dir.join("http/release-reader"), "").expect("release the reader");
+        assert_eq!(
+            drain(reply).status,
+            200,
+            "{}: the held request completes",
+            case.name
+        );
         let after = serving_apps(&srv, workers, OPCACHE_ON);
         assert!(
             before.is_disjoint(&after),

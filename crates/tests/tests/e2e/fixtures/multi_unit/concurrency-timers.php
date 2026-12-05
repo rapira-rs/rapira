@@ -43,7 +43,7 @@ try {
 
         if ($mode === 'poll-spin') {
             // Polling tryReceive() while a unit is active must not reset max_execution_time.
-            // Burn CPU between polls so both wall-clock (ZTS) and ITIMER_PROF (NTS) timers fire.
+            // Burn CPU between polls so wall-clock and CPU execution timers fire.
             $until = microtime(true) + 5.0;
             while (microtime(true) < $until) {
                 $d->tryReceive();

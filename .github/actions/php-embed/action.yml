@@ -4,10 +4,6 @@ inputs:
     version:
         description: PHP minor or master
         required: true
-    model:
-        description: PHP thread model
-        default: zts
-        required: false
 runs:
     using: composite
     steps:
@@ -37,19 +33,18 @@ runs:
           uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
           with:
               path: ${{ github.workspace }}/.php-embed
-              key: php-${{ inputs.model }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.sha }}-${{ steps.brew.outputs.libs }}-${{ hashFiles('.github/actions/php-embed/action.yml', '.github/build-php.sh', '.github/php-configure-flags.txt') }}
+              key: php-zts-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.sha }}-${{ steps.brew.outputs.libs }}-${{ hashFiles('.github/actions/php-embed/action.yml', '.github/build-php.sh', '.github/php-configure-flags.txt') }}
         - if: steps.cache.outputs.cache-hit != 'true'
           shell: bash
           env:
               VERSION: ${{ inputs.version }}
               SHA: ${{ steps.source.outputs.sha }}
-              MODEL: ${{ inputs.model }}
               PHP_PREFIX: ${{ github.workspace }}/.php-embed
           run: |
               dir=$(mktemp -d)
               cd "$dir"
               curl -fsSL --retry 3 "https://codeload.github.com/php/php-src/tar.gz/$SHA" | tar xz --strip-components=1
-              sh "$GITHUB_WORKSPACE/.github/build-php.sh" "$VERSION" "$MODEL"
+              sh "$GITHUB_WORKSPACE/.github/build-php.sh" "$VERSION"
         - if: steps.cache.outputs.cache-hit != 'true'
           uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
           with:
@@ -58,7 +53,6 @@ runs:
         - shell: bash
           env:
               VERSION: ${{ inputs.version }}
-              MODEL: ${{ inputs.model }}
               PHP_PREFIX: ${{ github.workspace }}/.php-embed
           run: |
               if [ "$VERSION" = 8.4 ]; then
@@ -67,7 +61,7 @@ runs:
                   echo "zend_extension=$("$PHP_PREFIX/bin/php-config" --extension-dir)/opcache.so" > "$PHP_INI_SCAN_DIR/opcache.ini"
                   echo "PHP_INI_SCAN_DIR=$PHP_INI_SCAN_DIR" >> "$GITHUB_ENV"
               fi
-              "$PHP_PREFIX/bin/php" -r 'exit((bool) PHP_ZTS === (getenv("MODEL") === "zts") && (bool) PHP_DEBUG === (getenv("VERSION") === "master") && extension_loaded("Zend OPcache") ? 0 : 1);'
+              "$PHP_PREFIX/bin/php" -r 'exit((bool) PHP_ZTS && (bool) PHP_DEBUG === (getenv("VERSION") === "master") && extension_loaded("Zend OPcache") ? 0 : 1);'
               echo "$PHP_PREFIX/bin" >> "$GITHUB_PATH"
               {
                   echo "PHP_CONFIG=$PHP_PREFIX/bin/php-config"

@@ -13,7 +13,7 @@ use tests::{StatusBody, poll};
 
 use crate::harness::{
     BOOT, EXIT_OK, Exited, Server, Spawn, assert_exit_code, diagnostics, fixture_path, free_port,
-    http_get, is_zts, parse_status_and_body, scratch_dir, signal, wait_log_contains, wait_serving,
+    http_get, parse_status_and_body, scratch_dir, signal, wait_log_contains, wait_serving,
 };
 
 const REQ: Duration = Duration::from_secs(10);
@@ -66,7 +66,7 @@ fn the_default_server_port_is_the_bound_port() {
         },
     ];
     for case in cases {
-        let workers = if is_zts() { 2 } else { 1 };
+        let workers = 2;
         let mut srv = Spawn::http(case.mode, tests::fixture(case.fixture))
             .http_listen(case.listen.clone())
             .workers(workers)
@@ -108,7 +108,7 @@ fn the_default_server_port_is_the_bound_port() {
 
 #[test]
 fn grpc_logs_its_bound_port_once() {
-    let workers = if is_zts() { 2 } else { 1 };
+    let workers = 2;
     let mut srv = Spawn::grpc(fixture_path(GRPC_ECHO))
         .grpc_listen(ListenAddr::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))))
         .workers(workers)
@@ -203,7 +203,6 @@ fn unix_socket_file_mode_live_refusal_and_stale_reclaim() {
 
 /// One boot binds every pool, so two pools on one address fail the boot at the second pool. TCP sets SO_REUSEADDR only, so the second bind gets EADDRINUSE.
 #[test]
-#[cfg_attr(not(php_zts), ignore = "needs ZTS PHP")]
 fn two_pools_on_one_address_fail_the_boot() {
     struct Case {
         name: &'static str,

@@ -713,8 +713,6 @@ void rapira_clear_last_error(void) {
 #endif
 }
 
-bool rapira_zts(void) { return PHP_ZTS; }
-
 bool rapira_has_execution_timers(void) {
 #ifdef ZEND_MAX_EXECUTION_TIMERS
     return true;
@@ -782,13 +780,9 @@ void rapira_lock_timeouts(void) {
 // https://github.com/php/php-src/blob/php-8.6.0/sapi/embed/php_embed.c#L167-L186
 bool rapira_process_init(int expected_threads, bool disable_timeouts) {
     rapira_timeouts_disabled = disable_timeouts;
-#ifdef ZTS
     if (!php_tsrm_startup_ex(expected_threads)) {
         return false;
     }
-#else
-    (void)expected_threads;
-#endif
     zend_signal_startup();
     return true;
 }
@@ -796,15 +790,9 @@ bool rapira_process_init(int expected_threads, bool disable_timeouts) {
 // Only the thread that started TSRM can shut it down.
 // https://github.com/php/php-src/blob/php-8.6.0/TSRM/TSRM.c#L194-L206
 void rapira_process_shutdown(void) {
-#if !defined(ZTS) && defined(ZEND_CHECK_STACK_LIMIT)
-    // The one NTS interpreter returns to the main stack for module shutdown.
-    zend_call_stack_init();
-#endif
     php_module_shutdown();
     sapi_shutdown();
-#ifdef ZTS
     tsrm_shutdown();
-#endif
 }
 
 // Returns NULL when opcache.restrict_api is set. php-src refuses the API with a
@@ -1208,12 +1196,7 @@ void rapira_register_post_reader(void) {
 // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend.c#L883-L891
 void rapira_thread_start(int mode, const rapira_plugin *plugin,
                          const char *name, size_t name_len, bool cpu_clock) {
-#ifdef ZTS
     (void)ts_resource(0);
-#elif defined(ZEND_CHECK_STACK_LIMIT)
-    // On NTS, MINIT set the limit for the main thread.
-    zend_call_stack_init();
-#endif
     rapira_set_dispatcher(mode, plugin, name, name_len);
     rapira_cpu_clock = cpu_clock;
     // Each thread has its own content type table. Keep the POST handler that
@@ -1228,7 +1211,6 @@ void rapira_thread_start(int mode, const rapira_plugin *plugin,
 }
 
 void rapira_thread_end(void) {
-#ifdef ZTS
 #if PHP_VERSION_ID < 80700
     // PHP 8.4 to 8.6 destroy only the lists still in TSRM at module shutdown.
     // PHP 8.7 destroys the list in ts_free_thread().
@@ -1245,7 +1227,6 @@ void rapira_thread_end(void) {
     zend_hash_init(&EG(persistent_list), 8, NULL, destructor, true);
 #endif
     ts_free_thread();
-#endif
 }
 
 // Boot-registered shutdown functions run once, at cycle end.

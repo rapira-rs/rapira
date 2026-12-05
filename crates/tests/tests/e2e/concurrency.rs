@@ -3,12 +3,12 @@ use std::time::Duration;
 use rapira_config::Mode;
 use tests::StatusBody;
 
-use crate::harness::{Spawn, fixture_path, http_get, is_zts, wait_serving};
+use crate::harness::{Spawn, fixture_path, http_get, wait_serving};
 
 /// Concurrent producers over a worker pool must never get another request's body.
 #[test]
 fn concurrent_unique_requests_never_mix() {
-    let workers = if is_zts() { 4 } else { 1 };
+    let workers = 4;
     let srv = Spawn::http(Mode::Dispatcher, fixture_path("lifecycle/fiber-worker.php"))
         .workers(workers)
         .spawn();
