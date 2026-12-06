@@ -1554,7 +1554,6 @@ dependencies = [
  "anyhow",
  "http",
  "opentelemetry",
- "opentelemetry-http",
  "opentelemetry-otlp",
  "opentelemetry-semantic-conventions",
  "opentelemetry_sdk",

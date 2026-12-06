@@ -80,7 +80,6 @@ connectrpc-health = { git = "https://github.com/connectrpc/connect-rust", rev = 
 connectrpc-reflection = { git = "https://github.com/connectrpc/connect-rust", rev = "bd2ab674786971ca10cc2c23e4808c8d56b6a458", default-features = false }
 ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
-opentelemetry-http = { version = "0.33.1", default-features = false }
 opentelemetry-semantic-conventions = { version = "0.33.1", features = ["semconv_experimental"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime", "internal-logs"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "http-proto", "http-json", "reqwest-client", "gzip-http", "zstd-http", "grpc-tonic", "gzip-tonic", "zstd-tonic", "tls-ring", "tls-roots", "internal-logs"] }

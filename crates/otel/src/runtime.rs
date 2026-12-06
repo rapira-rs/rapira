@@ -7,10 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use http::header::HeaderName;
 use opentelemetry::Context as OtelContext;
-use opentelemetry::propagation::TextMapPropagator as _;
+use opentelemetry::propagation::{Extractor, TextMapPropagator as _};
 use opentelemetry::trace::{Span as _, TraceFlags, TracerProvider as _};
-use opentelemetry_http::HeaderExtractor;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
@@ -244,10 +244,47 @@ impl Otel {
     }
 }
 
+const TRACEPARENT_HEADER: HeaderName = HeaderName::from_static("traceparent");
+const TRACESTATE_HEADER: HeaderName = HeaderName::from_static("tracestate");
+
+struct TraceHeaders<'a> {
+    traceparent: &'a str,
+    headers: &'a http::HeaderMap,
+}
+
+impl Extractor for TraceHeaders<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        if key.eq_ignore_ascii_case("traceparent") {
+            Some(self.traceparent)
+        } else if key.eq_ignore_ascii_case("tracestate") {
+            self.headers
+                .get(&TRACESTATE_HEADER)
+                .and_then(|v| v.to_str().ok())
+        } else {
+            None
+        }
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        Vec::new()
+    }
+}
+
 /// Extracts W3C `traceparent` and `tracestate` headers into a parent OpenTelemetry context.
 pub fn extract_parent(headers: &http::HeaderMap) -> OtelContext {
-    TraceContextPropagator::new()
-        .extract_with_context(&OtelContext::new(), &HeaderExtractor(headers))
+    let Some(traceparent) = headers
+        .get(&TRACEPARENT_HEADER)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return OtelContext::new();
+    };
+    TraceContextPropagator::new().extract_with_context(
+        &OtelContext::new(),
+        &TraceHeaders {
+            traceparent,
+            headers,
+        },
+    )
 }
 
 /// Replaces any incoming `traceparent` headers with `span`'s context while preserving `tracestate` and all other headers.
@@ -279,7 +316,7 @@ pub fn replace_traceparent(span: &Span, headers: &mut http::HeaderMap) {
     buf[53] = HEX[(flags >> 4) as usize];
     buf[54] = HEX[(flags & 0x0f) as usize];
     let val = http::HeaderValue::from_bytes(&buf).expect("valid ASCII traceparent");
-    headers.insert(http::header::HeaderName::from_static("traceparent"), val);
+    headers.insert(TRACEPARENT_HEADER, val);
 }
 
 fn build_resource(settings: &Settings) -> Resource {
@@ -614,6 +651,16 @@ mod tests {
                 incoming_baggage: None,
                 want_trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736"),
                 want_parent_id: Some("00f067aa0ba902b7"),
+                want_flags: "01",
+            },
+            Case {
+                name: "missing traceparent starts fresh trace and preserves tracestate and baggage",
+                sampler: Sampler::AlwaysOn,
+                incoming_traceparents: &[],
+                incoming_tracestate: Some("rojo=00f067aa0ba902b7"),
+                incoming_baggage: Some("tenant=acme"),
+                want_trace_id: None,
+                want_parent_id: None,
                 want_flags: "01",
             },
         ];
