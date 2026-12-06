@@ -13,9 +13,9 @@ use crate::{
     zend_class_entry, zend_object, zval,
 };
 
-/// Recursion limit matching `rapira_otel::normalize::MAX_ARRAY_DEPTH` to bound stack depth and break cyclic PHP arrays.
+/// Matches `rapira_otel::normalize::MAX_ARRAY_DEPTH` to limit recursion depth and break cyclic PHP arrays.
 const MAX_ARRAY_DEPTH: usize = 63;
-/// Node budget per top-level attribute to bound copy-on-write PHP array DAG traversal.
+/// Limits visited nodes per top-level attribute to bound copy-on-write PHP array DAG traversal.
 const MAX_ATTR_NODES: usize = 65_536;
 
 static SINK: OnceLock<Arc<SpanSink>> = OnceLock::new();
@@ -157,13 +157,7 @@ unsafe fn prop_val(obj: *mut zend_object, offset: u32) -> *mut zval {
 }
 
 unsafe fn read_bytes(zv: *mut zval) -> Vec<u8> {
-    unsafe {
-        if zend::zval_type(zv) == IS_STRING {
-            zend::zstr_bytes((*zv).value.str_).to_vec()
-        } else {
-            Vec::new()
-        }
-    }
+    unsafe { read_opt_bytes(zv).unwrap_or_default() }
 }
 
 unsafe fn read_opt_bytes(zv: *mut zval) -> Option<Vec<u8>> {
@@ -305,10 +299,11 @@ unsafe fn read_attrs(zv: *mut zval) -> Vec<RawAttr> {
         if zend::zval_type(zv) != IS_ARRAY {
             return Vec::new();
         }
-        let mut ancestors = Vec::new();
+        let top = (*zv).value.arr.cast_const();
+        let mut ancestors = vec![top];
         zend::entries((*zv).value.arr)
             .map(|e| {
-                ancestors.clear();
+                ancestors.truncate(1);
                 let mut nodes = 0;
                 RawAttr {
                     key: raw_attr_key(e.key),
@@ -425,7 +420,7 @@ unsafe fn read_span(obj: *mut zend_object) -> RawSpan {
 /// Converts a PHP `Rapira\OpenTelemetry\Trace\Span` object to `SpanData` and submits it to the host processor.
 ///
 /// # Safety
-/// `span` must be null or point to a live `zend_object` on an active PHP thread.
+/// `span` must be null or point to a live `Rapira\OpenTelemetry\Trace\Span` `zend_object` on an active PHP thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_otel_export_span(span: *mut zend_object) {
     crate::callbacks::guard((), || {
@@ -435,12 +430,7 @@ pub unsafe extern "C" fn rapira_rs_otel_export_span(span: *mut zend_object) {
         if span.is_null() {
             return;
         }
-        // SAFETY: caller guarantees `span` is a live `zend_object` on an active PHP thread.
-        if !unsafe { zend::instanceof((*span).ce, rapira_ce_otel_span) } {
-            sink.record_invalid_drop();
-            return;
-        }
-        // SAFETY: `span` is an instance of the final `Span` class whose slots are readable without throwing.
+        // SAFETY: `span` is an instance of the final `Span` class, and this function reads its slots without throwing.
         let raw = unsafe { read_span(span) };
         match normalize_span(raw) {
             Ok(data) => sink.submit(data),
