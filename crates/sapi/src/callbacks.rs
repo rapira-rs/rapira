@@ -122,7 +122,7 @@ pub(crate) fn joined_field<'a>(
 /// A field name is an RFC 9110 token, so it has no NUL, ' ' or '['. '.' maps to '_' as php_register_variable_ex mangles it.
 /// https://www.rfc-editor.org/rfc/rfc3875#section-4.1.18
 /// https://www.rfc-editor.org/rfc/rfc9110#section-5.1
-pub fn with_cgi_header_name(field: &[u8], put: &mut impl FnMut(&CStr)) {
+pub fn with_cgi_header_name(field: &[u8], put: &mut impl FnMut(&[u8])) {
     let encode = |b: u8| {
         if b == b'-' || b == b'.' {
             b'_'
@@ -130,23 +130,19 @@ pub fn with_cgi_header_name(field: &[u8], put: &mut impl FnMut(&CStr)) {
             b.to_ascii_uppercase()
         }
     };
-    let total = 5 + field.len() + 1;
+    let total = 5 + field.len();
     if total <= 128 {
         let mut stack = [0u8; 128];
         stack[..5].copy_from_slice(b"HTTP_");
-        for (dst, &b) in stack[5..5 + field.len()].iter_mut().zip(field) {
+        for (dst, &b) in stack[5..total].iter_mut().zip(field) {
             *dst = encode(b);
         }
-        stack[total - 1] = 0;
-        let name = CStr::from_bytes_until_nul(&stack[..total]).unwrap_or_default();
-        put(name);
+        put(&stack[..total]);
     } else {
         let mut heap = Vec::with_capacity(total);
         heap.extend_from_slice(b"HTTP_");
         heap.extend(field.iter().map(|&b| encode(b)));
-        heap.push(0);
-        let name = CStr::from_bytes_until_nul(&heap).unwrap_or_default();
-        put(name);
+        put(&heap);
     }
 }
 
@@ -216,7 +212,7 @@ impl CgiHeaders {
         &mut self,
         s: &crate::context::ServerStrings,
         mut put_interned: impl FnMut(Permanent, &[u8]),
-        mut put_raw: impl FnMut(&CStr, &[u8]),
+        mut put_raw: impl FnMut(&[u8], &[u8]),
     ) {
         self.visit_unique(|field, value| {
             if let Some(perm) = s.http_header(field) {
@@ -391,10 +387,10 @@ const SERVER_VARS_MAX: u32 = 28;
 
 pub(crate) unsafe extern "C" fn register_server_variables(track_vars_array: *mut zval) {
     // Every name is valid for php_register_known_variable: the boot names as written, HTTP_* through cgi_header_name.
-    let put_bytes = |name: &CStr, val: &[u8]| unsafe {
+    let put_bytes = |name: &[u8], val: &[u8]| unsafe {
         rapira_register_known_stringl(
-            name.as_ptr(),
-            name.to_bytes().len(),
+            crate::zend::ptr_or_empty(name),
+            name.len(),
             crate::zend::ptr_or_empty(val),
             val.len(),
             track_vars_array,
@@ -540,7 +536,7 @@ pub(crate) unsafe extern "C" fn register_server_variables(track_vars_array: *mut
 
 /// The variables of `php entrypoint.php`, in its order: the env table (env.rs), then the entrypoint path, which overrides an env variable of the same name.
 /// https://github.com/php/php-src/blob/php-8.5.11/sapi/cli/php_cli.c#L316-L347
-unsafe fn register_boot_variables(track_vars_array: *mut zval, put: impl Fn(&CStr, &[u8])) {
+unsafe fn register_boot_variables(track_vars_array: *mut zval, put: impl Fn(&[u8], &[u8])) {
     unsafe {
         if let Some(import) = php_import_environment_variables {
             import(track_vars_array);
@@ -550,11 +546,11 @@ unsafe fn register_boot_variables(track_vars_array: *mut zval, put: impl Fn(&CSt
         return;
     };
     let path = script.filename().to_bytes();
-    put(c"PHP_SELF", path);
-    put(c"SCRIPT_NAME", path);
-    put(c"SCRIPT_FILENAME", path);
-    put(c"PATH_TRANSLATED", path);
-    put(c"DOCUMENT_ROOT", b"");
+    put(b"PHP_SELF", path);
+    put(b"SCRIPT_NAME", path);
+    put(b"SCRIPT_FILENAME", path);
+    put(b"PATH_TRANSLATED", path);
+    put(b"DOCUMENT_ROOT", b"");
 }
 pub(crate) unsafe extern "C" fn log_message(message: *const c_char, syslog_type: c_int) {
     guard((), || {
@@ -704,7 +700,7 @@ mod tests {
         CgiHeaders::new(headers).visit_unique(|field, value| {
             with_cgi_header_name(field, &mut |name| {
                 got.push((
-                    name.to_str().unwrap().to_owned(),
+                    std::str::from_utf8(name).unwrap().to_owned(),
                     String::from_utf8(value.to_vec()).unwrap(),
                 ));
             });
@@ -758,8 +754,8 @@ mod tests {
             },
         ];
         for case in cases {
-            with_cgi_header_name(case.raw, &mut |name: &CStr| {
-                assert_eq!(name.to_bytes(), case.want, "{}", case.name);
+            with_cgi_header_name(case.raw, &mut |name: &[u8]| {
+                assert_eq!(name, case.want, "{}", case.name);
             });
         }
     }
