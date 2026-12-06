@@ -33,6 +33,8 @@ mod observability;
 mod observer_teardown_tests;
 mod observer_tests;
 mod otel;
+mod otel_collector;
+mod otel_trace;
 mod pack;
 mod php_ext_tests;
 mod plugin_tests;
