@@ -6,4 +6,5 @@ mod runtime;
 
 pub use opentelemetry;
 pub use opentelemetry_sdk;
-pub use runtime::{Otel, SpanSink};
+pub use opentelemetry_semantic_conventions;
+pub use runtime::{Otel, SpanSink, extract_parent, replace_traceparent};

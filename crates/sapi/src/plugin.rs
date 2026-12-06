@@ -20,6 +20,7 @@ pub trait Plugin: Send + 'static {
     fn serve(
         self: Box<Self>,
         intake: Intake,
+        otel: Option<Arc<rapira_otel::Otel>>,
         stop: watch::Receiver<bool>,
         drain_grace: Duration,
     ) -> ServeFuture;

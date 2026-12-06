@@ -8,10 +8,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use opentelemetry::Context as OtelContext;
-use opentelemetry::trace::TracerProvider as _;
+use opentelemetry::propagation::{Injector, TextMapPropagator as _};
+use opentelemetry::trace::{Span as _, TraceContextExt as _, TracerProvider as _};
+use opentelemetry_http::HeaderExtractor;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::runtime::{Runtime, RuntimeChannel, TrySend, TrySendError};
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanData, SpanProcessor};
@@ -195,7 +198,11 @@ impl Otel {
 
     /// Returns the tracer used for host HTTP and gRPC spans.
     pub fn tracer(&self) -> SdkTracer {
-        self.provider.tracer("rapira")
+        let scope = opentelemetry::InstrumentationScope::builder("rapira")
+            .with_version(env!("CARGO_PKG_VERSION"))
+            .with_schema_url(opentelemetry_semantic_conventions::SCHEMA_URL)
+            .build();
+        self.provider.tracer_with_scope(scope)
     }
 
     /// Returns the shared PHP span sink.
@@ -233,6 +240,31 @@ impl Otel {
                     "spawning OpenTelemetry shutdown thread failed: {err}"
                 );
             }
+        }
+    }
+}
+
+/// Extracts W3C `traceparent` and `tracestate` headers into a parent OpenTelemetry context.
+pub fn extract_parent(headers: &http::HeaderMap) -> OtelContext {
+    TraceContextPropagator::new()
+        .extract_with_context(&OtelContext::new(), &HeaderExtractor(headers))
+}
+
+/// Replaces any incoming `traceparent` headers with `span`'s context while preserving `tracestate` and all other headers.
+pub fn replace_traceparent(span: &Span, headers: &mut http::HeaderMap) {
+    let cx = OtelContext::new().with_remote_span_context(span.span_context().clone());
+    TraceContextPropagator::new().inject_context(&cx, &mut TraceparentOnly(headers));
+}
+
+struct TraceparentOnly<'a>(&'a mut http::HeaderMap);
+
+impl Injector for TraceparentOnly<'_> {
+    fn set(&mut self, key: &str, value: String) {
+        if key.eq_ignore_ascii_case("traceparent")
+            && let Ok(val) = http::HeaderValue::from_str(&value)
+        {
+            self.0
+                .insert(http::header::HeaderName::from_static("traceparent"), val);
         }
     }
 }
@@ -310,7 +342,7 @@ mod tests {
     use crate::normalize::{
         RawScope, RawSpan, RawSpanKind, RawStatus, RawStatusCode, normalize_span,
     };
-    use opentelemetry::trace::{Span as _, Tracer as _};
+    use opentelemetry::trace::Tracer as _;
     use opentelemetry_sdk::trace::SpanExporter;
     use std::sync::Mutex;
 
@@ -510,5 +542,136 @@ mod tests {
         assert_eq!(sink.dropped(), 2);
         let guard = state.lock().unwrap();
         assert_eq!(guard.1, vec!["gate", "host-keep", "php-keep"]);
+    }
+
+    #[test]
+    fn traceparent_replacement_preserves_client_tracestate_and_baggage() {
+        use opentelemetry::trace::{SpanBuilder, SpanKind, Tracer as _};
+        use opentelemetry_sdk::trace::Sampler;
+
+        struct Case {
+            name: &'static str,
+            sampler: Sampler,
+            incoming_traceparents: &'static [&'static str],
+            incoming_tracestate: Option<&'static str>,
+            incoming_baggage: Option<&'static str>,
+            want_trace_id: Option<&'static str>,
+            want_parent_id: Option<&'static str>,
+            want_flags: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "valid traceparent sampled preserves tracestate and baggage",
+                sampler: Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
+                incoming_traceparents: &["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"],
+                incoming_tracestate: Some("congo=t61rcWkgMzE"),
+                incoming_baggage: Some("tenant=acme"),
+                want_trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+                want_parent_id: Some("00f067aa0ba902b7"),
+                want_flags: "01",
+            },
+            Case {
+                name: "AlwaysOff emits unsampled flags without adding tracestate",
+                sampler: Sampler::AlwaysOff,
+                incoming_traceparents: &["00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"],
+                incoming_tracestate: None,
+                incoming_baggage: None,
+                want_trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+                want_parent_id: Some("00f067aa0ba902b7"),
+                want_flags: "00",
+            },
+            Case {
+                name: "invalid traceparent starts fresh trace and preserves tracestate",
+                sampler: Sampler::AlwaysOn,
+                incoming_traceparents: &["not-valid"],
+                incoming_tracestate: Some("rojo=00f067aa0ba902b7"),
+                incoming_baggage: None,
+                want_trace_id: None,
+                want_parent_id: None,
+                want_flags: "01",
+            },
+            Case {
+                name: "multiple incoming traceparents collapse to one host header",
+                sampler: Sampler::AlwaysOn,
+                incoming_traceparents: &[
+                    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                    "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+                ],
+                incoming_tracestate: None,
+                incoming_baggage: None,
+                want_trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+                want_parent_id: Some("00f067aa0ba902b7"),
+                want_flags: "01",
+            },
+        ];
+
+        for case in cases {
+            let exporter = RecordingExporter::new();
+            let provider = SdkTracerProvider::builder()
+                .with_sampler(case.sampler)
+                .with_simple_exporter(exporter)
+                .build();
+            let scope = opentelemetry::InstrumentationScope::builder("rapira")
+                .with_version(env!("CARGO_PKG_VERSION"))
+                .with_schema_url(opentelemetry_semantic_conventions::SCHEMA_URL)
+                .build();
+            let tracer = provider.tracer_with_scope(scope);
+
+            let mut headers = http::HeaderMap::new();
+            for &tp in case.incoming_traceparents {
+                headers.append("traceparent", tp.parse().unwrap());
+            }
+            if let Some(ts) = case.incoming_tracestate {
+                headers.insert("tracestate", ts.parse().unwrap());
+            }
+            if let Some(bg) = case.incoming_baggage {
+                headers.insert("baggage", bg.parse().unwrap());
+            }
+
+            let parent_cx = extract_parent(&headers);
+            let mut span = tracer.build_with_context(
+                SpanBuilder::from_name("GET").with_kind(SpanKind::Server),
+                &parent_cx,
+            );
+            replace_traceparent(&span, &mut headers);
+
+            let tp_values: Vec<_> = headers.get_all("traceparent").iter().collect();
+            assert_eq!(tp_values.len(), 1, "{}", case.name);
+            let got_tp = tp_values[0].to_str().unwrap();
+            let parts: Vec<&str> = got_tp.split('-').collect();
+            assert_eq!(parts.len(), 4, "{}: {got_tp}", case.name);
+            assert_eq!(parts[0], "00", "{}", case.name);
+            assert_eq!(
+                parts[2],
+                span.span_context().span_id().to_string(),
+                "{}",
+                case.name
+            );
+            assert_ne!(
+                Some(parts[2]),
+                case.want_parent_id,
+                "{}: host must use its own span ID",
+                case.name
+            );
+            assert_eq!(parts[3], case.want_flags, "{}", case.name);
+            if let Some(want_tid) = case.want_trace_id {
+                assert_eq!(parts[1], want_tid, "{}", case.name);
+            }
+            assert_eq!(
+                headers.get("tracestate").and_then(|v| v.to_str().ok()),
+                case.incoming_tracestate,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                headers.get("baggage").and_then(|v| v.to_str().ok()),
+                case.incoming_baggage,
+                "{}",
+                case.name
+            );
+
+            span.end();
+            let _ = provider.shutdown();
+        }
     }
 }

@@ -79,6 +79,15 @@ workers = 16                  # PHP interpreter threads; defaults to the CPU cou
 # [observability.metrics]    # GET /metrics
 # [observability.probes]     # GET /livez, GET /readyz
 
+# OpenTelemetry OTLP trace export for host HTTP and gRPC spans and PHP export_span() calls.
+# Standard OTEL_* environment variables configure sampling, batching, compression, TLS, and resource attributes.
+# [otel]
+# endpoint = "http://127.0.0.1:4318" # OTLP endpoint URL; or set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT
+# protocol = "http/protobuf"  # "http/protobuf" (the default) | "http/json" | "grpc"
+# service_name = "rapira"     # overrides OTEL_SERVICE_NAME; defaults to "rapira"
+# [otel.headers]
+# authorization = "Bearer ..."
+
 # [server]
 # pidfile = "rapira.pid"      # relative to this file's directory
 # Exits 70, 101 and 124 can leave the pidfile. The next start overwrites it.

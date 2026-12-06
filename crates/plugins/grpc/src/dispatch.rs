@@ -1,5 +1,6 @@
 //! The `PhpDispatcher`: one call through the intake to PHP, the JSON transcoding, and the PHP reply, stream or status as a connectrpc response or error.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -11,12 +12,14 @@ use connectrpc::{
     MethodDescriptor, MethodKind, Payload, Protocol, RequestContext, Response, http,
 };
 use futures_util::stream;
+use rapira_otel::opentelemetry_sdk::trace::SdkTracer;
 use rapira_sapi::Addr;
 use rapira_sapi::work::{Intake, Unit, now_unix_f64};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout_at;
 
 use crate::call::{Call, CallState, Deadline, Part, Reply, StreamReply, expired};
+use crate::otel::GrpcSpan;
 use crate::schema::{Method, Schema};
 
 /// Counts one call in flight until it drops, also when the client leaves first.
@@ -41,6 +44,8 @@ pub(crate) struct PhpDispatcher {
     pub(crate) intake: Intake,
     /// The calls in flight that the drain counts (serve.rs).
     pub(crate) inflight: Arc<AtomicUsize>,
+    pub(crate) tracer: Option<SdkTracer>,
+    pub(crate) server_addr: Option<SocketAddr>,
 }
 
 impl Dispatcher for PhpDispatcher {
@@ -59,8 +64,22 @@ impl Dispatcher for PhpDispatcher {
     ) -> UnaryResult {
         let schema = Arc::clone(&self.schema);
         let intake = self.intake.clone();
+        let tracer = self.tracer.clone();
+        let server_addr = self.server_addr;
         let path: Arc<str> = Arc::from(path);
-        Box::pin(async move { unary(&schema, &intake, path, ctx, request, format).await })
+        Box::pin(async move {
+            unary(
+                &schema,
+                &intake,
+                tracer,
+                server_addr,
+                path,
+                ctx,
+                request,
+                format,
+            )
+            .await
+        })
     }
 
     fn call_server_streaming(
@@ -73,9 +92,19 @@ impl Dispatcher for PhpDispatcher {
         let schema = Arc::clone(&self.schema);
         let intake = self.intake.clone();
         let inflight = Arc::clone(&self.inflight);
+        let tracer = self.tracer.clone();
+        let server_addr = self.server_addr;
         let path: Arc<str> = Arc::from(path);
         Box::pin(server_streaming(
-            schema, intake, inflight, path, ctx, request, format,
+            schema,
+            intake,
+            inflight,
+            tracer,
+            server_addr,
+            path,
+            ctx,
+            request,
+            format,
         ))
     }
 
@@ -179,7 +208,27 @@ fn missing_reply(path: &str, until: Option<Instant>) -> ConnectError {
     ConnectError::internal("internal error")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn unary(
+    schema: &Schema,
+    intake: &Intake,
+    tracer: Option<SdkTracer>,
+    server_addr: Option<SocketAddr>,
+    path: Arc<str>,
+    mut ctx: RequestContext,
+    request: Payload,
+    format: CodecFormat,
+) -> Result<EncodedResponse, ConnectError> {
+    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr);
+    let res = unary_inner(schema, intake, path, ctx, request, format).await;
+    match &res {
+        Ok(_) => span.finish_ok(),
+        Err(err) => span.finish_err(err),
+    }
+    res
+}
+
+async fn unary_inner(
     schema: &Schema,
     intake: &Intake,
     path: Arc<str>,
@@ -242,25 +291,71 @@ async fn unary(
     Ok(response)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn server_streaming(
     schema: Arc<Schema>,
     intake: Intake,
     inflight: Arc<AtomicUsize>,
+    tracer: Option<SdkTracer>,
+    server_addr: Option<SocketAddr>,
     path: Arc<str>,
     mut ctx: RequestContext,
     request: Bytes,
     format: CodecFormat,
 ) -> Result<Response<EncodedStream>, ConnectError> {
-    let method = *schema.method(&path).expect("lookup found the route");
-    let plain_reply = plain_reply(&ctx);
-    let call = call(
-        &schema,
-        method,
-        Arc::clone(&path),
-        &mut ctx,
-        request,
-        format,
-    )?;
+    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr);
+    match server_streaming_head(&schema, &intake, &path, &mut ctx, request, format).await {
+        Ok((head, parts, method, until)) => {
+            let body = Body {
+                parts,
+                until,
+                schema,
+                method,
+                path,
+                format,
+                span,
+                _counted: InFlight::start(&inflight),
+            };
+            let mut response = Response::stream(stream::try_unfold(body, Body::next));
+            response.headers = head.headers;
+            response.trailers = head.trailers;
+            if head.plain_reply {
+                response.compress = Some(false);
+            }
+            Ok(response)
+        }
+        Err(err) => {
+            span.finish_err(&err);
+            Err(err)
+        }
+    }
+}
+
+struct PreparedStreamHead {
+    headers: http::HeaderMap,
+    trailers: http::HeaderMap,
+    plain_reply: bool,
+}
+
+async fn server_streaming_head(
+    schema: &Schema,
+    intake: &Intake,
+    path: &Arc<str>,
+    ctx: &mut RequestContext,
+    request: Bytes,
+    format: CodecFormat,
+) -> Result<
+    (
+        PreparedStreamHead,
+        mpsc::Receiver<Part>,
+        Method,
+        Option<Instant>,
+    ),
+    ConnectError,
+> {
+    let method = *schema.method(path).expect("lookup found the route");
+    let plain_reply = plain_reply(ctx);
+    let call = call(schema, method, Arc::clone(path), ctx, request, format)?;
     let until = call.until();
     let bytes = call.message.len();
     let (head_tx, head) = oneshot::channel();
@@ -277,24 +372,18 @@ async fn server_streaming(
         Ok(Ok(head)) => head,
         // fail() before the first yield
         Ok(Err(err)) => return Err(err),
-        Err(_) => return Err(missing_reply(&path, until)),
+        Err(_) => return Err(missing_reply(path, until)),
     };
-    let body = Body {
+    Ok((
+        PreparedStreamHead {
+            headers: head.headers,
+            trailers: head.trailers,
+            plain_reply,
+        },
         parts,
-        until,
-        schema,
         method,
-        path,
-        format,
-        _counted: InFlight::start(&inflight),
-    };
-    let mut response = Response::stream(stream::try_unfold(body, Body::next));
-    response.headers = head.headers;
-    response.trailers = head.trailers;
-    if plain_reply {
-        response.compress = Some(false);
-    }
-    Ok(response)
+        until,
+    ))
 }
 
 /// The body of a streaming response after its head. It holds the parts that PHP sends. Its drop closes the call for PHP.
@@ -306,6 +395,7 @@ struct Body {
     method: Method,
     path: Arc<str>,
     format: CodecFormat,
+    span: GrpcSpan,
     /// The handler returns at the head, so the body keeps the call in the count of the drain until the stream ends.
     _counted: InFlight,
 }
@@ -316,20 +406,43 @@ impl Body {
         let part = match self.until {
             None => self.parts.recv().await,
             // timeout_at polls recv first, so this check ends the stream at the deadline even when the generator always has a message ready.
-            Some(until) if Instant::now() >= until => return Err(deadline()),
+            Some(until) if Instant::now() >= until => {
+                let err = deadline();
+                self.span.finish_err(&err);
+                return Err(err);
+            }
             Some(until) => match timeout_at(until.into(), self.parts.recv()).await {
                 Ok(part) => part,
-                Err(_) => return Err(deadline()),
+                Err(_) => {
+                    let err = deadline();
+                    self.span.finish_err(&err);
+                    return Err(err);
+                }
             },
         };
         match part {
             Some(Part::Message(message)) => {
-                let message = encode(&self.schema, self.method, &self.path, self.format, message)?;
-                Ok(Some((EncodedBody::from(message), self)))
+                match encode(&self.schema, self.method, &self.path, self.format, message) {
+                    Ok(message) => Ok(Some((EncodedBody::from(message), self))),
+                    Err(err) => {
+                        self.span.finish_err(&err);
+                        Err(err)
+                    }
+                }
             }
-            Some(Part::End) => Ok(None),
-            Some(Part::Fail(err)) => Err(err),
-            None => Err(missing_reply(&self.path, self.until)),
+            Some(Part::End) => {
+                self.span.finish_ok();
+                Ok(None)
+            }
+            Some(Part::Fail(err)) => {
+                self.span.finish_err(&err);
+                Err(err)
+            }
+            None => {
+                let err = missing_reply(&self.path, self.until);
+                self.span.finish_err(&err);
+                Err(err)
+            }
         }
     }
 }
