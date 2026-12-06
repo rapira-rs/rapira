@@ -122,7 +122,7 @@ pub(crate) fn joined_field<'a>(
 /// A field name is an RFC 9110 token, so it has no NUL, ' ' or '['. '.' maps to '_' as php_register_variable_ex mangles it.
 /// https://www.rfc-editor.org/rfc/rfc3875#section-4.1.18
 /// https://www.rfc-editor.org/rfc/rfc9110#section-5.1
-fn with_cgi_header_name(field: &[u8], put: &mut impl FnMut(&CStr)) {
+pub fn with_cgi_header_name(field: &[u8], put: &mut impl FnMut(&CStr)) {
     let encode = |b: u8| {
         if b == b'-' || b == b'.' {
             b'_'
@@ -169,7 +169,7 @@ impl CgiHeaders {
         }
     }
 
-    fn visit_unique(&mut self, mut visit: impl FnMut(&[u8], &[u8])) {
+    pub fn visit_unique(&mut self, mut visit: impl FnMut(&[u8], &[u8])) {
         let joined = &mut self.joined;
         let cookie = self.cookie.as_ref();
         // http 1.5.0 groups values by identical HeaderName reference in first-insertion order.
@@ -209,13 +209,6 @@ impl CgiHeaders {
                 visit(name_bytes, first.as_bytes());
             }
         }
-    }
-
-    /// Registers one variable at the first occurrence of each field name.
-    pub fn register(&mut self, mut put: impl FnMut(&CStr, &[u8])) {
-        self.visit_unique(|field, value| {
-            with_cgi_header_name(field, &mut |name| put(name, value));
-        });
     }
 
     /// Registers `HTTP_*` entries using pre-interned keys for common headers and stack formatting for custom headers.
@@ -708,11 +701,13 @@ mod tests {
             ("cookie", "b=2"),
         ]);
         let mut got = Vec::new();
-        CgiHeaders::new(headers).register(|name, value| {
-            got.push((
-                name.to_str().unwrap().to_owned(),
-                String::from_utf8(value.to_vec()).unwrap(),
-            ));
+        CgiHeaders::new(headers).visit_unique(|field, value| {
+            with_cgi_header_name(field, &mut |name| {
+                got.push((
+                    name.to_str().unwrap().to_owned(),
+                    String::from_utf8(value.to_vec()).unwrap(),
+                ));
+            });
         });
         let want = [
             ("HTTP_X_FORWARDED_FOR", "1.2.3.4, 5.6.7.8"),
