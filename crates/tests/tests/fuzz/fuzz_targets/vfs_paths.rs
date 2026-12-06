@@ -69,6 +69,8 @@ fn build_vfs() -> Vfs {
     add_link(&mut entries, "public/dirlink", "sub");
     add_link(&mut entries, "public/escape", "../secret/key.txt");
     add_link(&mut entries, "public/outside", "../../etc/passwd");
+    add_link(&mut entries, "public/dangling_out", "../secret/missing");
+    add_link(&mut entries, "public/dangling_in", "sub/missing");
     add_file(&mut entries, &mut payload, "secret/key.txt", b"secret");
     add_file(&mut entries, &mut payload, "public2/other.php", b"other");
     add_dir(&mut entries, "dir1");
@@ -192,6 +194,14 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             "open_basedir(/app/public) raw mismatch for {raw:?} -> {canonical:?}"
         );
     }
+    assert!(
+        !vfs.check_open_basedir("/app/public/dangling_out", "/app/public", cwd),
+        "dangling symlink escaping open_basedir must be rejected"
+    );
+    assert!(
+        vfs.check_open_basedir("/app/public/dangling_in", "/app/public", cwd),
+        "dangling symlink staying inside open_basedir must be allowed"
+    );
     let _ = vfs.check_open_basedir(raw, raw, cwd);
 
     if let GlobLookup::Matches(paths) = vfs.glob(raw, cwd, glob_flags) {

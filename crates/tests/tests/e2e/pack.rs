@@ -112,6 +112,8 @@ if (is_string($out) && $out !== '') {
     std::os::unix::fs::symlink("asset.txt", app.join("public/in-root.css")).unwrap();
     std::os::unix::fs::symlink("../.env", app.join("public/escape.css")).unwrap();
     std::os::unix::fs::symlink("sub/secret.php", app.join("public/php-link.css")).unwrap();
+    std::os::unix::fs::symlink("../config/missing", app.join("public/dangling-out")).unwrap();
+    std::os::unix::fs::symlink("sub/missing", app.join("public/dangling-in")).unwrap();
     fs::write(app.join("downloads/report.bin"), "0123456789abcdef").unwrap();
     std::os::unix::fs::symlink("../report.bin", app.join("downloads/sub/link.bin")).unwrap();
     fs::write(app.join("config/packages/a.yaml"), "a: 1\n").unwrap();
@@ -411,6 +413,16 @@ if (is_string($out) && $out !== '') {
     assert_eq!(obd["allowed_glob_iter"], 1, "{obd}");
     assert_eq!(obd["blocked_readlink"], true, "{obd}");
     assert_eq!(obd["blocked_spl_realpath"], true, "{obd}");
+    assert_eq!(obd["dangling_out_readlink"], true, "{obd}");
+    assert_eq!(obd["dangling_out_lstat"], true, "{obd}");
+    assert_eq!(obd["dangling_out_is_link"], true, "{obd}");
+    assert_eq!(obd["dangling_out_filetype"], true, "{obd}");
+    assert_eq!(obd["dangling_out_stat"], true, "{obd}");
+    assert_eq!(obd["dangling_in_readlink"], "sub/missing", "{obd}");
+    assert_eq!(obd["dangling_in_is_link"], true, "{obd}");
+    assert_eq!(obd["dangling_in_filetype"], "link", "{obd}");
+    assert_eq!(obd["dangling_in_lstat"], true, "{obd}");
+    assert_eq!(obd["dangling_in_stat"], true, "{obd}");
     assert_eq!(obd["shadow_line"], "embedded-static-asset", "{obd}");
     assert_eq!(obd["shadow_pathname"], "asset.txt", "{obd}");
     assert_eq!(obd["file_wrapper_called"], true, "{obd}");
