@@ -802,6 +802,16 @@ static bool rapira_vfs_deny_write(const char *url, const char *url2,
     return true;
 }
 
+static bool rapira_vfs_can_use_include_path(const char *path, size_t len) {
+    if (len == 0 || path[0] == '/') {
+        return false;
+    }
+    bool explicit_dot =
+        len >= 2 && path[0] == '.' &&
+        (path[1] == '/' || (len >= 3 && path[1] == '.' && path[2] == '/'));
+    return !explicit_dot && !rapira_rs_vfs_has_non_file_scheme(path, len);
+}
+
 static php_stream *
 rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
                          const char *mode, int options,
@@ -831,12 +841,8 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
     char canon[MAXPATHLEN];
     size_t canon_len = 0;
 
-    bool explicit_dot =
-        path_len >= 2 && path[0] == '.' &&
-        (path[1] == '/' || (path_len >= 3 && path[1] == '.' && path[2] == '/'));
-    bool use_inc = (options & USE_PATH) && path_len > 0 && path[0] != '/' &&
-                   !explicit_dot &&
-                   !rapira_rs_vfs_has_non_file_scheme(path, path_len);
+    bool use_inc =
+        (options & USE_PATH) && rapira_vfs_can_use_include_path(path, path_len);
 
     int rc = RAPIRA_VFS_OUTSIDE;
     bool host_matched = false;
@@ -1985,12 +1991,8 @@ static ZEND_NAMED_FUNCTION(rapira_spl_file_object_ctor) {
     size_t canon_len = 0;
     int rc = RAPIRA_VFS_OUTSIDE;
     bool host_matched = false;
-    bool explicit_dot =
-        fn_len >= 2 && fn[0] == '.' &&
-        (fn[1] == '/' || (fn_len >= 3 && fn[1] == '.' && fn[2] == '/'));
-    if (use_include_path && !rapira_mode_is_write(mode) && fn_len > 0 &&
-        fn[0] != '/' && !explicit_dot &&
-        !rapira_rs_vfs_has_non_file_scheme(fn, fn_len)) {
+    if (use_include_path && !rapira_mode_is_write(mode) &&
+        rapira_vfs_can_use_include_path(fn, fn_len)) {
         char inc_canon[MAXPATHLEN];
         size_t inc_len = 0;
         if (rapira_vfs_resolve_in_include_path(
