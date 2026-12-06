@@ -103,7 +103,6 @@ fn the_default_server_port_is_the_bound_port() {
         let bound = picked.map(ListenAddr::Tcp).unwrap_or(case.listen);
         assert_one_listener(&srv, "http", &bound);
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -198,7 +197,6 @@ fn unix_socket_file_mode_live_refusal_and_stale_reclaim() {
         diagnostics(&next)
     );
     drop(next);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// One boot binds every pool, so two pools on one address fail the boot at the second pool. TCP sets SO_REUSEADDR only, so the second bind gets EADDRINUSE.
@@ -239,7 +237,6 @@ fn two_pools_on_one_address_fail_the_boot() {
             case.want
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Each queued TCP connection gets a response without a later connection to wake the accept loop.
@@ -342,7 +339,6 @@ fn a_stop_refuses_new_connections_during_the_drain() {
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&raw)));
     assert_eq!((code, body), (200, &b"done"[..]), "\n{}", diagnostics(&srv));
     assert_exit_code(srv.wait_exit(REQ), EXIT_OK, &srv);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The permission bits of `path`.

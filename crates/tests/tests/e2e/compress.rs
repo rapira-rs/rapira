@@ -273,19 +273,10 @@ fn compress_middleware_negotiates_and_encodes_php_responses() {
     assert_eq!(String::from_utf8_lossy(&unzstd(&resp.body)), file_contents);
 }
 
-struct TempDir(std::path::PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Onion order applies outer `compress` to inner `static` hits, while `static` outer to `compress` serves static hits uncompressed.
 #[test]
 fn compress_and_static_follow_config_onion_order() {
     let root = scratch_dir();
-    let _cleanup = TempDir(root.clone());
     let css = "body { color: red; }\n".repeat(200);
     std::fs::write(root.join("app.css"), &css).expect("write app.css");
 
@@ -371,7 +362,6 @@ fn compress_and_static_follow_config_onion_order() {
 #[test]
 fn compress_middleware_handles_head_without_uncompressed_content_length() {
     let root = scratch_dir();
-    let _cleanup = TempDir(root.clone());
     let css = "body { color: red; }\n".repeat(200);
     std::fs::write(root.join("app.css"), &css).expect("write app.css");
 
@@ -468,7 +458,6 @@ fn compress_middleware_handles_head_without_uncompressed_content_length() {
 #[test]
 fn compress_preserves_vary_and_weak_etag_on_static_304() {
     let root = scratch_dir();
-    let _cleanup = TempDir(root.clone());
     let css = "body { color: blue; }\n".repeat(200);
     std::fs::write(root.join("app.css"), &css).expect("write app.css");
     let png = vec![0x89u8; 4096];

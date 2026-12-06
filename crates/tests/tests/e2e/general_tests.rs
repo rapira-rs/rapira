@@ -353,7 +353,6 @@ fn client_disconnect_before_uncaught_error_runs_shutdown_and_survives() -> anyho
         assert_eq!(status, 200, "{}: worker must survive", case.name);
         assert_eq!(body.trim(), case.want_body, "{}", case.name);
         drop(srv);
-        let _ = std::fs::remove_dir_all(&dir);
     }
     Ok(())
 }

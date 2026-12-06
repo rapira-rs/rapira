@@ -149,7 +149,6 @@ fn load_rejects_a_set_it_cannot_serve() {
         assert_eq!(status.code(), Some(1), "{}: {log}", case.name);
         assert!(log.contains(case.error), "{}: {log}", case.name);
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// buffa resolves a name with a leading dot to the same service.

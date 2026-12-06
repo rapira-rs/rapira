@@ -1,6 +1,6 @@
 use crate::harness::{
-    Conn, Exited, Head, Server, Spawn, diagnostics, fixture_path, http_get, http_get_raw,
-    http_post, http_raw_bytes, parse_status_and_body, scratch_dir,
+    Conn, Exited, Head, ScratchDir, Server, Spawn, diagnostics, fixture_path, http_get,
+    http_get_raw, http_post, http_raw_bytes, parse_status_and_body, scratch_dir,
 };
 use rapira_config::Mode;
 use std::path::Path;
@@ -9,7 +9,7 @@ use tests::{StatusBody, fixture};
 
 const T: Duration = Duration::from_secs(10);
 
-fn static_root(files: &[(&str, &str)]) -> std::path::PathBuf {
+fn static_root(files: &[(&str, &str)]) -> ScratchDir {
     let dir = scratch_dir();
     for (name, contents) in files {
         let path = dir.join(name);
@@ -92,8 +92,6 @@ fn static_files_serve_over_the_wire() {
     );
     assert_eq!(head_field(&raw, "content-length"), "4");
     assert!(text.ends_with("0123"), "{text}");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -173,8 +171,6 @@ fn static_files_reject_symlinks_outside_root_or_to_forbidden_targets() {
         "retargeted symlink must miss to php after TTL"
     );
     assert_eq!(body, b"method=GET body=");
-
-    let _ = std::fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -243,8 +239,6 @@ fn static_files_follow_atomic_root_symlink_deploy_and_block_old_release() {
     assert_eq!(status, 200, "{}", diagnostics(&srv));
     assert_eq!(head_field(&raw, "x-rapira-target"), "/escape-r2.txt");
     assert_eq!(body, b"method=GET body=");
-
-    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// The client sees no sign of the cache. A second request gives the same validators. A
@@ -325,8 +319,6 @@ fn cached_static_files_revalidate_over_the_wire() {
     assert!(!reloaded.is_empty(), "no etag after the reload: {text}");
     assert_ne!(reloaded, etag);
     assert!(text.ends_with("body{color:lime}"), "{text}");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// One connection serves sequential requests through the middleware chain:
@@ -380,8 +372,6 @@ fn the_chain_serves_sequential_requests_on_one_connection() {
     assert_eq!(status, 200, "\n{}", diagnostics(&srv));
     let body = c.read_n(content_length(&fields), T).expect("third body");
     assert!(body.starts_with(b"ok:"), "third body must come from php");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// One boot covers the routing: which paths and methods the middleware serves, which reach
@@ -603,8 +593,6 @@ fn static_files_route_each_request_over_the_wire() {
         String::from_utf8_lossy(&raw)
     );
     assert_eq!(head_field(&raw, "x-rapira-target"), "");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// "A recipient of an If-Range header field MUST ignore the Range header field if the If-Range
@@ -689,7 +677,6 @@ fn static_files_check_if_range() {
             case.name
         );
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// `http.static.forbid` decides which sources stay with PHP. Each case starts its own server.
@@ -736,7 +723,6 @@ fn the_forbid_list_decides_which_sources_reach_php() {
             case.name
         );
         drop(srv);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -948,8 +934,6 @@ fn cached_entries_answer_until_they_go_stale() {
 
     let raw = get("/gone.css", &[]);
     assert_eq!(head_field(&raw, "x-rapira-target"), "/gone.css");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// httpdate formats only the years 1970 to 9999, so the middleware serves a file with an mtime
@@ -1037,8 +1021,6 @@ fn a_static_file_with_a_pre_epoch_mtime_is_served_without_validators() {
         assert_eq!(head_field(&raw, "etag"), "", "{}", case.name);
         assert_eq!(head_field(&raw, "x-rapira-target"), "", "{}", case.name);
     }
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A 000 directory passes a stat of its own path and a 0400 directory lists but cannot resolve child paths, so the boot probe must resolve inside the root.
@@ -1092,7 +1074,6 @@ fn a_bad_static_root_refuses_to_boot() {
         // Root bypasses permission checks; the permission rows cannot occur for that user.
         if std::fs::metadata(root.join(".")).is_ok() {
             let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755));
-            let _ = std::fs::remove_dir_all(&dir);
             continue;
         }
         let Exited { status, log } =
@@ -1103,7 +1084,6 @@ fn a_bad_static_root_refuses_to_boot() {
                 ))
                 .boot_failure();
         let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755));
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(status.code(), Some(1), "{}: {log}", case.name);
         assert!(
             log.contains("http.static.root") && log.contains(case.log),
@@ -1203,8 +1183,6 @@ fn large_static_file_modified_mid_stream_aborts_cleanly() {
     let ok = http_get(srv.addr, "/clean.bin", T).expect("GET /clean.bin after aborts");
     assert_eq!(ok.status, 200, "{}", diagnostics(&srv));
     assert_eq!(ok.body.len(), clean_bytes.len());
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A dispatcher pool over the echo loop behind the static middleware on `root`. The echo
