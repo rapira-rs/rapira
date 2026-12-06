@@ -147,6 +147,7 @@ void rapira_register_classes(void) {
     rapira_ce_inet_address = register_class_Rapira_InetAddress();
     rapira_ce_unix_address = register_class_Rapira_UnixAddress();
     rapira_ce_tls = register_class_Rapira_Tls();
+    rapira_register_otel_classes();
 
     // with clone_obj NULL, the engine throws on clone
     // (Zend/zend_vm_def.h:6050-6056)

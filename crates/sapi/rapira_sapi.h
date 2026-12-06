@@ -239,6 +239,13 @@ extern zend_class_entry *rapira_ce_already_finalized_error;
 extern zend_class_entry *rapira_ce_tls;
 extern zend_class_entry *rapira_ce_inet_address;
 extern zend_class_entry *rapira_ce_unix_address;
+extern zend_class_entry *rapira_ce_otel_scope;
+extern zend_class_entry *rapira_ce_otel_span_kind;
+extern zend_class_entry *rapira_ce_otel_status_code;
+extern zend_class_entry *rapira_ce_otel_status;
+extern zend_class_entry *rapira_ce_otel_event;
+extern zend_class_entry *rapira_ce_otel_link;
+extern zend_class_entry *rapira_ce_otel_span;
 
 // create_object for every class with a C prefix; the handler offset gives the
 // prefix size.
@@ -246,6 +253,8 @@ zend_object *rapira_object_create(zend_class_entry *ce);
 
 // called from PHP_MINIT_FUNCTION
 void rapira_register_classes(void);
+void rapira_register_otel_classes(void);
+extern void rapira_rs_otel_export_span(zend_object *span);
 // Checks the Rapira\InetAddress|Rapira\UnixAddress union that arginfo cannot
 // enforce, because PHP checks the arg types of internal functions only in debug
 // builds. Returns false with a TypeError pending.
