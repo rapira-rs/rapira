@@ -22,9 +22,20 @@ use crate::Config;
 /// Fits standard HTTP request attributes plus `http.response.status_code` and `error.type` in one allocation.
 const INITIAL_ATTR_CAPACITY: usize = 12;
 
+#[derive(Clone)]
+struct Endpoint {
+    addr: StringValue,
+    port: i64,
+}
+
+struct ParsedHost<'a> {
+    host: Cow<'a, str>,
+    port: i64,
+}
+
 /// Per-shard OpenTelemetry server defaults with a shard-local refcounted server name.
 pub(crate) struct OtelShard {
-    server_name: StringValue,
+    default_server: Endpoint,
     server_port: u16,
     likely_recording: Cell<bool>,
 }
@@ -32,7 +43,10 @@ pub(crate) struct OtelShard {
 impl OtelShard {
     pub(crate) fn new(cfg: &Config) -> Self {
         Self {
-            server_name: StringValue::from(Arc::<str>::from(cfg.server_name.as_str())),
+            default_server: Endpoint {
+                addr: StringValue::from(Arc::<str>::from(cfg.server_name.as_str())),
+                port: i64::from(cfg.server_port),
+            },
             server_port: cfg.server_port,
             likely_recording: Cell::new(false),
         }
@@ -41,13 +55,12 @@ impl OtelShard {
 
 struct CachedHost {
     raw: Box<[u8]>,
-    addr: StringValue,
-    port: i64,
+    endpoint: Endpoint,
 }
 
 /// `!Send` per-connection cache for repeated OpenTelemetry peer and `Host` attributes.
 pub(crate) struct ConnCache {
-    client: OnceCell<Option<(StringValue, i64)>>,
+    client: OnceCell<Option<Endpoint>>,
     last_host: RefCell<Option<CachedHost>>,
 }
 
@@ -59,40 +72,45 @@ impl ConnCache {
         }
     }
 
-    fn client_address_port(&self, remote: &PeerAddr) -> Option<(StringValue, i64)> {
+    fn client_endpoint(&self, remote: &PeerAddr) -> Option<Endpoint> {
         self.client
             .get_or_init(|| match remote {
                 PeerAddr::Inet(sa) => {
                     let ip: Arc<str> = Arc::from(sa.ip().to_string());
-                    Some((StringValue::from(ip), i64::from(sa.port())))
+                    Some(Endpoint {
+                        addr: StringValue::from(ip),
+                        port: i64::from(sa.port()),
+                    })
                 }
                 PeerAddr::Unix(_) => None,
             })
             .clone()
     }
 
-    fn server_address_port(
+    fn server_endpoint(
         &self,
         headers: &HeaderMap,
         uri_authority: Option<&Authority>,
         shard: &OtelShard,
-    ) -> (StringValue, i64) {
+    ) -> Endpoint {
         let mut hosts = headers.get_all(header::HOST).iter();
         if let (Some(h), None) = (hosts.next(), hosts.next()) {
             let raw = h.as_bytes();
             if let Some(cached) = self.last_host.borrow().as_ref()
                 && cached.raw.as_ref() == raw
             {
-                return (cached.addr.clone(), cached.port);
+                return cached.endpoint.clone();
             }
-            if let Some((host, port)) = parse_host_header(h, shard.server_port) {
-                let addr = StringValue::from(Arc::<str>::from(host.as_ref()));
+            if let Some(parsed) = parse_host_header(h, shard.server_port) {
+                let endpoint = Endpoint {
+                    addr: StringValue::from(Arc::<str>::from(parsed.host.as_ref())),
+                    port: parsed.port,
+                };
                 *self.last_host.borrow_mut() = Some(CachedHost {
                     raw: Box::from(raw),
-                    addr: addr.clone(),
-                    port,
+                    endpoint: endpoint.clone(),
                 });
-                return (addr, port);
+                return endpoint;
             }
         }
 
@@ -100,11 +118,14 @@ impl ConnCache {
             let host = auth.host().trim_start_matches('[').trim_end_matches(']');
             if !host.is_empty() {
                 let port = auth.port_u16().unwrap_or(shard.server_port);
-                return (StringValue::from(host.to_owned()), i64::from(port));
+                return Endpoint {
+                    addr: StringValue::from(host.to_owned()),
+                    port: i64::from(port),
+                };
             }
         }
 
-        (shard.server_name.clone(), i64::from(shard.server_port))
+        shard.default_server.clone()
     }
 }
 
@@ -179,14 +200,13 @@ fn collect_request_attributes(
         protocol_version(parts.version),
     ));
 
-    let (server_addr, server_port) =
-        conn_cache.server_address_port(&parts.headers, parts.uri.authority(), shard);
-    out.push(KeyValue::new(SERVER_ADDRESS, server_addr));
-    out.push(KeyValue::new(SERVER_PORT, server_port));
+    let server = conn_cache.server_endpoint(&parts.headers, parts.uri.authority(), shard);
+    out.push(KeyValue::new(SERVER_ADDRESS, server.addr));
+    out.push(KeyValue::new(SERVER_PORT, server.port));
 
-    if let Some((client_addr, client_port)) = conn_cache.client_address_port(remote) {
-        out.push(KeyValue::new(CLIENT_ADDRESS, client_addr));
-        out.push(KeyValue::new(CLIENT_PORT, client_port));
+    if let Some(client) = conn_cache.client_endpoint(remote) {
+        out.push(KeyValue::new(CLIENT_ADDRESS, client.addr));
+        out.push(KeyValue::new(CLIENT_PORT, client.port));
     }
     if let Some(ua) = parts
         .headers
@@ -288,7 +308,7 @@ fn protocol_version(version: Version) -> &'static str {
 }
 
 /// Parses plain ASCII `host` or `host:port` values without allocating an `Authority`.
-fn parse_simple_host_port(s: &str) -> Option<(&str, Option<u16>)> {
+fn parse_simple_host_port(s: &str, cfg_port: u16) -> Option<ParsedHost<'_>> {
     let bytes = s.as_bytes();
     let mut colon = None;
     for (i, &b) in bytes.iter().enumerate() {
@@ -302,7 +322,10 @@ fn parse_simple_host_port(s: &str) -> Option<(&str, Option<u16>)> {
         return None;
     }
     let Some(colon) = colon else {
-        return (!s.is_empty()).then_some((s, None));
+        return (!s.is_empty()).then_some(ParsedHost {
+            host: Cow::Borrowed(s),
+            port: i64::from(cfg_port),
+        });
     };
     if colon == 0 {
         return None;
@@ -321,16 +344,19 @@ fn parse_simple_host_port(s: &str) -> Option<(&str, Option<u16>)> {
             return None;
         }
     }
-    Some((&s[..colon], Some(port as u16)))
+    Some(ParsedHost {
+        host: Cow::Borrowed(&s[..colon]),
+        port: i64::from(port),
+    })
 }
 
-fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<(Cow<'_, str>, i64)> {
+fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<ParsedHost<'_>> {
     let s = h.to_str().ok()?.trim();
     if s.is_empty() {
         return None;
     }
-    if let Some((host, port)) = parse_simple_host_port(s) {
-        return Some((Cow::Borrowed(host), i64::from(port.unwrap_or(cfg_port))));
+    if let Some(parsed) = parse_simple_host_port(s, cfg_port) {
+        return Some(parsed);
     }
     let auth = Authority::from_str(s).ok()?;
     let host = auth.host().trim_start_matches('[').trim_end_matches(']');
@@ -338,7 +364,10 @@ fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<(Cow<'_, str>, i6
         return None;
     }
     let port = auth.port_u16().unwrap_or(cfg_port);
-    Some((Cow::Owned(host.to_owned()), i64::from(port)))
+    Some(ParsedHost {
+        host: Cow::Owned(host.to_owned()),
+        port: i64::from(port),
+    })
 }
 
 pub fn server_address_port(
@@ -349,9 +378,9 @@ pub fn server_address_port(
 ) -> (String, i64) {
     let mut hosts = headers.get_all(header::HOST).iter();
     if let (Some(h), None) = (hosts.next(), hosts.next())
-        && let Some((host, port)) = parse_host_header(h, cfg_port)
+        && let Some(parsed) = parse_host_header(h, cfg_port)
     {
-        return (host.into_owned(), port);
+        return (parsed.host.into_owned(), parsed.port);
     }
 
     if let Some(auth) = uri_authority {
@@ -635,9 +664,9 @@ mod tests {
                 headers.append(header::HOST, h.parse().unwrap());
             }
             let uri_auth = step.uri_auth.map(|s| Authority::from_str(s).unwrap());
-            let (addr, port) = cache.server_address_port(&headers, uri_auth.as_ref(), &shard);
-            assert_eq!(addr.as_str(), step.want_addr, "{}", step.name);
-            assert_eq!(port, step.want_port, "{}", step.name);
+            let server = cache.server_endpoint(&headers, uri_auth.as_ref(), &shard);
+            assert_eq!(server.addr.as_str(), step.want_addr, "{}", step.name);
+            assert_eq!(server.port, step.want_port, "{}", step.name);
             assert_eq!(
                 cache.last_host.borrow().as_ref().map(|c| c.raw.as_ref()),
                 step.want_cached_raw,
@@ -647,25 +676,19 @@ mod tests {
         }
 
         let inet_remote = PeerAddr::Inet(([10, 0, 0, 5], 54321).into());
-        assert_eq!(
-            cache
-                .client_address_port(&inet_remote)
-                .map(|(a, p)| (a.as_str().to_owned(), p)),
-            Some(("10.0.0.5".to_owned(), 54321))
-        );
+        let client = cache
+            .client_endpoint(&inet_remote)
+            .expect("inet peer must cache endpoint");
+        assert_eq!(client.addr.as_str(), "10.0.0.5");
+        assert_eq!(client.port, 54321);
         // Repeat call reuses cached OnceCell entry.
-        assert_eq!(
-            cache
-                .client_address_port(&PeerAddr::Unix(None))
-                .map(|(a, p)| (a.as_str().to_owned(), p)),
-            Some(("10.0.0.5".to_owned(), 54321))
-        );
+        let cached_client = cache
+            .client_endpoint(&PeerAddr::Unix(None))
+            .expect("OnceCell must reuse cached inet endpoint");
+        assert_eq!(cached_client.addr.as_str(), "10.0.0.5");
+        assert_eq!(cached_client.port, 54321);
         let unix_cache = ConnCache::new();
-        assert!(
-            unix_cache
-                .client_address_port(&PeerAddr::Unix(None))
-                .is_none()
-        );
+        assert!(unix_cache.client_endpoint(&PeerAddr::Unix(None)).is_none());
     }
 
     #[test]
