@@ -219,7 +219,7 @@ impl CgiHeaders {
         mut put_raw: impl FnMut(&CStr, &[u8]),
     ) {
         self.visit_unique(|field, value| {
-            if let Some(perm) = s.http_header_ci(field) {
+            if let Some(perm) = s.http_header(field) {
                 put_interned(perm, value);
             } else {
                 with_cgi_header_name(field, &mut |name| put_raw(name, value));
