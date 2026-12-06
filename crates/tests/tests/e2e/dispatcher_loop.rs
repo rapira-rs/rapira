@@ -1327,22 +1327,14 @@ fn flush_puts_the_head_on_the_wire_before_eos() -> anyhow::Result<()> {
         .spawn();
     let mut rx = submit(_srv.addr, req("/?probe=flush-park"))?;
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let first = loop {
-        match rx.try_recv() {
-            Ok(frame) => break frame,
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "flush never reached the stream"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                panic!("worker died before flushing")
-            }
+    let first = poll(Duration::from_secs(5), || match rx.try_recv() {
+        Ok(frame) => Some(frame),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+            panic!("worker died before flushing")
         }
-    };
+    })
+    .expect("flush never reached the stream");
     let Frame::Head {
         head,
         content_length,

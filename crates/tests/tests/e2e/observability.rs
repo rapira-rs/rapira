@@ -84,19 +84,12 @@ fn scrape_until(
     what: &str,
     pred: impl Fn(&BTreeMap<String, u64>) -> bool,
 ) -> BTreeMap<String, u64> {
-    let end = Instant::now() + Duration::from_secs(20);
-    loop {
-        let samples = scrape(addr);
-        if pred(&samples) {
-            return samples;
-        }
-        assert!(
-            Instant::now() < end,
-            "no {what} within 20 s\n{samples:#?}\n{}",
-            diagnostics(srv)
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let mut last = BTreeMap::new();
+    poll(Duration::from_secs(20), || {
+        last = scrape(addr);
+        pred(&last).then(|| last.clone())
+    })
+    .unwrap_or_else(|| panic!("no {what} within 20 s\n{last:#?}\n{}", diagnostics(srv)))
 }
 
 /// The test sends three requests to one worker. The endpoint reports them for the `http` pool and leaves out the observability pool.

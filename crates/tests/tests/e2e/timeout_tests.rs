@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use rapira_config::Mode;
 use tests::wire::submit;
-use tests::{StatusBody, drain, drain_resp_deadline, fixture, req, server_log};
+use tests::{StatusBody, drain, drain_resp_deadline, fixture, poll, req, server_log};
 
 use crate::harness::{Spawn, http_get, scratch_dir, slot_line, wait_serving};
 
@@ -446,14 +446,13 @@ fn a_wait_before_the_script_does_not_use_the_cpu_budget() -> anyhow::Result<()> 
     // The first request keeps the session lock while it sleeps for 2 s.
     let holder = submit(srv.addr, with_session("/?sleep=2000"))?;
     let session_file = sessions.join("sess_clock");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !session_file.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "the first request never opened its session"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(
+        poll(Duration::from_secs(5), || {
+            session_file.exists().then_some(())
+        })
+        .is_some(),
+        "the first request never opened its session"
+    );
 
     let waiter = drain(submit(srv.addr, with_session("/"))?);
     let fatal = server_log::records(&srv.log_file())
