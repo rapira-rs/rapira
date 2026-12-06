@@ -1,21 +1,27 @@
 //! PHP-to-IO-shard response handoff: single-Arc lock-free oneshot slot, recycled large buffers, and `HttpResponder`.
 
-use std::cell::UnsafeCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::header::CONTENT_LENGTH;
 use rapira_http_middleware::ResponseHead;
 use rapira_sapi::CgiResponder;
 use tokio::sync::mpsc;
 
 const STREAM_CHANNEL_CAP: usize = 16;
+const SMALL_BODY_MAX: usize = 4 << 10;
+const SMALL_BODY_SLAB_BYTES: usize = 16 << 10;
 const POOL_MIN_BYTES: usize = 32 << 10;
 const POOL_MAX_BYTES: usize = 4 << 20;
 const POOL_MAX_BUFS: usize = 32;
+
+thread_local! {
+    static SMALL_BODY_SLAB: RefCell<Option<BytesMut>> = const { RefCell::new(None) };
+}
 
 static BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -44,10 +50,23 @@ impl Drop for PooledBuf {
     }
 }
 
-/// Copies a PHP slice into `Bytes`, using pre-faulted pooled storage for large bodies to avoid `mmap` churn.
+/// Copies small PHP bodies into a worker-local 16 KiB `BytesMut` slab so responses share one backing allocation.
+fn copy_small_response_bytes(src: &[u8]) -> Bytes {
+    SMALL_BODY_SLAB.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let slab = guard.get_or_insert_with(|| BytesMut::with_capacity(SMALL_BODY_SLAB_BYTES));
+        slab.extend_from_slice(src);
+        slab.split().freeze()
+    })
+}
+
+/// Copies a PHP slice into `Bytes`, slicing a worker slab for small bodies or pooled storage for large ones.
 fn copy_response_bytes(src: &[u8]) -> Bytes {
     if src.is_empty() {
         return Bytes::new();
+    }
+    if src.len() <= SMALL_BODY_MAX {
+        return copy_small_response_bytes(src);
     }
     if src.len() < POOL_MIN_BYTES || src.len() > POOL_MAX_BYTES {
         return Bytes::copy_from_slice(src);
@@ -106,6 +125,19 @@ impl ResponseSlot {
             waker: UnsafeCell::new(None),
             payload: UnsafeCell::new(None),
         })
+    }
+
+    /// Resets `slot` in place when the IO shard holds the sole `Arc` reference so the connection can reuse it.
+    pub(crate) fn try_reset(slot: &mut Arc<Self>) -> bool {
+        let Some(inner) = Arc::get_mut(slot) else {
+            return false;
+        };
+        *inner.slot_state.get_mut() = SLOT_EMPTY;
+        *inner.cancelled.get_mut() = false;
+        *inner.done.get_mut() = false;
+        *inner.waker.get_mut() = None;
+        *inner.payload.get_mut() = None;
+        true
     }
 
     /// Transitions the sender side out of `SLOT_EMPTY` or `SLOT_WAKER_SET` into `target` (`SLOT_READY` or `SLOT_CLOSED`),
@@ -276,11 +308,13 @@ pub(crate) enum Start {
         head: ResponseHead,
         body: Bytes,
         truncated: bool,
+        needs_hop_strip: bool,
     },
     /// Streamed response (created lazily only on `flush()`, multi-chunk writes, or `sendFile()`).
     Stream {
         head: ResponseHead,
         rx: mpsc::Receiver<Chunk>,
+        needs_hop_strip: bool,
     },
     /// Host error response before any head went out (`500` / `503`).
     Error(u16),
@@ -301,15 +335,13 @@ pub(crate) struct HttpResponder {
 }
 
 impl HttpResponder {
-    pub(crate) fn pair(bodiless: bool) -> (Self, Arc<ResponseSlot>) {
-        let slot = ResponseSlot::new();
-        let tx = Self {
-            slot: Arc::clone(&slot),
+    pub(crate) fn with_slot(slot: Arc<ResponseSlot>, bodiless: bool) -> Self {
+        Self {
+            slot,
             sent_start: false,
             stream: None,
             bodiless,
-        };
-        (tx, slot)
+        }
     }
 
     pub(super) fn send_start(&mut self, start: Start) -> Result<(), ()> {
@@ -331,6 +363,7 @@ impl HttpResponder {
         head: ResponseHead,
         body: &[u8],
         truncated: bool,
+        needs_hop_strip: bool,
     ) -> Result<(), ()> {
         let bodiless = self.bodiless || super::is_bodiless_status(head.status);
         let bytes = if bodiless {
@@ -342,22 +375,32 @@ impl HttpResponder {
             head,
             body: bytes,
             truncated,
+            needs_hop_strip,
         })
     }
 
     /// Commits the response head. Bodiless heads complete on the one-shot path; streamed heads open a bounded channel.
-    pub(crate) fn write_head(&mut self, head: ResponseHead) -> Result<(), ()> {
+    pub(crate) fn write_head(
+        &mut self,
+        head: ResponseHead,
+        needs_hop_strip: bool,
+    ) -> Result<(), ()> {
         if self.bodiless || super::is_bodiless_status(head.status) {
             self.bodiless = true;
             return self.send_start(Start::Complete {
                 head,
                 body: Bytes::new(),
                 truncated: false,
+                needs_hop_strip,
             });
         }
         let (chunk_tx, chunk_rx) = mpsc::channel(STREAM_CHANNEL_CAP);
         self.stream = Some(chunk_tx);
-        self.send_start(Start::Stream { head, rx: chunk_rx })
+        self.send_start(Start::Stream {
+            head,
+            rx: chunk_rx,
+            needs_hop_strip,
+        })
     }
 
     /// # Safety
@@ -465,6 +508,46 @@ impl CgiResponder for HttpResponder {
             head,
             body: bytes,
             truncated,
+            needs_hop_strip: true,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_response_bytes_slabs_small_bodies_and_reclaims_storage() {
+        assert!(copy_response_bytes(&[]).is_empty());
+
+        let edge_max = vec![b'x'; SMALL_BODY_MAX];
+        let b1 = copy_response_bytes(&edge_max);
+        assert_eq!(b1.as_ref(), edge_max.as_slice());
+
+        // Advance near end of the 16 KiB slab while keeping b2 alive across slab rollover.
+        let fill = vec![b'a'; SMALL_BODY_SLAB_BYTES - SMALL_BODY_MAX - 8];
+        drop(copy_response_bytes(&fill));
+        let held = copy_response_bytes(b"kept-in-old-slab");
+        let overflow = copy_response_bytes(b"spills-to-fresh-slab");
+        assert_eq!(held.as_ref(), b"kept-in-old-slab");
+        assert_eq!(overflow.as_ref(), b"spills-to-fresh-slab");
+        drop(b1);
+        drop(held);
+        drop(overflow);
+
+        // Next wrap reclaims backing capacity when prior slices have dropped.
+        let chunk = vec![b'k'; SMALL_BODY_MAX];
+        for _ in 0..8 {
+            let sliced = copy_response_bytes(&chunk);
+            assert_eq!(sliced.len(), SMALL_BODY_MAX);
+        }
+
+        // Sizes just above SMALL_BODY_MAX stay valid outside the slab path.
+        let above_small = vec![b'm'; SMALL_BODY_MAX + 1];
+        assert_eq!(
+            copy_response_bytes(&above_small).as_ref(),
+            above_small.as_slice()
+        );
     }
 }

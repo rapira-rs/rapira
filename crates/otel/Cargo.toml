@@ -13,7 +13,6 @@ workspace = true
 anyhow = { workspace = true }
 http = { workspace = true }
 opentelemetry = { workspace = true }
-opentelemetry-http = { workspace = true }
 opentelemetry-semantic-conventions = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }

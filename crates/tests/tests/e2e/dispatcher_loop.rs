@@ -14,16 +14,11 @@ use tests::{StatusBody, drain, drain_resp, fixture, poll, req, server_log};
 
 use crate::harness::{
     Server, Spawn, fixture_path, parse_status_and_body, patterned, pool_line, scratch_dir, signal,
-    slot_line, wait_log_contains,
+    slot_line, spooled_files, wait_log_contains,
 };
 
 /// The read timeout of a raw socket exchange.
 const READ: Duration = Duration::from_secs(10);
-
-fn verbs_probe(query: &str) -> anyhow::Result<StatusBody<String>> {
-    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php")).spawn();
-    Ok(drain(submit(srv.addr, req(query))?))
-}
 
 /// Writes `request` on `stream` and reads the response to EOF.
 /// The request must end the connection (HTTP/1.0, or `connection: close`), and the response must be length-framed.
@@ -135,11 +130,69 @@ fn blocking_receive_preserves_last_activity_until_php_resumes() -> anyhow::Resul
     Ok(())
 }
 
-/// A `writeBody()` with no prior `writeHead()` commits an implicit 200.
+/// Runs stateless HTTP head, body, error, interim, header flattening, and `getInfo()` checks against one `verbs-worker.php` pool.
 #[test]
-fn implicit_200_on_first_write_body() -> anyhow::Result<()> {
-    let StatusBody { status, body } = verbs_probe("/")?;
-    assert_eq!((status, body.as_str()), (200, "state=false"));
+fn verbs_and_head_contract() -> anyhow::Result<()> {
+    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php")).spawn();
+
+    let cases = [
+        ("implicit 200 on first writeBody", "/", 200, "state=false"),
+        (
+            "double head throws HeadAlreadyWrittenError",
+            "/?probe=double-head",
+            201,
+            "double-head:Rapira\\Http\\Exception\\HeadAlreadyWrittenError;\
+             interim-after-final:Rapira\\Http\\Exception\\HeadAlreadyWrittenError",
+        ),
+        (
+            "status range and header validation throw ValueError",
+            "/?probe=value-errors",
+            200,
+            "range:99;range:600;name;value;shape;intkey;item",
+        ),
+        (
+            "empty non-eos chunk does not commit head",
+            "/?probe=empty-chunk",
+            404,
+            "body",
+        ),
+        (
+            "interim 1xx head leaves final head open",
+            "/?probe=interim",
+            200,
+            "after-interim finalized=false",
+        ),
+        (
+            "buffered chunks concatenate",
+            "/?probe=chunks",
+            200,
+            "one-mid=false",
+        ),
+        (
+            "writeHead after chunk throws and leaves head unchanged",
+            "/?probe=head-after-chunk",
+            200,
+            "partial|locked",
+        ),
+        (
+            "getInfo counts outstanding active unit",
+            "/?probe=info",
+            200,
+            "pending=0 active=1",
+        ),
+    ];
+    for (name, query, want_status, want_body) in cases {
+        let StatusBody { status, body } = drain(submit(srv.addr, req(query))?);
+        assert_eq!((status, body.as_str()), (want_status, want_body), "{name}");
+    }
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=multi"))?);
+    let head = resp.head.as_ref().expect("head committed");
+    assert_eq!(head.status, 200);
+    let multi: Vec<&HeaderValue> = head.headers.get_all("x-multi").iter().collect();
+    assert_eq!(multi, ["a", "b"], "one field line per list value, in order");
+    assert_eq!(resp.header("x-ref").as_deref(), Some("r1"));
+    assert_eq!(resp.header("x-vref").as_deref(), Some("c1"));
     Ok(())
 }
 
@@ -178,38 +231,6 @@ fn double_finalize_throws_already_finalized() -> anyhow::Result<()> {
         "wrong exception class: {:?}",
         records[0]
     );
-    Ok(())
-}
-
-/// A second final `writeHead()` and an interim `writeHead(103)` after the final head throw `HeadAlreadyWrittenError`; the first head stands.
-#[test]
-fn double_head_throws_head_already_written() -> anyhow::Result<()> {
-    let StatusBody { status, body } = verbs_probe("/?probe=double-head")?;
-    assert_eq!(status, 201, "the first head must stand");
-    assert_eq!(
-        body,
-        "double-head:Rapira\\Http\\Exception\\HeadAlreadyWrittenError;\
-         interim-after-final:Rapira\\Http\\Exception\\HeadAlreadyWrittenError"
-    );
-    Ok(())
-}
-
-/// Out-of-range statuses and malformed header names, values, and shapes raise `\ValueError` before anything reaches the plugin.
-#[test]
-fn status_range_and_header_shape_value_errors() -> anyhow::Result<()> {
-    let StatusBody { status, body } = verbs_probe("/?probe=value-errors")?;
-    assert_eq!(
-        (status, body.as_str()),
-        (200, "range:99;range:600;name;value;shape;intkey;item")
-    );
-    Ok(())
-}
-
-/// An empty chunk without eos must not commit the implicit 200 and lock out a later `writeHead()`.
-#[test]
-fn empty_non_eos_chunk_does_nothing() -> anyhow::Result<()> {
-    let StatusBody { status, body } = verbs_probe("/?probe=empty-chunk")?;
-    assert_eq!((status, body.as_str()), (404, "body"));
     Ok(())
 }
 
@@ -261,17 +282,6 @@ fn try_and_timed_receive_serve_units() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A 1xx head other than 101 leaves the unit open for the final head. The plugin does not forward the interim head.
-#[test]
-fn interim_head_leaves_the_final_head_open() -> anyhow::Result<()> {
-    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php")).spawn();
-    let resp = drain_resp(submit(srv.addr, req("/?probe=interim"))?);
-
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.body_string(), "after-interim finalized=false");
-    Ok(())
-}
-
 /// 101 is the exception to the 1xx interim rule. It commits as the final head and blocks a later `writeHead()`.
 /// The plugin cannot forward a final 1xx, so the client gets a 502 with no body.
 #[test]
@@ -285,32 +295,6 @@ fn writehead_101_commits_as_final() -> anyhow::Result<()> {
     assert!(resp.body.is_empty(), "1xx carries no body");
     // Panics when the second writeHead() does not throw HeadAlreadyWrittenError.
     server_log::wait_app_record(&srv.log_file(), "101-locked");
-    Ok(())
-}
-
-/// Buffered chunks concatenate, and the first chunk commits the implicit 200. A later `writeHead()` must throw and must not change the status.
-#[test]
-fn chunked_body_buffers_and_locks_the_head() -> anyhow::Result<()> {
-    let StatusBody { status, body } = verbs_probe("/?probe=chunks")?;
-    assert_eq!((status, body.as_str()), (200, "one-mid=false"));
-
-    let StatusBody { status, body } = verbs_probe("/?probe=head-after-chunk")?;
-    assert_eq!((status, body.as_str()), (200, "partial|locked"));
-    Ok(())
-}
-
-/// Multi-value lists flatten to one field line per value, and PHP references at both nesting levels resolve to their values.
-#[test]
-fn multi_value_and_reference_headers_flatten() -> anyhow::Result<()> {
-    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/verbs-worker.php")).spawn();
-
-    let resp = drain_resp(submit(srv.addr, req("/?probe=multi"))?);
-    let head = resp.head.as_ref().expect("head committed");
-    assert_eq!(head.status, 200);
-    let multi: Vec<&HeaderValue> = head.headers.get_all("x-multi").iter().collect();
-    assert_eq!(multi, ["a", "b"], "one field line per list value, in order");
-    assert_eq!(resp.header("x-ref").as_deref(), Some("r1"));
-    assert_eq!(resp.header("x-vref").as_deref(), Some("c1"));
     Ok(())
 }
 
@@ -407,32 +391,6 @@ fn uploads_server(fixture_name: &str) -> Server {
     Spawn::http(Mode::Dispatcher, fixture(fixture_name))
         .http_extra("[http.uploads]\ndir = \"uploads\"")
         .spawn()
-}
-
-/// The files in the subdirectories of the server's spool directory, read again until they are gone, for at most 5 s.
-/// The client can get the last byte of the response before seal() unlinks the spool files.
-fn spooled_files(srv: &Server) -> Vec<PathBuf> {
-    let spool = srv
-        .dir
-        .join("uploads")
-        .join(format!("rapira-spool-{}", srv.pid()));
-    let entries = |dir: &Path| -> Vec<PathBuf> {
-        std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-            .map(|e| e.expect("spool dir entry").path())
-            .collect()
-    };
-    let read = || -> Vec<PathBuf> {
-        let mut files = Vec::new();
-        for subdir in entries(&spool) {
-            files.extend(entries(&subdir));
-        }
-        files
-    };
-    poll(Duration::from_secs(5), || {
-        Some(read()).filter(Vec::is_empty)
-    })
-    .unwrap_or_else(read)
 }
 
 /// A lost unit that holds a plugin-parsed multipart body must unlink its spool as soon as the exchange ends.
@@ -1075,7 +1033,6 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
         );
     }
     drop(next);
-    std::fs::remove_dir_all(uploads)?;
     Ok(())
 }
 
@@ -1257,14 +1214,6 @@ fn empty_chunked_multipart_without_boundary_reaches_php() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// `getInfo()` during the handling of a unit. The outstanding unit counts as active, and the pull already took it out of `pending`.
-#[test]
-fn get_info_counts_the_outstanding_unit() -> anyhow::Result<()> {
-    let StatusBody { status, body } = verbs_probe("/?probe=info")?;
-    assert_eq!((status, body.as_str()), (200, "pending=0 active=1"));
-    Ok(())
-}
-
 /// `getInfo()` reports the `server_name` and `server_port` of the `http` section. These are the configured values, or else `localhost` and the listen port.
 #[test]
 fn get_info_reports_the_server_identity() -> anyhow::Result<()> {
@@ -1344,45 +1293,22 @@ fn get_info_reports_the_server_identity_at_boot() -> anyhow::Result<()> {
 
 // ---- streaming (stream-worker.php): the frame protocol past the buffered one-shot
 
-/// A running pool and the frames of one request to it.
-struct StreamProbe {
-    srv: Server,
-    frames: tokio::sync::mpsc::Receiver<Frame>,
-}
-
-/// A dispatcher pool over stream-worker.php with a JSON log, and the frames of one request to `query`.
-fn stream_probe(query: &str) -> anyhow::Result<StreamProbe> {
-    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/stream-worker.php"))
-        .json_log()
-        .spawn();
-    let frames = submit(srv.addr, req(query))?;
-    Ok(StreamProbe { srv, frames })
-}
-
 /// `flush()` puts the head on the wire while the body is still 300ms away.
 #[test]
 fn flush_puts_the_head_on_the_wire_before_eos() -> anyhow::Result<()> {
-    let StreamProbe {
-        srv: _srv,
-        frames: mut rx,
-    } = stream_probe("/?probe=flush-park")?;
+    let _srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/stream-worker.php"))
+        .json_log()
+        .spawn();
+    let mut rx = submit(_srv.addr, req("/?probe=flush-park"))?;
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let first = loop {
-        match rx.try_recv() {
-            Ok(frame) => break frame,
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "flush never reached the stream"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                panic!("worker died before flushing")
-            }
+    let first = poll(Duration::from_secs(5), || match rx.try_recv() {
+        Ok(frame) => Some(frame),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+            panic!("worker died before flushing")
         }
-    };
+    })
+    .expect("flush never reached the stream");
     let Frame::Head {
         head,
         content_length,
@@ -1419,19 +1345,43 @@ fn flush_puts_the_head_on_the_wire_before_eos() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `writeBody(eos: false)` chunks stream in order and the head carries no computed length.
+/// Stateless streaming, declared-length under-run, and writeTrailers() checks share one `stream-worker.php` boot.
 #[test]
-fn streamed_chunks_arrive_in_order() -> anyhow::Result<()> {
-    let StreamProbe {
-        srv: _srv,
-        frames: rx,
-    } = stream_probe("/?probe=chunks")?;
-    let resp = drain_resp(rx);
+fn stream_and_trailers_contract() -> anyhow::Result<()> {
+    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/stream-worker.php"))
+        .json_log()
+        .spawn();
 
+    let resp = drain_resp(submit(srv.addr, req("/?probe=chunks"))?);
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.content_length, None);
     assert_eq!(resp.body_string(), "one,two,three");
     assert!(resp.ended && !resp.truncated);
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=declared-cl"))?);
+    assert_eq!(resp.content_length, Some(10));
+    assert_eq!(resp.body_string(), "abc");
+    assert!(resp.truncated, "the client must see the under-run");
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=trailers"))?);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.body_string(), "chunk,");
+    assert!(resp.ended && !resp.truncated);
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=trailers-only"))?);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.content_length, Some(0));
+    assert!(resp.body.is_empty());
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=trailers-no-head"))?);
+    assert_eq!(resp.status(), 200, "the handler recovers with a body");
+    assert_eq!(resp.body_string(), "caught");
+    let ctx = server_log::wait_app_record(&srv.log_file(), "trailers-no-head");
+    assert!(ctx.contains("HeadNotWrittenError"), "wrong class in {ctx}");
+
+    let resp = drain_resp(submit(srv.addr, req("/?probe=trailers-forbidden"))?);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.body_string(), "rejected");
     Ok(())
 }
 
@@ -1518,21 +1468,6 @@ fn dropped_client_discards_the_unit() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A declared content-length goes with the head frame as the framing. On an under-run, the plugin cuts the body, and PHP sees nothing of it.
-#[test]
-fn declared_content_length_rides_the_head_frame() -> anyhow::Result<()> {
-    let StreamProbe {
-        srv: _srv,
-        frames: rx,
-    } = stream_probe("/?probe=declared-cl")?;
-    let resp = drain_resp(rx);
-
-    assert_eq!(resp.content_length, Some(10));
-    assert_eq!(resp.body_string(), "abc");
-    assert!(resp.truncated, "the client must see the under-run");
-    Ok(())
-}
-
 // ---- sendFile (stream-worker.php): plugin-streamed files
 
 /// A dispatcher pool over stream-worker.php whose sendfile root is the scratch dir.
@@ -1558,61 +1493,152 @@ fn with_path_header(query: &str, path: &Path) -> http::Request<Vec<u8>> {
     rq
 }
 
-/// A one-shot sendFile. The head carries a real content-length, and the file bytes go in a File frame.
+/// Stateless sendFile probes (whole file, range slice, missing 404, escape 403, boundary/slice validation, and declared CL check) share one `sendfile_server()` boot.
 #[test]
-fn sendfile_one_shot_carries_the_file_length() -> anyhow::Result<()> {
+fn sendfile_stateless_contract() -> anyhow::Result<()> {
     let srv = sendfile_server();
-    let path = sendfile_payload(&srv);
+    let payload = sendfile_payload(&srv);
+
     let resp = drain_resp(submit(
         srv.addr,
-        with_path_header("/?probe=sendfile", &path),
+        with_path_header("/?probe=sendfile", &payload),
     )?);
-
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.content_length, Some(26));
     assert_eq!(resp.body, b"abcdefghijklmnopqrstuvwxyz");
     assert!(resp.ended && !resp.truncated);
-    Ok(())
-}
 
-/// A range response is the 206 of the handler with a content-range, and the slice goes to sendFile as offset and length. sendFile applies no HTTP semantics.
-#[test]
-fn sendfile_slice_serves_the_named_bytes() -> anyhow::Result<()> {
-    let srv = sendfile_server();
-    let path = sendfile_payload(&srv);
     let resp = drain_resp(submit(
         srv.addr,
-        with_path_header("/?probe=sendfile-slice", &path),
+        with_path_header("/?probe=sendfile-slice", &payload),
     )?);
-
     assert_eq!(resp.status(), 206);
     assert_eq!(resp.content_length, Some(3));
     assert_eq!(resp.body, b"cde");
-    Ok(())
-}
 
-/// FileNotSendableException is raised before anything is written, so the handler can still answer 404.
-#[test]
-fn sendfile_missing_file_still_answers_404() -> anyhow::Result<()> {
-    let srv = sendfile_server();
     let resp = drain_resp(submit(srv.addr, req("/?probe=sendfile-missing"))?);
-
     assert_eq!(resp.status(), 404);
     assert_eq!(resp.body_string(), "nope");
-    Ok(())
-}
 
-/// A path outside the configured root is not sendable. The check resolves symlinks first.
-#[test]
-fn sendfile_outside_the_root_is_denied() -> anyhow::Result<()> {
-    let srv = sendfile_server();
     let resp = drain_resp(submit(
         srv.addr,
         with_path_header("/?probe=sendfile-escape", Path::new("/etc/hosts")),
     )?);
-
     assert_eq!(resp.status(), 403);
     assert_eq!(resp.body_string(), "denied");
+
+    // Validation and slice cases.
+    let pattern: Vec<u8> = (0..600 * 1024).map(|i| (i % 251) as u8).collect();
+    let patterned = srv.dir.join("patterned");
+    std::fs::write(&patterned, &pattern)?;
+    let link_in = srv.dir.join("link-in");
+    std::os::unix::fs::symlink(&payload, &link_in)?;
+    let link_out = srv.dir.join("link-out");
+    std::os::unix::fs::symlink("/etc/hosts", &link_out)?;
+    struct RangeCase {
+        name: &'static str,
+        path: PathBuf,
+        query: &'static str,
+        status: u16,
+        body: Vec<u8>,
+    }
+    let range_cases = [
+        RangeCase {
+            name: "directory",
+            path: srv.dir.clone(),
+            query: "",
+            status: 403,
+            body: b"denied".to_vec(),
+        },
+        RangeCase {
+            name: "offset past end",
+            path: payload.clone(),
+            query: "&offset=27",
+            status: 403,
+            body: b"denied".to_vec(),
+        },
+        RangeCase {
+            name: "slice past end",
+            path: payload.clone(),
+            query: "&offset=20&length=10",
+            status: 403,
+            body: b"denied".to_vec(),
+        },
+        RangeCase {
+            name: "escaping symlink",
+            path: link_out,
+            query: "",
+            status: 403,
+            body: b"denied".to_vec(),
+        },
+        RangeCase {
+            name: "intra-root symlink",
+            path: link_in,
+            query: "",
+            status: 200,
+            body: b"abcdefghijklmnopqrstuvwxyz".to_vec(),
+        },
+        RangeCase {
+            name: "slice over three plugin reads",
+            path: patterned,
+            query: "&offset=1024&length=540672",
+            status: 200,
+            body: pattern[1024..1024 + 528 * 1024].to_vec(),
+        },
+        RangeCase {
+            name: "negative offset",
+            path: payload.clone(),
+            query: "&offset=-1",
+            status: 400,
+            body: br"ValueError: Rapira\Internal\Http\Exchange::sendFile(): Argument #2 ($offset) must be greater than or equal to 0".to_vec(),
+        },
+        RangeCase {
+            name: "zero length",
+            path: payload.clone(),
+            query: "&length=0",
+            status: 400,
+            body: br"ValueError: Rapira\Internal\Http\Exchange::sendFile(): Argument #3 ($length) must be greater than or equal to 1".to_vec(),
+        },
+    ];
+    for case in range_cases {
+        let target = format!("/?probe=sendfile-range{}", case.query);
+        let resp = drain_resp(submit(srv.addr, with_path_header(&target, &case.path))?);
+        assert_eq!(resp.status(), case.status, "{}", case.name);
+        assert!(
+            resp.body == case.body,
+            "{}: wrong body of {} byte(s)",
+            case.name,
+            resp.body.len()
+        );
+        if case.status == 200 {
+            assert_eq!(
+                resp.content_length,
+                Some(case.body.len() as u64),
+                "{}",
+                case.name
+            );
+            assert!(resp.ended && !resp.truncated, "{}", case.name);
+        }
+    }
+
+    let cl_cases = [
+        ("whole file", "", b"fixed".as_slice()),
+        (
+            "slice longer than the length",
+            "&offset=2&length=6",
+            b"fixed",
+        ),
+        ("slice of the length", "&offset=2&length=5", b"cdefg"),
+        ("rest of the file of the length", "&offset=21", b"vwxyz"),
+    ];
+    for (name, query, body) in cl_cases {
+        let target = format!("/?probe=sendfile-over-cl{query}");
+        let resp = drain_resp(submit(srv.addr, with_path_header(&target, &payload))?);
+        assert_eq!(resp.status(), 200, "{name}");
+        assert_eq!(resp.content_length, Some(5), "{name}");
+        assert_eq!(resp.body, body, "{name}");
+        assert!(resp.ended && !resp.truncated, "{name}");
+    }
     Ok(())
 }
 
@@ -1647,154 +1673,6 @@ fn sendfile_relative_path_follows_the_php_cwd() -> anyhow::Result<()> {
         let resp = drain_resp(submit(srv.addr, req(case.target))?);
         assert_eq!(resp.status(), 200, "{}", case.name);
         assert_eq!(resp.body_string(), case.body, "{}", case.name);
-    }
-    Ok(())
-}
-
-/// sendFile rejects a directory, an offset or a slice past the end of the file, and a symlink out of the root before anything is written, so the handler answers 403.
-/// A symlink inside the root stays sendable, and a slice longer than two 256 KiB plugin reads keeps its offset across the reads.
-/// A negative offset or a length below 1 is a ValueError, and the handler answers 400 with its message.
-#[test]
-fn sendfile_validates_the_path_and_the_slice() -> anyhow::Result<()> {
-    struct Case {
-        name: &'static str,
-        path: PathBuf,
-        query: &'static str,
-        status: u16,
-        body: Vec<u8>,
-    }
-    let srv = sendfile_server();
-    let payload = sendfile_payload(&srv);
-    // A prime period, so a read at a wrong offset returns other bytes.
-    let pattern: Vec<u8> = (0..600 * 1024).map(|i| (i % 251) as u8).collect();
-    let patterned = srv.dir.join("patterned");
-    std::fs::write(&patterned, &pattern)?;
-    let link_in = srv.dir.join("link-in");
-    std::os::unix::fs::symlink(&payload, &link_in)?;
-    let link_out = srv.dir.join("link-out");
-    std::os::unix::fs::symlink("/etc/hosts", &link_out)?;
-    let cases = [
-        Case {
-            name: "directory",
-            path: srv.dir.clone(),
-            query: "",
-            status: 403,
-            body: b"denied".to_vec(),
-        },
-        Case {
-            name: "offset past end",
-            path: payload.clone(),
-            query: "&offset=27",
-            status: 403,
-            body: b"denied".to_vec(),
-        },
-        Case {
-            name: "slice past end",
-            path: payload.clone(),
-            query: "&offset=20&length=10",
-            status: 403,
-            body: b"denied".to_vec(),
-        },
-        Case {
-            name: "escaping symlink",
-            path: link_out,
-            query: "",
-            status: 403,
-            body: b"denied".to_vec(),
-        },
-        Case {
-            name: "intra-root symlink",
-            path: link_in,
-            query: "",
-            status: 200,
-            body: b"abcdefghijklmnopqrstuvwxyz".to_vec(),
-        },
-        Case {
-            name: "slice over three plugin reads",
-            path: patterned,
-            query: "&offset=1024&length=540672",
-            status: 200,
-            body: pattern[1024..1024 + 528 * 1024].to_vec(),
-        },
-        Case {
-            name: "negative offset",
-            path: payload.clone(),
-            query: "&offset=-1",
-            status: 400,
-            body: br"ValueError: Rapira\Internal\Http\Exchange::sendFile(): Argument #2 ($offset) must be greater than or equal to 0".to_vec(),
-        },
-        Case {
-            name: "zero length",
-            path: payload.clone(),
-            query: "&length=0",
-            status: 400,
-            body: br"ValueError: Rapira\Internal\Http\Exchange::sendFile(): Argument #3 ($length) must be greater than or equal to 1".to_vec(),
-        },
-    ];
-
-    for case in cases {
-        let target = format!("/?probe=sendfile-range{}", case.query);
-        let resp = drain_resp(submit(srv.addr, with_path_header(&target, &case.path))?);
-        assert_eq!(resp.status(), case.status, "{}", case.name);
-        assert!(
-            resp.body == case.body,
-            "{}: wrong body of {} byte(s)",
-            case.name,
-            resp.body.len()
-        );
-        if case.status == 200 {
-            assert_eq!(
-                resp.content_length,
-                Some(case.body.len() as u64),
-                "{}",
-                case.name
-            );
-            assert!(resp.ended && !resp.truncated, "{}", case.name);
-        }
-    }
-    Ok(())
-}
-
-/// sendFile() raises ContentLengthExceededError "before this call writes anything" when the bytes it would send go past the declared content-length (contract `Exchange::sendFile`).
-/// The check counts the slice, not the file size. The head declares 5 bytes, and the handler sends `fixed` when it gets the error.
-#[test]
-fn sendfile_past_the_declared_length_writes_nothing() -> anyhow::Result<()> {
-    struct Case {
-        name: &'static str,
-        query: &'static str,
-        body: &'static [u8],
-    }
-    let srv = sendfile_server();
-    let path = sendfile_payload(&srv);
-    let cases = [
-        Case {
-            name: "whole file",
-            query: "",
-            body: b"fixed",
-        },
-        Case {
-            name: "slice longer than the length",
-            query: "&offset=2&length=6",
-            body: b"fixed",
-        },
-        Case {
-            name: "slice of the length",
-            query: "&offset=2&length=5",
-            body: b"cdefg",
-        },
-        Case {
-            name: "rest of the file of the length",
-            query: "&offset=21",
-            body: b"vwxyz",
-        },
-    ];
-    for case in cases {
-        let target = format!("/?probe=sendfile-over-cl{}", case.query);
-        let resp = drain_resp(submit(srv.addr, with_path_header(&target, &path))?);
-        assert_eq!(resp.status(), 200, "{}", case.name);
-        assert_eq!(resp.content_length, Some(5), "{}", case.name);
-        assert_eq!(resp.body, case.body, "{}", case.name);
-        assert!(resp.ended && !resp.truncated, "{}", case.name);
     }
     Ok(())
 }
@@ -1855,65 +1733,6 @@ fn sendfile_of_a_shrunken_file_ends_short() -> anyhow::Result<()> {
         wait_log_contains(&srv, "the file shrank mid-send", READ),
         "the plugin must log the cut"
     );
-    Ok(())
-}
-
-// ---- writeTrailers (stream-worker.php): the third ending
-
-/// `writeTrailers()` after streamed chunks ends the response cleanly. The plugin does not forward response trailers.
-#[test]
-fn trailers_end_a_streamed_response() -> anyhow::Result<()> {
-    let StreamProbe {
-        srv: _srv,
-        frames: rx,
-    } = stream_probe("/?probe=trailers")?;
-    let resp = drain_resp(rx);
-
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.body_string(), "chunk,");
-    assert!(resp.ended && !resp.truncated);
-    Ok(())
-}
-
-/// A trailers-only response keeps real length framing. It has content-length 0 and no empty chunked body.
-#[test]
-fn trailers_only_response_keeps_length_framing() -> anyhow::Result<()> {
-    let StreamProbe {
-        srv: _srv,
-        frames: rx,
-    } = stream_probe("/?probe=trailers-only")?;
-    let resp = drain_resp(rx);
-
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.content_length, Some(0));
-    assert!(resp.body.is_empty());
-    Ok(())
-}
-
-/// Trailers before any head throw a catchable HeadNotWrittenError and the unit still serves.
-#[test]
-fn trailers_before_a_head_throw_head_not_written() -> anyhow::Result<()> {
-    let StreamProbe { srv, frames: rx } = stream_probe("/?probe=trailers-no-head")?;
-    let resp = drain_resp(rx);
-
-    assert_eq!(resp.status(), 200, "the handler recovers with a body");
-    assert_eq!(resp.body_string(), "caught");
-    let ctx = server_log::wait_app_record(&srv.log_file(), "trailers-no-head");
-    assert!(ctx.contains("HeadNotWrittenError"), "wrong class in {ctx}");
-    Ok(())
-}
-
-/// A field from the forbidden categories raises `\ValueError` regardless of protocol; the handler recovers.
-#[test]
-fn forbidden_trailer_field_is_rejected() -> anyhow::Result<()> {
-    let StreamProbe {
-        srv: _srv,
-        frames: rx,
-    } = stream_probe("/?probe=trailers-forbidden")?;
-    let resp = drain_resp(rx);
-
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.body_string(), "rejected");
     Ok(())
 }
 

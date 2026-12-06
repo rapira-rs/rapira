@@ -1,4 +1,4 @@
-//! This module implements sendFile(), with the root check and direct kernel sendfile(2).
+//! This module implements sendFile(), with the root check and pooled blocking pread streaming.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -153,16 +153,17 @@ fn open_send_file(
         let lookup = if raw.starts_with('/') {
             vfs.lookup(raw, None, true)
         } else if let Some(c) = cwd_str {
-            match vfs.lookup(raw, Some(c), true) {
-                rapira_bundle::VfsLookup::Outside if raw.contains("..") => {
-                    let joined = Path::new(c).join(raw);
-                    joined
-                        .to_str()
-                        .map_or(rapira_bundle::VfsLookup::Outside, |s| {
-                            vfs.lookup(s, None, true)
-                        })
-                }
-                other => other,
+            if c == "/app" || c.starts_with("/app/") {
+                vfs.lookup(raw, Some(c), true)
+            } else if raw.contains("..") {
+                let joined = Path::new(c).join(raw);
+                joined
+                    .to_str()
+                    .map_or(rapira_bundle::VfsLookup::Outside, |s| {
+                        vfs.lookup(s, None, true)
+                    })
+            } else {
+                rapira_bundle::VfsLookup::Outside
             }
         } else {
             vfs.lookup(raw, None, true)

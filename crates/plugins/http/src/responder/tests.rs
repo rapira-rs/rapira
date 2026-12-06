@@ -118,7 +118,8 @@ fn response_slot_interleavings() {
     ];
 
     for case in cases {
-        let (mut tx, slot) = HttpResponder::pair(false);
+        let slot = ResponseSlot::new();
+        let mut tx = HttpResponder::with_slot(Arc::clone(&slot), false);
         let (w1_cnt, w1) = count_waker();
         let mut cx1 = Context::from_waker(&w1);
         match case.action {
@@ -264,7 +265,8 @@ fn response_slot_cancel_respects_mark_done() {
 fn response_slot_cross_thread_stress() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     for i in 0..1000u16 {
-        let (mut tx, slot) = HttpResponder::pair(false);
+        let slot = ResponseSlot::new();
+        let mut tx = HttpResponder::with_slot(Arc::clone(&slot), false);
         let status = 200 + (i % 100);
         let handle = std::thread::spawn(move || {
             tx.send_error(status);
@@ -365,12 +367,17 @@ async fn compressed_declared_under_run_aborts() {
             tx.try_send(Chunk::Data(Bytes::from(vec![b'x'; case.body_len])))
                 .unwrap();
             tx.try_send(Chunk::End).unwrap();
-            Start::Stream { head, rx }
+            Start::Stream {
+                head,
+                rx,
+                needs_hop_strip: false,
+            }
         } else {
             Start::Complete {
                 head,
                 body: Bytes::from(vec![b'x'; case.body_len]),
                 truncated: false,
+                needs_hop_strip: false,
             }
         };
         let resp = build_php_response(&chain, false, false, &ctx.extensions, start)
@@ -628,6 +635,7 @@ async fn unified_normalizer_and_stream_invariants() {
                         head,
                         body: Bytes::from_static(b"hello"),
                         truncated: matches!(case.kind, SourceKind::PhpTruncated),
+                        needs_hop_strip: false,
                     },
                 )
                 .await
@@ -644,7 +652,11 @@ async fn unified_normalizer_and_stream_invariants() {
                     case.is_head,
                     false,
                     &ext,
-                    Start::Stream { head, rx },
+                    Start::Stream {
+                        head,
+                        rx,
+                        needs_hop_strip: false,
+                    },
                 )
                 .await
             }
@@ -755,6 +767,7 @@ async fn complete_response_encoding_offloads_large_bodies() {
                 head: ResponseHead::new(200),
                 body: Bytes::from(payload.clone()),
                 truncated: false,
+                needs_hop_strip: false,
             },
         )
         .await
@@ -842,6 +855,7 @@ async fn hop_by_hop_connection_nominations_do_not_strip_middleware_headers() {
                 head,
                 body: Bytes::from(vec![b'a'; 128]),
                 truncated: false,
+                needs_hop_strip: true,
             },
         )
         .await

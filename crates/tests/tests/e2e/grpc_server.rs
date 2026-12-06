@@ -338,7 +338,6 @@ async fn each_protocol_reaches_php_over_the_wire() {
 
     stop(on_tcp).await;
     stop(on_unix).await;
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Sources: compression.md (a reply MAY use another compression or none), the grpc-go server (a reply uses the compressor of its request), the Connect protocol (Accept-Encoding for a unary reply), RFC 9110 section 12.5.5 (Vary), and the plugin README (gzip replies from 1 KiB).

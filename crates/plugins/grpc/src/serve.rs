@@ -23,6 +23,7 @@ use tower::Service as _;
 
 use crate::Server;
 use crate::dispatch::{InFlight, PhpDispatcher};
+use crate::otel::ServerEndpoint;
 
 /// Everything the accept loop hands to a connection, and the drain that follows it.
 struct Serving {
@@ -156,7 +157,7 @@ pub(crate) async fn serve(
         inflight: Arc::clone(&inflight),
         tracer: otel.as_deref().map(Otel::tracer),
         server_addr: match server.listener.addr() {
-            rapira_net::ListenAddr::Tcp(sa) => Some(*sa),
+            rapira_net::ListenAddr::Tcp(sa) => Some(ServerEndpoint::from_addr(*sa)),
             rapira_net::ListenAddr::Unix(_) => None,
         },
     };

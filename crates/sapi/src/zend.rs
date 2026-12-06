@@ -3,8 +3,8 @@ use std::ffi::{CStr, c_char};
 use crate::types::Chunks;
 use crate::{
     HashPosition, HashTable, IS_DOUBLE, IS_LONG, IS_NULL, IS_PROP_REINITABLE, IS_PROP_UNINIT,
-    IS_REFERENCE, rapira_eg, rapira_zval_string_alloc, rapira_zval_stringl, zend_class_entry,
-    zend_hash_get_current_data_ex, zend_hash_get_current_key_ex,
+    IS_REFERENCE, IS_STRING, rapira_eg, rapira_zval_string_alloc, rapira_zval_stringl,
+    zend_class_entry, zend_hash_get_current_data_ex, zend_hash_get_current_key_ex,
     zend_hash_internal_pointer_reset_ex, zend_hash_move_forward_ex, zend_object,
     zend_property_info, zend_read_property, zend_string, zend_throw_error, zend_throw_exception,
     zend_ulong, zend_update_property, zend_value_error, zval,
@@ -150,6 +150,16 @@ pub unsafe fn zstr_bytes<'a>(s: *const zend_string) -> &'a [u8] {
 /// `zv` is readable.
 pub unsafe fn zval_type(zv: *const zval) -> u32 {
     unsafe { u32::from((*zv).u1.v.type_) }
+}
+
+/// Returns the case name bytes of a PHP enum instance (`zend_enum_fetch_case_name`, Zend/zend_enum.h).
+/// # Safety
+/// `obj` is a live enum instance whose `properties_table[0]` outlives `'a`.
+pub unsafe fn enum_case_name<'a>(obj: *mut zend_object) -> Option<&'a [u8]> {
+    unsafe {
+        let name_zv = (*obj).properties_table.as_ptr();
+        (zval_type(name_zv) == IS_STRING).then(|| zstr_bytes((*name_zv).value.str_))
+    }
 }
 
 /// # Safety

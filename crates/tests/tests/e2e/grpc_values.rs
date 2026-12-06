@@ -82,6 +82,7 @@ const CASES: &[(&str, &str)] = &[
         "m|in|out|server-streaming",
     ),
     ("service info keeps its methods", "s|2"),
+    ("error detail needs its constructor", "ReflectionException"),
     ("status needs its constructor", "ReflectionException"),
     ("metadata needs its constructor", "ReflectionException"),
     ("dispatcher needs the host", "ReflectionException"),

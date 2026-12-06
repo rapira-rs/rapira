@@ -2,7 +2,7 @@
 
 use rapira_sapi::zend_string;
 
-use super::headers::{forbidden_trailer, split_framing, walk_head_table};
+use super::headers::{SplitHead, forbidden_trailer, visit_head_table, walk_response_head};
 use super::*;
 
 /// A core returns a Verb and throws nothing. `throw_verb` throws after the core dropped its owned state, because `zend_throw_*` can bail out.
@@ -58,9 +58,9 @@ pub(super) struct Closed;
 
 /// Emits the committed or implicit 200 response head onto the wire.
 pub(super) fn emit_head(st: &mut ExchangeState, finalizing_len: Option<u64>) -> Result<(), Closed> {
-    let mut head = match std::mem::replace(&mut st.phase, Phase::Sent) {
-        Phase::Open => ResponseHead::new(200),
-        Phase::Committed(head) => head,
+    let (mut head, needs_hop_strip) = match std::mem::replace(&mut st.phase, Phase::Sent) {
+        Phase::Open => (ResponseHead::new(200), false),
+        Phase::Committed(committed) => (committed.head, committed.has_hop_by_hop),
         phase => {
             st.phase = phase;
             return Ok(());
@@ -74,7 +74,9 @@ pub(super) fn emit_head(st: &mut ExchangeState, finalizing_len: Option<u64>) -> 
     let Some(responder) = st.responder.as_mut() else {
         return Err(Closed);
     };
-    responder.write_head(head).map_err(|_| Closed)
+    responder
+        .write_head(head, needs_hop_strip)
+        .map_err(|_| Closed)
 }
 
 /// Sets `Phase::Discarded` so `release()` does not count the unit a second time.
@@ -127,18 +129,14 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_trailers(
     trailers: *mut HashTable,
 ) -> bool {
     guard(false, || unsafe {
-        let headers = match walk_head_table(trailers) {
-            Ok(headers) => headers,
-            Err(msg) => {
-                zend::throw_value_error(msg);
-                return false;
-            }
-        };
-        let forbidden = headers
-            .iter()
-            .any(|(name, _)| forbidden_trailer(name.as_str()));
         // The plugin serves HTTP/1.1 and sends no trailer section, so only the checks read the headers.
-        drop(headers);
+        let mut forbidden = false;
+        if let Err(msg) = visit_head_table(trailers, |name, _| {
+            forbidden |= forbidden_trailer(name.as_str());
+        }) {
+            zend::throw_value_error(msg);
+            return false;
+        }
         if forbidden {
             zend::throw_value_error(
                 c"the field may not travel in a trailer section: framing, routing, authentication, request modifiers, response controls and content format stay in the head",
@@ -150,7 +148,7 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_trailers(
     })
 }
 
-pub(super) fn write_head_core(st: &mut ExchangeState, status: u16, headers: HeaderMap) -> Verb {
+pub(super) fn write_head_core(st: &mut ExchangeState, status: u16, split: SplitHead) -> Verb {
     if st.cancelled() {
         discard_unit(st);
         return Verb::Discarded;
@@ -162,15 +160,18 @@ pub(super) fn write_head_core(st: &mut ExchangeState, status: u16, headers: Head
     if status != 101 && (100..200).contains(&status) {
         return Verb::Ok;
     }
-    let split = match split_framing(headers) {
-        Ok(split) => split,
+    let declared_cl = match split.declared_cl {
+        Ok(cl) => cl,
         Err(msg) => return Verb::BadField(msg),
     };
-    st.declared_cl = split.declared_cl;
-    st.phase = Phase::Committed(ResponseHead {
-        status,
-        headers: split.headers,
-        known_len: split.declared_cl,
+    st.declared_cl = declared_cl;
+    st.phase = Phase::Committed(CommittedHead {
+        head: ResponseHead {
+            status,
+            headers: split.headers,
+            known_len: declared_cl,
+        },
+        has_hop_by_hop: split.has_hop_by_hop,
     });
     // A 1xx response carries no body (RFC 9112 §6.3), the same as 204 and 304. A committed 101 therefore drops its chunks. https://www.rfc-editor.org/rfc/rfc9112#section-6.3
     if crate::responder::is_bodiless_status(status) {
@@ -196,23 +197,23 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_head(
             );
             return false;
         }
-        let headers = match walk_head_table(headers) {
-            Ok(headers) => headers,
+        let split = match walk_response_head(headers) {
+            Ok(split) => split,
             Err(msg) => {
                 zend::throw_value_error(msg);
                 return false;
             }
         };
-        throw_verb(write_head_core(st, status as u16, headers))
+        throw_verb(write_head_core(st, status as u16, split))
     })
 }
 
 /// Sends a one-shot response (head + optional body) without allocating a stream channel and seals the exchange.
 fn send_complete(st: &mut ExchangeState, body: &[u8], accepted_len: u64) -> Verb {
     st.unlink_spools();
-    let mut head = match std::mem::replace(&mut st.phase, Phase::Open) {
-        Phase::Open => ResponseHead::new(200),
-        Phase::Committed(head) => head,
+    let (mut head, needs_hop_strip) = match std::mem::replace(&mut st.phase, Phase::Open) {
+        Phase::Open => (ResponseHead::new(200), false),
+        Phase::Committed(committed) => (committed.head, committed.has_hop_by_hop),
         other => {
             st.phase = other;
             unreachable!("send_complete requires Open or Committed phase");
@@ -228,7 +229,10 @@ fn send_complete(st: &mut ExchangeState, body: &[u8], accepted_len: u64) -> Verb
         return Verb::Discarded;
     };
     let wire_body = if st.bodiless { &[] } else { body };
-    if responder.write_complete(head, wire_body, false).is_err() {
+    if responder
+        .write_complete(head, wire_body, false, needs_hop_strip)
+        .is_err()
+    {
         st.phase = Phase::Discarded;
         record(Event::Handled { errored: true });
         return Verb::Discarded;

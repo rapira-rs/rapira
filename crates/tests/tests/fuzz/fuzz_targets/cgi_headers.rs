@@ -5,7 +5,7 @@
 use http::header::COOKIE;
 use rapira_fuzz::safe_name;
 use rapira_http::intake::drop_unsafe_field_names;
-use rapira_sapi::callbacks::CgiHeaders;
+use rapira_sapi::callbacks::{CgiHeaders, with_cgi_header_name};
 
 /// Fields that do not combine into a list, so the first line gives the value: https://www.rfc-editor.org/rfc/rfc9110#section-5.3
 const SINGLETONS: [&str; 6] = [
@@ -40,11 +40,13 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         want.push((var, value.escape_ascii().to_string()));
     }
     let mut got = Vec::new();
-    CgiHeaders::new(headers).register(|name, value| {
-        got.push((
-            name.to_string_lossy().into_owned(),
-            value.escape_ascii().to_string(),
-        ));
+    CgiHeaders::new(headers).visit_unique(|field, value| {
+        with_cgi_header_name(field, &mut |name| {
+            got.push((
+                String::from_utf8_lossy(name).into_owned(),
+                value.escape_ascii().to_string(),
+            ));
+        });
     });
     // The order does not matter, because the names are distinct.
     got.sort();

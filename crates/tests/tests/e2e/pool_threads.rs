@@ -85,21 +85,21 @@ async fn the_worker_that_waited_last_answers_the_next_request() -> anyhow::Resul
         let view = http_view(get(srv.addr, "/short").await?).await?;
         apps.push(view["app"].as_str().context("app token")?.to_owned());
         // Wait until all 4 workers report idle in /metrics so slow teardown never races the LIFO park.
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            if let Ok(rx) = get(obs, "/metrics").await {
-                let got = timeout(WAIT, drain_async(rx)).await?;
-                let samples = tests::metrics::samples(&got.body);
-                if samples.get(r#"rapira_workers{pool="http",state="idle"}"#) == Some(&4) {
-                    break;
+        timeout(WAIT, async {
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                tick.tick().await;
+                if let Ok(rx) = get(obs, "/metrics").await {
+                    let got = drain_async(rx).await;
+                    let samples = tests::metrics::samples(&got.body);
+                    if samples.get(r#"rapira_workers{pool="http",state="idle"}"#) == Some(&4) {
+                        break;
+                    }
                 }
             }
-            anyhow::ensure!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for all 4 HTTP workers to return to idle"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        })
+        .await
+        .context("timed out waiting for all 4 HTTP workers to return to idle")?;
         // Give the worker thread a moment to push onto the LIFO waiter stack after recording Event::Idle.
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

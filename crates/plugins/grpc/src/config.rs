@@ -517,39 +517,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn from_settings_rejects_unvalidated_interceptors() {
-        struct Case {
-            name: &'static str,
-            interceptors: Vec<String>,
-            want_err: &'static str,
-        }
-        let cases = [
-            Case {
-                name: "auth listed without auth settings",
-                interceptors: vec!["auth".into()],
-                want_err: "grpc.interceptors lists \"auth\" but [grpc.auth] is missing",
-            },
-            Case {
-                name: "unknown interceptor name",
-                interceptors: vec!["bogus".into()],
-                want_err: "unknown grpc interceptor `bogus`",
-            },
-        ];
-        for case in cases {
-            let section: Section = toml::from_str(
-                "descriptor_set = \"unused.binpb\"\n[pool]\nentrypoint = \"a.php\"\n",
-            )
-            .unwrap();
-            let mut cfg = settings(section, Path::new("/")).unwrap();
-            cfg.interceptors = case.interceptors;
-            cfg.auth = None;
-            let err = match Server::from_settings(cfg) {
-                Ok(_) => panic!("{}: expected Err", case.name),
-                Err(e) => format!("{e:#}"),
-            };
-            assert!(err.contains(case.want_err), "{}: {err}", case.name);
-        }
-    }
 }

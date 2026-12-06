@@ -128,7 +128,8 @@ async fn shard_io_keepalive_and_write_timeouts() {
             Scenario::BufferedFlushExemptFromKeepalive => {
                 let _peer = peer;
                 let inflight = Rc::new(LocalInflight::new(Arc::new(InflightShard::default())));
-                let (_tx, slot) = HttpResponder::pair(false);
+                let slot = ResponseSlot::new();
+                let _tx = HttpResponder::with_slot(Arc::clone(&slot), false);
                 let mut scope = RequestScope::new(Rc::clone(&phase), Rc::clone(&inflight));
                 scope.attach_slot(Arc::clone(&slot));
                 let mut head = ResponseHead::new(200);
@@ -142,6 +143,7 @@ async fn shard_io_keepalive_and_write_timeouts() {
                         head,
                         body: Bytes::from_static(b"hello"),
                         truncated: false,
+                        needs_hop_strip: false,
                     },
                 )
                 .await
@@ -367,7 +369,8 @@ async fn track_body_and_request_scope_lifecycle() {
     for case in cases {
         let phase = ConnPhase::new();
         let inflight = Rc::new(LocalInflight::new(Arc::new(InflightShard::default())));
-        let (mut tx, slot) = HttpResponder::pair(false);
+        let slot = ResponseSlot::new();
+        let mut tx = HttpResponder::with_slot(Arc::clone(&slot), false);
         let mut scope = RequestScope::new(Rc::clone(&phase), Rc::clone(&inflight));
         assert_eq!(inflight.local.get(), 1, "{}", case.name);
         assert_eq!(phase.current().0, IoPhase::InRequest, "{}", case.name);
@@ -393,7 +396,7 @@ async fn track_body_and_request_scope_lifecycle() {
             let mut head = ResponseHead::new(200);
             head.known_len = Some(4);
             assert!(
-                tx.write_complete(head, b"late", false).is_err(),
+                tx.write_complete(head, b"late", false, false).is_err(),
                 "{}: receiver must be closed on mid-wait drop",
                 case.name
             );
@@ -411,6 +414,7 @@ async fn track_body_and_request_scope_lifecycle() {
                         head: ResponseHead::new(204),
                         body: Bytes::new(),
                         truncated: false,
+                        needs_hop_strip: false,
                     },
                 )
                 .await
@@ -429,6 +433,7 @@ async fn track_body_and_request_scope_lifecycle() {
                         head,
                         body: Bytes::from_static(b"hello"),
                         truncated: false,
+                        needs_hop_strip: false,
                     },
                 )
                 .await
@@ -460,7 +465,11 @@ async fn track_body_and_request_scope_lifecycle() {
                     false,
                     false,
                     &ext,
-                    Start::Stream { head, rx: chunk_rx },
+                    Start::Stream {
+                        head,
+                        rx: chunk_rx,
+                        needs_hop_strip: false,
+                    },
                 )
                 .await
                 .unwrap();
@@ -568,11 +577,14 @@ fn test_http_span(tracer: &SdkTracer) -> crate::otel::HttpSpan {
         .body(())
         .unwrap()
         .into_parts();
+    let conn_cache = crate::otel::ConnCache::new();
+    let shard = crate::otel::OtelShard::new(&cfg);
     crate::otel::start_request(
         tracer,
         &mut parts,
         &PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
-        &cfg,
+        &conn_cache,
+        &shard,
     )
     .expect("AlwaysOn sampler must record")
 }
@@ -721,7 +733,8 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
             Duration::from_secs(1),
             Duration::from_millis(200),
         );
-        let (_tx, slot) = HttpResponder::pair(false);
+        let slot = ResponseSlot::new();
+        let _tx = HttpResponder::with_slot(Arc::clone(&slot), false);
         let mut scope = RequestScope::new(Rc::clone(&phase), Rc::clone(&inflight));
         scope.attach_slot(slot);
         scope.attach_span(test_http_span(&tracer));
@@ -740,6 +753,7 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
                         head,
                         body: Bytes::from_static(b"hello"),
                         truncated: false,
+                        needs_hop_strip: false,
                     },
                 )
                 .await
@@ -768,6 +782,7 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
                     Start::Stream {
                         head: ResponseHead::new(200),
                         rx: chunk_rx,
+                        needs_hop_strip: false,
                     },
                 )
                 .await
@@ -825,6 +840,7 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
                     Start::Stream {
                         head: ResponseHead::new(status),
                         rx: chunk_rx,
+                        needs_hop_strip: false,
                     },
                 )
                 .await
@@ -874,4 +890,44 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
             other => panic!("{}: unexpected span status {other:?}", case.name),
         }
     }
+}
+
+#[test]
+fn conn_phase_reuses_unique_slot_on_flush_and_skips_shared_slot() {
+    let phase = ConnPhase::new();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Unique slot after worker responder drops is reset and reused across requests.
+    let slot1 = phase.take_or_alloc_slot();
+    let slot1_ptr = Arc::as_ptr(&slot1);
+    let mut tx1 = HttpResponder::with_slot(Arc::clone(&slot1), false);
+    tx1.send_error(200);
+    drop(tx1);
+    assert!(matches!(
+        slot1.poll_recv(&mut cx),
+        Poll::Ready(Ok(Start::Error(200)))
+    ));
+    phase.arm_complete(slot1);
+    phase.on_flushed();
+
+    let slot2 = phase.take_or_alloc_slot();
+    assert_eq!(Arc::as_ptr(&slot2), slot1_ptr);
+    let mut tx2 = HttpResponder::with_slot(Arc::clone(&slot2), false);
+    tx2.write_complete(ResponseHead::new(200), b"ok", false, false)
+        .unwrap();
+    drop(tx2);
+    assert!(matches!(
+        slot2.poll_recv(&mut cx),
+        Poll::Ready(Ok(Start::Complete { body, .. })) if body.as_ref() == b"ok"
+    ));
+
+    // Shared slot with an active worker clone calls mark_done instead of recycling.
+    let held = Arc::clone(&slot2);
+    phase.arm_complete(slot2);
+    phase.on_flushed();
+    held.cancel_if_incomplete();
+    assert!(!held.is_cancelled());
+
+    let slot3 = phase.take_or_alloc_slot();
+    assert!(!Arc::ptr_eq(&slot3, &held));
 }

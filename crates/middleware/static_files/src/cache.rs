@@ -427,6 +427,9 @@ impl CachingBackend {
     }
 
     fn open_disk(&self, path: &Path, now: Instant) -> io::Result<(std::fs::File, CachedMeta)> {
+        // ServeDir calls open() even after metadata() returns NotFound, so this stat probe
+        // rejects missing paths and non-regular entries before canonicalize() runs readlink()
+        // syscalls or open() follows symlinks outside the static root.
         let probe = std::fs::metadata(path)?;
         if probe.is_dir() {
             return Err(io::Error::from(io::ErrorKind::IsADirectory));
