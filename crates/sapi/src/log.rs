@@ -9,18 +9,14 @@ use crate::{
     zend_hash_index_update, zend_object, zend_string, zval, zval_add_ref, zval_ptr_dtor,
 };
 
-/// An enum case's name is its first property slot (`zend_enum_fetch_case_name`, Zend/zend_enum.h).
 unsafe fn level_from_case(level: *mut zend_object) -> Level {
-    unsafe {
-        let name_zv = (*level).properties_table.as_ptr();
-        match zend::zstr_bytes((*name_zv).value.str_) {
-            b"Error" => Level::ERROR,
-            b"Warning" => Level::WARN,
-            b"Info" => Level::INFO,
-            b"Debug" => Level::DEBUG,
-            b"Trace" => Level::TRACE,
-            _ => Level::ERROR,
-        }
+    match unsafe { zend::enum_case_name(level) } {
+        Some(b"Error") => Level::ERROR,
+        Some(b"Warning") => Level::WARN,
+        Some(b"Info") => Level::INFO,
+        Some(b"Debug") => Level::DEBUG,
+        Some(b"Trace") => Level::TRACE,
+        _ => Level::ERROR,
     }
 }
 

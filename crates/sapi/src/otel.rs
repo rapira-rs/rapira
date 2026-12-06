@@ -194,7 +194,6 @@ unsafe fn read_object(zv: *mut zval, ce: *mut zend_class_entry) -> Option<*mut z
     }
 }
 
-/// An enum case stores its name in `properties_table[0]` (`Zend/zend_enum.h`).
 unsafe fn map_enum_case<T>(
     zv: *mut zval,
     ce: *mut zend_class_entry,
@@ -205,12 +204,7 @@ unsafe fn map_enum_case<T>(
         let Some(obj) = read_object(zv, ce) else {
             return default;
         };
-        let name_zv = (*obj).properties_table.as_ptr();
-        if zend::zval_type(name_zv) == IS_STRING {
-            map(zend::zstr_bytes((*name_zv).value.str_))
-        } else {
-            default
-        }
+        zend::enum_case_name(obj).map_or(default, map)
     }
 }
 
