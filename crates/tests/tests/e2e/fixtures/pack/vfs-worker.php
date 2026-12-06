@@ -144,6 +144,27 @@ while (true) {
         $allowedGlobIter = (new GlobIterator('/app/public/*.txt'))->count();
         $blockedReadlink = $publicObdSet && @readlink('/app/downloads/sub/link.bin') === false;
         $blockedSplRealpath = $publicObdSet && @(new SplFileInfo('/app/downloads/sub/link.bin'))->getRealPath() === false;
+        $danglingOutReadlink = $publicObdSet && @readlink('/app/public/dangling-out') === false;
+        $danglingOutLstat = $publicObdSet && @lstat('/app/public/dangling-out') === false;
+        $danglingOutIsLink = $publicObdSet && @is_link('/app/public/dangling-out') === false;
+        $danglingOutFiletype = $publicObdSet && @filetype('/app/public/dangling-out') === false;
+        error_clear_last();
+        $danglingOutStat = $publicObdSet
+            && @stat('/app/public/dangling-out') === false
+            && str_contains((string) (error_get_last()['message'] ?? ''), 'open_basedir');
+        $danglingInReadlink = @readlink('/app/public/dangling-in');
+        $danglingInIsLink = @is_link('/app/public/dangling-in');
+        $danglingInFiletype = @filetype('/app/public/dangling-in');
+        $danglingInLstat = is_array(@lstat('/app/public/dangling-in'));
+        error_clear_last();
+        $danglingInStat = @stat('/app/public/dangling-in') === false
+            && !str_contains((string) (error_get_last()['message'] ?? ''), 'open_basedir');
+        error_clear_last();
+        $missingFopenObd = @fopen('/app/config/missing-secret.txt', 'r') === false
+            && str_contains((string) (error_get_last()['message'] ?? ''), 'Operation not permitted');
+        error_clear_last();
+        $missingOpendirObd = @opendir('/app/config/missing-dir') === false
+            && str_contains((string) (error_get_last()['message'] ?? ''), 'Operation not permitted');
 
         // Include-path shadow in a forbidden host dir must not bypass open_basedir.
         $prevIncShadow = get_include_path();
@@ -199,6 +220,18 @@ while (true) {
             'allowed_glob_iter' => $allowedGlobIter,
             'blocked_readlink' => $blockedReadlink,
             'blocked_spl_realpath' => $blockedSplRealpath,
+            'dangling_out_readlink' => $danglingOutReadlink,
+            'dangling_out_lstat' => $danglingOutLstat,
+            'dangling_out_is_link' => $danglingOutIsLink,
+            'dangling_out_filetype' => $danglingOutFiletype,
+            'dangling_out_stat' => $danglingOutStat,
+            'dangling_in_readlink' => $danglingInReadlink,
+            'dangling_in_is_link' => $danglingInIsLink,
+            'dangling_in_filetype' => $danglingInFiletype,
+            'dangling_in_lstat' => $danglingInLstat,
+            'dangling_in_stat' => $danglingInStat,
+            'missing_fopen_obd' => $missingFopenObd,
+            'missing_opendir_obd' => $missingOpendirObd,
             'shadow_line' => $shadowLine,
             'shadow_pathname' => $shadowPathname,
             'file_wrapper_called' => $fileWrapperCalled,

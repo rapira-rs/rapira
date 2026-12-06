@@ -7,12 +7,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http::Method;
 use serde_json::Value;
 use tests::grpc::{Conn, ECHO_PATH, HI, Wire};
-use tests::{StatusBody, echo_descriptor_set, fixture};
+use tests::{StatusBody, echo_descriptor_set, fixture, poll};
 
 use crate::harness::{
     Spawn, diagnostics, fixture_path, http_get, listen, php_extension, php_version, rapira_bin,
@@ -112,6 +112,8 @@ if (is_string($out) && $out !== '') {
     std::os::unix::fs::symlink("asset.txt", app.join("public/in-root.css")).unwrap();
     std::os::unix::fs::symlink("../.env", app.join("public/escape.css")).unwrap();
     std::os::unix::fs::symlink("sub/secret.php", app.join("public/php-link.css")).unwrap();
+    std::os::unix::fs::symlink("../config/missing", app.join("public/dangling-out")).unwrap();
+    std::os::unix::fs::symlink("sub/missing", app.join("public/dangling-in")).unwrap();
     fs::write(app.join("downloads/report.bin"), "0123456789abcdef").unwrap();
     std::os::unix::fs::symlink("../report.bin", app.join("downloads/sub/link.bin")).unwrap();
     fs::write(app.join("config/packages/a.yaml"), "a: 1\n").unwrap();
@@ -161,7 +163,6 @@ if (is_string($out) && $out !== '') {
             stderr.contains("in-memory VFS requires PHP 8.5 or later"),
             "unexpected stderr on PHP 8.4: {stderr:?}"
         );
-        let _ = fs::remove_dir_all(&work);
         return;
     }
 
@@ -411,6 +412,18 @@ if (is_string($out) && $out !== '') {
     assert_eq!(obd["allowed_glob_iter"], 1, "{obd}");
     assert_eq!(obd["blocked_readlink"], true, "{obd}");
     assert_eq!(obd["blocked_spl_realpath"], true, "{obd}");
+    assert_eq!(obd["dangling_out_readlink"], true, "{obd}");
+    assert_eq!(obd["dangling_out_lstat"], true, "{obd}");
+    assert_eq!(obd["dangling_out_is_link"], true, "{obd}");
+    assert_eq!(obd["dangling_out_filetype"], true, "{obd}");
+    assert_eq!(obd["dangling_out_stat"], true, "{obd}");
+    assert_eq!(obd["dangling_in_readlink"], "sub/missing", "{obd}");
+    assert_eq!(obd["dangling_in_is_link"], true, "{obd}");
+    assert_eq!(obd["dangling_in_filetype"], "link", "{obd}");
+    assert_eq!(obd["dangling_in_lstat"], true, "{obd}");
+    assert_eq!(obd["dangling_in_stat"], true, "{obd}");
+    assert_eq!(obd["missing_fopen_obd"], true, "{obd}");
+    assert_eq!(obd["missing_opendir_obd"], true, "{obd}");
     assert_eq!(obd["shadow_line"], "embedded-static-asset", "{obd}");
     assert_eq!(obd["shadow_pathname"], "asset.txt", "{obd}");
     assert_eq!(obd["file_wrapper_called"], true, "{obd}");
@@ -432,8 +445,6 @@ if (is_string($out) && $out !== '') {
     assert_eq!(dot_obd["dot_set"], true, "{dot_obd}");
     assert_eq!(dot_obd["dot_leaked"], false, "{dot_obd}");
     srv_dot.stop();
-    drop(srv_dot);
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -472,7 +483,7 @@ fn packed_binary_extract_dir_flag_and_env_are_idempotent() {
 
     let extract_dir = work.join("extracted");
     let expected_parent = fs::canonicalize(&work)
-        .unwrap_or_else(|_| work.clone())
+        .unwrap_or_else(|_| work.to_path_buf())
         .join("extracted");
     let phprc_dir = work.join("phprc");
     fs::create_dir_all(&phprc_dir).unwrap();
@@ -569,8 +580,6 @@ fn packed_binary_extract_dir_flag_and_env_are_idempotent() {
     assert_ne!(Some(&dir_v2), first_dir.as_ref());
     assert_eq!(v2["has_old_file"], false);
     srv_v2.stop();
-    drop(srv_v2);
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[tokio::test]
@@ -657,8 +666,6 @@ workers = 1
     assert_eq!(ok.body.as_ref(), HI, "{ok:?}");
 
     let _srv = stop(srv).await;
-    drop(_srv);
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -814,8 +821,6 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
             case.want_err
         );
     }
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -860,24 +865,15 @@ fn pack_cli_terminates_on_sigterm() {
         0
     );
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_dir_all(&work);
-            panic!("rapira pack ignored SIGTERM");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let status = poll(Duration::from_secs(2), || child.try_wait().unwrap()).unwrap_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("rapira pack ignored SIGTERM");
+    });
 
     assert_eq!(
         status.signal(),
         Some(libc::SIGTERM),
         "expected SIGTERM termination, got {status:?}"
     );
-    let _ = fs::remove_dir_all(&work);
 }

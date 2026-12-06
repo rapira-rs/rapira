@@ -1,7 +1,7 @@
 use crate::harness::*;
 use rapira_config::Mode;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 use tests::server_log::{app_contexts, records, wait_app_record};
 use tests::wire::{Frame, submit};
@@ -236,7 +236,7 @@ fn a_reload_after_a_deploy_runs_the_new_release() {
             "{shared}\nopcache.enable = 1\nopcache.validate_timestamps = {}\nopcache.revalidate_freq = 2\n",
             case.validate_timestamps
         );
-        let dir: PathBuf = scratch_dir();
+        let dir = scratch_dir();
         let [release_1, release_2] = stage_releases(&dir, case.entrypoint);
         let entrypoint = dir.join("current").join(case.entrypoint);
         let srv = Spawn::http_entrypoint(case.mode, &entrypoint.display().to_string())
@@ -315,7 +315,6 @@ fn a_reload_after_a_deploy_runs_the_new_release() {
             diagnostics(&srv)
         );
         drop(srv);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -341,7 +340,7 @@ fn a_reload_after_a_deploy_moves_the_server_script_paths() {
         },
     ];
     for case in &cases {
-        let dir: PathBuf = scratch_dir();
+        let dir = scratch_dir();
         let [release_1, release_2] = stage_releases(&dir, case.entrypoint);
         let entrypoint = dir.join("current").join(case.entrypoint);
         let srv = Spawn::http_entrypoint(case.mode, &entrypoint.display().to_string()).spawn();
@@ -384,7 +383,6 @@ fn a_reload_after_a_deploy_moves_the_server_script_paths() {
             diagnostics(&srv)
         );
         drop(srv);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -394,7 +392,7 @@ fn the_first_classic_request_after_a_reload_runs_the_new_release() {
     let shared = std::fs::read_to_string(tests::fixture("ini/shared/php.ini"))
         .expect("read the shared php.ini");
     let ini = format!("{shared}\nopcache.enable = 1\nopcache.validate_timestamps = 0\n");
-    let dir: PathBuf = scratch_dir();
+    let dir = scratch_dir();
     let [release_1, _] = stage_releases(&dir, "classic.php");
     let entrypoint = dir.join("current").join("classic.php");
     let srv = Spawn::http_entrypoint(Mode::Classic, &entrypoint.display().to_string())
@@ -418,7 +416,6 @@ fn the_first_classic_request_after_a_reload_runs_the_new_release() {
         diagnostics(&srv)
     );
     drop(srv);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A chdir() of a worker app stays for the next units of the same app instance. After a reload the next app instance starts in the entrypoint directory. A proc_open() child without a cwd starts in the launch directory of the server.
@@ -571,7 +568,7 @@ fn wait_for_code_2(srv: &Server, within: Duration) {
 /// A reload that reaches a worker after a failed boot also empties OPcache. So after an in-place fix of a release whose boot fails, one reload runs the fix, also with opcache.validate_timestamps = 0. The reload starts no boot of the broken release.
 #[test]
 fn a_reload_after_a_failed_boot_runs_the_fixed_release() {
-    let dir: PathBuf = scratch_dir();
+    let dir = scratch_dir();
     let Some(srv) = breakable_server(&dir) else {
         return;
     };
@@ -612,7 +609,6 @@ fn a_reload_after_a_failed_boot_runs_the_fixed_release() {
     );
     wait_for_code_2(&srv, Duration::from_secs(10));
     drop(srv);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A boot that fails for a cause outside OPcache, then a reload of a release that also changes cached files. Every worker then runs every file of the new release, also with opcache.validate_timestamps = 0.
@@ -622,7 +618,7 @@ fn a_reload_after_a_failed_boot_runs_every_file_of_the_new_release() {
     let shared = std::fs::read_to_string(tests::fixture("ini/shared/php.ini"))
         .expect("read the shared php.ini");
     let ini = format!("{shared}\nopcache.enable = 1\nopcache.validate_timestamps = 0\n");
-    let dir: PathBuf = scratch_dir();
+    let dir = scratch_dir();
     stage_releases(&dir, "two-files-worker.php");
     let folder = dir.join("releases/1");
     write_old(&folder.join("extra.php"), "<?php return '1';\n");
@@ -658,13 +654,12 @@ fn a_reload_after_a_failed_boot_runs_every_file_of_the_new_release() {
         "both files must come from new apps"
     );
     drop(srv);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A symlink to a missing release causes a 503 and an ERROR record that names the entrypoint. A reload after the fix serves the new release.
 #[test]
 fn an_entrypoint_that_does_not_resolve_answers_503_until_a_reload_after_the_fix() {
-    let dir: PathBuf = scratch_dir();
+    let dir = scratch_dir();
     let [release_1, release_2] = stage_releases(&dir, "dispatcher.php");
     let entrypoint = dir.join("current").join("dispatcher.php");
     let srv = Spawn::http_entrypoint(Mode::Dispatcher, &entrypoint.display().to_string())
@@ -726,7 +721,6 @@ fn an_entrypoint_that_does_not_resolve_answers_503_until_a_reload_after_the_fix(
     );
     wait_serving(&srv, "http", 1);
     drop(srv);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Submits the probes together. Each app holds its probe for 50 ms, so distinct boot tokens identify the workers that served this batch.

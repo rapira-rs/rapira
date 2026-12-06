@@ -189,6 +189,10 @@ ZEND_FUNCTION(Rapira_get_objects) {
     // the engine does not export the WeakMap class entry
     object_init_ex(return_value, zend_hash_str_find_ptr(EG(class_table),
                                                         ZEND_STRL("weakmap")));
+    if (names != 0 && zend_hash_num_elements(&wanted) == 0) {
+        zend_hash_destroy(&wanted);
+        return;
+    }
     zend_object *map = Z_OBJ_P(return_value);
     zval null;
     ZVAL_NULL(&null);

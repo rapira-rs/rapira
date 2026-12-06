@@ -9,9 +9,9 @@ use serde_json::Value;
 use tests::grpc::{Conn, ECHO_PATH, HI, WATCH_PATH, Wire, envelope, envelopes};
 use tests::{fixture, req};
 
-use crate::harness::{Spawn, diagnostics, rapira_version, scratch_dir};
+use crate::harness::{Spawn, diagnostics, rapira_version, scratch_dir, send_req};
 use crate::otel_collector::{
-    CollectorProto, MockCollector, attrs_map, find_span, find_spans, send_req, wait_spans,
+    CollectorProto, MockCollector, attrs_map, find_span, find_spans, wait_spans,
 };
 
 const CLIENT_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
@@ -306,7 +306,7 @@ fn otel_http_static_5xx_stream_and_sampling_modes() {
     );
     assert!(stream_span.end_time_unix_nano >= stream_span.start_time_unix_nano);
     drop(srv);
-    let _ = std::fs::remove_dir_all(&static_dir);
+    drop(static_dir);
 
     // 2. always_off replaces traceparent with unsampled -00 and exports zero spans
     let off_collector = MockCollector::start(CollectorProto::Http);

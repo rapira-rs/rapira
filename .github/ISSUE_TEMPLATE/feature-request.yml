@@ -16,6 +16,6 @@ body:
       label: I have an idea!
       description: Clear and concise description of your idea.
       placeholder: Tell us what you see!
-      value: "I have an idea, listen to me!!"
+      value: "Describe the requested feature."
     validations:
       required: true

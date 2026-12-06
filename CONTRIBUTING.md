@@ -71,7 +71,7 @@ make test
 - `make test_unit` runs the workspace unit tests.
 - `make test_e2e` builds the server and runs the end-to-end suite serially. Tests start a server and drive it through HTTP, gRPC and signals. `make test` runs both suites in order.
 - `cargo fuzz run --fuzz-dir crates/tests/tests/fuzz -s none multipart_raw crates/tests/tests/fuzz/corpus/multipart_raw crates/tests/tests/fuzz/seeds/multipart_raw -- -dict=crates/tests/tests/fuzz/dict/multipart_raw.dict -create_missing_dirs=1` - runs one fuzz target with its seeds and its dictionary until it finds a crash or you stop it. It needs `cargo install --locked cargo-fuzz@0.13.2`. The targets, their seeds and their dictionaries are in `crates/tests/tests/fuzz/`. The `Fuzz` workflow runs each target with its seeds and its dictionary for 60 s on each pull request, and for 30 min twice a week.
-- `make coverage` - writes the line coverage of the unit and e2e suites to `lcov.info`. It needs `cargo install --locked cargo-llvm-cov@0.9.1` and `rustup component add llvm-tools-preview`.
+- `make coverage` - writes the line coverage of the unit and e2e suites to `lcov.info`. It needs `cargo install --locked cargo-llvm-cov@0.9.2` and `rustup component add llvm-tools-preview`.
 - `make stubs` - maintainers only: regenerates each `*_arginfo.h` header under `crates/` from the `*.stub.php` stub next to it with PHP's `gen_stub.php`. Never edit the generated headers by hand.
 
 Test placement: unit tests live inside their crate and use no fixture: no file on disk, no socket, no child process, no environment variable and no PHP. Every test that needs a fixture spawns the `rapira` binary and lives under `crates/tests/tests/e2e/` behind the `e2e` feature. The shared harness (the wire clients and the log readers) is in `crates/tests/src/`, and the fixtures are in `crates/tests/fixtures/` and `crates/tests/tests/e2e/fixtures/`.
@@ -98,6 +98,7 @@ C sources (`*.c`, `*.h` under `crates/`) follow `.clang-format`.
 | `rapira_config`          | `crates/config`                  | `[server]`, `[log]`, pool settings, listener addresses and config paths |
 | `rapira_http_middleware` | `crates/http_middleware`         | push-based `Middleware` and `BodyEncoder` traits; `MiddlewareChain`, `RequestCtx` and `ResponseHead` structs |
 | `rapira_observability`   | `crates/observability`           | Prometheus metrics and the `/livez` and `/readyz` probes on a separate thread |
+| `rapira_otel`            | `crates/otel`                    | OpenTelemetry tracing runtime, configuration, and PHP span normalization |
 | `rapira_http`            | `crates/plugins/http`            | the http plugin: HTTP/1.1, the `Rapira\Http` classes, the `[http]` table ([README](crates/plugins/http/README.md))                                    |
 | `rapira_grpc`            | `crates/plugins/grpc`            | the grpc plugin: gRPC, gRPC-Web and Connect, the `Rapira\Grpc` classes, the `[grpc]` table ([README](crates/plugins/grpc/README.md))                  |
 | `rapira_static_files`    | `crates/middleware/static_files` | the `static` http middleware implementing `rapira_http_middleware::Middleware`; each built-in http middleware is one crate under `crates/middleware` |

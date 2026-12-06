@@ -27,4 +27,6 @@
 "dirlink"
 "escape"
 "outside"
+"dangling_out"
+"dangling_in"
 "caf\xc3\xa9"

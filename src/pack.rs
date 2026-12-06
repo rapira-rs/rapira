@@ -8,7 +8,7 @@ use rapira_bundle::{
     validate_relative_path,
 };
 
-use crate::settings::FileConfig;
+use crate::settings::load_file_config;
 
 #[derive(Args)]
 pub(crate) struct PackArgs {
@@ -99,10 +99,7 @@ pub(crate) fn run(args: PackArgs) -> anyhow::Result<()> {
 }
 
 fn validate_config(config_path: &Path) -> anyhow::Result<()> {
-    let text = fs::read_to_string(config_path)
-        .with_context(|| format!("reading config file {}", config_path.display()))?;
-    let file: FileConfig = toml::from_str(&text)
-        .with_context(|| format!("parsing config file {}", config_path.display()))?;
+    let file = load_file_config(config_path)?;
     ensure!(
         file.has_plugin(),
         "no plugin configured in {}: add an [http] or a [grpc] table",

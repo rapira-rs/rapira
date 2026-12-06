@@ -231,9 +231,10 @@ impl Drop for FullQueueGuard<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum WaitKind {
     Idle,
+    Busy,
     Shed,
 }
 
@@ -243,6 +244,10 @@ struct Waiters {
     idle: Vec<Thread>,
     /// Idle workers woken by submit or handoff that have not yet left their wait.
     waking: usize,
+    /// LIFO stack of parked busy workers that still hold unsettled units.
+    busy: Vec<Thread>,
+    /// Busy workers woken by submit or handoff that have not yet left their wait.
+    busy_waking: usize,
     /// Failed-boot workers waiting in `pull_to_shed`.
     shedders: Vec<Thread>,
 }
@@ -353,7 +358,7 @@ impl PoolQueue {
 
     fn update_waiter_count(&self, waiters: &Waiters) {
         self.waiter_count.0.store(
-            waiters.idle.len() + waiters.shedders.len(),
+            waiters.idle.len() + waiters.busy.len() + waiters.shedders.len(),
             Ordering::Relaxed,
         );
         self.idle_or_waking
@@ -365,6 +370,7 @@ impl PoolQueue {
         let mut waiters = self.waiters.0.lock().unwrap();
         match kind {
             WaitKind::Idle => waiters.idle.push(worker.clone()),
+            WaitKind::Busy => waiters.busy.push(worker.clone()),
             WaitKind::Shed => waiters.shedders.push(worker.clone()),
         }
         self.update_waiter_count(&waiters);
@@ -377,6 +383,7 @@ impl PoolQueue {
         let mut waiters = self.waiters.0.lock().unwrap();
         let list = match kind {
             WaitKind::Idle => &mut waiters.idle,
+            WaitKind::Busy => &mut waiters.busy,
             WaitKind::Shed => &mut waiters.shedders,
         };
         match list.iter().rposition(|w| w.id() == worker.id()) {
@@ -384,15 +391,19 @@ impl PoolQueue {
                 list.remove(at);
                 self.update_waiter_count(&waiters);
             }
-            None if matches!(kind, WaitKind::Idle) => {
+            None if kind == WaitKind::Idle => {
                 waiters.waking = waiters.waking.saturating_sub(1);
+                self.update_waiter_count(&waiters);
+            }
+            None if kind == WaitKind::Busy => {
+                waiters.busy_waking = waiters.busy_waking.saturating_sub(1);
                 self.update_waiter_count(&waiters);
             }
             None => {}
         }
     }
 
-    /// Wakes the warmest idle worker unless enough wakes are in flight; if no worker can serve, wakes a shedder.
+    /// Wakes the warmest idle worker unless enough wakes are in flight; falls back to busy waiters when excess units arrive, or shedders when no worker can serve.
     fn wake_for_unit(&self, queued: usize) {
         let target = {
             let mut waiters = self.waiters.0.lock().unwrap();
@@ -400,6 +411,12 @@ impl PoolQueue {
                 && let Some(worker) = waiters.idle.pop()
             {
                 waiters.waking += 1;
+                self.update_waiter_count(&waiters);
+                Some(worker)
+            } else if waiters.waking + waiters.busy_waking < queued
+                && let Some(worker) = waiters.busy.pop()
+            {
+                waiters.busy_waking += 1;
                 self.update_waiter_count(&waiters);
                 Some(worker)
             } else if !self.pool_ready.load(Ordering::Acquire) {
@@ -417,8 +434,11 @@ impl PoolQueue {
     fn wake_all(&self) {
         let to_wake = {
             let waiters = self.waiters.0.lock().unwrap();
-            let mut list = Vec::with_capacity(waiters.idle.len() + waiters.shedders.len());
+            let mut list = Vec::with_capacity(
+                waiters.idle.len() + waiters.busy.len() + waiters.shedders.len(),
+            );
             list.extend(waiters.idle.iter().cloned());
+            list.extend(waiters.busy.iter().cloned());
             list.extend(waiters.shedders.iter().cloned());
             list
         };
@@ -538,12 +558,9 @@ impl WorkerSlot {
             || (self.queue.intake_closed.load(Ordering::Acquire) && self.rx.is_empty())
     }
 
-    /// Non-blocking pull for a worker that already holds unsettled units: yields to idle or waking peers so bursts spread across ZTS threads first.
+    /// Returns true and wakes idle peers when queued units do not exceed idle or waking peers.
     #[inline]
-    pub(crate) fn try_recv_busy(&self) -> Pull {
-        if let Some(ctrl) = self.poll_control() {
-            return ctrl;
-        }
+    fn yield_to_idle_peers(&self) -> bool {
         let peers = self.queue.idle_or_waking.0.load(Ordering::Acquire);
         if peers > 0 {
             let queued = self.rx.len();
@@ -551,8 +568,20 @@ impl WorkerSlot {
                 if queued > 0 {
                     self.queue.wake_for_unit(queued);
                 }
-                return Pull::NoUnit;
+                return true;
             }
+        }
+        false
+    }
+
+    /// Non-blocking pull for a worker that already holds unsettled units: yields to idle or waking peers so bursts spread across ZTS threads first.
+    #[inline]
+    pub(crate) fn try_recv_busy(&self) -> Pull {
+        if let Some(ctrl) = self.poll_control() {
+            return ctrl;
+        }
+        if self.yield_to_idle_peers() {
+            return Pull::NoUnit;
         }
         match self.try_recv_unit() {
             Ok(unit) => {
@@ -564,11 +593,13 @@ impl WorkerSlot {
         }
     }
 
-    /// Checks control state, then takes a queued unit if ready. When `SHED` is true, pulls units only while no worker is ready.
+    /// Checks control state, then takes a queued unit if ready. When `KIND` is `Shed`, pulls units only while no worker is ready. When `KIND` is `Busy`, yields to idle peers first.
     #[inline]
-    fn take<const SHED: bool>(&self) -> Option<Pull> {
+    fn take<const KIND: u8>(&self) -> Option<Pull> {
+        let shed = KIND == WaitKind::Shed as u8;
+        let busy = KIND == WaitKind::Busy as u8;
         if self.queue.force_closed.load(Ordering::Acquire)
-            || (SHED && self.queue.intake_closed.load(Ordering::Acquire))
+            || (shed && self.queue.intake_closed.load(Ordering::Acquire))
         {
             return Some(Pull::Closed);
         }
@@ -577,7 +608,10 @@ impl WorkerSlot {
             self.seen_reload.set(reload);
             return Some(Pull::Reload);
         }
-        if SHED && self.queue.pool_ready.load(Ordering::Acquire) {
+        if shed && self.queue.pool_ready.load(Ordering::Acquire) {
+            return None;
+        }
+        if busy && self.yield_to_idle_peers() {
             return None;
         }
         match self.try_recv_unit() {
@@ -601,7 +635,7 @@ impl WorkerSlot {
     /// Pulls the next event, waiting up to `timeout` and collecting unused mimalloc pages after `IDLE_PURGE_AFTER`.
     #[inline]
     pub(crate) fn recv(&self, timeout: Duration) -> Pull {
-        if let Some(pull) = self.take::<false>() {
+        if let Some(pull) = self.take::<{ WaitKind::Idle as u8 }>() {
             self.handoff_remaining();
             return pull;
         }
@@ -609,7 +643,7 @@ impl WorkerSlot {
             return Pull::NoUnit;
         }
         idle_wait(timeout, |t| {
-            self.wait_loop::<false>(Instant::now().checked_add(t), &|| false)
+            self.wait_loop::<{ WaitKind::Idle as u8 }>(Instant::now().checked_add(t), &|| false)
         })
     }
 
@@ -622,20 +656,23 @@ impl WorkerSlot {
         if interrupted() {
             return Pull::Interrupted;
         }
-        if let Some(pull) = self.take::<false>() {
+        if let Some(pull) = self.take::<{ WaitKind::Busy as u8 }>() {
             self.handoff_remaining();
             return pull;
         }
         if timeout.is_zero() {
             return Pull::NoUnit;
         }
-        self.wait_loop::<false>(Instant::now().checked_add(timeout), &interrupted)
+        self.wait_loop::<{ WaitKind::Busy as u8 }>(
+            Instant::now().checked_add(timeout),
+            &interrupted,
+        )
     }
 
     /// Waits during a failed-boot backoff window, pulling queued units to shed only while no peer worker is ready.
     #[cold]
     pub(crate) fn pull_to_shed(&self, deadline: Instant) -> Pull {
-        if let Some(pull) = self.take::<true>() {
+        if let Some(pull) = self.take::<{ WaitKind::Shed as u8 }>() {
             return pull;
         }
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -643,29 +680,37 @@ impl WorkerSlot {
             return Pull::NoUnit;
         }
         idle_wait(rem, |t| {
-            self.wait_loop::<true>(Some(deadline.min(Instant::now() + t)), &|| false)
+            self.wait_loop::<{ WaitKind::Shed as u8 }>(
+                Some(deadline.min(Instant::now() + t)),
+                &|| false,
+            )
         })
     }
 
     #[cold]
-    fn wait_loop<const SHED: bool>(
+    fn wait_loop<const KIND: u8>(
         &self,
         deadline: Option<Instant>,
         interrupted: &impl Fn() -> bool,
     ) -> Pull {
-        let kind = if SHED { WaitKind::Shed } else { WaitKind::Idle };
+        let kind = match KIND {
+            x if x == WaitKind::Idle as u8 => WaitKind::Idle,
+            x if x == WaitKind::Busy as u8 => WaitKind::Busy,
+            _ => WaitKind::Shed,
+        };
+        let shed = kind == WaitKind::Shed;
         let me = thread::current();
         loop {
-            if !SHED && interrupted() {
+            if !shed && interrupted() {
                 self.handoff_remaining();
                 return Pull::Interrupted;
             }
             self.queue.enter(kind, &me);
             // A unit, reload, readiness change, or interrupt can arrive between the last check and entering the waiter list.
-            let mut got = if !SHED && interrupted() {
+            let mut got = if !shed && interrupted() {
                 Some(Pull::Interrupted)
             } else {
-                self.take::<SHED>()
+                self.take::<KIND>()
             };
             let mut expired = false;
             if got.is_none() {
@@ -684,15 +729,15 @@ impl WorkerSlot {
             }
             self.queue.leave(kind, &me);
             if got.is_none() {
-                got = if !SHED && interrupted() {
+                got = if !shed && interrupted() {
                     Some(Pull::Interrupted)
                 } else {
-                    self.take::<SHED>()
+                    self.take::<KIND>()
                 };
             }
             match got {
                 Some(pull) => {
-                    if !SHED {
+                    if !shed {
                         self.handoff_remaining();
                     }
                     return pull;

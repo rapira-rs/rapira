@@ -44,10 +44,25 @@ pub unsafe fn send<T>(tx: &mpsc::Sender<T>, item: T, until: Option<Instant>) -> 
         Err(mpsc::error::TrySendError::Closed(_)) => return false,
         Err(mpsc::error::TrySendError::Full(item)) => item,
     };
+    // SAFETY: `rapira_timed_out` reads the atomic `EG(timed_out)` flag on this PHP worker thread.
+    if unsafe { crate::rapira_timed_out() } {
+        return false;
+    }
     let mut saved = MaybeUninit::<crate::rapira_timer>::uninit();
     // SAFETY: the caller runs on a PHP thread. `RAPIRA_TIMER_PAUSED` initializes `saved`.
-    let live = unsafe { crate::rapira_timer_pause(saved.as_mut_ptr()) }
-        == crate::RAPIRA_TIMER_PAUSED as std::ffi::c_int;
+    let pause = unsafe { crate::rapira_timer_pause(saved.as_mut_ptr()) };
+    if pause == crate::RAPIRA_TIMER_EXPIRED as std::ffi::c_int {
+        return false;
+    }
+    let live = pause == crate::RAPIRA_TIMER_PAUSED as std::ffi::c_int;
+    // SAFETY: `rapira_timed_out` reads the atomic `EG(timed_out)` flag on this PHP worker thread.
+    if unsafe { crate::rapira_timed_out() } {
+        if live {
+            // SAFETY: `rapira_timer_pause` returned `RAPIRA_TIMER_PAUSED`, so `saved` is initialized for this PHP thread.
+            unsafe { crate::rapira_timer_resume(saved.as_ptr()) };
+        }
+        return false;
+    }
     let sent = Handle::current().block_on(send_parked(tx, item, until, crate::watchdog::wake()));
     if live {
         // SAFETY: `rapira_timer_pause` returned `RAPIRA_TIMER_PAUSED`, so `saved` is initialized for this PHP thread.

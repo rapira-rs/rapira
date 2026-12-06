@@ -30,6 +30,7 @@ void rapira_grpc_register_classes(void) {
         zend_ce_countable, zend_ce_aggregate);
     // The host reads the properties that the constructor sets. Reflection does
     // not skip the constructor of a final class with create_object.
+    rapira_ce_grpc_error_detail->create_object = rapira_object_create;
     rapira_ce_grpc_status->create_object = rapira_object_create;
     rapira_ce_grpc_metadata->create_object = rapira_object_create;
     rapira_ce_grpc_method_info = register_class_Rapira_Grpc_MethodInfo();

@@ -5,9 +5,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rustc-check-cfg=cfg(php_execution_timers)");
     rapira_php_build::rerun_if_changed(&[HEADER]);
 
-    let php = rapira_php_build::discover()?;
+    let includes = rapira_php_build::discover_includes()?;
     let macros = cc::Build::new()
-        .includes(&php.includes)
+        .includes(&includes)
         .file(HEADER)
         .flag("-dM")
         .try_expand()?;
