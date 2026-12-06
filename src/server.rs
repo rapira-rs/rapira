@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use rapira_config::PoolSettings;
@@ -192,7 +192,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     rt.spawn(async move {
         while let Some(result) = tasks.join_next().await {
             let (name, result) = result.unwrap_or_else(|e| ("task", Err(e.into())));
-            service_end(name, result, &stopped, &plugins_wake);
+            service_end(&format!("plugin {name}"), result, &stopped, &plugins_wake);
         }
         let mut state = plugins_wake.0.lock().unwrap();
         state.plugins_done = true;
@@ -284,7 +284,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
 /// A listener failure wakes the main loop directly. During an operator stop, a cut drain still exits successfully.
 fn service_end(name: &str, result: Result<()>, stop: &watch::Receiver<bool>, wake: &Wake) {
     if let Err(e) = result {
-        error!(target: "rapira", "plugin {name}: {e:#}");
+        error!(target: "rapira", "{name}: {e:#}");
     }
     if !*stop.borrow() {
         let mut state = wake.0.lock().unwrap();
