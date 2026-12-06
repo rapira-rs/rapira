@@ -1513,19 +1513,12 @@ static ZEND_NAMED_FUNCTION(rapira_vfs_readlink) {
         orig_readlink(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
-    if (rc != RAPIRA_VFS_FOUND) {
-        php_error_docref(NULL, E_WARNING, "%s",
-                         rapira_vfs_strerror(rapira_vfs_errno(rc)));
-        RETURN_FALSE;
-    }
     if (rapira_vfs_check_open_basedir(link, link_len, cwd, cwd_len, true)) {
         RETURN_FALSE;
     }
-    char canon[MAXPATHLEN];
-    size_t canon_len = 0;
-    if (rapira_rs_vfs_stat(link, link_len, cwd, cwd_len, true, NULL, canon,
-                           sizeof(canon), &canon_len) == RAPIRA_VFS_FOUND &&
-        rapira_vfs_check_open_basedir(canon, canon_len, cwd, cwd_len, true)) {
+    if (rc != RAPIRA_VFS_FOUND) {
+        php_error_docref(NULL, E_WARNING, "%s",
+                         rapira_vfs_strerror(rapira_vfs_errno(rc)));
         RETURN_FALSE;
     }
     RETURN_STRINGL(target, target_len);

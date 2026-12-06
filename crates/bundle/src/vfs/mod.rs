@@ -245,20 +245,8 @@ impl Vfs {
         if open_basedir.is_empty() {
             return true;
         }
-        let target: Cow<'_, str> = match self.lookup(path, cwd, true) {
-            VfsLookup::Found { canonical, .. } => Cow::Borrowed(canonical),
-            _ => match self.lookup(path, cwd, false) {
-                VfsLookup::Found { canonical, .. } => Cow::Borrowed(canonical),
-                _ => {
-                    let Some(stripped) = strip_file_scheme(path) else {
-                        return false;
-                    };
-                    let Some(norm) = normalize_lexical(stripped, cwd) else {
-                        return false;
-                    };
-                    Cow::Owned(norm)
-                }
-            },
+        let Some(target) = self.resolve_for_open_basedir(path, cwd) else {
+            return false;
         };
         for entry in open_basedir.split(':').filter(|s| !s.is_empty()) {
             let (base, allow_subpath): (Cow<'_, str>, bool) = match self.lookup(entry, cwd, true) {
@@ -298,6 +286,72 @@ impl Vfs {
             }
         }
         false
+    }
+
+    /// Resolves symlinks (including dangling targets) lexically before checking `open_basedir`.
+    fn resolve_for_open_basedir(&self, path: &str, cwd: Option<&str>) -> Option<Cow<'_, str>> {
+        match self.lookup(path, cwd, true) {
+            VfsLookup::Found { canonical, .. } => return Some(Cow::Borrowed(canonical)),
+            VfsLookup::Loop => return None,
+            VfsLookup::NotFound | VfsLookup::Outside => {}
+        }
+        let stripped = strip_file_scheme(path)?;
+        if stripped.is_empty() {
+            return None;
+        }
+        let full: Cow<'_, str> = if stripped.starts_with('/') {
+            Cow::Borrowed(stripped)
+        } else {
+            let base = cwd.filter(|c| c.starts_with('/'))?;
+            Cow::Owned(format!("{}/{stripped}", base.trim_end_matches('/')))
+        };
+
+        let mut pending: VecDeque<&str> = full.split('/').filter(|s| !s.is_empty()).collect();
+        let mut cur = String::with_capacity(full.len());
+        let mut symlinks_followed = 0usize;
+
+        while let Some(segment) = pending.pop_front() {
+            match segment {
+                "." => continue,
+                ".." => {
+                    if let Some(slash) = cur.rfind('/') {
+                        cur.truncate(slash);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let prev_len = cur.len();
+            cur.push('/');
+            cur.push_str(segment);
+            if cur.len() > MOUNT_ROOT.len()
+                && is_mount_path(&cur)
+                && let Some(node) = self.nodes.get(cur.as_str())
+            {
+                match node {
+                    VfsNode::Symlink { target, .. } => {
+                        symlinks_followed += 1;
+                        if symlinks_followed > MAX_SYMLINK_DEPTH {
+                            return None;
+                        }
+                        if target.starts_with('/') {
+                            cur.clear();
+                        } else {
+                            cur.truncate(prev_len);
+                        }
+                        for part in target.rsplit('/').filter(|s| !s.is_empty()) {
+                            pending.push_front(part);
+                        }
+                    }
+                    VfsNode::File { .. } if !pending.is_empty() => return None,
+                    _ => {}
+                }
+            }
+        }
+        if cur.is_empty() {
+            cur.push('/');
+        }
+        Some(Cow::Owned(cur))
     }
 
     /// Resolves `raw` component-by-component and follows symlinks before applying `..`.
@@ -916,6 +970,11 @@ pub(super) mod tests {
             Spec::Link("alias", "src"),
             Spec::Dir("secret"),
             Spec::Link("src/escape", "../secret/key.txt"),
+            Spec::Link("src/dangling_out", "../secret/missing.txt"),
+            Spec::Link("src/dangling_in", "missing.txt"),
+            Spec::Link("src/dangling_chain", "dangling_out"),
+            Spec::Link("src/loop_a", "loop_b"),
+            Spec::Link("src/loop_b", "loop_a"),
             Spec::File("secret/key.txt", b"secret"),
         ]);
 
@@ -986,6 +1045,30 @@ pub(super) mod tests {
                 raw: "/app/secret/key.txt",
                 open_basedir: "/tmp:/app/secret",
                 want: true,
+            },
+            Case {
+                name: "dangling symlink targeting outside open_basedir is rejected",
+                raw: "/app/src/dangling_out",
+                open_basedir: "/app/src",
+                want: false,
+            },
+            Case {
+                name: "chained dangling symlink targeting outside open_basedir is rejected",
+                raw: "/app/src/dangling_chain",
+                open_basedir: "/app/src",
+                want: false,
+            },
+            Case {
+                name: "dangling symlink targeting inside open_basedir is allowed",
+                raw: "/app/src/dangling_in",
+                open_basedir: "/app/src",
+                want: true,
+            },
+            Case {
+                name: "symlink cycle fails open_basedir",
+                raw: "/app/src/loop_a",
+                open_basedir: "/app/src",
+                want: false,
             },
         ];
 
