@@ -1,5 +1,7 @@
-/* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 3d1b9815555b245e5d3147e89b9ac96e7bc9af5c */
+/* This is a generated file, edit rapira.stub.php instead.
+ * Stub hash: 57eee1e265efb18ab1d100f4f6a7476d3d46672f */
+
+#include "zend_enum.h"
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_rapira_finish_request, 0, 0, _IS_BOOL, 0)
 ZEND_END_ARG_INFO()
@@ -28,6 +30,10 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Rapira_get_objects, 0, 0, WeakMap, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, classes, IS_ARRAY, 0, "[]")
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_Rapira_OpenTelemetry_export_span, 0, 1, IS_VOID, 0)
+	ZEND_ARG_OBJ_INFO(0, span, Rapira\\OpenTelemetry\\Trace\\Span, 0)
 ZEND_END_ARG_INFO()
 
 #define arginfo_class_Rapira_Work_isFinalized arginfo_rapira_finish_request
@@ -78,6 +84,7 @@ ZEND_FUNCTION(Rapira_get_version);
 ZEND_FUNCTION(Rapira_log);
 ZEND_FUNCTION(Rapira_count_objects);
 ZEND_FUNCTION(Rapira_get_objects);
+ZEND_FUNCTION(Rapira_OpenTelemetry_export_span);
 ZEND_METHOD(Rapira_InetAddress, __construct);
 ZEND_METHOD(Rapira_UnixAddress, __construct);
 ZEND_METHOD(Rapira_Tls, __construct);
@@ -91,6 +98,7 @@ static const zend_function_entry ext_functions[] = {
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Rapira", "log"), zif_Rapira_log, arginfo_Rapira_log, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Rapira", "count_objects"), zif_Rapira_count_objects, arginfo_Rapira_count_objects, 0, NULL, NULL)
 	ZEND_RAW_FENTRY(ZEND_NS_NAME("Rapira", "get_objects"), zif_Rapira_get_objects, arginfo_Rapira_get_objects, 0, NULL, NULL)
+	ZEND_RAW_FENTRY(ZEND_NS_NAME("Rapira\\OpenTelemetry", "export_span"), zif_Rapira_OpenTelemetry_export_span, arginfo_Rapira_OpenTelemetry_export_span, 0, NULL, NULL)
 	ZEND_FE_END
 };
 
@@ -198,9 +206,9 @@ static zend_class_entry *register_class_Rapira_InetAddress(void)
 
 	zval property_ip_default_value;
 	ZVAL_UNDEF(&property_ip_default_value);
-	zend_string *property_ip_name = zend_string_init("ip", sizeof("ip") - 1, 1);
+	zend_string *property_ip_name = zend_string_init("ip", sizeof("ip") - 1, true);
 	zend_declare_typed_property(class_entry, property_ip_name, &property_ip_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
-	zend_string_release(property_ip_name);
+	zend_string_release_ex(property_ip_name, true);
 
 	zval property_port_default_value;
 	ZVAL_UNDEF(&property_port_default_value);
@@ -232,45 +240,45 @@ static zend_class_entry *register_class_Rapira_Tls(void)
 
 	zval property_version_default_value;
 	ZVAL_UNDEF(&property_version_default_value);
-	zend_string *property_version_name = zend_string_init("version", sizeof("version") - 1, 1);
+	zend_string *property_version_name = zend_string_init("version", sizeof("version") - 1, true);
 	zend_declare_typed_property(class_entry, property_version_name, &property_version_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
-	zend_string_release(property_version_name);
+	zend_string_release_ex(property_version_name, true);
 
 	zval property_cipher_default_value;
 	ZVAL_UNDEF(&property_cipher_default_value);
-	zend_string *property_cipher_name = zend_string_init("cipher", sizeof("cipher") - 1, 1);
+	zend_string *property_cipher_name = zend_string_init("cipher", sizeof("cipher") - 1, true);
 	zend_declare_typed_property(class_entry, property_cipher_name, &property_cipher_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
-	zend_string_release(property_cipher_name);
+	zend_string_release_ex(property_cipher_name, true);
 
 	zval property_negotiatedProtocol_default_value;
 	ZVAL_UNDEF(&property_negotiatedProtocol_default_value);
-	zend_string *property_negotiatedProtocol_name = zend_string_init("negotiatedProtocol", sizeof("negotiatedProtocol") - 1, 1);
+	zend_string *property_negotiatedProtocol_name = zend_string_init("negotiatedProtocol", sizeof("negotiatedProtocol") - 1, true);
 	zend_declare_typed_property(class_entry, property_negotiatedProtocol_name, &property_negotiatedProtocol_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING|MAY_BE_NULL));
-	zend_string_release(property_negotiatedProtocol_name);
+	zend_string_release_ex(property_negotiatedProtocol_name, true);
 
 	zval property_requestedServerName_default_value;
 	ZVAL_UNDEF(&property_requestedServerName_default_value);
-	zend_string *property_requestedServerName_name = zend_string_init("requestedServerName", sizeof("requestedServerName") - 1, 1);
+	zend_string *property_requestedServerName_name = zend_string_init("requestedServerName", sizeof("requestedServerName") - 1, true);
 	zend_declare_typed_property(class_entry, property_requestedServerName_name, &property_requestedServerName_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING|MAY_BE_NULL));
-	zend_string_release(property_requestedServerName_name);
+	zend_string_release_ex(property_requestedServerName_name, true);
 
 	zval property_certSerial_default_value;
 	ZVAL_UNDEF(&property_certSerial_default_value);
-	zend_string *property_certSerial_name = zend_string_init("certSerial", sizeof("certSerial") - 1, 1);
+	zend_string *property_certSerial_name = zend_string_init("certSerial", sizeof("certSerial") - 1, true);
 	zend_declare_typed_property(class_entry, property_certSerial_name, &property_certSerial_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING|MAY_BE_NULL));
-	zend_string_release(property_certSerial_name);
+	zend_string_release_ex(property_certSerial_name, true);
 
 	zval property_certOrganization_default_value;
 	ZVAL_UNDEF(&property_certOrganization_default_value);
-	zend_string *property_certOrganization_name = zend_string_init("certOrganization", sizeof("certOrganization") - 1, 1);
+	zend_string *property_certOrganization_name = zend_string_init("certOrganization", sizeof("certOrganization") - 1, true);
 	zend_declare_typed_property(class_entry, property_certOrganization_name, &property_certOrganization_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING|MAY_BE_NULL));
-	zend_string_release(property_certOrganization_name);
+	zend_string_release_ex(property_certOrganization_name, true);
 
 	zval property_certFingerprint_default_value;
 	ZVAL_UNDEF(&property_certFingerprint_default_value);
-	zend_string *property_certFingerprint_name = zend_string_init("certFingerprint", sizeof("certFingerprint") - 1, 1);
+	zend_string *property_certFingerprint_name = zend_string_init("certFingerprint", sizeof("certFingerprint") - 1, true);
 	zend_declare_typed_property(class_entry, property_certFingerprint_name, &property_certFingerprint_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING|MAY_BE_NULL));
-	zend_string_release(property_certFingerprint_name);
+	zend_string_release_ex(property_certFingerprint_name, true);
 
 	return class_entry;
 }

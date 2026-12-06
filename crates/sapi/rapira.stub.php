@@ -179,3 +179,10 @@ namespace Rapira {
      */
     function get_objects(array $classes = []): \WeakMap {}
 }
+
+namespace Rapira\OpenTelemetry {
+    /**
+     * Hand a finished, sampled span to the host for batched export under the host Resource. Never waits and never throws.
+     */
+    function export_span(Trace\Span $span): void {}
+}

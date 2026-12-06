@@ -14,6 +14,7 @@ tracing = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "macros"] }
 rapira_bundle = { workspace = true }
 rapira_config = { workspace = true }
+rapira_otel = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 libc = { workspace = true }
