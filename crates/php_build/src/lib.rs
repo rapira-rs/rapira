@@ -38,11 +38,8 @@ pub struct PhpVersion {
     pub minor: u32,
 }
 
-/// Runs `$PHP_CONFIG`, or `php-config` when it is unset, and fails with its stderr when it cannot run.
-pub fn discover() -> anyhow::Result<Php> {
-    println!("cargo:rerun-if-env-changed=RAPIRA_PHP_STATIC");
-    println!("cargo:rerun-if-env-changed=RAPIRA_PHP_EXTRA_LIBS");
-
+/// Returns the PHP include directories from `$PHP_CONFIG --includes` and emits header rerun hints.
+pub fn discover_includes() -> anyhow::Result<Vec<String>> {
     let includes: Vec<String> = php_config("--includes")?
         .split_whitespace()
         .map(|s| s.trim_start_matches("-I").to_string())
@@ -54,20 +51,18 @@ pub fn discover() -> anyhow::Result<Php> {
     {
         println!("cargo:rerun-if-changed={}", config.display());
     }
-    let main_header = includes
+    if let Some(main_header) = includes
         .iter()
         .map(|dir| Path::new(dir).join("main/php_main.h"))
         .find(|path| path.is_file())
-        .context("main/php_main.h not found in php-config --includes")?;
-    println!("cargo:rerun-if-changed={}", main_header.display());
-    let macros = cc::Build::new()
-        .includes(&includes)
-        .file(&main_header)
-        .flag("-dM")
-        .try_expand()
-        .context("expanding PHP headers to check ZTS")?;
-    let macros = str::from_utf8(&macros).context("decoding PHP header macros")?;
-    ensure_zts(macros)?;
+    {
+        println!("cargo:rerun-if-changed={}", main_header.display());
+    }
+    Ok(includes)
+}
+
+fn discover_lib_layout() -> anyhow::Result<(Vec<String>, LinkKind)> {
+    println!("cargo:rerun-if-env-changed=RAPIRA_PHP_STATIC");
     let prefix: String = php_config("--prefix")?;
     let mut lib_dirs = vec![format!("{prefix}/lib"), format!("{prefix}/lib64")];
     if let Ok(lib_dir) = php_config("--lib-dir")
@@ -76,7 +71,6 @@ pub fn discover() -> anyhow::Result<Php> {
     {
         lib_dirs.push(lib_dir);
     }
-    let version: PhpVersion = parse_version(&php_config("--version")?)?;
     let env_override = env::var("RAPIRA_PHP_STATIC").ok();
     let lib_embed = php_config("--lib-embed").ok();
     let has_static = lib_dirs
@@ -92,6 +86,35 @@ pub fn discover() -> anyhow::Result<Php> {
         has_static,
         has_dynamic,
     )?;
+    Ok((lib_dirs, link_kind))
+}
+
+/// Discovers whether `libphp` links statically or dynamically without running header preprocessing.
+pub fn discover_link_kind() -> anyhow::Result<LinkKind> {
+    let (_, link_kind) = discover_lib_layout()?;
+    Ok(link_kind)
+}
+
+/// Runs `$PHP_CONFIG`, or `php-config` when it is unset, and fails with its stderr when it cannot run.
+pub fn discover() -> anyhow::Result<Php> {
+    println!("cargo:rerun-if-env-changed=RAPIRA_PHP_EXTRA_LIBS");
+
+    let includes = discover_includes()?;
+    let main_header = includes
+        .iter()
+        .map(|dir| Path::new(dir).join("main/php_main.h"))
+        .find(|path| path.is_file())
+        .context("main/php_main.h not found in php-config --includes")?;
+    let macros = cc::Build::new()
+        .includes(&includes)
+        .file(&main_header)
+        .flag("-dM")
+        .try_expand()
+        .context("expanding PHP headers to check ZTS")?;
+    let macros = str::from_utf8(&macros).context("decoding PHP header macros")?;
+    ensure_zts(macros)?;
+    let (lib_dirs, link_kind) = discover_lib_layout()?;
+    let version: PhpVersion = parse_version(&php_config("--version")?)?;
 
     let link_directives = if link_kind == LinkKind::Static {
         for dir in &lib_dirs {
@@ -366,13 +389,13 @@ fn push_lib_spec(spec: &str, libs: &mut Vec<LinkDirective>) -> anyhow::Result<()
 }
 
 /// Compiles `files` with cc into a static library named `name`, with the PHP include dirs, and defines RAPIRA_VERSION from CARGO_PKG_VERSION. Emits rerun-if-changed for `files`.
-pub fn compile(name: &str, files: &[&str], php: &Php) {
+pub fn compile(name: &str, files: &[&str], includes: &[String]) {
     let version = env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
     let mut c = cc::Build::new();
     c.flag_if_supported("-Wno-unused-parameter");
     c.define("RAPIRA_VERSION", format!("\"{version}\"").as_str());
     c.files(files);
-    c.includes(&php.includes);
+    c.includes(includes);
     c.compile(name);
     for f in files {
         println!("cargo:rerun-if-changed={f}");

@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !php84 {
         c_files.push("rapira_vfs.c");
     }
-    rapira_php_build::compile("rapira_sapi", &c_files, &php);
+    rapira_php_build::compile("rapira_sapi", &c_files, &php.includes);
     php.emit_link_directives();
 
     let mut bindings = bindgen::Builder::default()
