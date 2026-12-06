@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use opentelemetry::Context as OtelContext;
-use opentelemetry::propagation::{Injector, TextMapPropagator as _};
-use opentelemetry::trace::{Span as _, TraceContextExt as _, TracerProvider as _};
+use opentelemetry::propagation::TextMapPropagator as _;
+use opentelemetry::trace::{Span as _, TracerProvider as _};
 use opentelemetry_http::HeaderExtractor;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::Resource;
@@ -252,21 +252,30 @@ pub fn extract_parent(headers: &http::HeaderMap) -> OtelContext {
 
 /// Replaces any incoming `traceparent` headers with `span`'s context while preserving `tracestate` and all other headers.
 pub fn replace_traceparent(span: &Span, headers: &mut http::HeaderMap) {
-    let cx = OtelContext::new().with_remote_span_context(span.span_context().clone());
-    TraceContextPropagator::new().inject_context(&cx, &mut TraceparentOnly(headers));
-}
-
-struct TraceparentOnly<'a>(&'a mut http::HeaderMap);
-
-impl Injector for TraceparentOnly<'_> {
-    fn set(&mut self, key: &str, value: String) {
-        if key.eq_ignore_ascii_case("traceparent")
-            && let Ok(val) = http::HeaderValue::from_str(&value)
-        {
-            self.0
-                .insert(http::header::HeaderName::from_static("traceparent"), val);
-        }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let sc = span.span_context();
+    if !sc.is_valid() {
+        return;
     }
+    let mut buf = [0u8; 55];
+    buf[0] = b'0';
+    buf[1] = b'0';
+    buf[2] = b'-';
+    for (i, &b) in sc.trace_id().to_bytes().iter().enumerate() {
+        buf[3 + i * 2] = HEX[(b >> 4) as usize];
+        buf[4 + i * 2] = HEX[(b & 0x0f) as usize];
+    }
+    buf[35] = b'-';
+    for (i, &b) in sc.span_id().to_bytes().iter().enumerate() {
+        buf[36 + i * 2] = HEX[(b >> 4) as usize];
+        buf[37 + i * 2] = HEX[(b & 0x0f) as usize];
+    }
+    buf[52] = b'-';
+    let flags = sc.trace_flags().to_u8();
+    buf[53] = HEX[(flags >> 4) as usize];
+    buf[54] = HEX[(flags & 0x0f) as usize];
+    let val = http::HeaderValue::from_bytes(&buf).expect("valid ASCII traceparent");
+    headers.insert(http::header::HeaderName::from_static("traceparent"), val);
 }
 
 fn build_resource(settings: &Settings) -> Resource {
