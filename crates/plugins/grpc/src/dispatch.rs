@@ -1,6 +1,5 @@
 //! The `PhpDispatcher`: one call through the intake to PHP, the JSON transcoding, and the PHP reply, stream or status as a connectrpc response or error.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -19,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout_at;
 
 use crate::call::{Call, CallState, Deadline, Part, Reply, StreamReply, expired};
-use crate::otel::GrpcSpan;
+use crate::otel::{GrpcSpan, ServerEndpoint};
 use crate::schema::{Method, Schema};
 
 /// Counts one call in flight until it drops, also when the client leaves first.
@@ -45,7 +44,7 @@ pub(crate) struct PhpDispatcher {
     /// The calls in flight that the drain counts (serve.rs).
     pub(crate) inflight: Arc<AtomicUsize>,
     pub(crate) tracer: Option<SdkTracer>,
-    pub(crate) server_addr: Option<SocketAddr>,
+    pub(crate) server_addr: Option<ServerEndpoint>,
 }
 
 impl Dispatcher for PhpDispatcher {
@@ -65,14 +64,15 @@ impl Dispatcher for PhpDispatcher {
         let schema = Arc::clone(&self.schema);
         let intake = self.intake.clone();
         let tracer = self.tracer.clone();
-        let server_addr = self.server_addr;
-        let path: Arc<str> = Arc::from(path);
+        let server_addr = self.server_addr.clone();
+        let (path, method) = self.schema.route(path).expect("lookup found the route");
         Box::pin(async move {
             unary(
                 &schema,
                 &intake,
                 tracer,
                 server_addr,
+                method,
                 path,
                 ctx,
                 request,
@@ -93,14 +93,15 @@ impl Dispatcher for PhpDispatcher {
         let intake = self.intake.clone();
         let inflight = Arc::clone(&self.inflight);
         let tracer = self.tracer.clone();
-        let server_addr = self.server_addr;
-        let path: Arc<str> = Arc::from(path);
+        let server_addr = self.server_addr.clone();
+        let (path, method) = self.schema.route(path).expect("lookup found the route");
         Box::pin(server_streaming(
             schema,
             intake,
             inflight,
             tracer,
             server_addr,
+            method,
             path,
             ctx,
             request,
@@ -213,14 +214,15 @@ async fn unary(
     schema: &Schema,
     intake: &Intake,
     tracer: Option<SdkTracer>,
-    server_addr: Option<SocketAddr>,
+    server_addr: Option<ServerEndpoint>,
+    method: Method,
     path: Arc<str>,
     mut ctx: RequestContext,
     request: Payload,
     format: CodecFormat,
 ) -> Result<EncodedResponse, ConnectError> {
-    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr);
-    let res = unary_inner(schema, intake, path, ctx, request, format).await;
+    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr.as_ref());
+    let res = unary_inner(schema, intake, method, path, ctx, request, format).await;
     match &res {
         Ok(_) => span.finish_ok(),
         Err(err) => span.finish_err(err),
@@ -231,12 +233,12 @@ async fn unary(
 async fn unary_inner(
     schema: &Schema,
     intake: &Intake,
+    method: Method,
     path: Arc<str>,
     mut ctx: RequestContext,
     request: Payload,
     format: CodecFormat,
 ) -> Result<EncodedResponse, ConnectError> {
-    let method = *schema.method(&path).expect("lookup found the route");
     // connectrpc gives a Connect unary request to this handler for a method of each kind.
     if method.kind != MethodKind::Unary {
         return Err(ConnectError::unimplemented(format!(
@@ -297,15 +299,16 @@ async fn server_streaming(
     intake: Intake,
     inflight: Arc<AtomicUsize>,
     tracer: Option<SdkTracer>,
-    server_addr: Option<SocketAddr>,
+    server_addr: Option<ServerEndpoint>,
+    method: Method,
     path: Arc<str>,
     mut ctx: RequestContext,
     request: Bytes,
     format: CodecFormat,
 ) -> Result<Response<EncodedStream>, ConnectError> {
-    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr);
-    match server_streaming_head(&schema, &intake, &path, &mut ctx, request, format).await {
-        Ok((head, parts, method, until)) => {
+    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr.as_ref());
+    match server_streaming_head(&schema, &intake, method, &path, &mut ctx, request, format).await {
+        Ok((head, parts, until)) => {
             let body = Body {
                 parts,
                 until,
@@ -340,20 +343,12 @@ struct PreparedStreamHead {
 async fn server_streaming_head(
     schema: &Schema,
     intake: &Intake,
+    method: Method,
     path: &Arc<str>,
     ctx: &mut RequestContext,
     request: Bytes,
     format: CodecFormat,
-) -> Result<
-    (
-        PreparedStreamHead,
-        mpsc::Receiver<Part>,
-        Method,
-        Option<Instant>,
-    ),
-    ConnectError,
-> {
-    let method = *schema.method(path).expect("lookup found the route");
+) -> Result<(PreparedStreamHead, mpsc::Receiver<Part>, Option<Instant>), ConnectError> {
     let plain_reply = plain_reply(ctx);
     let call = call(schema, method, Arc::clone(path), ctx, request, format)?;
     let until = call.until();
@@ -381,7 +376,6 @@ async fn server_streaming_head(
             plain_reply,
         },
         parts,
-        method,
         until,
     ))
 }

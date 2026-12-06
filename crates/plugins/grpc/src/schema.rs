@@ -69,7 +69,7 @@ fn download(url: &str) -> Result<Vec<u8>, ureq::Error> {
 pub struct Schema {
     pub(crate) pool: Arc<DescriptorPool>,
     /// The key is `package.Service/Method`, the request path without its leading slash.
-    pub(crate) methods: HashMap<String, Method>,
+    pub(crate) methods: HashMap<Arc<str>, Method>,
     /// The configured services in configuration order.
     pub(crate) services: Vec<ServiceIndex>,
 }
@@ -222,6 +222,13 @@ impl Schema {
         self.methods.get(path)
     }
 
+    /// Returns a cloned route key and its `Method` in one lookup.
+    pub fn route(&self, path: &str) -> Option<(Arc<str>, Method)> {
+        self.methods
+            .get_key_value(path)
+            .map(|(k, &m)| (Arc::clone(k), m))
+    }
+
     /// Drops unknown fields, bounds decoded memory to `buffa::DEFAULT_ELEMENT_MEMORY_LIMIT`, and bounds nesting to `buffa::RECURSION_LIMIT`. An unknown enum value name fails the decode.
     pub fn json_to_proto(&self, m: &Method, json: &[u8]) -> anyhow::Result<Vec<u8>> {
         let json = std::str::from_utf8(json)?;
@@ -244,9 +251,9 @@ impl Schema {
 }
 
 /// Adds the unary and server-streaming methods of `service` to `methods` as routes.
-fn add_routes(service: &ServiceDescriptor, methods: &mut HashMap<String, Method>) {
+fn add_routes(service: &ServiceDescriptor, methods: &mut HashMap<Arc<str>, Method>) {
     for m in service.methods() {
-        let route = format!("{}/{}", service.full_name(), m.name());
+        let route: Arc<str> = format!("{}/{}", service.full_name(), m.name()).into();
         if m.is_client_streaming() {
             tracing::warn!(target: "grpc", "{route} takes a stream of requests; rapira answers it with UNIMPLEMENTED");
         } else {
