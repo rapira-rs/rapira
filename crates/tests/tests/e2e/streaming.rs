@@ -390,60 +390,28 @@ fn content_length_exceeded_serves_the_declared_prefix() {
     }
 }
 
-/// A client that leaves mid-stream gives a WorkDiscardedException in the worker.
+/// Raw-TCP client abort (`Conn::leave()`), 600 KiB `sendFile`, trailer stripping with keep-alive, and worker death mid-stream share one `stream-worker.php` boot.
 #[test]
-fn client_abort_discards_the_unit() {
+fn raw_stream_abort_sendfile_trailers_and_death() {
     let srv = Spawn::http(
         Mode::Dispatcher,
         fixture_path("lifecycle/stream-worker.php"),
     )
     .spawn();
+
     let mut c = Conn::open(srv.addr, T).expect("connect");
     c.send(b"GET /?probe=discard HTTP/1.1\r\nHost: e2e\r\n\r\n")
         .expect("send");
     let status = c.read_head(T).expect("flushed head").status;
     assert_eq!(status, 200);
     c.leave();
-
     assert!(
         wait_log_contains(&srv, "WorkDiscardedException", T),
         "the worker must observe the abort on its next write"
     );
-}
 
-/// A worker that dies mid-stream must not look like a clean end. No chunked terminator arrives.
-#[test]
-fn worker_death_mid_stream_truncates_the_response() {
-    let srv = Spawn::http(
-        Mode::Dispatcher,
-        fixture_path("lifecycle/stream-worker.php"),
-    )
-    .spawn();
-    let mut c = Conn::open(srv.addr, T).expect("connect");
-    c.send(b"GET /?probe=die-mid-stream HTTP/1.1\r\nHost: e2e\r\n\r\n")
-        .expect("send");
-    let status = c.read_head(T).expect("head").status;
-    assert_eq!(status, 200);
-    c.read_body_until(b"first,", T).expect("first chunk");
-    let rest = c.read_remaining(T).expect("connection drops");
-    assert!(
-        !rest.ends_with(b"0\r\n\r\n"),
-        "no clean terminator after a mid-stream death: {:?}",
-        String::from_utf8_lossy(&rest)
-    );
-}
-
-/// sendFile streams the file from disk with a real content-length; PHP never holds the bytes.
-#[test]
-fn sendfile_streams_from_disk_with_length() {
-    let srv = Spawn::http(
-        Mode::Dispatcher,
-        fixture_path("lifecycle/stream-worker.php"),
-    )
-    .spawn();
     let payload = srv.dir.join("http/payload.bin");
     std::fs::write(&payload, vec![b'z'; 600_000]).expect("payload");
-
     let mut c = Conn::open(srv.addr, T).expect("connect");
     c.send(
         format!(
@@ -464,20 +432,10 @@ fn sendfile_streams_from_disk_with_length() {
     let rest = c.read_remaining(T).expect("body");
     assert_eq!(rest.len(), 600_000);
     assert!(rest.iter().all(|&b| b == b'z'), "file bytes intact");
-}
 
-/// Trailers are dropped on h1. The epilogue has no trailer bytes, and the connection stays reusable.
-#[test]
-fn trailers_are_dropped_on_h1_and_the_response_ends_cleanly() {
-    let srv = Spawn::http(
-        Mode::Dispatcher,
-        fixture_path("lifecycle/stream-worker.php"),
-    )
-    .spawn();
     let mut c = Conn::open(srv.addr, T).expect("connect");
     c.send(b"GET /?probe=trailers HTTP/1.1\r\nHost: e2e\r\n\r\n")
         .expect("send");
-
     let Head { status, fields } = c.read_head(T).expect("head");
     assert_eq!(status, 200);
     assert!(
@@ -489,11 +447,23 @@ fn trailers_are_dropped_on_h1_and_the_response_ends_cleanly() {
     c.read_body_until(b"payload", T).expect("body");
     c.read_body_until(b"0\r\n\r\n", T)
         .expect("a clean terminator with no trailer section");
-
     c.send(b"GET /?probe=chunks HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n")
         .expect("second request");
     let status = c.read_head(T).expect("reused connection must serve").status;
     assert_eq!(status, 200);
+
+    let mut c = Conn::open(srv.addr, T).expect("connect");
+    c.send(b"GET /?probe=die-mid-stream HTTP/1.1\r\nHost: e2e\r\n\r\n")
+        .expect("send");
+    let status = c.read_head(T).expect("head").status;
+    assert_eq!(status, 200);
+    c.read_body_until(b"first,", T).expect("first chunk");
+    let rest = c.read_remaining(T).expect("connection drops");
+    assert!(
+        !rest.ends_with(b"0\r\n\r\n"),
+        "no clean terminator after a mid-stream death: {:?}",
+        String::from_utf8_lossy(&rest)
+    );
 }
 
 /// The instance id that `lifecycle/large-body-worker.php` answers on a target with no probe.

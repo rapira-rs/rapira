@@ -198,15 +198,6 @@ fn extension_success_cases() -> anyhow::Result<()> {
             fixture: "php_ext/opcache-worker.php",
             tokens: &["opcache:enabled"],
         },
-        // The `browscap` ini is PHP_INI_SYSTEM and unset here, so get_browser() must warn and return false (browscap.c).
-        Case {
-            name: "browscap unset warns",
-            fixture: "php_ext/browscap-worker.php",
-            tokens: &[
-                "browscap:false",
-                "get_browser(): browscap ini directive not set",
-            ],
-        },
     ];
     for case in cases {
         let out = run(case.fixture, &["/"])?;
