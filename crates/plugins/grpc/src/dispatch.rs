@@ -1,5 +1,6 @@
 //! The `PhpDispatcher`: one call through the intake to PHP, the JSON transcoding, and the PHP reply, stream or status as a connectrpc response or error.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
@@ -11,7 +12,6 @@ use connectrpc::{
     MethodDescriptor, MethodKind, Payload, Protocol, RequestContext, Response, http,
 };
 use futures_util::stream;
-use rapira_net::ListenAddr;
 use rapira_otel::opentelemetry_sdk::trace::SdkTracer;
 use rapira_sapi::Addr;
 use rapira_sapi::work::{Intake, Unit, now_unix_f64};
@@ -45,7 +45,7 @@ pub(crate) struct PhpDispatcher {
     /// The calls in flight that the drain counts (serve.rs).
     pub(crate) inflight: Arc<AtomicUsize>,
     pub(crate) tracer: Option<SdkTracer>,
-    pub(crate) server_addr: ListenAddr,
+    pub(crate) server_addr: Option<SocketAddr>,
 }
 
 impl Dispatcher for PhpDispatcher {
@@ -65,7 +65,7 @@ impl Dispatcher for PhpDispatcher {
         let schema = Arc::clone(&self.schema);
         let intake = self.intake.clone();
         let tracer = self.tracer.clone();
-        let server_addr = self.server_addr.clone();
+        let server_addr = self.server_addr;
         let path: Arc<str> = Arc::from(path);
         Box::pin(async move {
             unary(
@@ -93,7 +93,7 @@ impl Dispatcher for PhpDispatcher {
         let intake = self.intake.clone();
         let inflight = Arc::clone(&self.inflight);
         let tracer = self.tracer.clone();
-        let server_addr = self.server_addr.clone();
+        let server_addr = self.server_addr;
         let path: Arc<str> = Arc::from(path);
         Box::pin(server_streaming(
             schema,
@@ -213,13 +213,13 @@ async fn unary(
     schema: &Schema,
     intake: &Intake,
     tracer: Option<SdkTracer>,
-    server_addr: ListenAddr,
+    server_addr: Option<SocketAddr>,
     path: Arc<str>,
     mut ctx: RequestContext,
     request: Payload,
     format: CodecFormat,
 ) -> Result<EncodedResponse, ConnectError> {
-    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, &server_addr);
+    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr);
     let res = unary_inner(schema, intake, path, ctx, request, format).await;
     match &res {
         Ok(_) => span.finish_ok(),
@@ -297,13 +297,13 @@ async fn server_streaming(
     intake: Intake,
     inflight: Arc<AtomicUsize>,
     tracer: Option<SdkTracer>,
-    server_addr: ListenAddr,
+    server_addr: Option<SocketAddr>,
     path: Arc<str>,
     mut ctx: RequestContext,
     request: Bytes,
     format: CodecFormat,
 ) -> Result<Response<EncodedStream>, ConnectError> {
-    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, &server_addr);
+    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr);
     match server_streaming_head(&schema, &intake, &path, &mut ctx, request, format).await {
         Ok((head, parts, method, until)) => {
             let body = Body {

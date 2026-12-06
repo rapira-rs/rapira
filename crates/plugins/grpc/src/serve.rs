@@ -155,7 +155,10 @@ pub(crate) async fn serve(
         intake,
         inflight: Arc::clone(&inflight),
         tracer: otel.as_deref().map(Otel::tracer),
-        server_addr: server.listener.addr().clone(),
+        server_addr: match server.listener.addr() {
+            rapira_net::ListenAddr::Tcp(sa) => Some(*sa),
+            rapira_net::ListenAddr::Unix(_) => None,
+        },
     };
     // The plugin routes come first, so a configured service cannot hide health or reflection.
     let mut service = ConnectRpcService::new(Chain(server.router, dispatcher))
@@ -183,10 +186,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
 
-    use std::path::PathBuf;
-
     use buffa_descriptor::DescriptorPool;
-    use rapira_net::ListenAddr;
     use rapira_sapi::queue::PoolQueue;
 
     use super::*;
@@ -205,7 +205,7 @@ mod tests {
             intake,
             inflight: Arc::clone(&inflight),
             tracer: None,
-            server_addr: ListenAddr::Unix(PathBuf::from("test.sock")),
+            server_addr: None,
         };
         let service = ConnectRpcService::new(Chain(Router::new(), dispatcher));
         let (health_tx, health_rx) = watch::channel(Status::Serving);
