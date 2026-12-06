@@ -593,6 +593,7 @@ fn recv_interruptible_hands_off_queued_unit_to_idle_peer() {
     let flag = Arc::new(AtomicBool::new(false));
     let flag_bg = Arc::clone(&flag);
     let (idle_tx, idle_rx) = bounded(1);
+    let (busy_tid_tx, busy_tid_rx) = bounded(1);
     let (busy_tx, busy_rx) = bounded(1);
 
     let idle_thread = thread::spawn(move || {
@@ -604,18 +605,20 @@ fn recv_interruptible_hands_off_queued_unit_to_idle_peer() {
         thread::yield_now();
     }
 
-    // LIFO stack places busy above idle so submit wakes busy first.
     let busy_thread = thread::spawn(move || {
+        let _ = busy_tid_tx.send(thread::current());
         let pull =
             busy.recv_interruptible(Duration::from_secs(5), || flag_bg.load(Ordering::Acquire));
         let _ = busy_tx.send(matches!(pull, Pull::Interrupted));
     });
+    let busy_handle = busy_tid_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     while queue.waiter_count.0.load(Ordering::Relaxed) < 2 {
         assert!(Instant::now() < deadline, "busy waiter never parked");
         thread::yield_now();
     }
 
     flag.store(true, Ordering::Release);
+    busy_handle.unpark();
     rt.block_on(intake.submit(probe(), 0)).unwrap();
 
     assert_eq!(
@@ -628,4 +631,64 @@ fn recv_interruptible_hands_off_queued_unit_to_idle_peer() {
     );
     busy_thread.join().unwrap();
     idle_thread.join().unwrap();
+}
+
+#[test]
+fn recv_interruptible_yields_queued_unit_to_idle_peer_and_takes_overflow() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (queue, intake) = PoolQueue::new();
+    let busy = queue.worker_slot();
+    let idle = queue.worker_slot();
+    let (idle_tx, idle_rx) = bounded(1);
+
+    let idle_thread = thread::spawn(move || {
+        let _ = idle_tx.send(matches!(idle.recv(Duration::from_secs(2)), Pull::Unit(_)));
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while queue.idle_or_waking.0.load(Ordering::Acquire) < 1 {
+        assert!(Instant::now() < deadline, "idle peer never parked");
+        thread::yield_now();
+    }
+
+    // Queue 1 unit without waking idle directly so recv_interruptible itself must yield and wake idle.
+    assert!(queue.limits.try_acquire_slot());
+    intake
+        .tx
+        .send(Entry {
+            unit: probe(),
+            budget_bytes: 0,
+        })
+        .unwrap();
+    assert!(matches!(
+        busy.recv_interruptible(Duration::from_millis(20), || false),
+        Pull::NoUnit
+    ));
+    assert_eq!(
+        idle_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    idle_thread.join().unwrap();
+
+    // Busy waiters do not increment idle_or_waking, so a single queued unit wakes a parked busy worker when no idle peer exists.
+    let busy2 = queue.worker_slot();
+    let (busy2_tx, busy2_rx) = bounded(1);
+    let busy2_thread = thread::spawn(move || {
+        let _ = busy2_tx.send(matches!(
+            busy2.recv_interruptible(Duration::from_secs(2), || false),
+            Pull::Unit(_)
+        ));
+    });
+    while queue.waiter_count.0.load(Ordering::Relaxed) < 1 {
+        assert!(Instant::now() < deadline, "busy2 never parked");
+        thread::yield_now();
+    }
+    assert_eq!(queue.idle_or_waking.0.load(Ordering::Acquire), 0);
+    rt.block_on(intake.submit(probe(), 0)).unwrap();
+    assert_eq!(
+        busy2_rx.recv_timeout(Duration::from_millis(500)).ok(),
+        Some(true)
+    );
+    busy2_thread.join().unwrap();
 }

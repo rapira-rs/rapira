@@ -452,7 +452,7 @@ impl Worker {
     /// Pulls for a blocking `receive()` while active units exist: pauses the execution timer across the park so
     /// macOS `SIGALRM` cannot longjmp across Rust frames, and honors watchdog interrupts and wall-clock budget.
     fn pull_busy_interruptible(&self, wait: Wait) -> Pull {
-        let fast = self.next_pull(Wait::Never);
+        let fast = self.next_pull_busy_try();
         if !matches!(fast, Pull::NoUnit) {
             return fast;
         }
