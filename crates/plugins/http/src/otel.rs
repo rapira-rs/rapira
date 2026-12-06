@@ -3,8 +3,7 @@
 use std::str::FromStr as _;
 
 use http::uri::Authority;
-use http::{HeaderMap, Method, Request as HttpRequest, StatusCode, Version, header};
-use hyper::body::Incoming;
+use http::{HeaderMap, Method, StatusCode, Version, header, request::Parts};
 use rapira_http_middleware::PeerAddr;
 use rapira_otel::opentelemetry::KeyValue;
 use rapira_otel::opentelemetry::trace::{Span as _, SpanBuilder, SpanKind, Status, Tracer as _};
@@ -54,22 +53,22 @@ impl HttpSpan {
     }
 }
 
-/// Extracts the parent context, starts the server span, and replaces `traceparent` on `req`.
+/// Extracts the parent context, starts the server span, and replaces `traceparent` on `parts`.
 pub(crate) fn start_request(
     tracer: &SdkTracer,
-    req: &mut HttpRequest<Incoming>,
+    parts: &mut Parts,
     remote: &PeerAddr,
     cfg: &Config,
 ) -> Option<HttpSpan> {
-    let parent_cx = rapira_otel::extract_parent(req.headers());
-    let canonical_method = known_method(req.method());
+    let parent_cx = rapira_otel::extract_parent(&parts.headers);
+    let canonical_method = known_method(&parts.method);
     let span_name = canonical_method.unwrap_or("HTTP");
 
     let mut span = tracer.build_with_context(
         SpanBuilder::from_name(span_name).with_kind(SpanKind::Server),
         &parent_cx,
     );
-    rapira_otel::replace_traceparent(&span, req.headers_mut());
+    rapira_otel::replace_traceparent(&span, &mut parts.headers);
     if !span.is_recording() {
         return None;
     }
@@ -81,22 +80,22 @@ pub(crate) fn start_request(
     if canonical_method.is_none() {
         span.set_attribute(KeyValue::new(
             HTTP_REQUEST_METHOD_ORIGINAL,
-            req.method().as_str().to_owned(),
+            parts.method.as_str().to_owned(),
         ));
     }
     span.set_attribute(KeyValue::new(URL_SCHEME, "http"));
-    span.set_attribute(KeyValue::new(URL_PATH, req.uri().path().to_owned()));
-    if let Some(query) = req.uri().query() {
+    span.set_attribute(KeyValue::new(URL_PATH, parts.uri.path().to_owned()));
+    if let Some(query) = parts.uri.query() {
         span.set_attribute(KeyValue::new(URL_QUERY, query.to_owned()));
     }
     span.set_attribute(KeyValue::new(
         NETWORK_PROTOCOL_VERSION,
-        protocol_version(req.version()),
+        protocol_version(parts.version),
     ));
 
     let (server_addr, server_port) = server_address_port(
-        req.headers(),
-        req.uri().authority(),
+        &parts.headers,
+        parts.uri.authority(),
         &cfg.server_name,
         cfg.server_port,
     );
@@ -107,8 +106,8 @@ pub(crate) fn start_request(
         span.set_attribute(KeyValue::new(CLIENT_ADDRESS, sa.ip().to_string()));
         span.set_attribute(KeyValue::new(CLIENT_PORT, i64::from(sa.port())));
     }
-    if let Some(ua) = req
-        .headers()
+    if let Some(ua) = parts
+        .headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty())
@@ -155,7 +154,7 @@ fn protocol_version(version: Version) -> &'static str {
     }
 }
 
-fn server_address_port(
+pub fn server_address_port(
     headers: &HeaderMap,
     uri_authority: Option<&Authority>,
     cfg_name: &str,

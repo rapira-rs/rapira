@@ -85,10 +85,14 @@ async fn handle_request(
 ) -> Result<Response<TrackBody<ResponseBody>>, std::convert::Infallible> {
     let mut scope = RequestScope::new(Rc::clone(&conn.phase), Rc::clone(&conn.shard.inflight));
     let shared = &conn.shard.shared;
-    if let Some(tracer) = &shared.tracer
-        && let Some(span) = crate::otel::start_request(tracer, &mut req, &conn.remote, &shared.cfg)
-    {
-        scope.attach_span(span);
+    if let Some(tracer) = &shared.tracer {
+        let (mut parts, body) = req.into_parts();
+        if let Some(span) =
+            crate::otel::start_request(tracer, &mut parts, &conn.remote, &shared.cfg)
+        {
+            scope.attach_span(span);
+        }
+        req = HttpRequest::from_parts(parts, body);
     }
     let is_head = req.method() == Method::HEAD;
 

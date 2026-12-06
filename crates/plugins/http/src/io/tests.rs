@@ -1,15 +1,23 @@
 use std::io;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Extensions, StatusCode};
+use http::{Extensions, Request as HttpRequest, StatusCode};
 use http_body::Body as _;
 use hyper::rt::{Read, ReadBuf, Write};
-use rapira_http_middleware::{MiddlewareChain, ResponseHead};
+use rapira_http_middleware::{MiddlewareChain, PeerAddr, ResponseHead};
+use rapira_net::ListenAddr;
+use rapira_otel::opentelemetry::trace::{Status, TracerProvider as _};
+use rapira_otel::opentelemetry::{InstrumentationScope, Value};
+use rapira_otel::opentelemetry_sdk::error::OTelSdkResult;
+use rapira_otel::opentelemetry_sdk::trace::{
+    Sampler, SdkTracer, SdkTracerProvider, SpanData, SpanExporter,
+};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -507,5 +515,363 @@ async fn track_body_and_request_scope_lifecycle() {
         }
         assert_eq!(inflight.local.get(), 0, "{}", case.name);
         assert_eq!(phase.current().0, IoPhase::ReadHead, "{}", case.name);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RecordingExporter {
+    exported: Arc<Mutex<Vec<SpanData>>>,
+}
+
+impl RecordingExporter {
+    fn new() -> Self {
+        Self {
+            exported: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl SpanExporter for RecordingExporter {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        self.exported.lock().unwrap().extend(batch);
+        Ok(())
+    }
+}
+
+fn recording_tracer() -> (SdkTracerProvider, SdkTracer, Arc<Mutex<Vec<SpanData>>>) {
+    let exporter = RecordingExporter::new();
+    let exported = Arc::clone(&exporter.exported);
+    let provider = SdkTracerProvider::builder()
+        .with_sampler(Sampler::AlwaysOn)
+        .with_simple_exporter(exporter)
+        .build();
+    let tracer = provider.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
+    (provider, tracer, exported)
+}
+
+fn test_http_span(tracer: &SdkTracer) -> crate::otel::HttpSpan {
+    let cfg = crate::Config {
+        listen: ListenAddr::Tcp(([127, 0, 0, 1], 8000).into()),
+        server_name: "localhost".to_owned(),
+        server_port: 8000,
+        max_body_size: 1024,
+        superglobals: false,
+        write_timeout: Duration::from_millis(200),
+        keepalive_timeout: Duration::from_secs(1),
+        middleware: Vec::new(),
+        uploads: None,
+        sendfile_root: PathBuf::new(),
+    };
+    let (mut parts, ()) = HttpRequest::builder()
+        .method("GET")
+        .uri("/test")
+        .body(())
+        .unwrap()
+        .into_parts();
+    crate::otel::start_request(
+        tracer,
+        &mut parts,
+        &PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
+        &cfg,
+    )
+    .expect("AlwaysOn sampler must record")
+}
+
+fn span_str_attr(span: &SpanData, key: &str) -> Option<String> {
+    span.attributes
+        .iter()
+        .find(|kv| kv.key.as_str() == key)
+        .and_then(|kv| match &kv.value {
+            Value::String(s) => Some(s.as_str().to_owned()),
+            _ => None,
+        })
+}
+
+fn span_i64_attr(span: &SpanData, key: &str) -> Option<i64> {
+    span.attributes
+        .iter()
+        .find(|kv| kv.key.as_str() == key)
+        .and_then(|kv| match kv.value {
+            Value::I64(n) => Some(n),
+            _ => None,
+        })
+}
+
+async fn trigger_write_timeout<S: tokio::io::AsyncWrite + Unpin>(
+    io: &mut ShardIo<S>,
+    cx: &mut Context<'_>,
+    name: &str,
+) {
+    assert!(
+        matches!(
+            Pin::new(&mut *io).poll_write(cx, &[b'a'; 16]),
+            Poll::Ready(Ok(16))
+        ),
+        "{name}"
+    );
+    assert!(
+        Pin::new(&mut *io).poll_write(cx, b"more").is_pending(),
+        "{name}"
+    );
+    tokio::time::advance(Duration::from_millis(200)).await;
+    assert!(
+        matches!(Pin::new(io).poll_write(cx, b"more"), Poll::Ready(Err(_))),
+        "{name}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
+    enum Scenario {
+        CompleteFlushOk,
+        BufferedWriteTimeout,
+        StreamWriteTimeout,
+        StreamWriteError,
+        StreamWriteTimeoutThenError,
+        StreamAbort200,
+        StreamAbort500,
+        Refuse500FlushOk,
+        DropMidWaitStart,
+    }
+    struct Case {
+        name: &'static str,
+        scenario: Scenario,
+        want_status_code: Option<i64>,
+        want_error_type: Option<&'static str>,
+        want_status_msg: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            name: "complete response flushed cleanly ends span without error",
+            scenario: Scenario::CompleteFlushOk,
+            want_status_code: Some(200),
+            want_error_type: None,
+            want_status_msg: None,
+        },
+        Case {
+            name: "buffered response write timeout aborts armed span with write_timeout",
+            scenario: Scenario::BufferedWriteTimeout,
+            want_status_code: Some(200),
+            want_error_type: Some("write_timeout"),
+            want_status_msg: Some("write timeout"),
+        },
+        Case {
+            name: "streaming response write timeout aborts TrackBody span with write_timeout",
+            scenario: Scenario::StreamWriteTimeout,
+            want_status_code: Some(200),
+            want_error_type: Some("write_timeout"),
+            want_status_msg: Some("write timeout"),
+        },
+        Case {
+            name: "streaming response write error aborts TrackBody span with response_write_error",
+            scenario: Scenario::StreamWriteError,
+            want_status_code: Some(200),
+            want_error_type: Some("response_write_error"),
+            want_status_msg: Some("response write error"),
+        },
+        Case {
+            name: "streaming response write timeout ignores secondary write error",
+            scenario: Scenario::StreamWriteTimeoutThenError,
+            want_status_code: Some(200),
+            want_error_type: Some("write_timeout"),
+            want_status_msg: Some("write timeout"),
+        },
+        Case {
+            name: "stream abort records stream_aborted on 200",
+            scenario: Scenario::StreamAbort200,
+            want_status_code: Some(200),
+            want_error_type: Some("stream_aborted"),
+            want_status_msg: Some("stream aborted"),
+        },
+        Case {
+            name: "500 streaming response keeps 500 error.type on stream abort",
+            scenario: Scenario::StreamAbort500,
+            want_status_code: Some(500),
+            want_error_type: Some("500"),
+            want_status_msg: Some(""),
+        },
+        Case {
+            name: "refuse 500 records 500 error on flush",
+            scenario: Scenario::Refuse500FlushOk,
+            want_status_code: Some(500),
+            want_error_type: Some("500"),
+            want_status_msg: Some(""),
+        },
+        Case {
+            name: "drop mid wait_start records client_disconnected",
+            scenario: Scenario::DropMidWaitStart,
+            want_status_code: None,
+            want_error_type: Some("client_disconnected"),
+            want_status_msg: Some("client disconnected"),
+        },
+    ];
+
+    let chain = MiddlewareChain::new(Vec::new());
+    let ext = Extensions::new();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    for case in cases {
+        let (provider, tracer, exported) = recording_tracer();
+        let phase = ConnPhase::new();
+        let inflight = Rc::new(LocalInflight::new(Arc::new(InflightShard::default())));
+        let (server, peer) = tokio::io::duplex(16);
+        let mut io = ShardIo::new(
+            server,
+            Rc::clone(&phase),
+            Duration::from_secs(1),
+            Duration::from_millis(200),
+        );
+        let (_tx, slot) = HttpResponder::pair(false);
+        let mut scope = RequestScope::new(Rc::clone(&phase), Rc::clone(&inflight));
+        scope.attach_slot(slot);
+        scope.attach_span(test_http_span(&tracer));
+
+        match case.scenario {
+            Scenario::CompleteFlushOk | Scenario::BufferedWriteTimeout => {
+                let _peer = peer;
+                let mut head = ResponseHead::new(200);
+                head.known_len = Some(5);
+                let resp = build_php_response(
+                    &chain,
+                    false,
+                    false,
+                    &ext,
+                    Start::Complete {
+                        head,
+                        body: Bytes::from_static(b"hello"),
+                        truncated: false,
+                    },
+                )
+                .await
+                .unwrap();
+                let tracked = scope.track(resp);
+                assert!(!drain_track(tracked.into_body()), "{}", case.name);
+                if matches!(case.scenario, Scenario::CompleteFlushOk) {
+                    assert!(
+                        matches!(Pin::new(&mut io).poll_flush(&mut cx), Poll::Ready(Ok(()))),
+                        "{}",
+                        case.name
+                    );
+                } else {
+                    trigger_write_timeout(&mut io, &mut cx, case.name).await;
+                }
+            }
+            Scenario::StreamWriteTimeout
+            | Scenario::StreamWriteError
+            | Scenario::StreamWriteTimeoutThenError => {
+                let (chunk_tx, chunk_rx) = mpsc::channel(4);
+                let resp = build_php_response(
+                    &chain,
+                    false,
+                    false,
+                    &ext,
+                    Start::Stream {
+                        head: ResponseHead::new(200),
+                        rx: chunk_rx,
+                    },
+                )
+                .await
+                .unwrap();
+                let tracked = scope.track(resp);
+                match case.scenario {
+                    Scenario::StreamWriteTimeout => {
+                        let _peer = peer;
+                        trigger_write_timeout(&mut io, &mut cx, case.name).await;
+                    }
+                    Scenario::StreamWriteError => {
+                        drop(peer);
+                        assert!(
+                            matches!(
+                                Pin::new(&mut io).poll_write(&mut cx, b"x"),
+                                Poll::Ready(Err(_))
+                            ),
+                            "{}",
+                            case.name
+                        );
+                    }
+                    Scenario::StreamWriteTimeoutThenError => {
+                        trigger_write_timeout(&mut io, &mut cx, case.name).await;
+                        drop(peer);
+                        assert!(
+                            matches!(
+                                Pin::new(&mut io).poll_write(&mut cx, b"x"),
+                                Poll::Ready(Err(_))
+                            ),
+                            "{}",
+                            case.name
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                drop(tracked);
+                drop(chunk_tx);
+            }
+            Scenario::StreamAbort200 | Scenario::StreamAbort500 => {
+                let status = if matches!(case.scenario, Scenario::StreamAbort500) {
+                    500
+                } else {
+                    200
+                };
+                let (chunk_tx, chunk_rx) = mpsc::channel(4);
+                chunk_tx
+                    .try_send(Chunk::Data(Bytes::from_static(b"hello")))
+                    .unwrap();
+                drop(chunk_tx);
+                let resp = build_php_response(
+                    &chain,
+                    false,
+                    false,
+                    &ext,
+                    Start::Stream {
+                        head: ResponseHead::new(status),
+                        rx: chunk_rx,
+                    },
+                )
+                .await
+                .unwrap();
+                let tracked = scope.track(resp);
+                assert!(drain_track(tracked.into_body()), "{}", case.name);
+            }
+            Scenario::Refuse500FlushOk => {
+                let _peer = peer;
+                let tracked = scope.refuse(StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(!drain_track(tracked.into_body()), "{}", case.name);
+                assert!(
+                    matches!(Pin::new(&mut io).poll_flush(&mut cx), Poll::Ready(Ok(()))),
+                    "{}",
+                    case.name
+                );
+            }
+            Scenario::DropMidWaitStart => {
+                drop(scope);
+            }
+        }
+
+        drop(io);
+        drop(phase);
+        let _ = provider.shutdown();
+
+        let spans = exported.lock().unwrap();
+        assert_eq!(spans.len(), 1, "{}", case.name);
+        let span = &spans[0];
+        assert_eq!(
+            span_i64_attr(span, "http.response.status_code"),
+            case.want_status_code,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            span_str_attr(span, "error.type").as_deref(),
+            case.want_error_type,
+            "{}",
+            case.name
+        );
+        match (case.want_status_msg, &span.status) {
+            (None, Status::Unset) => {}
+            (Some(want), Status::Error { description }) => {
+                assert_eq!(description.as_ref(), want, "{}", case.name);
+            }
+            other => panic!("{}: unexpected span status {other:?}", case.name),
+        }
     }
 }
