@@ -238,10 +238,50 @@ fn protocol_version(version: Version) -> &'static str {
     }
 }
 
+/// Parses plain ASCII `host` or `host:port` values without allocating an `Authority`.
+fn parse_simple_host_port(s: &str) -> Option<(&str, Option<u16>)> {
+    let bytes = s.as_bytes();
+    let mut colon = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_alphanumeric() || b == b'.' || b == b'-' {
+            continue;
+        }
+        if b == b':' {
+            colon = Some(i);
+            break;
+        }
+        return None;
+    }
+    let Some(colon) = colon else {
+        return (!s.is_empty()).then_some((s, None));
+    };
+    if colon == 0 {
+        return None;
+    }
+    let port_bytes = &bytes[colon + 1..];
+    if port_bytes.is_empty() {
+        return None;
+    }
+    let mut port: u32 = 0;
+    for &b in port_bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        port = port * 10 + u32::from(b - b'0');
+        if port > u32::from(u16::MAX) {
+            return None;
+        }
+    }
+    Some((&s[..colon], Some(port as u16)))
+}
+
 fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<(Cow<'_, str>, i64)> {
     let s = h.to_str().ok()?.trim();
     if s.is_empty() {
         return None;
+    }
+    if let Some((host, port)) = parse_simple_host_port(s) {
+        return Some((Cow::Borrowed(host), i64::from(port.unwrap_or(cfg_port))));
     }
     let auth = Authority::from_str(s).ok()?;
     let host = auth.host().trim_start_matches('[').trim_end_matches(']');
@@ -381,6 +421,76 @@ mod tests {
                 hosts: &["bad host!"],
                 uri_auth: None,
                 want_addr: "configured.local",
+                want_port: 8000,
+            },
+            Case {
+                name: "port zero is preserved",
+                hosts: &["api.example.com:0"],
+                uri_auth: None,
+                want_addr: "api.example.com",
+                want_port: 0,
+            },
+            Case {
+                name: "port 65535 is preserved",
+                hosts: &["api.example.com:65535"],
+                uri_auth: None,
+                want_addr: "api.example.com",
+                want_port: 65535,
+            },
+            Case {
+                name: "overflowing port falls back to config port",
+                hosts: &["api.example.com:65536"],
+                uri_auth: None,
+                want_addr: "api.example.com",
+                want_port: 8000,
+            },
+            Case {
+                name: "empty port after colon falls back to config port",
+                hosts: &["api.example.com:"],
+                uri_auth: None,
+                want_addr: "api.example.com",
+                want_port: 8000,
+            },
+            Case {
+                name: "non-numeric port falls back to config port",
+                hosts: &["api.example.com:abc"],
+                uri_auth: None,
+                want_addr: "api.example.com",
+                want_port: 8000,
+            },
+            Case {
+                name: "leading-zero port matches u16 parse",
+                hosts: &["api.example.com:00080"],
+                uri_auth: None,
+                want_addr: "api.example.com",
+                want_port: 80,
+            },
+            Case {
+                name: "userinfo prefix extracts host and port via Authority",
+                hosts: &["user@api.example.com:8443"],
+                uri_auth: None,
+                want_addr: "api.example.com",
+                want_port: 8443,
+            },
+            Case {
+                name: "empty host before port falls back to config",
+                hosts: &[":8080"],
+                uri_auth: None,
+                want_addr: "configured.local",
+                want_port: 8000,
+            },
+            Case {
+                name: "surrounding whitespace in Host is trimmed",
+                hosts: &["  api.example.com:8443  "],
+                uri_auth: None,
+                want_addr: "api.example.com",
+                want_port: 8443,
+            },
+            Case {
+                name: "IPv6 literal without port falls back to config port",
+                hosts: &["[::1]"],
+                uri_auth: None,
+                want_addr: "::1",
                 want_port: 8000,
             },
         ];
