@@ -65,7 +65,7 @@ fn plain_format_is_uncolored_when_redirected() {
 /// `[log.targets] php = "warn"` shows the PHP diagnostics that `level = "error"` alone hides.
 #[test]
 fn log_targets_php_restores_php_diagnostics() {
-    let srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/warn-worker.php"))
+    let mut srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/warn-worker.php"))
         .toml("[log]\nlevel = \"error\"")
         .no_rust_log()
         .spawn();
@@ -73,13 +73,12 @@ fn log_targets_php_restores_php_diagnostics() {
         .expect("GET /")
         .status;
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
-    std::thread::sleep(Duration::from_millis(300));
+    srv.stop();
     let text = std::fs::read_to_string(srv.dir.join("server.log")).unwrap_or_default();
     assert!(
         !text.contains("WARN-MARK"),
         "php warning leaked past level = \"error\":\n{text}"
     );
-    drop(srv);
 
     let srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/warn-worker.php"))
         .toml("[log]\nlevel = \"error\"\n[log.targets]\nphp = \"warn\"")

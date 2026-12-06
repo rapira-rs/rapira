@@ -7,12 +7,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http::Method;
 use serde_json::Value;
 use tests::grpc::{Conn, ECHO_PATH, HI, Wire};
-use tests::{StatusBody, echo_descriptor_set, fixture};
+use tests::{StatusBody, echo_descriptor_set, fixture, poll};
 
 use crate::harness::{
     Spawn, diagnostics, fixture_path, http_get, listen, php_extension, php_version, rapira_bin,
@@ -865,18 +865,11 @@ fn pack_cli_terminates_on_sigterm() {
         0
     );
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("rapira pack ignored SIGTERM");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let status = poll(Duration::from_secs(2), || child.try_wait().unwrap()).unwrap_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("rapira pack ignored SIGTERM");
+    });
 
     assert_eq!(
         status.signal(),
