@@ -26,7 +26,7 @@ The grpc plugin of the `rapira` binary. It serves unary and server-streaming RPC
 
 ## Crate layout
 
-- `Cargo.toml`: depends on `rapira_sapi`, `rapira_net`, `rapira_config`, `rapira_grpc_auth` and the connect-rust crates. `rapira_php_build` is a build dependency.
+- `Cargo.toml`: depends on `rapira_bundle`, `rapira_sapi`, `rapira_net`, `rapira_config`, `rapira_otel`, `rapira_grpc_auth` and the connect-rust crates. `rapira_php_build` is a build dependency.
 - `build.rs`: compiles the C files with `rapira_php_build::compile` against the PHP headers. `rapira_grpc.h` includes `rapira_sapi.h` by its path in `crates/sapi`.
 - `rapira_grpc.stub.php`: the PHP stub of the `Rapira\Grpc` and `Rapira\Internal\Grpc` classes.
 - `rapira_grpc_arginfo.h`: generated from the stub by `make stubs`. Do not edit it.
@@ -36,8 +36,11 @@ The grpc plugin of the `rapira` binary. It serves unary and server-streaming RPC
 - `src/lib.rs`: `Server` and its `Plugin` impl.
 - `src/config.rs`: `Section` (the `[grpc]` table), `Settings`, `resolve` with the boot checks (using `rapira_config::check_stages`), and `Server::from_settings`, which loads the descriptor set, builds the interceptors and binds the listener.
 - `src/serve.rs`: the accept loop, one connect-rust connection per accepted socket, and the drain.
+- `src/health.rs`: gRPC health checking (`grpc.health.v1.Health`) service state and shutdown transitions.
+- `src/otel.rs`: host RPC server span lifecycle and W3C `traceparent` replacement.
 - `src/dispatch.rs`: `PhpDispatcher`: the route to PHP, the JSON transcoding, the PHP outcome as a connectrpc response or error, and the body of a streaming response.
 - `src/schema.rs`: the descriptor set and its `Source` (a file or a URL), the download, the method routes, the JSON transcoding, and the service list of `getServices()`.
+- `src/json_budget.rs`: single-pass memory and recursion budget wrapper (`decode_json_bounded`) for Connect JSON decoding.
 - `src/call/`: the PHP-free call state machine (`CallState` with `Held`), `Call`, `UnaryReply`, `Head`, `Part`, metadata validation, and unit tests (`mod.rs`, `tests.rs`).
 - `src/php/`: the Rust behind the PHP methods: the class entries and the declarations of `rapira_grpc_plugin` and `rapira_grpc_register_classes` (`mod.rs`), the PHP method bindings over `CallState` (`call.rs`), and the `Metadata` constructor (`values.rs`).
 
@@ -185,7 +188,7 @@ The listener sends an HTTP/2 keepalive PING to a connection that sends no reques
 - Concurrent calls on one HTTP/2 connection can use different workers in the same pool. A worker runs one call at a time. A streaming call holds its worker until the stream ends. When all workers are busy, other calls wait in the pool intake.
 - The message size limit is 4 MiB, and no key changes it. A larger request answers RESOURCE_EXHAUSTED.
 - The listener does not terminate TLS. `Context::$tls` is always null. Put a TLS proxy between the clients and the listener when clients need TLS.
-- The JSON decoder has no element memory limit. A 4 MiB JSON request with many small elements can use several hundred MiB of server memory for repeated or map fields, and more than 1 GiB of memory and more than 1 s of CPU for `Struct` or `ListValue` fields. The 4 MiB limit applies after decompression, so a proxy between untrusted clients and the listener must limit the decompressed request size.
+- The JSON decoder (`decode_json_bounded`) bounds decoded `DynamicMessage` memory to `buffa::DEFAULT_ELEMENT_MEMORY_LIMIT` (32 MiB) and protobuf nesting depth to `buffa::RECURSION_LIMIT` (100). A Connect JSON request that exceeds either limit fails decoding and answers INVALID_ARGUMENT before PHP sees the call. The 4 MiB limit applies after decompression, so a proxy between untrusted clients and the listener must limit the decompressed request size.
 - A JSON reply decodes the payload of each `google.protobuf.Any` again, under the default element memory limit of buffa (32 MiB). This limit holds about 524,000 repeated elements or 381,000 map entries in one payload. A larger payload answers INTERNAL to a JSON client, and the log names the limit. A proto client is not affected.
 
 ## Config
