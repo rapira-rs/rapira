@@ -119,7 +119,7 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
     let Some(trace_id) = parse_hex_trace_id(&raw.trace_id, false) else {
         tracing::warn!(
             target: "otel",
-            trace_id = %lossy_string(&raw.trace_id),
+            trace_id = %String::from_utf8_lossy(&raw.trace_id),
             "dropping PHP span with invalid traceId"
         );
         return Err(InvalidSpan::TraceId);
@@ -127,7 +127,7 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
     let Some(span_id) = parse_hex_span_id(&raw.span_id, false) else {
         tracing::warn!(
             target: "otel",
-            span_id = %lossy_string(&raw.span_id),
+            span_id = %String::from_utf8_lossy(&raw.span_id),
             "dropping PHP span with invalid spanId"
         );
         return Err(InvalidSpan::SpanId);
@@ -140,7 +140,7 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
             None => {
                 tracing::warn!(
                     target: "otel",
-                    parent_span_id = %lossy_string(bytes),
+                    parent_span_id = %String::from_utf8_lossy(bytes),
                     "ignoring invalid or all-zero parentSpanId; exporting span as root"
                 );
                 (SpanId::INVALID, false)
@@ -161,7 +161,7 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
             Some(ev) => {
                 let (ev_attrs, ev_dropped) = normalize_attributes(ev.attributes, true);
                 events_vec.push(Event::new(
-                    lossy_string(&ev.name),
+                    into_lossy_string(ev.name),
                     nanos_to_system_time(ev.time_ns),
                     ev_attrs,
                     add_dropped(ev.dropped_attributes_count, ev_dropped),
@@ -209,16 +209,16 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
     let status = match raw.status.code {
         RawStatusCode::Unset => Status::Unset,
         RawStatusCode::Ok => Status::Ok,
-        RawStatusCode::Error => Status::error(lossy_string(&raw.status.description)),
+        RawStatusCode::Error => Status::error(into_lossy_string(raw.status.description)),
     };
 
     let (scope_attrs, _) = normalize_attributes(raw.scope.attributes, false);
-    let mut scope = InstrumentationScope::builder(lossy_string(&raw.scope.name));
+    let mut scope = InstrumentationScope::builder(into_lossy_string(raw.scope.name));
     if let Some(version) = raw.scope.version {
-        scope = scope.with_version(lossy_string(&version));
+        scope = scope.with_version(into_lossy_string(version));
     }
     if let Some(schema_url) = raw.scope.schema_url {
-        scope = scope.with_schema_url(lossy_string(&schema_url));
+        scope = scope.with_schema_url(into_lossy_string(schema_url));
     }
     if !scope_attrs.is_empty() {
         scope = scope.with_attributes(scope_attrs);
@@ -235,7 +235,7 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
             RawSpanKind::Producer => SpanKind::Producer,
             RawSpanKind::Consumer => SpanKind::Consumer,
         },
-        name: lossy_string(&raw.name).into(),
+        name: into_lossy_string(raw.name).into(),
         start_time: nanos_to_system_time(raw.start_time_ns),
         end_time: nanos_to_system_time(raw.end_time_ns),
         attributes,
@@ -247,8 +247,11 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
     })
 }
 
-fn lossy_string(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+fn into_lossy_string(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
 }
 
 fn nanos_to_system_time(ns: i64) -> SystemTime {
@@ -267,7 +270,11 @@ fn parse_trace_state(raw: &[u8]) -> TraceState {
     if raw.is_empty() {
         return TraceState::NONE;
     }
-    TraceState::from_str(&lossy_string(raw)).unwrap_or(TraceState::NONE)
+    let s = match std::str::from_utf8(raw) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(raw),
+    };
+    TraceState::from_str(&s).unwrap_or(TraceState::NONE)
 }
 
 fn parse_hex_nibble(b: u8) -> Option<u8> {
@@ -315,7 +322,7 @@ fn normalize_attributes(raw: Vec<RawAttr>, count_drops: bool) -> (Vec<KeyValue>,
     for attr in raw {
         let key = match attr.key {
             RawAttrKey::Int(n) => n.to_string(),
-            RawAttrKey::Bytes(b) => lossy_string(&b),
+            RawAttrKey::Bytes(b) => into_lossy_string(b),
         };
         if key.is_empty() {
             if count_drops {
@@ -357,13 +364,53 @@ fn is_list(entries: &[(RawAttrKey, RawAttrValue)]) -> bool {
         .all(|(i, (k, _))| matches!(k, RawAttrKey::Int(n) if *n == i as i64))
 }
 
+#[derive(Clone, Copy)]
+enum ListKind {
+    Bool,
+    Int,
+    Float,
+    Bytes,
+    Mixed,
+}
+
+fn classify_array(entries: &[(RawAttrKey, RawAttrValue)]) -> (bool, ListKind) {
+    let mut kind: Option<ListKind> = None;
+    for (i, (k, v)) in entries.iter().enumerate() {
+        if !matches!(k, RawAttrKey::Int(n) if *n == i as i64) {
+            return (false, ListKind::Mixed);
+        }
+        let next = match (kind, v) {
+            (None, RawAttrValue::Bool(_)) | (Some(ListKind::Bool), RawAttrValue::Bool(_)) => {
+                ListKind::Bool
+            }
+            (None, RawAttrValue::Int(_)) | (Some(ListKind::Int), RawAttrValue::Int(_)) => {
+                ListKind::Int
+            }
+            (None, RawAttrValue::Float(_))
+            | (Some(ListKind::Int | ListKind::Float), RawAttrValue::Float(_))
+            | (Some(ListKind::Float), RawAttrValue::Int(_)) => ListKind::Float,
+            (None, RawAttrValue::Bytes(_)) | (Some(ListKind::Bytes), RawAttrValue::Bytes(_)) => {
+                ListKind::Bytes
+            }
+            _ => {
+                let rest_list = entries[i + 1..].iter().enumerate().all(
+                    |(j, (rk, _))| matches!(rk, RawAttrKey::Int(n) if *n == (i + 1 + j) as i64),
+                );
+                return (rest_list, ListKind::Mixed);
+            }
+        };
+        kind = Some(next);
+    }
+    (true, kind.unwrap_or(ListKind::Mixed))
+}
+
 fn normalize_attr_value(val: RawAttrValue) -> Result<Value, ()> {
     match val {
         RawAttrValue::Null | RawAttrValue::Unsupported => Err(()),
         RawAttrValue::Bool(b) => Ok(Value::Bool(b)),
         RawAttrValue::Int(i) => Ok(Value::I64(i)),
         RawAttrValue::Float(f) => Ok(Value::F64(f)),
-        RawAttrValue::Bytes(b) => Ok(Value::String(StringValue::from(lossy_string(&b)))),
+        RawAttrValue::Bytes(b) => Ok(Value::String(StringValue::from(into_lossy_string(b)))),
         RawAttrValue::Array(entries) => normalize_array(entries),
     }
 }
@@ -372,63 +419,55 @@ fn normalize_array(entries: Vec<(RawAttrKey, RawAttrValue)>) -> Result<Value, ()
     if entries.is_empty() {
         return Ok(Value::Array(Array::String(Vec::new())));
     }
-    if is_list(&entries) {
-        if entries
-            .iter()
-            .all(|(_, v)| matches!(v, RawAttrValue::Bool(_)))
-        {
-            let items = entries
-                .into_iter()
-                .map(|(_, v)| match v {
-                    RawAttrValue::Bool(b) => b,
-                    _ => unreachable!(),
-                })
-                .collect();
-            return Ok(Value::Array(Array::Bool(items)));
-        }
-        if entries
-            .iter()
-            .all(|(_, v)| matches!(v, RawAttrValue::Int(_)))
-        {
-            let items = entries
-                .into_iter()
-                .map(|(_, v)| match v {
-                    RawAttrValue::Int(i) => i,
-                    _ => unreachable!(),
-                })
-                .collect();
-            return Ok(Value::Array(Array::I64(items)));
-        }
-        if entries
-            .iter()
-            .all(|(_, v)| matches!(v, RawAttrValue::Int(_) | RawAttrValue::Float(_)))
-        {
-            let items = entries
-                .into_iter()
-                .map(|(_, v)| match v {
-                    RawAttrValue::Int(i) => i as f64,
-                    RawAttrValue::Float(f) => f,
-                    _ => unreachable!(),
-                })
-                .collect();
-            return Ok(Value::Array(Array::F64(items)));
-        }
-        if entries
-            .iter()
-            .all(|(_, v)| matches!(v, RawAttrValue::Bytes(_)))
-        {
-            let items = entries
-                .into_iter()
-                .map(|(_, v)| match v {
-                    RawAttrValue::Bytes(b) => StringValue::from(lossy_string(&b)),
-                    _ => unreachable!(),
-                })
-                .collect();
-            return Ok(Value::Array(Array::String(items)));
+    let (list, kind) = classify_array(&entries);
+    if list {
+        match kind {
+            ListKind::Bool => {
+                let mut items = Vec::with_capacity(entries.len());
+                for (_, v) in entries {
+                    let RawAttrValue::Bool(b) = v else {
+                        unreachable!();
+                    };
+                    items.push(b);
+                }
+                return Ok(Value::Array(Array::Bool(items)));
+            }
+            ListKind::Int => {
+                let mut items = Vec::with_capacity(entries.len());
+                for (_, v) in entries {
+                    let RawAttrValue::Int(i) = v else {
+                        unreachable!();
+                    };
+                    items.push(i);
+                }
+                return Ok(Value::Array(Array::I64(items)));
+            }
+            ListKind::Float => {
+                let mut items = Vec::with_capacity(entries.len());
+                for (_, v) in entries {
+                    items.push(match v {
+                        RawAttrValue::Int(i) => i as f64,
+                        RawAttrValue::Float(f) => f,
+                        _ => unreachable!(),
+                    });
+                }
+                return Ok(Value::Array(Array::F64(items)));
+            }
+            ListKind::Bytes => {
+                let mut items = Vec::with_capacity(entries.len());
+                for (_, v) in entries {
+                    let RawAttrValue::Bytes(b) = v else {
+                        unreachable!();
+                    };
+                    items.push(StringValue::from(into_lossy_string(b)));
+                }
+                return Ok(Value::Array(Array::String(items)));
+            }
+            ListKind::Mixed => {}
         }
     }
 
-    let json_val = array_to_json(entries, 1)?;
+    let json_val = array_to_json_with_kind(entries, 1, list)?;
     let encoded = serde_json::to_string(&json_val).map_err(|_| ())?;
     Ok(Value::String(StringValue::from(encoded)))
 }
@@ -451,20 +490,24 @@ fn value_to_json(val: RawAttrValue, depth: usize) -> Result<serde_json::Value, (
                 ))
             }
         }
-        RawAttrValue::Bytes(b) => Ok(serde_json::Value::String(lossy_string(&b))),
-        RawAttrValue::Array(entries) => array_to_json(entries, depth),
+        RawAttrValue::Bytes(b) => Ok(serde_json::Value::String(into_lossy_string(b))),
+        RawAttrValue::Array(entries) => {
+            let list = is_list(&entries);
+            array_to_json_with_kind(entries, depth, list)
+        }
         RawAttrValue::Unsupported => Err(()),
     }
 }
 
-fn array_to_json(
+fn array_to_json_with_kind(
     entries: Vec<(RawAttrKey, RawAttrValue)>,
     depth: usize,
+    list: bool,
 ) -> Result<serde_json::Value, ()> {
     if depth >= MAX_ARRAY_DEPTH {
         return Err(());
     }
-    if is_list(&entries) {
+    if list {
         let mut out = Vec::with_capacity(entries.len());
         for (_, v) in entries {
             out.push(value_to_json(v, depth + 1)?);
@@ -475,7 +518,7 @@ fn array_to_json(
     for (k, v) in entries {
         let key = match k {
             RawAttrKey::Int(i) => i.to_string(),
-            RawAttrKey::Bytes(b) => lossy_string(&b),
+            RawAttrKey::Bytes(b) => into_lossy_string(b),
         };
         map.insert(key, value_to_json(v, depth + 1)?);
     }
