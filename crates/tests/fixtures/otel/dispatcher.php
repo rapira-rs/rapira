@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/trace_helper.php';
+
 use Rapira\OpenTelemetry\Scope;
 use Rapira\OpenTelemetry\Trace\Event;
 use Rapira\OpenTelemetry\Trace\Link;
@@ -318,6 +320,17 @@ function exportBurst(): string
     return 'burst-ok';
 }
 
+function traceReply(array $headers): string
+{
+    $tp = $headers['traceparent'][0] ?? null;
+    exportChildIfSampled('dispatcher.trace', $tp);
+    return json_encode([
+        'traceparent' => $headers['traceparent'] ?? [],
+        'tracestate' => $headers['tracestate'] ?? [],
+        'baggage' => $headers['baggage'] ?? [],
+    ], JSON_THROW_ON_ERROR);
+}
+
 $d = Rapira\get_dispatcher();
 while (true) {
     try {
@@ -326,14 +339,28 @@ while (true) {
         break;
     }
 
-    $path = parse_url($ex->getRequest()->target, PHP_URL_PATH);
+    $req = $ex->getRequest();
+    $path = parse_url($req->target, PHP_URL_PATH);
+    if ($path === '/stream') {
+        $ex->writeHead(200, ['content-type' => ['text/plain']]);
+        $ex->writeBody('part1-', false);
+        $ex->writeBody('part2', true);
+        continue;
+    }
+    if ($path === '/error500') {
+        $ex->writeHead(500, ['content-type' => ['text/plain']]);
+        $ex->writeBody('err500');
+        continue;
+    }
+    $contentType = $path === '/trace' ? 'application/json' : 'text/plain';
     $body = match ($path) {
         '/types' => checkTypesAndNoop(),
         '/export-rich' => exportRich(),
         '/export-one' => exportOne(),
         '/export-burst' => exportBurst(),
+        '/trace' => traceReply($req->headers),
         default => 'unknown',
     };
-    $ex->writeHead(200, ['content-type' => ['text/plain']]);
+    $ex->writeHead(200, ['content-type' => [$contentType]]);
     $ex->writeBody($body);
 }

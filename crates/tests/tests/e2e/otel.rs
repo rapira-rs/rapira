@@ -1,457 +1,20 @@
 //! End-to-end tests for `Rapira\OpenTelemetry\*`, `rapira_otel_spans_dropped_total`, and OTLP exports.
 
-use std::collections::{BTreeMap, HashMap};
-use std::convert::Infallible;
-use std::io::Read as _;
-use std::net::{SocketAddr, TcpStream};
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use flate2::read::GzDecoder;
-use http::{HeaderMap, StatusCode};
-use http_body::{Body, Frame};
-use http_body_util::BodyExt as _;
-use hyper::body::{Bytes, Incoming};
-use hyper::service::service_fn;
-use hyper::{Request, Response};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use opentelemetry_proto::tonic::collector::trace::v1::{
-    ExportTraceServiceRequest, ExportTraceServiceResponse,
-};
+use opentelemetry_proto::tonic::common::v1::AnyValue;
+use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
-use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue};
-use opentelemetry_proto::tonic::trace::v1::{
-    ResourceSpans, ScopeSpans, Span, Status, span, status,
-};
-use prost::Message as _;
+use opentelemetry_proto::tonic::trace::v1::{Status, span, status};
 use rapira_config::Mode;
-use tests::wire::submit;
-use tests::{Resp, drain_resp_deadline, fixture, poll, req, server_log};
-use tokio::net::TcpListener;
-use tokio::sync::{oneshot, watch};
+use tests::{fixture, poll, server_log};
 
-use crate::harness::{Server, Spawn, diagnostics, free_port};
-
-const REQ_TIMEOUT: Duration = Duration::from_secs(10);
-
-#[derive(Clone, Copy)]
-enum CollectorProto {
-    Http,
-    Grpc,
-}
-
-#[derive(Clone)]
-struct CapturedExport {
-    path: String,
-    headers: HeaderMap,
-    request: ExportTraceServiceRequest,
-}
-
-enum MockBody {
-    Bytes(Option<Bytes>),
-    Grpc {
-        frame_sent: bool,
-        trailers_sent: bool,
-    },
-}
-
-impl MockBody {
-    fn bytes(data: impl Into<Bytes>) -> Self {
-        let data = data.into();
-        Self::Bytes((!data.is_empty()).then_some(data))
-    }
-
-    fn grpc_ok() -> Self {
-        Self::Grpc {
-            frame_sent: false,
-            trailers_sent: false,
-        }
-    }
-}
-
-impl Body for MockBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match &mut *self {
-            Self::Bytes(slot) => Poll::Ready(slot.take().map(|b| Ok(Frame::data(b)))),
-            Self::Grpc {
-                frame_sent,
-                trailers_sent,
-            } => {
-                if !*frame_sent {
-                    *frame_sent = true;
-                    return Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(&[
-                        0, 0, 0, 0, 0,
-                    ])))));
-                }
-                if !*trailers_sent {
-                    *trailers_sent = true;
-                    let mut trailers = HeaderMap::new();
-                    trailers.insert("grpc-status", "0".parse().unwrap());
-                    return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
-                }
-                Poll::Ready(None)
-            }
-        }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        match self {
-            Self::Bytes(slot) => slot.is_none(),
-            Self::Grpc {
-                frame_sent,
-                trailers_sent,
-            } => *frame_sent && *trailers_sent,
-        }
-    }
-}
-
-struct GateInner {
-    first_entered: AtomicBool,
-    entered_tx: watch::Sender<bool>,
-    release_rx: watch::Receiver<bool>,
-}
-
-struct ExportGate {
-    entered_rx: watch::Receiver<bool>,
-    release_tx: watch::Sender<bool>,
-}
-
-impl ExportGate {
-    fn wait_entered(&self, srv: &Server) {
-        poll(REQ_TIMEOUT, || (*self.entered_rx.borrow()).then_some(()))
-            .unwrap_or_else(|| panic!("collector gate was not entered\n{}", diagnostics(srv)));
-    }
-
-    fn release(&self) {
-        let _ = self.release_tx.send(true);
-    }
-}
-
-impl Drop for ExportGate {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-struct MockCollector {
-    addr: SocketAddr,
-    captured: Arc<Mutex<Vec<CapturedExport>>>,
-    stop: Option<oneshot::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl MockCollector {
-    fn start(proto: CollectorProto) -> Self {
-        Self::start_with_gate(proto, None)
-    }
-
-    fn start_gated(proto: CollectorProto) -> (Self, ExportGate) {
-        let (entered_tx, entered_rx) = watch::channel(false);
-        let (release_tx, release_rx) = watch::channel(false);
-        let gate = Arc::new(GateInner {
-            first_entered: AtomicBool::new(false),
-            entered_tx,
-            release_rx,
-        });
-        (
-            Self::start_with_gate(proto, Some(gate)),
-            ExportGate {
-                entered_rx,
-                release_tx,
-            },
-        )
-    }
-
-    fn start_with_gate(proto: CollectorProto, gate: Option<Arc<GateInner>>) -> Self {
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let captured_task = Arc::clone(&captured);
-        let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel(1);
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
-
-        let thread = std::thread::Builder::new()
-            .name("mock-otlp".into())
-            .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("mock otlp runtime");
-                rt.block_on(async move {
-                    let listener = TcpListener::bind("127.0.0.1:0")
-                        .await
-                        .expect("bind mock otlp listener");
-                    let addr = listener.local_addr().expect("mock otlp local addr");
-                    addr_tx.send(addr).expect("send mock otlp addr");
-
-                    tokio::pin!(stop_rx);
-                    loop {
-                        tokio::select! {
-                            _ = &mut stop_rx => break,
-                            accepted = listener.accept() => {
-                                let Ok((stream, _)) = accepted else {
-                                    break;
-                                };
-                                let sink = Arc::clone(&captured_task);
-                                let gate = gate.clone();
-                                tokio::spawn(async move {
-                                    let svc = service_fn(move |req| {
-                                        handle_export(proto, req, Arc::clone(&sink), gate.clone())
-                                    });
-                                    let io = TokioIo::new(stream);
-                                    let _ = match proto {
-                                        CollectorProto::Http => hyper::server::conn::http1::Builder::new()
-                                            .serve_connection(io, svc)
-                                            .await,
-                                        CollectorProto::Grpc => hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-                                            .serve_connection(io, svc)
-                                            .await,
-                                    };
-                                });
-                            }
-                        }
-                    }
-                });
-            })
-            .expect("spawn mock otlp thread");
-
-        let addr = addr_rx.recv().expect("receive mock otlp addr");
-        Self {
-            addr,
-            captured,
-            stop: Some(stop_tx),
-            thread: Some(thread),
-        }
-    }
-
-    fn exports(&self) -> Vec<CapturedExport> {
-        self.captured.lock().unwrap().clone()
-    }
-
-    fn span_count(&self) -> usize {
-        self.captured
-            .lock()
-            .unwrap()
-            .iter()
-            .map(count_request_spans)
-            .sum()
-    }
-}
-
-impl Drop for MockCollector {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn count_request_spans(export: &CapturedExport) -> usize {
-    export
-        .request
-        .resource_spans
-        .iter()
-        .flat_map(|r| &r.scope_spans)
-        .map(|s| s.spans.len())
-        .sum()
-}
-
-fn decompress(bytes: &[u8], encoding: Option<&str>) -> anyhow::Result<Vec<u8>> {
-    match encoding.map(str::trim) {
-        None | Some("") | Some("identity") => Ok(bytes.to_vec()),
-        Some("gzip") => {
-            let mut out = Vec::new();
-            GzDecoder::new(bytes).read_to_end(&mut out)?;
-            Ok(out)
-        }
-        Some("zstd") => Ok(zstd::stream::decode_all(bytes)?),
-        Some(other) => anyhow::bail!("unsupported encoding `{other}`"),
-    }
-}
-
-fn is_json_content_type(headers: &HeaderMap) -> bool {
-    headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("application/json"))
-}
-
-async fn handle_export(
-    proto: CollectorProto,
-    req: Request<Incoming>,
-    captured: Arc<Mutex<Vec<CapturedExport>>>,
-    gate: Option<Arc<GateInner>>,
-) -> Result<Response<MockBody>, Infallible> {
-    let (parts, body) = req.into_parts();
-    let collected = match body.collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(err) => {
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(MockBody::bytes(format!("body read error: {err}")))
-                .unwrap());
-        }
-    };
-
-    let decoded = match proto {
-        CollectorProto::Http => decode_http_request(&parts.headers, &collected),
-        CollectorProto::Grpc => decode_grpc_request(&parts.headers, &collected),
-    };
-
-    let request = match decoded {
-        Ok(r) => r,
-        Err(err) => {
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(MockBody::bytes(format!("decode error: {err:#}")))
-                .unwrap());
-        }
-    };
-
-    if let Some(gate) = gate
-        && !gate.first_entered.swap(true, Ordering::AcqRel)
-    {
-        let _ = gate.entered_tx.send(true);
-        let mut rx = gate.release_rx.clone();
-        let _ = rx.wait_for(|&released| released).await;
-    }
-
-    captured.lock().unwrap().push(CapturedExport {
-        path: parts.uri.path().to_owned(),
-        headers: parts.headers.clone(),
-        request,
-    });
-
-    let resp = match proto {
-        CollectorProto::Http => {
-            if is_json_content_type(&parts.headers) {
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "application/json")
-                    .body(MockBody::bytes("{}"))
-                    .unwrap()
-            } else {
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "application/x-protobuf")
-                    .body(MockBody::bytes(
-                        ExportTraceServiceResponse::default().encode_to_vec(),
-                    ))
-                    .unwrap()
-            }
-        }
-        CollectorProto::Grpc => Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/grpc")
-            .body(MockBody::grpc_ok())
-            .unwrap(),
-    };
-    Ok(resp)
-}
-
-fn decode_http_request(
-    headers: &HeaderMap,
-    body: &[u8],
-) -> anyhow::Result<ExportTraceServiceRequest> {
-    let enc = headers
-        .get("content-encoding")
-        .and_then(|v| v.to_str().ok());
-    let raw = decompress(body, enc)?;
-    if is_json_content_type(headers) {
-        Ok(serde_json::from_slice(&raw)?)
-    } else {
-        Ok(ExportTraceServiceRequest::decode(raw.as_slice())?)
-    }
-}
-
-fn decode_grpc_request(
-    headers: &HeaderMap,
-    body: &[u8],
-) -> anyhow::Result<ExportTraceServiceRequest> {
-    anyhow::ensure!(body.len() >= 5, "truncated gRPC frame header");
-    let compressed = body[0];
-    let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
-    anyhow::ensure!(body.len() >= 5 + len, "truncated gRPC frame payload");
-    let payload = &body[5..5 + len];
-    let raw = if compressed == 1 {
-        let enc = headers.get("grpc-encoding").and_then(|v| v.to_str().ok());
-        decompress(payload, enc)?
-    } else {
-        payload.to_vec()
-    };
-    Ok(ExportTraceServiceRequest::decode(raw.as_slice())?)
-}
-
-fn get(addr: SocketAddr, path: &str) -> Resp {
-    let mut rx = submit(addr, req(path)).unwrap_or_else(|e| panic!("GET {path}: {e}"));
-    drain_resp_deadline(&mut rx, Instant::now() + REQ_TIMEOUT)
-        .unwrap_or_else(|| panic!("GET {path}: no response within {REQ_TIMEOUT:?}"))
-}
-
-fn scrape(addr: SocketAddr) -> BTreeMap<String, u64> {
-    let resp = get(addr, "/metrics");
-    assert_eq!(resp.status(), 200, "{}", resp.body_string());
-    tests::metrics::samples(&resp.body_string())
-}
-
-fn wait_observability(srv: &Server, addr: SocketAddr) {
-    poll(REQ_TIMEOUT, || {
-        TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()
-    })
-    .unwrap_or_else(|| panic!("observability did not open\n{}", diagnostics(srv)));
-}
-
-fn wait_spans(srv: &Server, collector: &MockCollector, min_spans: usize) -> Vec<CapturedExport> {
-    poll(REQ_TIMEOUT, || {
-        (collector.span_count() >= min_spans).then(|| collector.exports())
-    })
-    .unwrap_or_else(|| {
-        panic!(
-            "expected >= {min_spans} spans, got {}\n{}",
-            collector.span_count(),
-            diagnostics(srv)
-        )
-    })
-}
-
-fn attrs_map(kvs: &[KeyValue]) -> HashMap<String, ProtoValue> {
-    kvs.iter()
-        .filter_map(|kv| {
-            kv.value
-                .as_ref()
-                .and_then(|v| v.value.as_ref())
-                .map(|val| (kv.key.clone(), val.clone()))
-        })
-        .collect()
-}
-
-fn find_span<'a>(
-    exports: &'a [CapturedExport],
-    name: &str,
-) -> (&'a ResourceSpans, &'a ScopeSpans, &'a Span) {
-    for export in exports {
-        for rs in &export.request.resource_spans {
-            for ss in &rs.scope_spans {
-                for sp in &ss.spans {
-                    if sp.name == name {
-                        return (rs, ss, sp);
-                    }
-                }
-            }
-        }
-    }
-    panic!("span named {name:?} not found in captured exports");
-}
+use crate::harness::{Spawn, diagnostics, free_port};
+use crate::otel_collector::{
+    CollectorProto, MockCollector, REQ_TIMEOUT, attrs_map, find_span, get, scrape,
+    wait_observability, wait_spans,
+};
 
 #[test]
 fn otel_php_types_defaults_and_disabled_noop() {
@@ -527,7 +90,7 @@ fn otel_http_protobuf_exports_php_spans_normalizes_and_counts_drops() {
     assert_eq!(resp.status(), 200, "{}", diagnostics(&srv));
     assert_eq!(resp.body_string(), "rich-ok");
 
-    let exports = wait_spans(&srv, &collector, 3);
+    let exports = wait_spans(&srv, &collector, 4);
     assert_eq!(exports[0].path, "/v1/traces");
     assert_eq!(
         exports[0]
@@ -779,7 +342,7 @@ fn otel_http_json_and_grpc_transports_export_php_spans() {
     let resp = get(srv.addr, "/export-one");
     assert_eq!(resp.status(), 200, "{}", diagnostics(&srv));
     assert_eq!(resp.body_string(), "one-ok");
-    let exports = wait_spans(&srv, &http_collector, 1);
+    let exports = wait_spans(&srv, &http_collector, 2);
     assert_eq!(exports[0].path, "/v1/traces");
     assert_eq!(
         exports[0]
@@ -821,7 +384,7 @@ fn otel_http_json_and_grpc_transports_export_php_spans() {
     let resp = get(srv.addr, "/export-one");
     assert_eq!(resp.status(), 200, "{}", diagnostics(&srv));
     assert_eq!(resp.body_string(), "one-ok");
-    let exports = wait_spans(&srv, &grpc_collector, 1);
+    let exports = wait_spans(&srv, &grpc_collector, 2);
     assert_eq!(
         exports[0].path,
         "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
@@ -876,7 +439,7 @@ fn otel_classic_mode_and_shutdown_flush() {
     );
 
     let exports = collector.exports();
-    assert_eq!(collector.span_count(), 1);
+    assert_eq!(collector.span_count(), 2);
     let (_, _, sp) = find_span(&exports, "classic.op");
     assert_eq!(sp.kind, span::SpanKind::Server as i32);
     let classic_status = sp.status.as_ref().unwrap();
@@ -914,14 +477,25 @@ fn otel_queue_full_drops_increment_metrics_counter() {
     assert_eq!(burst.status(), 200, "{}", diagnostics(&srv));
     assert_eq!(burst.body_string(), "burst-ok");
 
-    let metrics = scrape(obs);
+    let metrics = poll(REQ_TIMEOUT, || {
+        let m = scrape(obs);
+        (m.get("rapira_otel_spans_dropped_total").copied() == Some(5)).then_some(m)
+    })
+    .unwrap_or_else(|| {
+        let m = scrape(obs);
+        panic!(
+            "expected 5 dropped spans, got {m:#?}\n{}",
+            diagnostics(&srv)
+        );
+    });
     assert_eq!(
         metrics.get("rapira_otel_spans_dropped_total").copied(),
-        Some(3),
+        Some(5),
         "{metrics:#?}"
     );
 
     gate.release();
+    let _ = wait_spans(&srv, &collector, 3);
     srv.stop();
     assert_eq!(collector.span_count(), 3);
 }
