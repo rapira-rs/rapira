@@ -113,7 +113,7 @@ pub(crate) fn render(pools: &[PoolStats], build: &Build, otel_dropped: Option<u6
             &mut out,
             "rapira_otel_spans_dropped_total",
             "counter",
-            "OpenTelemetry spans dropped due to invalid trace or span IDs.",
+            "OpenTelemetry spans that the host dropped because of invalid IDs or a full queue.",
         );
         sample(&mut out, "rapira_otel_spans_dropped_total", &[], dropped);
     }
@@ -239,7 +239,7 @@ rapira_script_restarts_total{pool="http"} 1
 # HELP rapira_build_info The versions of rapira and of the linked PHP.
 # TYPE rapira_build_info gauge
 rapira_build_info{version="0.8.1",php_version="8.5.10"} 1
-# HELP rapira_otel_spans_dropped_total OpenTelemetry spans dropped due to invalid trace or span IDs.
+# HELP rapira_otel_spans_dropped_total OpenTelemetry spans that the host dropped because of invalid IDs or a full queue.
 # TYPE rapira_otel_spans_dropped_total counter
 rapira_otel_spans_dropped_total 3
 "#;

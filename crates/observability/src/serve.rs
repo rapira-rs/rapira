@@ -149,7 +149,7 @@ fn respond(routes: &Routes, req: &Request<Incoming>) -> Response<String> {
                 .iter()
                 .map(|pool| stats::pool_stats(&pool.snapshot()))
                 .collect();
-            let otel_dropped = routes.otel_sink.as_deref().map(SpanSink::dropped_invalid);
+            let otel_dropped = routes.otel_sink.as_deref().map(SpanSink::dropped);
             reply(
                 StatusCode::OK,
                 text::CONTENT_TYPE,

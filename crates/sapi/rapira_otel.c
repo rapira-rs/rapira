@@ -22,10 +22,11 @@ rapira_prop_array_or_empty(zend_class_entry *ce, zend_object *obj,
     }
 }
 
-static zend_always_inline void
-rapira_prop_str_or_empty(zend_class_entry *ce, zend_object *obj,
-                         const char *name, size_t name_len,
-                         zend_string *value) {
+static zend_always_inline void rapira_prop_str_or_empty(zend_class_entry *ce,
+                                                        zend_object *obj,
+                                                        const char *name,
+                                                        size_t name_len,
+                                                        zend_string *value) {
     zend_update_property_str(ce, obj, name, name_len,
                              value ? value : ZSTR_EMPTY_ALLOC());
 }
@@ -180,8 +181,7 @@ ZEND_METHOD(Rapira_OpenTelemetry_Trace_Span, __construct) {
     zend_object *obj = Z_OBJ_P(ZEND_THIS);
     zend_update_property_str(ce, obj, ZEND_STRL("traceId"), trace_id);
     zend_update_property_str(ce, obj, ZEND_STRL("spanId"), span_id);
-    rapira_prop_str_or_null(ce, obj, ZEND_STRL("parentSpanId"),
-                            parent_span_id);
+    rapira_prop_str_or_null(ce, obj, ZEND_STRL("parentSpanId"), parent_span_id);
     zend_update_property_str(ce, obj, ZEND_STRL("name"), name);
     zend_update_property(ce, obj, ZEND_STRL("kind"), kind);
     zend_update_property_long(ce, obj, ZEND_STRL("startTime"), start_time);
@@ -228,8 +228,7 @@ void rapira_register_otel_classes(void) {
         register_class_Rapira_OpenTelemetry_Trace_SpanKind();
     rapira_ce_otel_status_code =
         register_class_Rapira_OpenTelemetry_Trace_StatusCode();
-    rapira_ce_otel_status =
-        register_class_Rapira_OpenTelemetry_Trace_Status();
+    rapira_ce_otel_status = register_class_Rapira_OpenTelemetry_Trace_Status();
     rapira_ce_otel_event = register_class_Rapira_OpenTelemetry_Trace_Event();
     rapira_ce_otel_link = register_class_Rapira_OpenTelemetry_Trace_Link();
     rapira_ce_otel_span = register_class_Rapira_OpenTelemetry_Trace_Span();
