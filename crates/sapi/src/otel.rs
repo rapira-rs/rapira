@@ -256,6 +256,7 @@ fn raw_attr_key(key: zend::Key) -> RawAttrKey {
 unsafe fn read_attr_value(
     zv: *mut zval,
     depth: usize,
+    top: *const HashTable,
     ancestors: &mut Vec<*const HashTable>,
     nodes: &mut usize,
 ) -> RawAttrValue {
@@ -273,13 +274,14 @@ unsafe fn read_attr_value(
             IS_STRING => RawAttrValue::Bytes(zend::zstr_bytes((*zv).value.str_).to_vec()),
             IS_ARRAY => {
                 let arr = (*zv).value.arr.cast_const();
-                if depth >= MAX_ARRAY_DEPTH || ancestors.contains(&arr) {
+                if depth >= MAX_ARRAY_DEPTH || arr == top || ancestors.contains(&arr) {
                     return RawAttrValue::Unsupported;
                 }
                 ancestors.push(arr);
-                let mut entries = Vec::new();
+                let cap = ((*arr).nNumOfElements as usize).min(MAX_ATTR_NODES - *nodes + 1);
+                let mut entries = Vec::with_capacity(cap);
                 for e in zend::entries((*zv).value.arr) {
-                    let val = read_attr_value(e.val, depth + 1, ancestors, nodes);
+                    let val = read_attr_value(e.val, depth + 1, top, ancestors, nodes);
                     if *nodes > MAX_ATTR_NODES {
                         ancestors.pop();
                         return RawAttrValue::Unsupported;
@@ -299,18 +301,23 @@ unsafe fn read_attrs(zv: *mut zval) -> Vec<RawAttr> {
         if zend::zval_type(zv) != IS_ARRAY {
             return Vec::new();
         }
-        let top = (*zv).value.arr.cast_const();
-        let mut ancestors = vec![top];
-        zend::entries((*zv).value.arr)
-            .map(|e| {
-                ancestors.truncate(1);
-                let mut nodes = 0;
-                RawAttr {
-                    key: raw_attr_key(e.key),
-                    value: read_attr_value(e.val, 0, &mut ancestors, &mut nodes),
-                }
-            })
-            .collect()
+        let ht = (*zv).value.arr;
+        let len = (*ht).nNumOfElements as usize;
+        if len == 0 {
+            return Vec::new();
+        }
+        let top = ht.cast_const();
+        let mut ancestors = Vec::new();
+        let mut out = Vec::with_capacity(len);
+        for e in zend::entries(ht) {
+            ancestors.clear();
+            let mut nodes = 0;
+            out.push(RawAttr {
+                key: raw_attr_key(e.key),
+                value: read_attr_value(e.val, 0, top, &mut ancestors, &mut nodes),
+            });
+        }
+        out
     }
 }
 
@@ -359,9 +366,16 @@ unsafe fn read_object_list<T>(
         if zend::zval_type(zv) != IS_ARRAY {
             return Vec::new();
         }
-        zend::entries((*zv).value.arr)
-            .map(|e| read_object(e.val, ce).map(|obj| read_one(obj)))
-            .collect()
+        let ht = (*zv).value.arr;
+        let len = (*ht).nNumOfElements as usize;
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(len);
+        for e in zend::entries(ht) {
+            out.push(read_object(e.val, ce).map(|obj| read_one(obj)));
+        }
+        out
     }
 }
 
