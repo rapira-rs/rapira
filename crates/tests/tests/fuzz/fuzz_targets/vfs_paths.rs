@@ -87,6 +87,7 @@ fn build_vfs() -> Vfs {
             payload_size: payload.len() as u64,
             entries,
         },
+        manifest_sha256: String::new(),
         payload: Bytes::from(payload),
     })
 }

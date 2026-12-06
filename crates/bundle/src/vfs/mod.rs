@@ -7,7 +7,7 @@ use std::path::Path;
 
 use bytes::Bytes;
 
-use crate::archive::{Bundle, EntryKind, bundle_identity_hash};
+use crate::archive::{Bundle, EntryKind};
 
 pub use glob::{
     GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT, GLOB_ONLYDIR, GlobLookup,
@@ -100,14 +100,16 @@ fn dir_node(mode: u32, mtime: u64, ino: u64) -> VfsNode {
 impl Vfs {
     /// Builds an indexed in-memory VFS from a decoded `Bundle`.
     pub fn from_bundle(bundle: Bundle) -> Self {
-        let Bundle { manifest, payload } = bundle;
+        let Bundle {
+            manifest,
+            manifest_sha256: bundle_id,
+            payload,
+        } = bundle;
         let config_path = format!("{MOUNT_ROOT}/{}", manifest.config);
         let php_ini_path = manifest
             .php_ini
             .as_ref()
             .map(|p| format!("{MOUNT_ROOT}/{p}"));
-        let bundle_id =
-            bundle_identity_hash(&manifest).unwrap_or_else(|_| manifest.payload_sha256.clone());
 
         let mut nodes = HashMap::with_capacity(manifest.entries.len() + 1);
         let mut child_maps: HashMap<String, BTreeMap<String, (bool, bool)>> = HashMap::new();
@@ -755,6 +757,7 @@ pub(super) mod tests {
                 payload_size: payload.len() as u64,
                 entries,
             },
+            manifest_sha256: String::new(),
             payload: Bytes::from(payload),
         };
         Vfs::from_bundle(bundle)

@@ -63,6 +63,7 @@ pub enum EntryKind {
 #[derive(Debug, Clone)]
 pub struct Bundle {
     pub manifest: Manifest,
+    pub manifest_sha256: String,
     pub payload: Bytes,
 }
 
@@ -121,9 +122,14 @@ pub fn pack_dir(root_dir: &Path, opts: &PackOptions) -> anyhow::Result<Vec<u8>> 
                 validate_symlink_target(&raw.rel, &target)?;
                 EntryKind::Symlink { target }
             }
-            RawKind::File(fs_path) => {
+            RawKind::File {
+                path: fs_path,
+                size,
+            } => {
+                check_payload_limit(payload.len() as u64, size, MAX_PAYLOAD_BYTES)?;
                 let bytes = fs::read(&fs_path)
                     .with_context(|| format!("reading file {}", fs_path.display()))?;
+                check_payload_limit(payload.len() as u64, bytes.len() as u64, MAX_PAYLOAD_BYTES)?;
                 let offset = payload.len() as u64;
                 let size = bytes.len() as u64;
                 payload.extend_from_slice(&bytes);
@@ -183,8 +189,21 @@ fn encode(manifest: &Manifest, payload: &[u8], compression_level: i32) -> anyhow
     Ok(out)
 }
 
+fn check_payload_limit(current: u64, add: u64, limit: u64) -> anyhow::Result<u64> {
+    current
+        .checked_add(add)
+        .filter(|&total| total <= limit)
+        .ok_or_else(|| anyhow::anyhow!("bundle payload exceeds {limit} bytes"))
+}
+
+struct ParsedHeader<'a> {
+    manifest: Manifest,
+    manifest_sha256: String,
+    compressed: &'a [u8],
+}
+
 /// Parses and validates a bundle header and manifest without decompressing the payload.
-fn parse_header(data: &[u8]) -> anyhow::Result<(Manifest, &[u8])> {
+fn parse_header(data: &[u8]) -> anyhow::Result<ParsedHeader<'_>> {
     let rest = data
         .strip_prefix(MAGIC)
         .ok_or_else(|| anyhow::anyhow!("invalid bundle magic"))?;
@@ -216,11 +235,19 @@ fn parse_header(data: &[u8]) -> anyhow::Result<(Manifest, &[u8])> {
     );
 
     validate_manifest(&manifest)?;
-    Ok((manifest, compressed))
+    Ok(ParsedHeader {
+        manifest,
+        manifest_sha256: sha256_hex(manifest_bytes),
+        compressed,
+    })
 }
 
 /// Decompresses and SHA-256 verifies a bundle payload whose manifest was already validated.
-fn decode_payload(manifest: Manifest, compressed: &[u8]) -> anyhow::Result<Bundle> {
+fn decode_payload(
+    manifest: Manifest,
+    manifest_sha256: String,
+    compressed: &[u8],
+) -> anyhow::Result<Bundle> {
     let limit = manifest.payload_size.min(MAX_PAYLOAD_BYTES);
     let decoder =
         zstd::stream::read::Decoder::new(compressed).context("initializing bundle zstd decoder")?;
@@ -245,37 +272,37 @@ fn decode_payload(manifest: Manifest, compressed: &[u8]) -> anyhow::Result<Bundl
 
     Ok(Bundle {
         manifest,
+        manifest_sha256,
         payload: Bytes::from(payload),
     })
 }
 
 /// Decodes and verifies a binary bundle, returning its manifest and uncompressed payload.
 pub fn decode(data: &[u8]) -> anyhow::Result<Bundle> {
-    let (manifest, compressed) = parse_header(data)?;
-    decode_payload(manifest, compressed)
+    let header = parse_header(data)?;
+    decode_payload(header.manifest, header.manifest_sha256, header.compressed)
 }
 
 /// Extracts an encoded bundle into `<dest>/<hash16>`.
 /// Reuses an existing extraction when the manifest header validates and the config file exists.
 /// On a miss, decodes the payload into a staging directory and publishes it with `rename`.
 pub fn extract_to_dir(data: &[u8], dest: &Path) -> anyhow::Result<ExtractedBundle> {
-    let (manifest, compressed) = parse_header(data)?;
+    let header = parse_header(data)?;
     fs::create_dir_all(dest)
         .with_context(|| format!("creating extract directory {}", dest.display()))?;
 
-    let id = bundle_identity_hash(&manifest)?;
-    let target_root = dest.join(&id[..16]);
+    let target_root = dest.join(&header.manifest_sha256[..16]);
     let make_extracted = |root: PathBuf, m: &Manifest| ExtractedBundle {
         config: root.join(&m.config),
         php_ini: m.php_ini.as_ref().map(|p| root.join(p)),
         root,
     };
 
-    if target_root.join(&manifest.config).is_file() {
-        return Ok(make_extracted(target_root, &manifest));
+    if target_root.join(&header.manifest.config).is_file() {
+        return Ok(make_extracted(target_root, &header.manifest));
     }
 
-    let bundle = decode_payload(manifest, compressed)?;
+    let bundle = decode_payload(header.manifest, header.manifest_sha256, header.compressed)?;
 
     let ((), mut guard) = temp::create_unique(dest, ".tmp-", "", true, |candidate| {
         DirBuilder::new().mode(0o700).create(candidate)
@@ -356,11 +383,6 @@ pub fn extract_to_dir(data: &[u8], dest: &Path) -> anyhow::Result<ExtractedBundl
             )
         }),
     }
-}
-
-pub(crate) fn bundle_identity_hash(manifest: &Manifest) -> anyhow::Result<String> {
-    let json = serde_json::to_vec(manifest).context("hashing bundle manifest")?;
-    Ok(sha256_hex(&json))
 }
 
 fn check_portable_relative(raw: &str, label: &str) -> anyhow::Result<()> {
@@ -579,7 +601,7 @@ struct RawEntry {
 }
 
 enum RawKind {
-    File(PathBuf),
+    File { path: PathBuf, size: u64 },
     Dir,
     Symlink(String),
 }
@@ -661,7 +683,10 @@ fn collect_dir(
         } else if ft.is_file() {
             out.push(RawEntry {
                 rel,
-                kind: RawKind::File(fs_path),
+                kind: RawKind::File {
+                    path: fs_path,
+                    size: meta.len(),
+                },
                 mode,
                 mtime,
             });
@@ -1066,16 +1091,32 @@ mod tests {
         ];
         for case in cases {
             match (parse_header(&case.raw), case.want_err) {
-                (Ok((parsed, _)), None) => {
-                    assert_eq!(parsed, manifest, "{}", case.name);
+                (Ok(parsed), None) => {
+                    assert_eq!(parsed.manifest, manifest, "{}", case.name);
+                    assert_eq!(
+                        parsed.manifest_sha256,
+                        sha256_hex(&serde_json::to_vec(&manifest).unwrap()),
+                        "{}",
+                        case.name
+                    );
                 }
                 (Err(err), Some(needle)) => assert!(
                     err.to_string().contains(needle),
                     "{}: expected {needle:?}, got {err}",
                     case.name
                 ),
-                (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
+                (Ok(_), Some(needle)) => {
+                    panic!("{}: expected error {needle:?}, got Ok", case.name)
+                }
+                (Err(err), None) => panic!("{}: unexpected error: {err}", case.name),
             }
         }
+    }
+
+    #[test]
+    fn check_payload_limit_enforces_cap() {
+        assert_eq!(check_payload_limit(100, 24, 124).unwrap(), 124);
+        assert!(check_payload_limit(100, 25, 124).is_err());
+        assert!(check_payload_limit(u64::MAX, 1, u64::MAX).is_err());
     }
 }
