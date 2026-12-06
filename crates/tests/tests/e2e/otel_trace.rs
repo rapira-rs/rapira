@@ -377,7 +377,7 @@ fn otel_grpc_trace_continuity_streaming_errors_and_health() {
         ("baggage", CLIENT_BAGGAGE),
     ];
 
-    let (unary_seen, stream_seen, peer_port) = rt.block_on(async {
+    let (unary_seen, stream_seen, connect_seen, peer_port) = rt.block_on(async {
         let mut conn = Conn::open(&addr, Wire::H2).await.expect("connect h2");
         let peer_port = conn.peer.map(|p| i64::from(p.port()));
 
@@ -435,7 +435,48 @@ fn otel_grpc_trace_continuity_streaming_errors_and_health() {
         .expect("health check");
         assert_eq!(health_resp.grpc_status(), Some("0"));
 
-        (unary_seen, stream_seen, peer_port)
+        let mut h1 = Conn::open(&addr, Wire::Http1).await.expect("connect http1");
+        let connect_headers = [
+            ("content-type", "application/json"),
+            ("connect-protocol-version", "1"),
+            ("traceparent", CLIENT_TRACEPARENT),
+            ("tracestate", CLIENT_TRACESTATE),
+            ("baggage", CLIENT_BAGGAGE),
+        ];
+        let connect_ok = tokio::time::timeout(
+            Duration::from_secs(10),
+            h1.send(
+                http::Method::POST,
+                ECHO_PATH,
+                &connect_headers,
+                br#"{"text":"ok"}"#,
+            ),
+        )
+        .await
+        .expect("connect ok timeout")
+        .expect("connect ok");
+        assert_eq!(connect_ok.status, 200);
+        let connect_outer: Value = serde_json::from_slice(&connect_ok.body).unwrap();
+        let connect_seen: Value =
+            serde_json::from_str(connect_outer["text"].as_str().unwrap()).unwrap();
+
+        let connect_err = tokio::time::timeout(
+            Duration::from_secs(10),
+            h1.send(
+                http::Method::POST,
+                ECHO_PATH,
+                &connect_headers,
+                br#"{"text":"fail-internal"}"#,
+            ),
+        )
+        .await
+        .expect("connect err timeout")
+        .expect("connect err");
+        assert_eq!(connect_err.status, 500);
+        let connect_err_json: Value = serde_json::from_slice(&connect_err.body).unwrap();
+        assert_eq!(connect_err_json["code"], "internal");
+
+        (unary_seen, stream_seen, connect_seen, peer_port)
     });
 
     let unary_host_sid =
@@ -447,10 +488,17 @@ fn otel_grpc_trace_continuity_streaming_errors_and_health() {
     assert_eq!(unary_seen["baggage"], serde_json::json!([CLIENT_BAGGAGE]));
     let stream_host_sid =
         assert_replaced_traceparent(stream_seen["traceparent"][0].as_str().unwrap(), "01");
+    let connect_host_sid =
+        assert_replaced_traceparent(connect_seen["traceparent"][0].as_str().unwrap(), "01");
+    assert_eq!(
+        connect_seen["tracestate"],
+        serde_json::json!([CLIENT_TRACESTATE])
+    );
+    assert_eq!(connect_seen["baggage"], serde_json::json!([CLIENT_BAGGAGE]));
 
-    let exports = wait_spans(&srv, &collector, 8);
+    let exports = wait_spans(&srv, &collector, 12);
     let echo_spans = find_spans(&exports, "rapira.test.v1.EchoService/Echo");
-    assert_eq!(echo_spans.len(), 3, "expected 3 unary Echo host spans");
+    assert_eq!(echo_spans.len(), 5, "expected 5 unary Echo host spans");
 
     let ok_echo = echo_spans
         .iter()
@@ -503,6 +551,55 @@ fn otel_grpc_trace_continuity_streaming_errors_and_health() {
             .any(|(_, _, sp)| sp.parent_span_id == ok_echo.span_id)
     );
 
+    let connect_ok_span = echo_spans
+        .iter()
+        .find(|(_, _, sp)| sp.span_id == hex_bytes(&connect_host_sid))
+        .expect("Connect ok Echo span")
+        .2;
+    assert_eq!(
+        attrs_map(&connect_ok_span.attributes).get("rpc.system.name"),
+        Some(&ProtoValue::StringValue("connectrpc".to_owned()))
+    );
+    assert_eq!(
+        attrs_map(&connect_ok_span.attributes).get("rpc.method"),
+        Some(&ProtoValue::StringValue(
+            "rapira.test.v1.EchoService/Echo".to_owned()
+        ))
+    );
+    assert_eq!(
+        attrs_map(&connect_ok_span.attributes).get("rpc.response.status_code"),
+        Some(&ProtoValue::StringValue("ok".to_owned()))
+    );
+    assert_eq!(
+        connect_ok_span.status.as_ref().unwrap().code,
+        status::StatusCode::Unset as i32
+    );
+    assert!(
+        php_unaries
+            .iter()
+            .any(|(_, _, sp)| sp.parent_span_id == connect_ok_span.span_id)
+    );
+
+    let connect_int_span = echo_spans
+        .iter()
+        .find(|(_, _, sp)| {
+            attrs_map(&sp.attributes).get("rpc.response.status_code")
+                == Some(&ProtoValue::StringValue("internal".to_owned()))
+        })
+        .expect("Connect internal Echo span")
+        .2;
+    assert_eq!(
+        attrs_map(&connect_int_span.attributes).get("rpc.system.name"),
+        Some(&ProtoValue::StringValue("connectrpc".to_owned()))
+    );
+    assert_eq!(
+        attrs_map(&connect_int_span.attributes).get("error.type"),
+        Some(&ProtoValue::StringValue("internal".to_owned()))
+    );
+    let connect_int_status = connect_int_span.status.as_ref().unwrap();
+    assert_eq!(connect_int_status.code, status::StatusCode::Error as i32);
+    assert_eq!(connect_int_status.message, "boom");
+
     let int_echo = echo_spans
         .iter()
         .find(|(_, _, sp)| {
@@ -546,9 +643,47 @@ fn otel_grpc_trace_continuity_streaming_errors_and_health() {
     let (_, _, watch_child) = find_span(&exports, "php.grpc.stream");
     assert_eq!(watch_child.parent_span_id, watch_host.span_id);
 
-    // Health check adds zero spans, leaving the total count at 8.
+    // Health check adds zero spans, leaving the total count at 12.
     srv.stop();
-    assert_eq!(collector.span_count(), 8);
+    assert_eq!(collector.span_count(), 12);
+
+    // always_off replaces traceparent with -00 and exports zero gRPC spans.
+    let always_off_collector = MockCollector::start(CollectorProto::Http);
+    let mut always_off_srv = Spawn::grpc(fixture("otel/grpc.php"))
+        .env("OTEL_BSP_SCHEDULE_DELAY", "100")
+        .env("OTEL_TRACES_SAMPLER", "always_off")
+        .toml(&format!(
+            "[otel]\nendpoint = \"http://{}\"\n",
+            always_off_collector.addr
+        ))
+        .spawn();
+    let always_off_addr = always_off_srv.grpc.clone().expect("grpc listener");
+    let always_off_seen = rt.block_on(async {
+        let mut conn = Conn::open(&always_off_addr, Wire::H2)
+            .await
+            .expect("connect always_off h2");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(10),
+            conn.grpc(ECHO_PATH, &md, &encode_echo_req("ok")),
+        )
+        .await
+        .expect("always_off unary timeout")
+        .expect("always_off unary echo");
+        assert_eq!(resp.grpc_status(), Some("0"));
+        let envs = envelopes(&resp.body);
+        serde_json::from_str::<Value>(&decode_echo_text(&envs[0].message)).unwrap()
+    });
+    assert_replaced_traceparent(always_off_seen["traceparent"][0].as_str().unwrap(), "00");
+    assert_eq!(
+        always_off_seen["tracestate"],
+        serde_json::json!([CLIENT_TRACESTATE])
+    );
+    assert_eq!(
+        always_off_seen["baggage"],
+        serde_json::json!([CLIENT_BAGGAGE])
+    );
+    always_off_srv.stop();
+    assert_eq!(always_off_collector.span_count(), 0);
 
     // Disabled OTel on gRPC passes client traceparent unchanged.
     let disabled_srv = Spawn::grpc(fixture("otel/grpc.php")).spawn();
