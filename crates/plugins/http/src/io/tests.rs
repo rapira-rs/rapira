@@ -490,14 +490,14 @@ async fn track_body_and_request_scope_lifecycle() {
                 "{}: armed slot waits for socket flush or error",
                 case.name
             );
-            phase.cancel_pending();
+            phase.cancel_pending("test", "test");
             assert!(
                 slot.is_cancelled(),
                 "{}: cancel_pending must cancel armed slot",
                 case.name
             );
         } else {
-            phase.cancel_pending();
+            phase.cancel_pending("test", "test");
             assert_eq!(
                 slot.is_cancelled(),
                 case.want_cancelled_without_flush,
