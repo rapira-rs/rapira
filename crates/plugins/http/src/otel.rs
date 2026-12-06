@@ -1,12 +1,15 @@
 //! Host HTTP server span lifecycle and W3C `traceparent` replacement.
 
+use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::str::FromStr as _;
+use std::sync::Arc;
 
 use http::uri::Authority;
-use http::{HeaderMap, Method, StatusCode, Version, header, request::Parts};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts};
 use rapira_http_middleware::PeerAddr;
-use rapira_otel::opentelemetry::KeyValue;
 use rapira_otel::opentelemetry::trace::{Span as _, SpanBuilder, SpanKind, Status, Tracer as _};
+use rapira_otel::opentelemetry::{KeyValue, StringValue};
 use rapira_otel::opentelemetry_sdk::trace::{SdkTracer, Span};
 use rapira_otel::opentelemetry_semantic_conventions::trace::{
     CLIENT_ADDRESS, CLIENT_PORT, ERROR_TYPE, HTTP_REQUEST_METHOD, HTTP_REQUEST_METHOD_ORIGINAL,
@@ -15,6 +18,90 @@ use rapira_otel::opentelemetry_semantic_conventions::trace::{
 };
 
 use crate::Config;
+
+/// Per-shard OpenTelemetry server defaults with a shard-local refcounted server name.
+pub(crate) struct OtelShard {
+    server_name: StringValue,
+    server_port: u16,
+}
+
+impl OtelShard {
+    pub(crate) fn new(cfg: &Config) -> Self {
+        Self {
+            server_name: StringValue::from(Arc::<str>::from(cfg.server_name.as_str())),
+            server_port: cfg.server_port,
+        }
+    }
+}
+
+struct CachedHost {
+    raw: Box<[u8]>,
+    addr: StringValue,
+    port: i64,
+}
+
+/// `!Send` per-connection cache for repeated OpenTelemetry peer and `Host` attributes.
+pub(crate) struct ConnCache {
+    client: OnceCell<Option<(StringValue, i64)>>,
+    last_host: RefCell<Option<CachedHost>>,
+}
+
+impl ConnCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            client: OnceCell::new(),
+            last_host: RefCell::new(None),
+        }
+    }
+
+    fn client_address_port(&self, remote: &PeerAddr) -> Option<(StringValue, i64)> {
+        self.client
+            .get_or_init(|| match remote {
+                PeerAddr::Inet(sa) => {
+                    let ip: Arc<str> = Arc::from(sa.ip().to_string());
+                    Some((StringValue::from(ip), i64::from(sa.port())))
+                }
+                PeerAddr::Unix(_) => None,
+            })
+            .clone()
+    }
+
+    fn server_address_port(
+        &self,
+        headers: &HeaderMap,
+        uri_authority: Option<&Authority>,
+        shard: &OtelShard,
+    ) -> (StringValue, i64) {
+        let mut hosts = headers.get_all(header::HOST).iter();
+        if let (Some(h), None) = (hosts.next(), hosts.next()) {
+            let raw = h.as_bytes();
+            if let Some(cached) = self.last_host.borrow().as_ref()
+                && cached.raw.as_ref() == raw
+            {
+                return (cached.addr.clone(), cached.port);
+            }
+            if let Some((host, port)) = parse_host_header(h, shard.server_port) {
+                let addr = StringValue::from(Arc::<str>::from(host.as_ref()));
+                *self.last_host.borrow_mut() = Some(CachedHost {
+                    raw: Box::from(raw),
+                    addr: addr.clone(),
+                    port,
+                });
+                return (addr, port);
+            }
+        }
+
+        if let Some(auth) = uri_authority {
+            let host = auth.host().trim_start_matches('[').trim_end_matches(']');
+            if !host.is_empty() {
+                let port = auth.port_u16().unwrap_or(shard.server_port);
+                return (StringValue::from(host.to_owned()), i64::from(port));
+            }
+        }
+
+        (shard.server_name.clone(), i64::from(shard.server_port))
+    }
+}
 
 /// Tracks the active server span for one HTTP request through flush or failure.
 pub(crate) struct HttpSpan {
@@ -58,7 +145,8 @@ pub(crate) fn start_request(
     tracer: &SdkTracer,
     parts: &mut Parts,
     remote: &PeerAddr,
-    cfg: &Config,
+    conn_cache: &ConnCache,
+    shard: &OtelShard,
 ) -> Option<HttpSpan> {
     let parent_cx = rapira_otel::extract_parent(&parts.headers);
     let canonical_method = known_method(&parts.method);
@@ -93,18 +181,14 @@ pub(crate) fn start_request(
         protocol_version(parts.version),
     ));
 
-    let (server_addr, server_port) = server_address_port(
-        &parts.headers,
-        parts.uri.authority(),
-        &cfg.server_name,
-        cfg.server_port,
-    );
+    let (server_addr, server_port) =
+        conn_cache.server_address_port(&parts.headers, parts.uri.authority(), shard);
     span.set_attribute(KeyValue::new(SERVER_ADDRESS, server_addr));
     span.set_attribute(KeyValue::new(SERVER_PORT, server_port));
 
-    if let PeerAddr::Inet(sa) = remote {
-        span.set_attribute(KeyValue::new(CLIENT_ADDRESS, sa.ip().to_string()));
-        span.set_attribute(KeyValue::new(CLIENT_PORT, i64::from(sa.port())));
+    if let Some((client_addr, client_port)) = conn_cache.client_address_port(remote) {
+        span.set_attribute(KeyValue::new(CLIENT_ADDRESS, client_addr));
+        span.set_attribute(KeyValue::new(CLIENT_PORT, client_port));
     }
     if let Some(ua) = parts
         .headers
@@ -154,6 +238,20 @@ fn protocol_version(version: Version) -> &'static str {
     }
 }
 
+fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<(Cow<'_, str>, i64)> {
+    let s = h.to_str().ok()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let auth = Authority::from_str(s).ok()?;
+    let host = auth.host().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    let port = auth.port_u16().unwrap_or(cfg_port);
+    Some((Cow::Owned(host.to_owned()), i64::from(port)))
+}
+
 pub fn server_address_port(
     headers: &HeaderMap,
     uri_authority: Option<&Authority>,
@@ -161,17 +259,13 @@ pub fn server_address_port(
     cfg_port: u16,
 ) -> (String, i64) {
     let mut hosts = headers.get_all(header::HOST).iter();
-    let header_authority = match (hosts.next(), hosts.next()) {
-        (Some(h), None) => h
-            .to_str()
-            .ok()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| Authority::from_str(s).ok()),
-        _ => None,
-    };
+    if let (Some(h), None) = (hosts.next(), hosts.next())
+        && let Some((host, port)) = parse_host_header(h, cfg_port)
+    {
+        return (host.into_owned(), port);
+    }
 
-    if let Some(auth) = header_authority.as_ref().or(uri_authority) {
+    if let Some(auth) = uri_authority {
         let host = auth.host().trim_start_matches('[').trim_end_matches(']');
         if !host.is_empty() {
             let port = auth.port_u16().unwrap_or(cfg_port);
@@ -302,5 +396,116 @@ mod tests {
             assert_eq!(addr, case.want_addr, "{}", case.name);
             assert_eq!(port, case.want_port, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn conn_cache_caches_host_and_client_attributes() {
+        use rapira_net::ListenAddr;
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        let cfg = Config {
+            listen: ListenAddr::Tcp(([127, 0, 0, 1], 8000).into()),
+            server_name: "configured.local".to_owned(),
+            server_port: 8000,
+            max_body_size: 1024,
+            superglobals: false,
+            write_timeout: Duration::from_secs(1),
+            keepalive_timeout: Duration::from_secs(1),
+            middleware: Vec::new(),
+            uploads: None,
+            sendfile_root: PathBuf::new(),
+        };
+        let shard = OtelShard::new(&cfg);
+        let cache = ConnCache::new();
+
+        struct Step {
+            name: &'static str,
+            hosts: &'static [&'static str],
+            uri_auth: Option<&'static str>,
+            want_addr: &'static str,
+            want_port: i64,
+            want_cached_raw: Option<&'static [u8]>,
+        }
+        let steps = [
+            Step {
+                name: "initial valid Host populates cache",
+                hosts: &["one.example:8080"],
+                uri_auth: None,
+                want_addr: "one.example",
+                want_port: 8080,
+                want_cached_raw: Some(b"one.example:8080"),
+            },
+            Step {
+                name: "repeated Host hits cache",
+                hosts: &["one.example:8080"],
+                uri_auth: None,
+                want_addr: "one.example",
+                want_port: 8080,
+                want_cached_raw: Some(b"one.example:8080"),
+            },
+            Step {
+                name: "invalid Host falls back to uri_authority without poisoning cache",
+                hosts: &["bad host!"],
+                uri_auth: Some("fallback.internal:7000"),
+                want_addr: "fallback.internal",
+                want_port: 7000,
+                want_cached_raw: Some(b"one.example:8080"),
+            },
+            Step {
+                name: "duplicate Host falls back to shard default without poisoning cache",
+                hosts: &["a.test", "b.test"],
+                uri_auth: None,
+                want_addr: "configured.local",
+                want_port: 8000,
+                want_cached_raw: Some(b"one.example:8080"),
+            },
+            Step {
+                name: "new valid Host replaces cached entry",
+                hosts: &["two.example:9090"],
+                uri_auth: None,
+                want_addr: "two.example",
+                want_port: 9090,
+                want_cached_raw: Some(b"two.example:9090"),
+            },
+        ];
+
+        for step in steps {
+            let mut headers = HeaderMap::new();
+            for &h in step.hosts {
+                headers.append(header::HOST, h.parse().unwrap());
+            }
+            let uri_auth = step.uri_auth.map(|s| Authority::from_str(s).unwrap());
+            let (addr, port) = cache.server_address_port(&headers, uri_auth.as_ref(), &shard);
+            assert_eq!(addr.as_str(), step.want_addr, "{}", step.name);
+            assert_eq!(port, step.want_port, "{}", step.name);
+            assert_eq!(
+                cache.last_host.borrow().as_ref().map(|c| c.raw.as_ref()),
+                step.want_cached_raw,
+                "{}",
+                step.name
+            );
+        }
+
+        let inet_remote = PeerAddr::Inet(([10, 0, 0, 5], 54321).into());
+        assert_eq!(
+            cache
+                .client_address_port(&inet_remote)
+                .map(|(a, p)| (a.as_str().to_owned(), p)),
+            Some(("10.0.0.5".to_owned(), 54321))
+        );
+        // Repeat call reuses cached OnceCell entry.
+        assert_eq!(
+            cache
+                .client_address_port(&PeerAddr::Unix(None))
+                .map(|(a, p)| (a.as_str().to_owned(), p)),
+            Some(("10.0.0.5".to_owned(), 54321))
+        );
+        let unix_cache = ConnCache::new();
+        assert!(
+            unix_cache
+                .client_address_port(&PeerAddr::Unix(None))
+                .is_none()
+        );
     }
 }

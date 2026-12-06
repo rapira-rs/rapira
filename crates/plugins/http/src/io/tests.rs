@@ -568,11 +568,14 @@ fn test_http_span(tracer: &SdkTracer) -> crate::otel::HttpSpan {
         .body(())
         .unwrap()
         .into_parts();
+    let conn_cache = crate::otel::ConnCache::new();
+    let shard = crate::otel::OtelShard::new(&cfg);
     crate::otel::start_request(
         tracer,
         &mut parts,
         &PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
-        &cfg,
+        &conn_cache,
+        &shard,
     )
     .expect("AlwaysOn sampler must record")
 }

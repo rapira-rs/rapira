@@ -48,6 +48,7 @@ pub(crate) struct Shared {
 /// `!Send` state owned by one `LocalSet` IO shard to avoid cross-core atomics and `watch` mutexes.
 pub(crate) struct ShardState {
     pub shared: Arc<Shared>,
+    pub otel: crate::otel::OtelShard,
     pub inflight: Rc<LocalInflight>,
     local_open: Cell<usize>,
     draining: Cell<bool>,
@@ -74,6 +75,7 @@ impl ShardState {
 pub(crate) struct ConnCtx {
     pub shard: Rc<ShardState>,
     pub phase: Rc<ConnPhase>,
+    pub otel: crate::otel::ConnCache,
     pub remote: PeerAddr,
     pub server: PeerAddr,
 }
@@ -87,9 +89,13 @@ async fn handle_request(
     let shared = &conn.shard.shared;
     if let Some(tracer) = &shared.tracer {
         let (mut parts, body) = req.into_parts();
-        if let Some(span) =
-            crate::otel::start_request(tracer, &mut parts, &conn.remote, &shared.cfg)
-        {
+        if let Some(span) = crate::otel::start_request(
+            tracer,
+            &mut parts,
+            &conn.remote,
+            &conn.otel,
+            &conn.shard.otel,
+        ) {
             scope.attach_span(span);
         }
         req = HttpRequest::from_parts(parts, body);
@@ -239,8 +245,10 @@ fn run_shard(
         ListenAddr::Tcp(_) => None,
     };
 
+    let otel = crate::otel::OtelShard::new(&shared.cfg);
     let shard_state = Rc::new(ShardState {
         shared,
+        otel,
         inflight: Rc::new(LocalInflight::new(inflight_atomic)),
         local_open: Cell::new(0),
         draining: Cell::new(false),
@@ -327,6 +335,7 @@ fn spawn_shard_conn(
     let conn = Rc::new(ConnCtx {
         shard: Rc::clone(shard_state),
         phase: Rc::clone(&phase),
+        otel: crate::otel::ConnCache::new(),
         remote,
         server,
     });
