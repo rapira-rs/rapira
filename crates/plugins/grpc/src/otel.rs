@@ -4,14 +4,30 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use connectrpc::{ConnectError, ErrorCode, Protocol, RequestContext};
-use rapira_otel::opentelemetry::KeyValue;
 use rapira_otel::opentelemetry::trace::{Span as _, SpanBuilder, SpanKind, Status, Tracer as _};
+use rapira_otel::opentelemetry::{KeyValue, StringValue};
 use rapira_otel::opentelemetry_sdk::trace::{SdkTracer, Span};
 use rapira_otel::opentelemetry_semantic_conventions::trace::{
     CLIENT_ADDRESS, CLIENT_PORT, ERROR_TYPE, RPC_METHOD, RPC_RESPONSE_STATUS_CODE, RPC_SYSTEM_NAME,
     SERVER_ADDRESS, SERVER_PORT,
 };
 use rapira_sapi::Addr;
+
+/// Pre-formatted TCP listener endpoint cached once at startup for OTel span attributes.
+#[derive(Clone)]
+pub(crate) struct ServerEndpoint {
+    pub(crate) addr: StringValue,
+    pub(crate) port: i64,
+}
+
+impl ServerEndpoint {
+    pub(crate) fn from_addr(sa: SocketAddr) -> Self {
+        Self {
+            addr: StringValue::from(sa.ip().to_string()),
+            port: i64::from(sa.port()),
+        }
+    }
+}
 
 /// Tracks the active server span for one unary or server-streaming RPC call.
 pub(crate) struct GrpcSpan {
@@ -26,7 +42,7 @@ impl GrpcSpan {
         tracer: Option<&SdkTracer>,
         path: &str,
         ctx: &mut RequestContext,
-        server_addr: Option<SocketAddr>,
+        server_addr: Option<&ServerEndpoint>,
     ) -> Self {
         let protocol = ctx.protocol().unwrap_or(Protocol::Connect);
         let until = ctx.deadline();
@@ -55,9 +71,9 @@ impl GrpcSpan {
 
         span.set_attribute(KeyValue::new(RPC_SYSTEM_NAME, system_name(protocol)));
         span.set_attribute(KeyValue::new(RPC_METHOD, rpc_method.to_owned()));
-        if let Some(sa) = server_addr {
-            span.set_attribute(KeyValue::new(SERVER_ADDRESS, sa.ip().to_string()));
-            span.set_attribute(KeyValue::new(SERVER_PORT, i64::from(sa.port())));
+        if let Some(ep) = server_addr {
+            span.set_attribute(KeyValue::new(SERVER_ADDRESS, ep.addr.clone()));
+            span.set_attribute(KeyValue::new(SERVER_PORT, ep.port));
         }
         if let Some(Addr::Inet(sa)) = ctx.extensions().get::<Addr>() {
             span.set_attribute(KeyValue::new(CLIENT_ADDRESS, sa.ip().to_string()));
@@ -471,11 +487,12 @@ mod tests {
                 .with_protocol(Some(case.protocol))
                 .with_deadline(deadline);
 
+            let ep = ServerEndpoint::from_addr(([127, 0, 0, 1], 9000).into());
             let span = GrpcSpan::start(
                 Some(&tracer),
                 "/rapira.test.v1.EchoService/Echo",
                 &mut ctx,
-                Some(([127, 0, 0, 1], 9000).into()),
+                Some(&ep),
             );
 
             let got_tp = ctx.header("traceparent").unwrap().to_str().unwrap();
