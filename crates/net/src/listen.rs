@@ -85,8 +85,8 @@ fn bind_unix(path: &Path) -> anyhow::Result<PreparedListener> {
     socket
         .bind(&SockAddr::unix(path)?)
         .with_context(|| format!("bind unix:{}", path.display()))?;
-    socket.listen(LISTEN_BACKLOG)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    socket.listen(LISTEN_BACKLOG)?;
     socket.set_nonblocking(true)?;
     let addr = ListenAddr::Unix(path.to_owned());
     Ok(PreparedListener {

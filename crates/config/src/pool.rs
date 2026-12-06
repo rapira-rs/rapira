@@ -18,7 +18,7 @@ pub struct PoolSettings {
     pub max_requests: u64,
     /// Consecutive boot failures before the server exits if the pool never served. Zero permits unlimited retries.
     pub max_boot_failures: u32,
-    /// Wall-clock limit of one request. The clock starts again at each pull that reaches the intake, also when the pull finds no unit. Time in the intake does not count. Zero disables the limit.
+    /// Wall-clock limit of one request. The clock starts again at each pull that reaches the intake, even when the pull finds no unit. Time in the intake does not count. Zero disables the limit.
     pub request_terminate_timeout: Duration,
     /// The clock that PHP's `max_execution_time` uses. It has an effect only on Linux with a PHP build that has per-thread execution timers.
     pub execution_clock: ExecutionClock,
