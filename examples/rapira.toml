@@ -84,7 +84,7 @@ workers = 16                  # PHP interpreter threads; defaults to the CPU cou
 # [otel]
 # endpoint = "http://127.0.0.1:4318" # OTLP endpoint URL; or set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT
 # protocol = "http/protobuf"  # "http/protobuf" (the default) | "http/json" | "grpc"
-# service_name = "rapira"     # overrides OTEL_SERVICE_NAME; defaults to "rapira"
+# service_name = "rapira"     # overrides OTEL_SERVICE_NAME; defaults to "unknown_service:rapira"
 # [otel.headers]
 # authorization = "Bearer ..."
 
