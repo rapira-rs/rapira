@@ -224,6 +224,9 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
         scope = scope.with_attributes(scope_attrs);
     }
 
+    let start_time = nanos_to_system_time(raw.start_time_ns);
+    let end_time = nanos_to_system_time(raw.end_time_ns).max(start_time);
+
     Ok(SpanData {
         span_context,
         parent_span_id,
@@ -236,8 +239,8 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
             RawSpanKind::Consumer => SpanKind::Consumer,
         },
         name: lossy_string(&raw.name).into(),
-        start_time: nanos_to_system_time(raw.start_time_ns),
-        end_time: nanos_to_system_time(raw.end_time_ns),
+        start_time,
+        end_time,
         attributes,
         dropped_attributes_count,
         events,
@@ -707,6 +710,49 @@ mod tests {
         };
         let err_span = normalize_span(err_raw).unwrap();
         assert_eq!(err_span.status, Status::error("boom\u{FFFD}"));
+    }
+
+    #[test]
+    fn inverted_timestamps_clamp_end_to_start() {
+        struct Case {
+            name: &'static str,
+            start_ns: i64,
+            end_ns: i64,
+            want_start: SystemTime,
+            want_end: SystemTime,
+        }
+        let cases = [
+            Case {
+                name: "end earlier than start clamps to start",
+                start_ns: 5_000,
+                end_ns: 1_000,
+                want_start: UNIX_EPOCH + Duration::from_nanos(5_000),
+                want_end: UNIX_EPOCH + Duration::from_nanos(5_000),
+            },
+            Case {
+                name: "negative end after positive start clamps to start",
+                start_ns: 1_000,
+                end_ns: -1,
+                want_start: UNIX_EPOCH + Duration::from_nanos(1_000),
+                want_end: UNIX_EPOCH + Duration::from_nanos(1_000),
+            },
+            Case {
+                name: "negative start and positive end stay ordered",
+                start_ns: -5,
+                end_ns: 2_000,
+                want_start: UNIX_EPOCH,
+                want_end: UNIX_EPOCH + Duration::from_nanos(2_000),
+            },
+        ];
+
+        for case in cases {
+            let mut raw = base_span();
+            raw.start_time_ns = case.start_ns;
+            raw.end_time_ns = case.end_ns;
+            let span = normalize_span(raw).unwrap();
+            assert_eq!(span.start_time, case.want_start, "{}", case.name);
+            assert_eq!(span.end_time, case.want_end, "{}", case.name);
+        }
     }
 
     #[test]

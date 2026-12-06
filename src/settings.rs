@@ -61,7 +61,7 @@ pub(crate) fn settings(file: FileConfig, dir: &Path) -> anyhow::Result<Settings>
         .observability
         .map(|section| rapira_observability::config::resolve(section, dir))
         .transpose()?;
-    let otel = rapira_otel::config::resolve(file.otel, dir)?;
+    let otel = rapira_otel::config::resolve(file.otel)?;
     let server = resolve_server(file.server, dir)?;
     let log = resolve_log(file.log)?;
 

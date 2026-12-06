@@ -1,23 +1,20 @@
 //! OpenTelemetry SDK runtime, shared async `BatchSpanProcessor`, and OTLP exporter setup.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use opentelemetry::Context as OtelContext;
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry::{Context as OtelContext, KeyValue};
-use opentelemetry_otlp::{
-    Compression as OtlpCompression, WithExportConfig, WithHttpConfig, WithTonicConfig,
-};
+use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanData, SpanProcessor};
 
-use crate::config::{Compression, Protocol, Settings};
+use crate::config::{Protocol, Settings};
 
 /// Shares one `BatchSpanProcessor` between `SdkTracerProvider` and PHP span export.
 ///
@@ -70,7 +67,6 @@ impl SpanSink {
 pub struct Otel {
     provider: SdkTracerProvider,
     sink: Arc<SpanSink>,
-    propagate_tracecontext: bool,
 }
 
 impl Otel {
@@ -80,43 +76,28 @@ impl Otel {
         let _guard = rt.enter();
 
         let resource = build_resource(settings);
-        let batch_cfg = settings.batch.to_sdk();
         let exporter = match settings.protocol {
             Protocol::HttpProtobuf | Protocol::HttpJson => build_http_exporter(settings)?,
             Protocol::Grpc => build_grpc_exporter(settings)?,
         };
         let mut processor =
-            BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio)
-                .with_batch_config(batch_cfg)
-                .build();
+            BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio).build();
         processor.set_resource(&resource);
         let processor: Arc<dyn SpanProcessor> = Arc::new(processor);
 
-        Ok(Arc::new(Self::from_processor(
-            settings, resource, processor,
-        )))
+        Ok(Arc::new(Self::from_processor(resource, processor)))
     }
 
-    fn from_processor(
-        settings: &Settings,
-        resource: Resource,
-        processor: Arc<dyn SpanProcessor>,
-    ) -> Self {
+    fn from_processor(resource: Resource, processor: Arc<dyn SpanProcessor>) -> Self {
         let provider = SdkTracerProvider::builder()
             .with_resource(resource)
-            .with_sampler(settings.sampler.into_sdk())
-            .with_span_limits(settings.span_limits.into())
             .with_span_processor(SharedSpanProcessor(Arc::clone(&processor)))
             .build();
         let sink = Arc::new(SpanSink {
             processor,
             dropped_invalid: AtomicU64::new(0),
         });
-        Self {
-            provider,
-            sink,
-            propagate_tracecontext: settings.propagate_tracecontext,
-        }
+        Self { provider, sink }
     }
 
     /// Returns the tracer used for host HTTP and gRPC spans.
@@ -127,11 +108,6 @@ impl Otel {
     /// Returns the shared PHP span sink.
     pub fn sink(&self) -> Arc<SpanSink> {
         Arc::clone(&self.sink)
-    }
-
-    /// Reports whether W3C `traceparent` extraction and replacement is enabled.
-    pub fn propagate_tracecontext(&self) -> bool {
-        self.propagate_tracecontext
     }
 
     /// Flushes and shuts down the shared processor within `timeout` from outside `rt`.
@@ -159,132 +135,77 @@ impl Otel {
                 }
             },
             Err(err) => {
-                tracing::warn!(target: "otel", "spawning OpenTelemetry shutdown thread failed: {err}");
-                if let Err(err) = self.provider.shutdown() {
-                    tracing::warn!(target: "otel", "OpenTelemetry shutdown failed: {err}");
-                }
+                tracing::warn!(
+                    target: "otel",
+                    "spawning OpenTelemetry shutdown thread failed: {err}"
+                );
             }
         }
     }
 }
 
 fn build_resource(settings: &Settings) -> Resource {
-    Resource::builder_empty()
-        .with_attributes(
-            settings
-                .resource_attrs
-                .iter()
-                .map(|(k, v)| KeyValue::new(k.clone(), v.clone())),
-        )
-        .build()
-}
-
-fn to_otlp_compression(c: Compression) -> Option<OtlpCompression> {
-    match c {
-        Compression::None => None,
-        Compression::Gzip => Some(OtlpCompression::Gzip),
-        Compression::Zstd => Some(OtlpCompression::Zstd),
+    let mut builder = Resource::builder();
+    if let Some(name) = &settings.service_name {
+        builder = builder.with_service_name(name.clone());
     }
-}
-
-fn read_pem(label: &str, path: &Path) -> Result<Vec<u8>> {
-    rapira_bundle::read(path)
-        .with_context(|| format!("reading OpenTelemetry {label} {}", path.display()))
-}
-
-fn build_http_client(settings: &Settings) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(settings.export_timeout);
-    if let Some(ca_path) = &settings.tls.ca_cert {
-        let pem = read_pem("CA certificate", ca_path)?;
-        let certs = reqwest::Certificate::from_pem_bundle(&pem).with_context(|| {
-            format!("parsing OpenTelemetry CA certificate {}", ca_path.display())
-        })?;
-        builder = builder.tls_certs_only(certs);
-    }
-    if let Some((cert_path, key_path)) = &settings.tls.client_identity {
-        let mut combined = read_pem("client certificate", cert_path)?;
-        if !combined.ends_with(b"\n") {
-            combined.push(b'\n');
-        }
-        combined.extend_from_slice(&read_pem("client key", key_path)?);
-        let identity = reqwest::Identity::from_pem(&combined)
-            .context("parsing OpenTelemetry client TLS identity")?;
-        builder = builder.identity(identity);
-    }
-    builder.build().context("building OTLP HTTP client")
+    builder.build()
 }
 
 fn build_http_exporter(settings: &Settings) -> Result<opentelemetry_otlp::SpanExporter> {
-    let client = build_http_client(settings)?;
     let protocol = match settings.protocol {
         Protocol::HttpProtobuf => opentelemetry_otlp::Protocol::HttpBinary,
         Protocol::HttpJson => opentelemetry_otlp::Protocol::HttpJson,
         Protocol::Grpc => unreachable!(),
     };
-    // Match the builder's `"User-Agent"` casing so custom overrides replace the default,
-    // and escape `%` because `WithHttpConfig::with_headers` URL-decodes values.
-    let headers: HashMap<String, String> = settings
-        .headers
-        .iter()
-        .map(|(k, v)| {
-            let key = if k == "user-agent" {
-                "User-Agent".to_owned()
-            } else {
-                k.clone()
-            };
-            (key, v.replace('%', "%25"))
-        })
-        .collect();
     let mut builder = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
-        .with_http_client(client)
-        .with_protocol(protocol)
-        .with_endpoint(&settings.endpoint)
-        .with_timeout(settings.export_timeout)
-        .with_headers(headers);
-    if let Some(comp) = to_otlp_compression(settings.compression) {
-        builder = builder.with_compression(comp);
+        .with_protocol(protocol);
+    if let Some(endpoint) = &settings.endpoint {
+        builder = builder.with_endpoint(endpoint);
+    }
+    if !settings.headers.is_empty() {
+        // Match the builder's `"User-Agent"` casing so overrides replace the default,
+        // and escape `%` because `WithHttpConfig::with_headers` URL-decodes values.
+        let headers: HashMap<String, String> = settings
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                let key = if k == "user-agent" {
+                    "User-Agent".to_owned()
+                } else {
+                    k.clone()
+                };
+                (key, v.replace('%', "%25"))
+            })
+            .collect();
+        builder = builder.with_headers(headers);
     }
     builder.build().context("building OTLP HTTP span exporter")
 }
 
 fn build_grpc_exporter(settings: &Settings) -> Result<opentelemetry_otlp::SpanExporter> {
-    let mut header_map = http::HeaderMap::new();
-    for (k, v) in &settings.headers {
-        let name = http::header::HeaderName::from_bytes(k.as_bytes())
-            .with_context(|| format!("invalid header name `{k}`"))?;
-        let val = http::header::HeaderValue::from_str(v)
-            .with_context(|| format!("invalid header value for `{k}`"))?;
-        header_map.insert(name, val);
+    let mut builder = opentelemetry_otlp::SpanExporter::builder().with_tonic();
+    if let Some(endpoint) = &settings.endpoint {
+        builder = builder.with_endpoint(endpoint);
     }
-    let metadata = opentelemetry_otlp::tonic_types::metadata::MetadataMap::from_headers(header_map);
-    let mut builder = opentelemetry_otlp::SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint(&settings.endpoint)
-        .with_timeout(settings.export_timeout)
-        .with_metadata(metadata);
-    if let Some(comp) = to_otlp_compression(settings.compression) {
-        builder = builder.with_compression(comp);
+    if !settings.headers.is_empty() {
+        let mut header_map = http::HeaderMap::new();
+        for (k, v) in &settings.headers {
+            let name = http::header::HeaderName::from_bytes(k.as_bytes())
+                .with_context(|| format!("invalid header name `{k}`"))?;
+            let val = http::header::HeaderValue::from_str(v)
+                .with_context(|| format!("invalid header value for `{k}`"))?;
+            header_map.insert(name, val);
+        }
+        let metadata =
+            opentelemetry_otlp::tonic_types::metadata::MetadataMap::from_headers(header_map);
+        builder = builder.with_metadata(metadata);
     }
-    if settings.endpoint.starts_with("https://")
-        || settings.tls.ca_cert.is_some()
-        || settings.tls.client_identity.is_some()
-    {
-        use opentelemetry_otlp::tonic_types::transport::{Certificate, ClientTlsConfig, Identity};
+    if settings.grpc_uses_tls {
+        use opentelemetry_otlp::tonic_types::transport::ClientTlsConfig;
 
-        let mut tls = ClientTlsConfig::new();
-        if let Some(ca_path) = &settings.tls.ca_cert {
-            let pem = read_pem("CA certificate", ca_path)?;
-            tls = tls.ca_certificate(Certificate::from_pem(pem));
-        } else {
-            tls = tls.with_native_roots();
-        }
-        if let Some((cert_path, key_path)) = &settings.tls.client_identity {
-            let cert = read_pem("client certificate", cert_path)?;
-            let key = read_pem("client key", key_path)?;
-            tls = tls.identity(Identity::from_pem(cert, key));
-        }
-        builder = builder.with_tls_config(tls);
+        builder = builder.with_tls_config(ClientTlsConfig::new().with_native_roots());
     }
     builder.build().context("building OTLP gRPC span exporter")
 }
@@ -297,26 +218,23 @@ mod tests {
         RawScope, RawSpan, RawSpanKind, RawStatus, RawStatusCode, normalize_span,
     };
     use opentelemetry::trace::{Span as _, Tracer as _};
-    use opentelemetry_sdk::trace::{InMemorySpanExporterBuilder, SpanExporter};
-    use std::path::Path;
+    use opentelemetry_sdk::trace::SpanExporter;
     use std::sync::Mutex;
 
     #[derive(Clone, Debug)]
     struct RecordingExporter {
-        inner: opentelemetry_sdk::trace::InMemorySpanExporter,
         state: Arc<Mutex<RecordedState>>,
     }
 
     #[derive(Default, Debug)]
     struct RecordedState {
         resource_service: Option<String>,
-        snapshot_on_shutdown: Vec<SpanData>,
+        exported: Vec<SpanData>,
     }
 
     impl RecordingExporter {
         fn new() -> Self {
             Self {
-                inner: InMemorySpanExporterBuilder::new().build(),
                 state: Arc::new(Mutex::new(RecordedState::default())),
             }
         }
@@ -324,13 +242,8 @@ mod tests {
 
     impl SpanExporter for RecordingExporter {
         async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.inner.export(batch).await
-        }
-
-        fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-            let spans = self.inner.get_finished_spans().unwrap_or_default();
-            self.state.lock().unwrap().snapshot_on_shutdown = spans;
-            self.inner.shutdown_with_timeout(timeout)
+            self.state.lock().unwrap().exported.extend(batch);
+            Ok(())
         }
 
         fn set_resource(&mut self, resource: &Resource) {
@@ -339,7 +252,6 @@ mod tests {
                 .find(|(k, _)| k.as_str() == "service.name")
                 .map(|(_, v)| v.as_str().into_owned());
             self.state.lock().unwrap().resource_service = svc;
-            self.inner.set_resource(resource);
         }
     }
 
@@ -352,9 +264,7 @@ mod tests {
             .unwrap();
 
         let section: Section = toml::from_str("service_name = \"rapira-test\"").unwrap();
-        let settings = settings_with_env(Some(section), Path::new("/w"), |_| None)
-            .unwrap()
-            .unwrap();
+        let settings = settings_with_env(Some(section), |_| None).unwrap().unwrap();
         let resource = build_resource(&settings);
 
         let exporter = RecordingExporter::new();
@@ -362,13 +272,12 @@ mod tests {
 
         let otel = {
             let _guard = rt.enter();
-            let mut bsp = BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio)
-                .with_batch_config(settings.batch.to_sdk())
-                .build();
+            let mut bsp =
+                BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio).build();
             // Resource must be set before wrapping in Arc so Arc<BatchSpanProcessor> receives it.
             bsp.set_resource(&resource);
             let processor: Arc<dyn SpanProcessor> = Arc::new(bsp);
-            Otel::from_processor(&settings, resource, processor)
+            Otel::from_processor(resource, processor)
         };
 
         let mut host_span = otel.tracer().start("GET /users");
@@ -413,11 +322,7 @@ mod tests {
 
         let guard = state.lock().unwrap();
         assert_eq!(guard.resource_service.as_deref(), Some("rapira-test"));
-        let names: Vec<&str> = guard
-            .snapshot_on_shutdown
-            .iter()
-            .map(|s| s.name.as_ref())
-            .collect();
+        let names: Vec<&str> = guard.exported.iter().map(|s| s.name.as_ref()).collect();
         assert_eq!(names, vec!["GET /users", "php.controller"]);
     }
 }
