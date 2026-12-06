@@ -1,7 +1,7 @@
 //! Host HTTP server span lifecycle and W3C `traceparent` replacement.
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::str::FromStr as _;
 use std::sync::Arc;
 
@@ -19,10 +19,14 @@ use rapira_otel::opentelemetry_semantic_conventions::trace::{
 
 use crate::Config;
 
+/// Fits standard HTTP request attributes plus `http.response.status_code` and `error.type` in one allocation.
+const INITIAL_ATTR_CAPACITY: usize = 12;
+
 /// Per-shard OpenTelemetry server defaults with a shard-local refcounted server name.
 pub(crate) struct OtelShard {
     server_name: StringValue,
     server_port: u16,
+    likely_recording: Cell<bool>,
 }
 
 impl OtelShard {
@@ -30,6 +34,7 @@ impl OtelShard {
         Self {
             server_name: StringValue::from(Arc::<str>::from(cfg.server_name.as_str())),
             server_port: cfg.server_port,
+            likely_recording: Cell::new(false),
         }
     }
 }
@@ -140,6 +145,59 @@ impl HttpSpan {
     }
 }
 
+fn collect_request_attributes(
+    out: &mut Vec<KeyValue>,
+    parts: &Parts,
+    canonical_method: Option<&'static str>,
+    remote: &PeerAddr,
+    conn_cache: &ConnCache,
+    shard: &OtelShard,
+) {
+    out.push(KeyValue::new(
+        HTTP_REQUEST_METHOD,
+        canonical_method.unwrap_or("_OTHER"),
+    ));
+    if canonical_method.is_none() {
+        out.push(KeyValue::new(
+            HTTP_REQUEST_METHOD_ORIGINAL,
+            parts.method.as_str().to_owned(),
+        ));
+    }
+    out.push(KeyValue::new(URL_SCHEME, "http"));
+    let path = parts.uri.path();
+    let path_val = if path == "/" {
+        StringValue::from("/")
+    } else {
+        StringValue::from(path.to_owned())
+    };
+    out.push(KeyValue::new(URL_PATH, path_val));
+    if let Some(query) = parts.uri.query() {
+        out.push(KeyValue::new(URL_QUERY, query.to_owned()));
+    }
+    out.push(KeyValue::new(
+        NETWORK_PROTOCOL_VERSION,
+        protocol_version(parts.version),
+    ));
+
+    let (server_addr, server_port) =
+        conn_cache.server_address_port(&parts.headers, parts.uri.authority(), shard);
+    out.push(KeyValue::new(SERVER_ADDRESS, server_addr));
+    out.push(KeyValue::new(SERVER_PORT, server_port));
+
+    if let Some((client_addr, client_port)) = conn_cache.client_address_port(remote) {
+        out.push(KeyValue::new(CLIENT_ADDRESS, client_addr));
+        out.push(KeyValue::new(CLIENT_PORT, client_port));
+    }
+    if let Some(ua) = parts
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+    {
+        out.push(KeyValue::new(USER_AGENT_ORIGINAL, ua.to_owned()));
+    }
+}
+
 /// Extracts the parent context, starts the server span, and replaces `traceparent` on `parts`.
 pub(crate) fn start_request(
     tracer: &SdkTracer,
@@ -152,51 +210,42 @@ pub(crate) fn start_request(
     let canonical_method = known_method(&parts.method);
     let span_name = canonical_method.unwrap_or("HTTP");
 
-    let mut span = tracer.build_with_context(
-        SpanBuilder::from_name(span_name).with_kind(SpanKind::Server),
-        &parent_cx,
-    );
+    let mut builder = SpanBuilder::from_name(span_name).with_kind(SpanKind::Server);
+    let prebuilt = shard.likely_recording.get();
+    if prebuilt {
+        let mut attrs = Vec::with_capacity(INITIAL_ATTR_CAPACITY);
+        collect_request_attributes(
+            &mut attrs,
+            parts,
+            canonical_method,
+            remote,
+            conn_cache,
+            shard,
+        );
+        builder.attributes = Some(attrs);
+    }
+
+    let mut span = tracer.build_with_context(builder, &parent_cx);
     rapira_otel::replace_traceparent(&span, &mut parts.headers);
-    if !span.is_recording() {
+    let recording = span.is_recording();
+    if recording != prebuilt {
+        shard.likely_recording.set(recording);
+    }
+    if !recording {
         return None;
     }
 
-    span.set_attribute(KeyValue::new(
-        HTTP_REQUEST_METHOD,
-        canonical_method.unwrap_or("_OTHER"),
-    ));
-    if canonical_method.is_none() {
-        span.set_attribute(KeyValue::new(
-            HTTP_REQUEST_METHOD_ORIGINAL,
-            parts.method.as_str().to_owned(),
-        ));
-    }
-    span.set_attribute(KeyValue::new(URL_SCHEME, "http"));
-    span.set_attribute(KeyValue::new(URL_PATH, parts.uri.path().to_owned()));
-    if let Some(query) = parts.uri.query() {
-        span.set_attribute(KeyValue::new(URL_QUERY, query.to_owned()));
-    }
-    span.set_attribute(KeyValue::new(
-        NETWORK_PROTOCOL_VERSION,
-        protocol_version(parts.version),
-    ));
-
-    let (server_addr, server_port) =
-        conn_cache.server_address_port(&parts.headers, parts.uri.authority(), shard);
-    span.set_attribute(KeyValue::new(SERVER_ADDRESS, server_addr));
-    span.set_attribute(KeyValue::new(SERVER_PORT, server_port));
-
-    if let Some((client_addr, client_port)) = conn_cache.client_address_port(remote) {
-        span.set_attribute(KeyValue::new(CLIENT_ADDRESS, client_addr));
-        span.set_attribute(KeyValue::new(CLIENT_PORT, client_port));
-    }
-    if let Some(ua) = parts
-        .headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-    {
-        span.set_attribute(KeyValue::new(USER_AGENT_ORIGINAL, ua.to_owned()));
+    if !prebuilt {
+        let mut attrs = Vec::with_capacity(INITIAL_ATTR_CAPACITY);
+        collect_request_attributes(
+            &mut attrs,
+            parts,
+            canonical_method,
+            remote,
+            conn_cache,
+            shard,
+        );
+        span.set_attributes(attrs);
     }
 
     Some(HttpSpan {
@@ -617,5 +666,154 @@ mod tests {
                 .client_address_port(&PeerAddr::Unix(None))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn start_request_prebuilt_and_lazy_paths_export_identical_attributes() {
+        use std::path::PathBuf;
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        use rapira_net::ListenAddr;
+        use rapira_otel::opentelemetry::InstrumentationScope;
+        use rapira_otel::opentelemetry::trace::TracerProvider as _;
+        use rapira_otel::opentelemetry_sdk::error::OTelSdkResult;
+        use rapira_otel::opentelemetry_sdk::trace::{
+            Sampler, SdkTracerProvider, SpanData, SpanExporter,
+        };
+
+        #[derive(Clone, Debug)]
+        struct LocalExporter(Arc<Mutex<Vec<SpanData>>>);
+
+        impl SpanExporter for LocalExporter {
+            async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+                self.0.lock().unwrap().extend(batch);
+                Ok(())
+            }
+        }
+
+        let exported = Arc::new(Mutex::new(Vec::new()));
+        let provider_on = SdkTracerProvider::builder()
+            .with_sampler(Sampler::AlwaysOn)
+            .with_simple_exporter(LocalExporter(Arc::clone(&exported)))
+            .build();
+        let tracer_on =
+            provider_on.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
+
+        let provider_off = SdkTracerProvider::builder()
+            .with_sampler(Sampler::AlwaysOff)
+            .with_simple_exporter(LocalExporter(Arc::clone(&exported)))
+            .build();
+        let tracer_off =
+            provider_off.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
+
+        let cfg = Config {
+            listen: ListenAddr::Tcp(([127, 0, 0, 1], 8000).into()),
+            server_name: "configured.local".to_owned(),
+            server_port: 8000,
+            max_body_size: 1024,
+            superglobals: false,
+            write_timeout: Duration::from_secs(1),
+            keepalive_timeout: Duration::from_secs(1),
+            middleware: Vec::new(),
+            uploads: None,
+            sendfile_root: PathBuf::new(),
+        };
+        let remote = PeerAddr::Inet(([127, 0, 0, 1], 40000).into());
+
+        struct Case {
+            name: &'static str,
+            uri: &'static str,
+            want_path: &'static str,
+            want_query: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "root path uses static slash",
+                uri: "/",
+                want_path: "/",
+                want_query: None,
+            },
+            Case {
+                name: "non-root path with query",
+                uri: "/items?page=2",
+                want_path: "/items",
+                want_query: Some("page=2"),
+            },
+        ];
+
+        for case in cases {
+            let shard = OtelShard::new(&cfg);
+            let cache = ConnCache::new();
+            assert!(!shard.likely_recording.get(), "{}", case.name);
+
+            for _ in 0..2 {
+                let (mut parts, ()) = http::Request::builder()
+                    .method("GET")
+                    .uri(case.uri)
+                    .header(header::HOST, "api.example.com:8443")
+                    .header(header::USER_AGENT, "bench/1.0")
+                    .body(())
+                    .unwrap()
+                    .into_parts();
+                let mut span = start_request(&tracer_on, &mut parts, &remote, &cache, &shard)
+                    .expect("AlwaysOn span must record");
+                assert!(shard.likely_recording.get(), "{}", case.name);
+                span.record_status(StatusCode::OK);
+                span.finish();
+            }
+
+            let mut want = vec![
+                KeyValue::new(HTTP_REQUEST_METHOD, "GET"),
+                KeyValue::new(URL_SCHEME, "http"),
+                KeyValue::new(URL_PATH, case.want_path),
+            ];
+            if let Some(q) = case.want_query {
+                want.push(KeyValue::new(URL_QUERY, q));
+            }
+            want.extend([
+                KeyValue::new(NETWORK_PROTOCOL_VERSION, "1.1"),
+                KeyValue::new(SERVER_ADDRESS, "api.example.com"),
+                KeyValue::new(SERVER_PORT, 8443_i64),
+                KeyValue::new(CLIENT_ADDRESS, "127.0.0.1"),
+                KeyValue::new(CLIENT_PORT, 40000_i64),
+                KeyValue::new(USER_AGENT_ORIGINAL, "bench/1.0"),
+                KeyValue::new(HTTP_RESPONSE_STATUS_CODE, 200_i64),
+            ]);
+
+            let spans = exported.lock().unwrap();
+            let pair = &spans[spans.len() - 2..];
+            assert_eq!(pair[0].attributes, want, "{} (lazy)", case.name);
+            assert_eq!(pair[1].attributes, want, "{} (prebuilt)", case.name);
+        }
+
+        let shard = OtelShard::new(&cfg);
+        let cache = ConnCache::new();
+        let (mut warm_parts, ()) = http::Request::builder()
+            .method("GET")
+            .uri("/")
+            .header(header::HOST, "api.example.com:8443")
+            .body(())
+            .unwrap()
+            .into_parts();
+        start_request(&tracer_on, &mut warm_parts, &remote, &cache, &shard)
+            .unwrap()
+            .finish();
+        assert!(shard.likely_recording.get());
+        let count_before_off = exported.lock().unwrap().len();
+
+        let (mut off_parts, ()) = http::Request::builder()
+            .method("GET")
+            .uri("/")
+            .header(header::HOST, "api.example.com:8443")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(start_request(&tracer_off, &mut off_parts, &remote, &cache, &shard).is_none());
+        assert!(!shard.likely_recording.get());
+        assert_eq!(exported.lock().unwrap().len(), count_before_off);
+
+        let _ = provider_on.shutdown();
+        let _ = provider_off.shutdown();
     }
 }
