@@ -31,9 +31,10 @@ impl ServerEndpoint {
 
 /// Tracks the active server span for one unary or server-streaming RPC call.
 pub(crate) struct GrpcSpan {
-    span: Option<Span>,
+    span: Span,
     protocol: Protocol,
     until: Option<Instant>,
+    ended: bool,
 }
 
 impl GrpcSpan {
@@ -43,16 +44,10 @@ impl GrpcSpan {
         path: &str,
         ctx: &mut RequestContext,
         server_addr: Option<&ServerEndpoint>,
-    ) -> Self {
+    ) -> Option<Self> {
+        let tracer = tracer?;
         let protocol = ctx.protocol().unwrap_or(Protocol::Connect);
         let until = ctx.deadline();
-        let Some(tracer) = tracer else {
-            return Self {
-                span: None,
-                protocol,
-                until,
-            };
-        };
 
         let parent_cx = rapira_otel::extract_parent(ctx.headers());
         let rpc_method = path.strip_prefix('/').unwrap_or(path);
@@ -62,11 +57,7 @@ impl GrpcSpan {
         );
         rapira_otel::replace_traceparent(&span, ctx.headers_mut());
         if !span.is_recording() {
-            return Self {
-                span: None,
-                protocol,
-                until,
-            };
+            return None;
         }
 
         span.set_attribute(KeyValue::new(RPC_SYSTEM_NAME, system_name(protocol)));
@@ -80,48 +71,51 @@ impl GrpcSpan {
             span.set_attribute(KeyValue::new(CLIENT_PORT, i64::from(sa.port())));
         }
 
-        Self {
-            span: Some(span),
+        Some(Self {
+            span,
             protocol,
             until,
-        }
+            ended: false,
+        })
     }
 
     /// Ends the span after a successful unary or server-streaming RPC reply.
-    pub(crate) fn finish_ok(&mut self) {
-        let Some(mut span) = self.span.take() else {
-            return;
-        };
+    pub(crate) fn finish_ok(mut self) {
+        self.ended = true;
         let code = match self.protocol {
             Protocol::Grpc | Protocol::GrpcWeb => "OK",
             Protocol::Connect | _ => "ok",
         };
-        span.set_attribute(KeyValue::new(RPC_RESPONSE_STATUS_CODE, code));
-        span.end();
+        self.span
+            .set_attribute(KeyValue::new(RPC_RESPONSE_STATUS_CODE, code));
+        self.span.end();
     }
 
     /// Ends the span with a protocol error code and marks server-side failures as errors.
-    pub(crate) fn finish_err(&mut self, err: &ConnectError) {
+    pub(crate) fn finish_err(mut self, err: &ConnectError) {
         self.finish_code(err.code, err.message.as_deref());
     }
 
     fn finish_code(&mut self, code: ErrorCode, message: Option<&str>) {
-        let Some(mut span) = self.span.take() else {
+        if self.ended {
             return;
-        };
-        let code_str = status_code_str(self.protocol, code);
-        span.set_attribute(KeyValue::new(RPC_RESPONSE_STATUS_CODE, code_str));
-        if is_server_error(code) {
-            span.set_attribute(KeyValue::new(ERROR_TYPE, code_str));
-            span.set_status(Status::error(message.unwrap_or_default().to_owned()));
         }
-        span.end();
+        self.ended = true;
+        let code_str = status_code_str(self.protocol, code);
+        self.span
+            .set_attribute(KeyValue::new(RPC_RESPONSE_STATUS_CODE, code_str));
+        if is_server_error(code) {
+            self.span.set_attribute(KeyValue::new(ERROR_TYPE, code_str));
+            self.span
+                .set_status(Status::error(message.unwrap_or_default().to_owned()));
+        }
+        self.span.end();
     }
 }
 
 impl Drop for GrpcSpan {
     fn drop(&mut self) {
-        if self.span.is_none() {
+        if self.ended {
             return;
         }
         if crate::call::expired(self.until) {
@@ -494,6 +488,7 @@ mod tests {
                 &mut ctx,
                 Some(&ep),
             );
+            assert_eq!(span.is_some(), case.want_exported > 0, "{}", case.name);
 
             let got_tp = ctx.header("traceparent").unwrap().to_str().unwrap();
             let parts: Vec<&str> = got_tp.split('-').collect();
