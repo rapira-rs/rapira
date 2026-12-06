@@ -7,7 +7,7 @@ use http::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
 use url::Url;
 
-/// Major `[otel]` fields in `rapira.toml`. Remaining SDK knobs come from `OTEL_*` environment variables.
+/// Major `[otel]` fields in `rapira.toml`. Remaining SDK settings come from `OTEL_*` environment variables.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Section {
