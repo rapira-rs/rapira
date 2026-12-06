@@ -137,6 +137,10 @@ $cases = [
     ],
     // The host reads the properties that the constructor sets.
     [
+        'name' => 'error detail needs its constructor',
+        'run' => fn () => (new \ReflectionClass(ErrorDetail::class))->newInstanceWithoutConstructor()::class,
+    ],
+    [
         'name' => 'status needs its constructor',
         'run' => fn () => (new \ReflectionClass(Status::class))->newInstanceWithoutConstructor()::class,
     ],
