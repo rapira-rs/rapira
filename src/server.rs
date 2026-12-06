@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use rapira_config::PoolSettings;
@@ -149,6 +149,14 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         rt_builder.worker_threads(1).thread_name("rapira-ctrl");
     }
     let rt = rt_builder.build().context("starting the IO runtime")?;
+    let otel = or_exit(
+        settings
+            .otel
+            .as_ref()
+            .map(|cfg| rapira_otel::Otel::start(cfg, rt.handle()))
+            .transpose()
+            .context("starting OpenTelemetry"),
+    );
     let (stop, _) = watch::channel(false);
     let grace = settings.server.drain_grace();
     let mut services = Vec::new();
@@ -257,6 +265,12 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         thread.join().expect("observability caught its panic");
     }
     drop(engine);
+    if let Some(otel) = otel {
+        let left = deadline
+            .map(|d| d.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_secs(5));
+        otel.shutdown(left);
+    }
     rt.shutdown_background();
     ensure!(!failed, "a server listener stopped");
     Ok(())
