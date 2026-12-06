@@ -1,0 +1,28 @@
+[package]
+name = "rapira_otel"
+version = "0.10.0"
+edition.workspace = true
+publish = false
+license = "MIT"
+description = "OpenTelemetry tracing runtime, configuration, and PHP span normalization"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+http = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+toml = { workspace = true }
