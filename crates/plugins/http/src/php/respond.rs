@@ -2,7 +2,7 @@
 
 use rapira_sapi::zend_string;
 
-use super::headers::{forbidden_trailer, split_framing, walk_head_table};
+use super::headers::{forbidden_trailer, split_framing, visit_head_table, walk_head_table};
 use super::*;
 
 /// A core returns a Verb and throws nothing. `throw_verb` throws after the core dropped its owned state, because `zend_throw_*` can bail out.
@@ -127,18 +127,14 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_trailers(
     trailers: *mut HashTable,
 ) -> bool {
     guard(false, || unsafe {
-        let headers = match walk_head_table(trailers) {
-            Ok(headers) => headers,
-            Err(msg) => {
-                zend::throw_value_error(msg);
-                return false;
-            }
-        };
-        let forbidden = headers
-            .iter()
-            .any(|(name, _)| forbidden_trailer(name.as_str()));
         // The plugin serves HTTP/1.1 and sends no trailer section, so only the checks read the headers.
-        drop(headers);
+        let mut forbidden = false;
+        if let Err(msg) = visit_head_table(trailers, |name, _| {
+            forbidden |= forbidden_trailer(name.as_str());
+        }) {
+            zend::throw_value_error(msg);
+            return false;
+        }
         if forbidden {
             zend::throw_value_error(
                 c"the field may not travel in a trailer section: framing, routing, authentication, request modifiers, response controls and content format stay in the head",

@@ -85,10 +85,12 @@ pub(super) fn split_framing(mut headers: HeaderMap) -> Result<SplitHead, &'stati
 /// https://www.rfc-editor.org/rfc/rfc9110#section-5.5
 /// # Safety
 /// `ht` is NULL or a live array. ZPP owns the entries.
-pub(super) unsafe fn walk_head_table(ht: *mut HashTable) -> Result<HeaderMap, &'static CStr> {
-    let mut headers = HeaderMap::new();
+pub(super) unsafe fn visit_head_table(
+    ht: *mut HashTable,
+    mut visit: impl FnMut(HeaderName, HeaderValue),
+) -> Result<(), &'static CStr> {
     if ht.is_null() {
-        return Ok(headers);
+        return Ok(());
     }
     unsafe {
         for zend::Entry { key, val: list } in zend::entries(ht) {
@@ -109,9 +111,22 @@ pub(super) unsafe fn walk_head_table(ht: *mut HashTable) -> Result<HeaderMap, &'
                 else {
                     return Err(c"header value is not representable on the wire");
                 };
-                headers.append(name.clone(), value);
+                visit(name.clone(), value);
             }
         }
+    }
+    Ok(())
+}
+
+/// Collects a PHP head array into a `HeaderMap`.
+/// # Safety
+/// `ht` is NULL or a live array. ZPP owns the entries.
+pub(super) unsafe fn walk_head_table(ht: *mut HashTable) -> Result<HeaderMap, &'static CStr> {
+    let mut headers = HeaderMap::new();
+    unsafe {
+        visit_head_table(ht, |name, value| {
+            headers.append(name, value);
+        })?;
     }
     Ok(headers)
 }
