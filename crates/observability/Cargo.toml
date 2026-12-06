@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 rapira_sapi = { workspace = true }
+rapira_otel = { workspace = true }
 rapira_net = { workspace = true }
 rapira_config = { workspace = true }
 anyhow = { workspace = true }

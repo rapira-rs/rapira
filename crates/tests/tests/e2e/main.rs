@@ -32,6 +32,7 @@ mod objects;
 mod observability;
 mod observer_teardown_tests;
 mod observer_tests;
+mod otel;
 mod pack;
 mod php_ext_tests;
 mod plugin_tests;

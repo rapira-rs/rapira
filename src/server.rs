@@ -157,6 +157,9 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
             .transpose()
             .context("starting OpenTelemetry"),
     );
+    if let Some(otel) = &otel {
+        engine.set_otel_sink(otel.sink());
+    }
     let (stop, _) = watch::channel(false);
     let grace = settings.server.drain_grace();
     let mut services = Vec::new();
@@ -194,6 +197,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         state.plugins_done = true;
         plugins_wake.1.notify_one();
     });
+    let otel_sink = otel.as_ref().map(|o| o.sink());
     let obs = obs.map(|server| {
         let build = rapira_observability::Build {
             version: env!("CARGO_PKG_VERSION"),
@@ -207,7 +211,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
                 .name("rapira-obs".into())
                 .spawn(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        server.serve(pools, build, stopped.clone(), grace)
+                        server.serve(pools, build, otel_sink, stopped.clone(), grace)
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("observability thread panicked")));
                     service_end("observability", result, &stopped, &obs_wake);

@@ -1,5 +1,6 @@
 //! OpenTelemetry SDK runtime, shared async `BatchSpanProcessor`, and OTLP exporter setup.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,15 +12,95 @@ use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::runtime::{Runtime, RuntimeChannel, TrySend, TrySendError};
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanData, SpanProcessor};
 
 use crate::config::{Protocol, Settings};
 
+thread_local! {
+    static RECORDING_SPAN_SEND: Cell<bool> = const { Cell::new(false) };
+}
+
+struct SpanSendGuard(bool);
+
+impl SpanSendGuard {
+    fn enter() -> Self {
+        Self(RECORDING_SPAN_SEND.replace(true))
+    }
+}
+
+impl Drop for SpanSendGuard {
+    fn drop(&mut self) {
+        RECORDING_SPAN_SEND.set(self.0);
+    }
+}
+
+#[derive(Debug)]
+struct CountingSender<S> {
+    inner: S,
+    dropped: Arc<AtomicU64>,
+}
+
+impl<S: TrySend> TrySend for CountingSender<S> {
+    type Message = S::Message;
+
+    fn try_send(&self, item: Self::Message) -> std::result::Result<(), TrySendError> {
+        let res = self.inner.try_send(item);
+        if res.is_err() && RECORDING_SPAN_SEND.get() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+}
+
+#[derive(Clone)]
+struct CountingTokioRuntime {
+    dropped: Arc<AtomicU64>,
+}
+
+impl Runtime for CountingTokioRuntime {
+    fn spawn<F>(&self, future: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        opentelemetry_sdk::runtime::Tokio.spawn(future);
+    }
+
+    fn delay(&self, duration: Duration) -> impl std::future::Future<Output = ()> + Send + 'static {
+        opentelemetry_sdk::runtime::Tokio.delay(duration)
+    }
+}
+
+impl RuntimeChannel for CountingTokioRuntime {
+    type Receiver<T: std::fmt::Debug + Send> =
+        <opentelemetry_sdk::runtime::Tokio as RuntimeChannel>::Receiver<T>;
+    type Sender<T: std::fmt::Debug + Send> =
+        CountingSender<<opentelemetry_sdk::runtime::Tokio as RuntimeChannel>::Sender<T>>;
+
+    fn batch_message_channel<T: std::fmt::Debug + Send>(
+        &self,
+        capacity: usize,
+    ) -> (Self::Sender<T>, Self::Receiver<T>) {
+        let (sender, receiver) =
+            <opentelemetry_sdk::runtime::Tokio as RuntimeChannel>::batch_message_channel(
+                &opentelemetry_sdk::runtime::Tokio,
+                capacity,
+            );
+        (
+            CountingSender {
+                inner: sender,
+                dropped: Arc::clone(&self.dropped),
+            },
+            receiver,
+        )
+    }
+}
+
 /// Shares one `BatchSpanProcessor` between `SdkTracerProvider` and PHP span export.
 ///
 /// The caller applies `set_resource` before wrapping the processor in `Arc`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct SharedSpanProcessor(Arc<dyn SpanProcessor>);
 
 impl SpanProcessor for SharedSpanProcessor {
@@ -28,6 +109,7 @@ impl SpanProcessor for SharedSpanProcessor {
     }
 
     fn on_end(&self, span: SpanData) {
+        let _guard = SpanSendGuard::enter();
         self.0.on_end(span);
     }
 
@@ -42,8 +124,8 @@ impl SpanProcessor for SharedSpanProcessor {
 
 /// Non-blocking sink that forwards finished, sampled PHP spans into the shared processor.
 pub struct SpanSink {
-    processor: Arc<dyn SpanProcessor>,
-    dropped_invalid: AtomicU64,
+    processor: SharedSpanProcessor,
+    dropped: Arc<AtomicU64>,
 }
 
 impl SpanSink {
@@ -52,14 +134,14 @@ impl SpanSink {
         self.processor.on_end(span);
     }
 
-    /// Increments the counter for PHP spans dropped due to malformed trace or span IDs.
+    /// Adds one for a PHP span with invalid trace or span IDs.
     pub fn record_invalid_drop(&self) {
-        self.dropped_invalid.fetch_add(1, Ordering::Relaxed);
+        self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Returns the number of PHP spans dropped during normalization.
-    pub fn dropped_invalid(&self) -> u64 {
-        self.dropped_invalid.load(Ordering::Relaxed)
+    /// Returns the number of spans dropped because of invalid IDs or a full queue.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 }
 
@@ -80,22 +162,33 @@ impl Otel {
             Protocol::HttpProtobuf | Protocol::HttpJson => build_http_exporter(settings)?,
             Protocol::Grpc => build_grpc_exporter(settings)?,
         };
-        let mut processor =
-            BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio).build();
+        let dropped = Arc::new(AtomicU64::new(0));
+        let mut processor = BatchSpanProcessor::builder(
+            exporter,
+            CountingTokioRuntime {
+                dropped: Arc::clone(&dropped),
+            },
+        )
+        .build();
         processor.set_resource(&resource);
         let processor: Arc<dyn SpanProcessor> = Arc::new(processor);
 
-        Ok(Arc::new(Self::from_processor(resource, processor)))
+        Ok(Arc::new(Self::from_processor(resource, processor, dropped)))
     }
 
-    fn from_processor(resource: Resource, processor: Arc<dyn SpanProcessor>) -> Self {
+    fn from_processor(
+        resource: Resource,
+        processor: Arc<dyn SpanProcessor>,
+        dropped: Arc<AtomicU64>,
+    ) -> Self {
+        let shared = SharedSpanProcessor(processor);
         let provider = SdkTracerProvider::builder()
             .with_resource(resource)
-            .with_span_processor(SharedSpanProcessor(Arc::clone(&processor)))
+            .with_span_processor(shared.clone())
             .build();
         let sink = Arc::new(SpanSink {
-            processor,
-            dropped_invalid: AtomicU64::new(0),
+            processor: shared,
+            dropped,
         });
         Self { provider, sink }
     }
@@ -277,17 +370,34 @@ mod tests {
             // Resource must be set before wrapping in Arc so Arc<BatchSpanProcessor> receives it.
             bsp.set_resource(&resource);
             let processor: Arc<dyn SpanProcessor> = Arc::new(bsp);
-            Otel::from_processor(resource, processor)
+            Otel::from_processor(resource, processor, Arc::new(AtomicU64::new(0)))
         };
 
         let mut host_span = otel.tracer().start("GET /users");
         host_span.end();
 
-        let php_span = normalize_span(RawSpan {
+        let php_span = sample_php_span("php.controller", "00f067aa0ba902b7");
+        let sink = otel.sink();
+        assert_eq!(sink.dropped(), 0);
+        sink.record_invalid_drop();
+        assert_eq!(sink.dropped(), 1);
+        sink.submit(php_span);
+
+        otel.shutdown(Duration::from_secs(5));
+        rt.shutdown_background();
+
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.resource_service.as_deref(), Some("rapira-test"));
+        let names: Vec<&str> = guard.exported.iter().map(|s| s.name.as_ref()).collect();
+        assert_eq!(names, vec!["GET /users", "php.controller"]);
+    }
+
+    fn sample_php_span(name: &str, span_id: &str) -> SpanData {
+        normalize_span(RawSpan {
             trace_id: b"4bf92f3577b34da6a3ce929d0e0e4736".to_vec(),
-            span_id: b"00f067aa0ba902b7".to_vec(),
+            span_id: span_id.as_bytes().to_vec(),
             parent_span_id: None,
-            name: b"php.controller".to_vec(),
+            name: name.as_bytes().to_vec(),
             kind: RawSpanKind::Internal,
             start_time_ns: 1_000,
             end_time_ns: 2_000,
@@ -310,19 +420,95 @@ mod tests {
             dropped_events_count: 0,
             dropped_links_count: 0,
         })
-        .unwrap();
-        let sink = otel.sink();
-        assert_eq!(sink.dropped_invalid(), 0);
-        sink.record_invalid_drop();
-        assert_eq!(sink.dropped_invalid(), 1);
-        sink.submit(php_span);
+        .unwrap()
+    }
 
+    #[derive(Clone, Debug)]
+    struct GatedExporter {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        state: Arc<Mutex<(bool, Vec<String>)>>,
+    }
+
+    impl SpanExporter for GatedExporter {
+        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+            let should_wait = {
+                let mut guard = self.state.lock().unwrap();
+                let first = !guard.0;
+                guard.0 = true;
+                guard
+                    .1
+                    .extend(batch.into_iter().map(|s| s.name.into_owned()));
+                first
+            };
+            if should_wait {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn queue_full_drops_increment_counter_for_host_and_php_spans_but_not_flush() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let state = Arc::new(Mutex::new((false, Vec::new())));
+        let exporter = GatedExporter {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            state: Arc::clone(&state),
+        };
+        let dropped = Arc::new(AtomicU64::new(0));
+        let resource = Resource::builder().with_service_name("queue-test").build();
+
+        let otel = {
+            let _guard = rt.enter();
+            let config = opentelemetry_sdk::trace::BatchConfigBuilder::default()
+                .with_max_queue_size(2)
+                .with_max_export_batch_size(1)
+                .with_scheduled_delay(Duration::from_secs(60))
+                .build();
+            let mut bsp = BatchSpanProcessor::builder(
+                exporter,
+                CountingTokioRuntime {
+                    dropped: Arc::clone(&dropped),
+                },
+            )
+            .with_batch_config(config)
+            .build();
+            bsp.set_resource(&resource);
+            Otel::from_processor(resource, Arc::new(bsp), dropped)
+        };
+
+        otel.tracer().start("gate").end();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("exporter gate reached");
+        });
+
+        let sink = otel.sink();
+        otel.tracer().start("host-keep").end();
+        sink.submit(sample_php_span("php-keep", "00f067aa0ba902b1"));
+        otel.tracer().start("host-drop").end();
+        sink.submit(sample_php_span("php-drop", "00f067aa0ba902b2"));
+
+        assert!(otel.provider.force_flush().is_err());
+        assert_eq!(sink.dropped(), 2);
+
+        release.notify_one();
         otel.shutdown(Duration::from_secs(5));
         rt.shutdown_background();
 
+        assert_eq!(sink.dropped(), 2);
         let guard = state.lock().unwrap();
-        assert_eq!(guard.resource_service.as_deref(), Some("rapira-test"));
-        let names: Vec<&str> = guard.exported.iter().map(|s| s.name.as_ref()).collect();
-        assert_eq!(names, vec!["GET /users", "php.controller"]);
+        assert_eq!(guard.1, vec!["gate", "host-keep", "php-keep"]);
     }
 }
