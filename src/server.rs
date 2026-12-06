@@ -272,8 +272,8 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     drop(engine);
     if let Some(otel) = otel {
         let left = deadline
-            .map(|d| d.saturating_duration_since(Instant::now()))
-            .unwrap_or(Duration::from_secs(5));
+            .expect("Action::Finish only occurs after Action::BeginDrain sets deadline")
+            .saturating_duration_since(Instant::now());
         otel.shutdown(left);
     }
     rt.shutdown_background();

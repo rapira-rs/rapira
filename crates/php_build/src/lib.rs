@@ -42,7 +42,7 @@ pub struct PhpVersion {
 pub fn discover_includes() -> anyhow::Result<Vec<String>> {
     let includes: Vec<String> = php_config("--includes")?
         .split_whitespace()
-        .map(|s| s.trim_start_matches("-I").to_string())
+        .map(|s| s.strip_prefix("-I").unwrap_or(s).to_string())
         .collect();
     if let Some(config) = includes
         .iter()
