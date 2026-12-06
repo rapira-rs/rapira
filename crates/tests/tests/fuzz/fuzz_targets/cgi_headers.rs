@@ -43,7 +43,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     CgiHeaders::new(headers).visit_unique(|field, value| {
         with_cgi_header_name(field, &mut |name| {
             got.push((
-                name.to_string_lossy().into_owned(),
+                String::from_utf8_lossy(name).into_owned(),
                 value.escape_ascii().to_string(),
             ));
         });
