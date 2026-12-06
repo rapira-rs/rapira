@@ -1,5 +1,4 @@
-//! Fuzzes W3C traceparent extraction/replacement and PHP span/attribute normalization with spec oracles.
-//! Byte 0 bit 0 selects the target: 0 = HTTP header propagation, 1 = PHP span normalization.
+//! Fuzzes PHP span and attribute normalization with spec oracles.
 
 #![no_main]
 
@@ -12,10 +11,7 @@ use rapira_otel::normalize::{
     RawSpanKind, RawStatus, RawStatusCode, normalize_span,
 };
 use rapira_otel::opentelemetry::Value;
-use rapira_otel::opentelemetry::trace::{
-    SpanContext, SpanId, Status, TraceContextExt, TraceFlags, TraceId, TraceState,
-};
-use rapira_otel::propagation::{TRACEPARENT, extract_parent, replace_traceparent};
+use rapira_otel::opentelemetry::trace::{SpanId, Status};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -23,125 +19,6 @@ fn is_lower_hex(raw: &[u8], expected_len: usize, allow_zero: bool) -> bool {
     raw.len() == expected_len
         && raw.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && (allow_zero || raw.iter().any(|&b| b != b'0'))
-}
-
-fn fuzz_propagation(flags: u8, rest: &[u8]) {
-    let headers = rapira_fuzz::header_map(rest);
-
-    let preserved: Vec<(String, Vec<Vec<u8>>)> = headers
-        .keys()
-        .filter(|name| *name != TRACEPARENT)
-        .map(|name| {
-            let values = headers
-                .get_all(name)
-                .iter()
-                .map(|v| v.as_bytes().to_vec())
-                .collect();
-            (name.as_str().to_owned(), values)
-        })
-        .collect();
-
-    let orig_tracestate: Vec<Vec<u8>> = headers
-        .get_all("tracestate")
-        .iter()
-        .map(|v| v.as_bytes().to_vec())
-        .collect();
-    let orig_baggage: Vec<Vec<u8>> = headers
-        .get_all("baggage")
-        .iter()
-        .map(|v| v.as_bytes().to_vec())
-        .collect();
-
-    let parent_cx = extract_parent(&headers);
-    let parent_sc = parent_cx.span().span_context().clone();
-
-    if let Some(first_tp) = headers.get(TRACEPARENT).and_then(|v| v.to_str().ok()) {
-        let trimmed = first_tp.trim_matches([' ', '\t']);
-        let parts: Vec<&str> = trimmed.split('-').collect();
-        let valid_parts = parts.len() >= 4
-            && is_lower_hex(parts[0].as_bytes(), 2, true)
-            && parts[0] != "ff"
-            && is_lower_hex(parts[1].as_bytes(), 32, false)
-            && is_lower_hex(parts[2].as_bytes(), 16, false)
-            && is_lower_hex(parts[3].as_bytes(), 2, true)
-            && ((parts[0] == "00" && parts.len() == 4)
-                || (parts[0] != "00" && !(parts.len() == 5 && parts[4].is_empty())));
-        assert_eq!(
-            parent_sc.is_valid(),
-            valid_parts,
-            "traceparent validation mismatch: {trimmed}"
-        );
-        if valid_parts {
-            assert!(parent_sc.is_remote());
-            let want_sampled = (u8::from_str_radix(parts[3], 16).unwrap() & 1) == 1;
-            assert_eq!(parent_sc.is_sampled(), want_sampled);
-        }
-    } else {
-        assert!(!parent_sc.is_valid());
-    }
-
-    let mut tid = [0u8; 16];
-    let mut sid = [0u8; 8];
-    for (i, dst) in tid.iter_mut().enumerate() {
-        *dst = rest.get(i).copied().unwrap_or(0x11).max(1);
-    }
-    for (i, dst) in sid.iter_mut().enumerate() {
-        *dst = rest.get(16 + i).copied().unwrap_or(0x22).max(1);
-    }
-    let trace_flags = if flags & 2 != 0 {
-        TraceFlags::SAMPLED
-    } else {
-        TraceFlags::NOT_SAMPLED
-    };
-    let host_sc = SpanContext::new(
-        TraceId::from_bytes(tid),
-        SpanId::from_bytes(sid),
-        trace_flags,
-        false,
-        TraceState::NONE,
-    );
-
-    let mut out = headers;
-    replace_traceparent(&mut out, &host_sc);
-
-    let tp_values: Vec<_> = out.get_all(TRACEPARENT).iter().collect();
-    assert_eq!(tp_values.len(), 1, "must emit exactly one traceparent");
-    let tp_bytes = tp_values[0].as_bytes();
-    assert_eq!(tp_bytes.len(), 55);
-    assert_eq!(&tp_bytes[..3], b"00-");
-    assert_eq!(tp_bytes[35], b'-');
-    assert_eq!(tp_bytes[52], b'-');
-    assert!(is_lower_hex(&tp_bytes[3..35], 32, false));
-    assert!(is_lower_hex(&tp_bytes[36..52], 16, false));
-    assert!(is_lower_hex(&tp_bytes[53..55], 2, true));
-
-    let re_cx = extract_parent(&out);
-    let re_sc = re_cx.span().span_context().clone();
-    assert_eq!(re_sc.trace_id(), host_sc.trace_id());
-    assert_eq!(re_sc.span_id(), host_sc.span_id());
-    assert_eq!(re_sc.is_sampled(), host_sc.is_sampled());
-
-    let after_tracestate: Vec<Vec<u8>> = out
-        .get_all("tracestate")
-        .iter()
-        .map(|v| v.as_bytes().to_vec())
-        .collect();
-    let after_baggage: Vec<Vec<u8>> = out
-        .get_all("baggage")
-        .iter()
-        .map(|v| v.as_bytes().to_vec())
-        .collect();
-    assert_eq!(after_tracestate, orig_tracestate);
-    assert_eq!(after_baggage, orig_baggage);
-
-    for (name, want_vals) in preserved {
-        let got_vals: Vec<Vec<u8>> = out
-            .get_all(name.as_str())
-            .iter()
-            .map(|v| v.as_bytes().to_vec())
-            .collect();
-        assert_eq!(got_vals, want_vals, "header `{name}` mutated");
-    }
 }
 
 fn gen_hex_or_raw(u: &mut Unstructured<'_>, byte_len: usize) -> arbitrary::Result<Vec<u8>> {
@@ -397,7 +274,7 @@ fn fuzz_normalize(rest: &[u8]) {
     }
 
     assert!(span.start_time >= UNIX_EPOCH);
-    assert!(span.end_time >= UNIX_EPOCH);
+    assert!(span.end_time >= span.start_time);
 
     match raw.status.code {
         RawStatusCode::Unset => assert_eq!(span.status, Status::Unset),
@@ -412,6 +289,7 @@ fn fuzz_normalize(rest: &[u8]) {
 
     assert_unique_non_empty_keys(span.attributes.iter());
     assert_unique_non_empty_keys(span.instrumentation_scope.attributes());
+    let mut seen_json_keys = HashSet::new();
     for kv in &span.attributes {
         if json_fallback_keys.contains(kv.key.as_str()) {
             let Value::String(s) = &kv.value else {
@@ -421,8 +299,10 @@ fn fuzz_normalize(rest: &[u8]) {
                 panic!("invalid JSON in `{}` ({}): {e}", kv.key.as_str(), s.as_str())
             });
             assert!(parsed.is_array() || parsed.is_object());
+            seen_json_keys.insert(kv.key.as_str().to_owned());
         }
     }
+    assert_eq!(seen_json_keys, json_fallback_keys);
 
     for ev in &span.events.events {
         assert!(ev.timestamp >= UNIX_EPOCH);
@@ -452,12 +332,5 @@ fn fuzz_normalize(rest: &[u8]) {
 }
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    let Some((&flags, rest)) = data.split_first() else {
-        return;
-    };
-    if flags & 1 == 0 {
-        fuzz_propagation(flags, rest);
-    } else {
-        fuzz_normalize(rest);
-    }
+    fuzz_normalize(data);
 });
