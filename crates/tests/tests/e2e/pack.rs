@@ -163,7 +163,6 @@ if (is_string($out) && $out !== '') {
             stderr.contains("in-memory VFS requires PHP 8.5 or later"),
             "unexpected stderr on PHP 8.4: {stderr:?}"
         );
-        let _ = fs::remove_dir_all(&work);
         return;
     }
 
@@ -446,8 +445,6 @@ if (is_string($out) && $out !== '') {
     assert_eq!(dot_obd["dot_set"], true, "{dot_obd}");
     assert_eq!(dot_obd["dot_leaked"], false, "{dot_obd}");
     srv_dot.stop();
-    drop(srv_dot);
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -486,7 +483,7 @@ fn packed_binary_extract_dir_flag_and_env_are_idempotent() {
 
     let extract_dir = work.join("extracted");
     let expected_parent = fs::canonicalize(&work)
-        .unwrap_or_else(|_| work.clone())
+        .unwrap_or_else(|_| work.to_path_buf())
         .join("extracted");
     let phprc_dir = work.join("phprc");
     fs::create_dir_all(&phprc_dir).unwrap();
@@ -583,8 +580,6 @@ fn packed_binary_extract_dir_flag_and_env_are_idempotent() {
     assert_ne!(Some(&dir_v2), first_dir.as_ref());
     assert_eq!(v2["has_old_file"], false);
     srv_v2.stop();
-    drop(srv_v2);
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[tokio::test]
@@ -671,8 +666,6 @@ workers = 1
     assert_eq!(ok.body.as_ref(), HI, "{ok:?}");
 
     let _srv = stop(srv).await;
-    drop(_srv);
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -828,8 +821,6 @@ fn pack_cli_rejects_invalid_inputs_and_repacking() {
             case.want_err
         );
     }
-
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -882,7 +873,6 @@ fn pack_cli_terminates_on_sigterm() {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = fs::remove_dir_all(&work);
             panic!("rapira pack ignored SIGTERM");
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -893,5 +883,4 @@ fn pack_cli_terminates_on_sigterm() {
         Some(libc::SIGTERM),
         "expected SIGTERM termination, got {status:?}"
     );
-    let _ = fs::remove_dir_all(&work);
 }

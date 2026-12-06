@@ -508,7 +508,7 @@ impl Spawn {
             return self.spawn_packed(packed);
         }
         let grpc_port = Cell::new(0);
-        let dir = scratch_dir();
+        let dir = scratch_dir().into_path();
         let render = self.stage(&dir, &grpc_port);
         let mut srv = spawn_ready(&self, dir, &render);
         if self.grpc.is_some() {
@@ -524,7 +524,7 @@ impl Spawn {
     }
 
     fn spawn_packed(&self, packed: PackedRun) -> Server {
-        let dir = packed.work_dir.unwrap_or_else(scratch_dir);
+        let dir = packed.work_dir.unwrap_or_else(|| scratch_dir().into_path());
         std::fs::create_dir_all(&dir).expect("create packed work_dir");
         let log = File::create(dir.join("server.log")).expect("create server.log");
         let mut cmd = Command::new(&packed.bin);
@@ -573,7 +573,7 @@ impl Spawn {
     /// Starts a server that must fail its boot and waits for its exit.
     pub fn boot_failure(self) -> Exited {
         let grpc_port = Cell::new(0);
-        let dir = scratch_dir();
+        let dir = scratch_dir().into_path();
         let render = self.stage(&dir, &grpc_port);
         exit_of(&self, dir, &render)
     }
@@ -968,12 +968,48 @@ fn log_tail(dir: &Path) -> String {
     )
 }
 
-pub fn scratch_dir() -> PathBuf {
+/// Scratch directory that removes its tree on drop unless consumed by [`ScratchDir::into_path`].
+pub struct ScratchDir(Option<PathBuf>);
+
+impl ScratchDir {
+    pub fn path(&self) -> &Path {
+        self.0.as_deref().expect("scratch dir present")
+    }
+
+    /// Consumes the guard and keeps the directory on disk for another owner.
+    pub fn into_path(mut self) -> PathBuf {
+        self.0.take().expect("scratch dir present")
+    }
+}
+
+impl std::ops::Deref for ScratchDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        self.path()
+    }
+}
+
+impl AsRef<Path> for ScratchDir {
+    fn as_ref(&self) -> &Path {
+        self.path()
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+pub fn scratch_dir() -> ScratchDir {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("rapira-e2e-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+    ScratchDir(Some(dir))
 }
 
 pub fn fixture_path(name: &str) -> PathBuf {

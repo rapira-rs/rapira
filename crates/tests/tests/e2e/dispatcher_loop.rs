@@ -1075,7 +1075,6 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
         );
     }
     drop(next);
-    std::fs::remove_dir_all(uploads)?;
     Ok(())
 }
 

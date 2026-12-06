@@ -529,7 +529,6 @@ async fn call_context_reports_the_request_facts() -> anyhow::Result<()> {
 
     stop(on_tcp).await;
     stop(on_unix).await;
-    let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
 

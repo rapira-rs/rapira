@@ -306,7 +306,7 @@ fn otel_http_static_5xx_stream_and_sampling_modes() {
     );
     assert!(stream_span.end_time_unix_nano >= stream_span.start_time_unix_nano);
     drop(srv);
-    let _ = std::fs::remove_dir_all(&static_dir);
+    drop(static_dir);
 
     // 2. always_off replaces traceparent with unsampled -00 and exports zero spans
     let off_collector = MockCollector::start(CollectorProto::Http);
