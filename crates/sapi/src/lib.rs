@@ -9,6 +9,7 @@ pub mod exchange;
 pub mod exit;
 mod log;
 mod module;
+mod otel;
 pub mod plugin;
 pub mod pool;
 pub mod queue;

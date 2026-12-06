@@ -9,6 +9,7 @@ const C_FILES: &[&str] = &[
     "wrapper.c",
     "module.c",
     "rapira_classes.c",
+    "rapira_otel.c",
     "rapira_dispatcher.c",
     "rapira_env.c",
     "rapira_watchdog.c",
@@ -59,6 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "allowed_bindings.rs",
         "rapira_arginfo.h",
         "rapira_exception_arginfo.h",
+        "rapira_otel_arginfo.h",
     ];
     rapira_php_build::rerun_if_changed(inputs);
 

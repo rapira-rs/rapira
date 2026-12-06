@@ -15,6 +15,13 @@
     "rapira_ce_timeout_exception", "rapira_ce_closed_exception",
     "zend_argument_type_error",
     "rapira_ce_work_discarded_exception",
+    "rapira_ce_otel_scope",
+    "rapira_ce_otel_span_kind",
+    "rapira_ce_otel_status_code",
+    "rapira_ce_otel_status",
+    "rapira_ce_otel_event",
+    "rapira_ce_otel_link",
+    "rapira_ce_otel_span",
     "rapira_has_execution_timers", "rapira_thread_start", "rapira_thread_end",
     "rapira_sapi_getenv",
     "rapira_vfs_set_cwd_from_script", "rapira_vfs_get_stat",
@@ -24,7 +31,7 @@
     // the FOREACH macros are header-only, so the array walk uses the exported position API
     "zend_hash_internal_pointer_reset_ex", "zend_hash_get_current_key_ex",
     "zend_hash_get_current_data_ex", "zend_hash_move_forward_ex", "HashPosition",
-    "IS_NULL", "IS_ARRAY", "IS_REFERENCE",
+    "IS_NULL", "IS_FALSE", "IS_TRUE", "IS_ARRAY", "IS_REFERENCE",
     // zend_throw_error, zend_value_error and zend_type_error are varargs, so the callers give a fixed format
     "zend_throw_error", "zend_value_error", "zend_type_error", "zend_throw_exception",
     // instanceof_function is inline; only its slow path is exported
