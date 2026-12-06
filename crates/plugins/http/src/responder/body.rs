@@ -4,7 +4,7 @@ use std::fmt;
 use std::fs::File;
 use std::future::Future;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::fd::AsRawFd as _;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -92,7 +92,7 @@ impl ActiveFile {
                         out
                     }
                 };
-                let Ok((file, mut buf, res)) = out else {
+                let Ok((file, buf, res)) = out else {
                     return Poll::Ready(Some(Err(())));
                 };
                 self.file = Some(file);
@@ -102,7 +102,6 @@ impl ActiveFile {
                         return Poll::Ready(Some(Err(())));
                     }
                     Ok(n) => {
-                        buf.truncate(n);
                         self.offset += n as u64;
                         self.remaining -= n as u64;
                         return Poll::Ready(Some(Ok(Bytes::from_owner(PooledBuf { buf }))));
@@ -121,12 +120,33 @@ impl ActiveFile {
             };
             let want = (self.remaining as usize).min(SENDFILE_SLICE);
             let offset = self.offset;
-            let mut buf = take_pooled_buf(want);
-            buf.resize(want, 0);
             self.in_flight = Some(tokio::task::spawn_blocking(move || {
-                let res = file.read_at(&mut buf, offset);
+                let mut buf = take_pooled_buf(want);
+                let res = pread_into(&file, &mut buf, want, offset);
                 (file, buf, res)
             }));
+        }
+    }
+}
+
+fn pread_into(file: &File, buf: &mut Vec<u8>, want: usize, offset: u64) -> io::Result<usize> {
+    let off =
+        libc::off_t::try_from(offset).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    buf.clear();
+    buf.reserve(want);
+    loop {
+        // SAFETY: `buf` has spare capacity of at least `want` bytes and `off` fits in `off_t`.
+        let n = unsafe { libc::pread(file.as_raw_fd(), buf.as_mut_ptr().cast(), want, off) };
+        if n >= 0 {
+            let n = n as usize;
+            debug_assert!(n <= want);
+            // SAFETY: `pread` initialized the first `n` bytes of `buf`.
+            unsafe { buf.set_len(n) };
+            return Ok(n);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
         }
     }
 }
