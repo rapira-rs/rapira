@@ -32,6 +32,7 @@ members = [
     "crates/interceptors/auth",
     "crates/sapi",
     "crates/net",
+    "crates/otel",
     "crates/plugins/http",
     "crates/plugins/grpc"
 ]
@@ -52,6 +53,7 @@ rapira_grpc_auth = { path = "crates/interceptors/auth" }
 rapira_http = { path = "crates/plugins/http" }
 rapira_grpc = { path = "crates/plugins/grpc" }
 rapira_net = { path = "crates/net" }
+rapira_otel = { path = "crates/otel" }
 rapira_observability = { path = "crates/observability" }
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
@@ -77,6 +79,15 @@ connectrpc = { git = "https://github.com/connectrpc/connect-rust", rev = "bd2ab6
 connectrpc-health = { git = "https://github.com/connectrpc/connect-rust", rev = "bd2ab674786971ca10cc2c23e4808c8d56b6a458", default-features = false }
 connectrpc-reflection = { git = "https://github.com/connectrpc/connect-rust", rev = "bd2ab674786971ca10cc2c23e4808c8d56b6a458", default-features = false }
 ureq = { version = "3.5", default-features = false, features = ["rustls", "platform-verifier"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime", "internal-logs"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "http-proto", "http-json", "reqwest-client", "gzip-http", "zstd-http", "grpc-tonic", "gzip-tonic", "zstd-tonic", "tls-ring", "tls-roots", "internal-logs"] }
+opentelemetry-http = { version = "0.33.1", default-features = false }
+opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false, features = ["semconv_experimental"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "charset", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+url = "2"
+percent-encoding = "2"
 
 [workspace.lints.clippy]
 all = "warn"
@@ -93,6 +104,7 @@ rapira_sapi = { workspace = true }
 rapira_config = { workspace = true }
 rapira_http = { workspace = true }
 rapira_grpc = { workspace = true }
+rapira_otel = { workspace = true }
 rapira_observability = { workspace = true }
 libc = { workspace = true }
 mimalloc = "0.1"
