@@ -221,11 +221,19 @@ fn build_http_exporter(settings: &Settings) -> Result<opentelemetry_otlp::SpanEx
         Protocol::HttpJson => opentelemetry_otlp::Protocol::HttpJson,
         Protocol::Grpc => unreachable!(),
     };
-    // `WithHttpConfig::with_headers` URL-decodes values; escape `%` so resolved literals stay intact.
+    // Match the builder's `"User-Agent"` casing so custom overrides replace the default,
+    // and escape `%` because `WithHttpConfig::with_headers` URL-decodes values.
     let headers: HashMap<String, String> = settings
         .headers
         .iter()
-        .map(|(k, v)| (k.clone(), v.replace('%', "%25")))
+        .map(|(k, v)| {
+            let key = if k == "user-agent" {
+                "User-Agent".to_owned()
+            } else {
+                k.clone()
+            };
+            (key, v.replace('%', "%25"))
+        })
         .collect();
     let mut builder = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
