@@ -1,4 +1,4 @@
-//! This module implements sendFile(), with the root check and direct kernel sendfile(2).
+//! This module implements sendFile(), with the root check and pooled blocking pread streaming.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

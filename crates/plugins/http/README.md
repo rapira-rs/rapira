@@ -26,11 +26,11 @@ The HTTP pool shares 1,024 intake slots and a 64 MiB budget for pending request 
 
 ## Crate layout
 
-- `Cargo.toml`: depends on `rapira_sapi`, `rapira_net`, `rapira_config`, `rapira_http_middleware`, `rapira_static_files`, and `rapira_compress`. `rapira_php_build` is a build dependency.
+- `Cargo.toml`: depends on `rapira_bundle`, `rapira_sapi`, `rapira_net`, `rapira_config`, `rapira_otel`, `rapira_http_middleware`, `rapira_static_files`, and `rapira_compress`. `rapira_php_build` is a build dependency.
 - `build.rs`: compiles the C files with `rapira_php_build::compile` against the PHP headers. `rapira_http.h` includes `rapira_sapi.h` by its path in `crates/sapi`.
 - `rapira_http.stub.php`: the PHP stub of the `Rapira\Http` and `Rapira\Internal\Http` classes.
 - `rapira_http_arginfo.h`: generated from the stub by `make stubs`. Do not edit it.
-- `rapira_http.h`: the C layout of the exchange object, the class entries and the server identity.
+- `rapira_http.h`: declarations of `rapira_http_register_classes`, `rapira_ce_http_multipart`, and the server identity callbacks.
 - `rapira_http_classes.c`: the `rapira_http_plugin` record, `rapira_http_register_classes`, the object handlers, and the method shells of `serverName()` and `serverPort()` of the dispatcher info. MINIT calls `rapira_http_register_classes` after the base classes.
 - `rapira_http.c`: the constructors of the value classes `Request`, `FormField`, `UploadedFile` and `Multipart`.
 - `rapira_exchange.c`: the method shells of `Exchange`.
@@ -42,6 +42,7 @@ The HTTP pool shares 1,024 intake slots and a 64 MiB budget for pending request 
 - `src/responder/`: the response normalizer (`mod.rs`), lock-free `ResponseSlot`, large-buffer pool, and `HttpResponder` (`slot.rs`), unified `ResponseBody`/`StreamBody`, `sendFile` reads, and `BodyEncoder` framing (`body.rs`), plus unit tests (`tests.rs`).
 - `src/multipart.rs`: the streaming multipart parser and the spool dirs of dispatcher mode.
 - `src/php/`: the Rust behind the PHP methods: the class entries, the declarations of `rapira_http_plugin` and `rapira_http_register_classes` and the write of the server identity (`mod.rs`), `getRequest()` (`request.rs`), the head, body and trailer writes (`respond.rs`, `headers.rs`), `sendFile()` (`sendfile.rs`), and the unit tests of these parts that need no PHP (`tests.rs`).
+- `src/otel.rs`: host HTTP server span lifecycle and W3C `traceparent` replacement.
 
 ## Middleware
 
