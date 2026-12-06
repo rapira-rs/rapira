@@ -267,7 +267,6 @@ impl Drop for ParserGuard {
 enum MultipartState {
     Idle,
     Streaming(ParserGuard),
-    Done(Box<MultipartBody>),
 }
 
 enum BodyMode<'a> {
@@ -321,6 +320,20 @@ struct ReadBody {
     chunks: Chunks,
     multipart: Option<Box<MultipartBody>>,
     budget_bytes: usize,
+}
+
+fn finish_multipart(mp: Box<MultipartBody>, total: usize) -> ReadBody {
+    let spooled: usize = mp
+        .files
+        .iter()
+        .map(|f| usize::try_from(f.size).unwrap_or(usize::MAX))
+        .fold(0usize, usize::saturating_add);
+    let budget_bytes = total.saturating_sub(spooled);
+    ReadBody {
+        chunks: Chunks::default(),
+        multipart: Some(mp),
+        budget_bytes,
+    }
 }
 
 async fn read_request_body<B>(
@@ -407,8 +420,7 @@ where
                         })
                         .await
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-                        *state = MultipartState::Done(mp);
-                        break;
+                        return Ok(finish_multipart(mp, total));
                     }
                     let parser = tokio::task::spawn_blocking(move || {
                         let mut parser =
@@ -429,8 +441,7 @@ where
                         })
                         .await
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-                        *state = MultipartState::Done(mp);
-                        break;
+                        return Ok(finish_multipart(mp, total));
                     }
                     let parser = tokio::task::spawn_blocking(move || {
                         parser.feed(&data)?;
@@ -440,7 +451,6 @@ where
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
                     guard.0 = Some(parser);
                 }
-                MultipartState::Done(_) => {}
             },
         }
     }
@@ -480,28 +490,15 @@ where
             multipart: None,
             budget_bytes: 0,
         }),
-        BodyMode::Multipart { state, .. } => {
-            let mp = match state {
-                MultipartState::Done(mp) => mp,
-                MultipartState::Streaming(mut guard) => {
-                    let parser = guard.0.take().expect("streaming multipart parser present");
-                    tokio::task::spawn_blocking(move || parser.finish().map(Box::new))
-                        .await
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??
-                }
-                MultipartState::Idle => unreachable!(),
-            };
-            let spooled: usize = mp
-                .files
-                .iter()
-                .map(|f| usize::try_from(f.size).unwrap_or(usize::MAX))
-                .fold(0usize, usize::saturating_add);
-            let budget_bytes = total.saturating_sub(spooled);
-            Ok(ReadBody {
-                chunks: Chunks::default(),
-                multipart: Some(mp),
-                budget_bytes,
-            })
+        BodyMode::Multipart {
+            state: MultipartState::Streaming(mut guard),
+            ..
+        } => {
+            let parser = guard.0.take().expect("streaming multipart parser present");
+            let mp = tokio::task::spawn_blocking(move || parser.finish().map(Box::new))
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+            Ok(finish_multipart(mp, total))
         }
     }
 }
