@@ -729,15 +729,20 @@ impl Worker {
             return false;
         }
         self.reload_for_opcache_restart();
-        if self.live.borrow().len() >= MAX_CONCURRENT_UNITS {
+        let remaining_after_compact = if self.live.borrow().len() >= MAX_CONCURRENT_UNITS {
             // SAFETY: no plugin holds `&mut Held` during `receive_into`.
-            unsafe { self.compact_live() };
-        }
+            Some(unsafe { self.compact_live() })
+        } else {
+            None
+        };
         let has_active = self.unsettled.get() > 0
-            && self.live.borrow().iter().any(|&ptr| {
-                // SAFETY: every pointer in `live` owns a leaked `Held` box until `forget_held` or `reclaim_all`, and no plugin holds `&mut` here.
-                unsafe { !(*ptr).is_finalized() }
-            });
+            && match remaining_after_compact {
+                Some(remaining) => remaining > 0,
+                None => self.live.borrow().iter().any(|&ptr| {
+                    // SAFETY: every pointer in `live` owns a leaked `Held` box until `forget_held` or `reclaim_all`, and no plugin holds `&mut` here.
+                    unsafe { !(*ptr).is_finalized() }
+                }),
+            };
         if !self.ended() {
             if self.opcache_restart_ran() {
                 info!(target: "rapira", "the OPcache restart has run; restarting the app");
