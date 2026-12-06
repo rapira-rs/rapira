@@ -13,6 +13,7 @@ use connectrpc::{
 };
 use connectrpc_health::Status;
 use rapira_net::{Connections, Serve};
+use rapira_otel::Otel;
 use rapira_sapi::Addr;
 use rapira_sapi::work::Intake;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -144,6 +145,7 @@ fn status_in_trailers(
 pub(crate) async fn serve(
     server: Server,
     intake: Intake,
+    otel: Option<Arc<Otel>>,
     stop: watch::Receiver<bool>,
     drain_grace: Duration,
 ) -> Result<()> {
@@ -152,6 +154,11 @@ pub(crate) async fn serve(
         schema: server.schema,
         intake,
         inflight: Arc::clone(&inflight),
+        tracer: otel.as_deref().map(Otel::tracer),
+        server_addr: match server.listener.addr() {
+            rapira_net::ListenAddr::Tcp(sa) => Some(*sa),
+            rapira_net::ListenAddr::Unix(_) => None,
+        },
     };
     // The plugin routes come first, so a configured service cannot hide health or reflection.
     let mut service = ConnectRpcService::new(Chain(server.router, dispatcher))
@@ -197,6 +204,8 @@ mod tests {
             schema,
             intake,
             inflight: Arc::clone(&inflight),
+            tracer: None,
+            server_addr: None,
         };
         let service = ConnectRpcService::new(Chain(Router::new(), dispatcher));
         let (health_tx, health_rx) = watch::channel(Status::Serving);

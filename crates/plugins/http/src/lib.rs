@@ -15,6 +15,7 @@ pub mod config;
 pub mod intake;
 mod io;
 pub mod multipart;
+pub mod otel;
 pub mod php;
 mod responder;
 mod serve;
@@ -66,9 +67,10 @@ impl Plugin for Server {
     fn serve(
         self: Box<Self>,
         intake: Intake,
+        otel: Option<Arc<rapira_otel::Otel>>,
         stop: watch::Receiver<bool>,
         drain_grace: Duration,
     ) -> ServeFuture {
-        Box::pin(serve::serve(*self, intake, stop, drain_grace))
+        Box::pin(serve::serve(*self, intake, otel, stop, drain_grace))
     }
 }

@@ -180,9 +180,10 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     let mut tasks = JoinSet::new();
     for (plugin, intake) in services {
         let name = plugin.name();
+        let otel = otel.clone();
         let stop = stop.subscribe();
         tasks.spawn_on(
-            async move { (name, plugin.serve(intake, stop, grace).await) },
+            async move { (name, plugin.serve(intake, otel, stop, grace).await) },
             rt.handle(),
         );
     }

@@ -16,6 +16,7 @@ pub mod config;
 mod dispatch;
 mod health;
 mod json_budget;
+mod otel;
 mod php;
 pub mod schema;
 mod serve;
@@ -55,9 +56,10 @@ impl Plugin for Server {
     fn serve(
         self: Box<Self>,
         intake: Intake,
+        otel: Option<Arc<rapira_otel::Otel>>,
         stop: watch::Receiver<bool>,
         drain_grace: Duration,
     ) -> ServeFuture {
-        Box::pin(serve::serve(*self, intake, stop, drain_grace))
+        Box::pin(serve::serve(*self, intake, otel, stop, drain_grace))
     }
 }

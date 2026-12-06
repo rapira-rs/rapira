@@ -14,6 +14,7 @@ rapira_bundle = { workspace = true }
 rapira_sapi = { workspace = true }
 rapira_net = { workspace = true }
 rapira_config = { workspace = true }
+rapira_otel = { workspace = true }
 rapira_http_middleware = { workspace = true }
 rapira_compress = { workspace = true }
 rapira_static_files = { workspace = true }
