@@ -54,30 +54,60 @@ pub(super) fn forbidden_trailer(name: &str) -> bool {
 
 pub(super) struct SplitHead {
     pub(super) headers: HeaderMap,
-    pub(super) declared_cl: Option<u64>,
+    pub(super) declared_cl: Result<Option<u64>, &'static CStr>,
+    pub(super) has_hop_by_hop: bool,
 }
 
-/// Takes content-length out as the declared length; the HTTP writer drops the hop-by-hop fields.
-pub(super) fn split_framing(mut headers: HeaderMap) -> Result<SplitHead, &'static CStr> {
-    let declared_cl = {
-        let mut lines = headers.get_all(&http::header::CONTENT_LENGTH).iter();
-        let first = lines.next();
-        if lines.next().is_some() {
-            return Err(c"content-length may not repeat");
+/// Builds a `SplitHead` in one pass, extracting `Content-Length` and flagging hop-by-hop fields before insertion.
+pub(super) struct HeadBuilder {
+    headers: HeaderMap,
+    hint_cap: usize,
+    declared_cl: Result<Option<u64>, &'static CStr>,
+    has_hop_by_hop: bool,
+}
+
+impl HeadBuilder {
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        Self {
+            headers: HeaderMap::new(),
+            hint_cap: cap,
+            declared_cl: Ok(None),
+            has_hop_by_hop: false,
         }
-        match first {
-            Some(v) => Some(
-                crate::intake::parse_content_length(v.as_bytes().trim_ascii())
-                    .ok_or(c"content-length must be a non-negative integer")?,
-            ),
-            None => None,
+    }
+
+    pub(super) fn push(&mut self, name: HeaderName, value: HeaderValue) {
+        if name == http::header::CONTENT_LENGTH {
+            let parsed = crate::intake::parse_content_length(value.as_bytes().trim_ascii());
+            match (&mut self.declared_cl, parsed) {
+                (Ok(None), Some(len)) => self.declared_cl = Ok(Some(len)),
+                (Ok(Some(_)), _) => self.declared_cl = Err(c"content-length may not repeat"),
+                (Ok(None), None) => {
+                    self.declared_cl = Err(c"content-length must be a non-negative integer");
+                }
+                (Err(_), _) => {}
+            }
+            return;
         }
-    };
-    headers.remove(&http::header::CONTENT_LENGTH);
-    Ok(SplitHead {
-        headers,
-        declared_cl,
-    })
+        if !self.has_hop_by_hop && crate::responder::is_hop_by_hop(&name) {
+            self.has_hop_by_hop = true;
+        }
+        if self.headers.is_empty() && self.hint_cap > 0 {
+            if let Ok(map) = HeaderMap::try_with_capacity(self.hint_cap.min(1 << 14)) {
+                self.headers = map;
+            }
+            self.hint_cap = 0;
+        }
+        self.headers.append(name, value);
+    }
+
+    pub(super) fn finish(self) -> SplitHead {
+        SplitHead {
+            headers: self.headers,
+            declared_cl: self.declared_cl,
+            has_hop_by_hop: self.has_hop_by_hop,
+        }
+    }
 }
 
 /// A name outside the RFC 9110 `tchar` set or a value byte outside the field-value set is an error. `HeaderName::from_bytes` and `HeaderValue::from_bytes` apply these sets, as on the classic path.
@@ -103,6 +133,7 @@ pub(super) unsafe fn visit_head_table(
             if zend::zval_type(list) != IS_ARRAY {
                 return Err(c"each header entry must be a list of strings");
             }
+            let mut pending: Option<HeaderValue> = None;
             for zend::Entry { val: item, .. } in zend::entries((*list).value.arr) {
                 if zend::zval_type(item) != IS_STRING {
                     return Err(c"header value is not representable on the wire");
@@ -111,22 +142,32 @@ pub(super) unsafe fn visit_head_table(
                 else {
                     return Err(c"header value is not representable on the wire");
                 };
-                visit(name.clone(), value);
+                if let Some(prev) = pending.replace(value) {
+                    visit(name.clone(), prev);
+                }
+            }
+            if let Some(last) = pending {
+                visit(name, last);
             }
         }
     }
     Ok(())
 }
 
-/// Collects a PHP head array into a `HeaderMap`.
+/// Collects a PHP head array into a `SplitHead` in one pass with pre-sized header storage.
 /// # Safety
 /// `ht` is NULL or a live array. ZPP owns the entries.
-pub(super) unsafe fn walk_head_table(ht: *mut HashTable) -> Result<HeaderMap, &'static CStr> {
-    let mut headers = HeaderMap::new();
-    unsafe {
-        visit_head_table(ht, |name, value| {
-            headers.append(name, value);
-        })?;
+pub(super) unsafe fn walk_response_head(ht: *mut HashTable) -> Result<SplitHead, &'static CStr> {
+    if ht.is_null() {
+        return Ok(HeadBuilder::with_capacity(0).finish());
     }
-    Ok(headers)
+    let count = unsafe { (*ht).nNumOfElements as usize };
+    if count == 0 {
+        return Ok(HeadBuilder::with_capacity(0).finish());
+    }
+    let mut builder = HeadBuilder::with_capacity(count);
+    unsafe {
+        visit_head_table(ht, |name, value| builder.push(name, value))?;
+    }
+    Ok(builder.finish())
 }

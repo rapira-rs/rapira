@@ -188,6 +188,8 @@ pub(crate) struct ConnPhase {
     epoch: Cell<u64>,
     /// Pending response completion waiting for `ShardIo::poll_flush` to finish writing to the kernel socket.
     pending_complete: Cell<Option<Arc<ResponseSlot>>>,
+    /// Idle `ResponseSlot` kept across keep-alive requests when no worker holds a second reference.
+    spare_slot: Cell<Option<Arc<ResponseSlot>>>,
     /// Inflight counter kept active after `TrackBody` drops while `hyper` flushes buffered response bytes.
     awaiting_flush: Cell<Option<Rc<LocalInflight>>>,
     /// Host span kept open until `ShardIo::poll_flush` drains buffered bytes or errors.
@@ -202,10 +204,17 @@ impl ConnPhase {
             phase: Cell::new(IoPhase::ReadHead),
             epoch: Cell::new(0),
             pending_complete: Cell::new(None),
+            spare_slot: Cell::new(None),
             awaiting_flush: Cell::new(None),
             awaiting_span: Cell::new(None),
             pending_abort: Cell::new(None),
         })
+    }
+
+    /// Reuses the connection's idle `ResponseSlot` when available.
+    #[inline]
+    pub(crate) fn take_or_alloc_slot(&self) -> Arc<ResponseSlot> {
+        self.spare_slot.take().unwrap_or_else(ResponseSlot::new)
     }
 
     #[inline]
@@ -251,8 +260,12 @@ impl ConnPhase {
     /// Called by `ShardIo::poll_flush` when `hyper`'s `WriteBuf` has drained completely to the socket.
     #[inline]
     pub(crate) fn on_flushed(&self) {
-        if let Some(cancel) = self.pending_complete.take() {
-            cancel.mark_done();
+        if let Some(mut slot) = self.pending_complete.take() {
+            if ResponseSlot::try_reset(&mut slot) {
+                self.spare_slot.set(Some(slot));
+            } else {
+                slot.mark_done();
+            }
         }
         if let Some(span) = self.awaiting_span.take() {
             span.finish();

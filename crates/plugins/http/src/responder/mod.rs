@@ -32,7 +32,7 @@ pub(crate) fn is_bodiless_status(status: u16) -> bool {
 }
 
 #[inline]
-fn is_hop_by_hop(name: &HeaderName) -> bool {
+pub(crate) fn is_hop_by_hop(name: &HeaderName) -> bool {
     *name == CONTENT_LENGTH
         || *name == TRANSFER_ENCODING
         || *name == CONNECTION
@@ -106,6 +106,7 @@ struct ResponseSpec {
     head: ResponseHead,
     outer_depth: Option<usize>,
     source: ResponseSource,
+    needs_hop_strip: bool,
 }
 
 async fn encode_complete(
@@ -138,6 +139,7 @@ async fn build_response(
         mut head,
         outer_depth,
         source,
+        needs_hop_strip,
     } = spec;
 
     let truncated_complete = matches!(
@@ -174,7 +176,9 @@ async fn build_response(
         }
     };
 
-    strip_hop_by_hop(&mut head.headers);
+    if needs_hop_strip {
+        strip_hop_by_hop(&mut head.headers);
+    }
     let encoders = chain.run_response_head(outer_depth, is_head, extensions, &mut head);
     let bodiless = bodiless || is_bodiless_status(head.status);
     let status = StatusCode::from_u16(head.status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -262,6 +266,7 @@ pub(crate) async fn build_short_response(
             head: short.head,
             outer_depth: Some(outer_depth),
             source,
+            needs_hop_strip: true,
         },
     )
     .await
@@ -283,15 +288,22 @@ pub(crate) async fn build_php_response(
             head,
             body,
             truncated,
+            needs_hop_strip,
         } => ResponseSpec {
             head,
             outer_depth: None,
             source: ResponseSource::Complete { body, truncated },
+            needs_hop_strip,
         },
-        Start::Stream { head, rx } => ResponseSpec {
+        Start::Stream {
+            head,
+            rx,
+            needs_hop_strip,
+        } => ResponseSpec {
             head,
             outer_depth: None,
             source: ResponseSource::PhpStream { rx },
+            needs_hop_strip,
         },
     };
     build_response(chain, is_head, closing, extensions, spec).await

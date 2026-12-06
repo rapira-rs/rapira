@@ -30,12 +30,16 @@ fn base_req() -> Request {
     }
 }
 
-fn hdrs(lines: &[(&'static str, &'static str)]) -> HeaderMap {
-    let mut h = HeaderMap::new();
+fn hdrs(lines: &[(&'static str, &'static str)]) -> SplitHead {
+    let mut b = HeadBuilder::with_capacity(lines.len());
     for &(k, v) in lines {
-        h.append(HeaderName::from_static(k), HeaderValue::from_static(v));
+        b.push(HeaderName::from_static(k), HeaderValue::from_static(v));
     }
-    h
+    b.finish()
+}
+
+fn empty_hdrs() -> SplitHead {
+    HeadBuilder::with_capacity(0).finish()
 }
 
 struct Captured {
@@ -116,7 +120,8 @@ fn state_of(req: Request) -> Attached {
         .build()
         .unwrap();
     let is_head = req.method == "HEAD";
-    let (responder, slot) = HttpResponder::pair(is_head);
+    let slot = ResponseSlot::new();
+    let responder = HttpResponder::with_slot(Arc::clone(&slot), is_head);
     Attached {
         rt,
         state: ExchangeState::new(req, None, responder),
@@ -133,10 +138,7 @@ fn state() -> Attached {
 #[test]
 fn seal_drops_the_body_for_304() {
     let mut a = state();
-    assert_eq!(
-        write_head_core(&mut a.state, 304, HeaderMap::new()),
-        Verb::Ok
-    );
+    assert_eq!(write_head_core(&mut a.state, 304, empty_hdrs()), Verb::Ok);
     let v = unsafe { write_body_core(&mut a.state, b"gone", true) };
     assert_eq!(v, Verb::Ok);
     let cap = a.build_and_collect();
@@ -153,7 +155,7 @@ fn empty_non_eos_chunk_commits_nothing() {
     assert_eq!(v, Verb::Ok);
     assert!(a.try_recv_start().is_none());
     assert_eq!(
-        write_head_core(&mut a.state, 404, HeaderMap::new()),
+        write_head_core(&mut a.state, 404, empty_hdrs()),
         Verb::Ok,
         "the head slot must still be open"
     );
@@ -407,7 +409,7 @@ fn interim_head_sends_nothing_and_leaves_the_final_head_open() {
         "an interim head sends nothing"
     );
     assert_eq!(
-        write_head_core(&mut a.state, 200, HeaderMap::new()),
+        write_head_core(&mut a.state, 200, empty_hdrs()),
         Verb::Ok,
         "the final-head slot stays open"
     );
@@ -440,10 +442,7 @@ fn flush_emits_the_implicit_head_once() {
 #[test]
 fn a_101_head_drops_body_chunks() {
     let mut a = state();
-    assert_eq!(
-        write_head_core(&mut a.state, 101, HeaderMap::new()),
-        Verb::Ok
-    );
+    assert_eq!(write_head_core(&mut a.state, 101, empty_hdrs()), Verb::Ok);
     let v = unsafe { write_body_core(&mut a.state, b"upgrade", true) };
     assert_eq!(v, Verb::Ok);
     let cap = a.build_and_collect();
@@ -460,10 +459,7 @@ fn trailers_finalize_with_a_committed_head() {
         Verb::HeadNotWritten,
         "nothing here commits a head"
     );
-    assert_eq!(
-        write_head_core(&mut a.state, 200, HeaderMap::new()),
-        Verb::Ok
-    );
+    assert_eq!(write_head_core(&mut a.state, 200, empty_hdrs()), Verb::Ok);
     assert_eq!(unsafe { write_trailers_core(&mut a.state) }, Verb::Ok);
     let cap = a.build_and_collect();
     assert_eq!(cap.status, StatusCode::OK);
@@ -523,10 +519,7 @@ fn a_lost_unit_fails_or_truncates_the_reply() {
     assert!(matches!(a.try_recv_start(), Some(Start::Error(500))));
 
     let mut b = state();
-    assert_eq!(
-        write_head_core(&mut b.state, 200, HeaderMap::new()),
-        Verb::Ok
-    );
+    assert_eq!(write_head_core(&mut b.state, 200, empty_hdrs()), Verb::Ok);
     b.state.lost();
     assert!(matches!(b.try_recv_start(), Some(Start::Error(500))));
 
@@ -674,7 +667,8 @@ fn release_request_drops_request_and_multipart_arena() {
         .feed(b"--B\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nvalue\r\n--B--")
         .unwrap();
     let mp = parser.finish().unwrap();
-    let (responder, _slot) = HttpResponder::pair(false);
+    let slot = ResponseSlot::new();
+    let responder = HttpResponder::with_slot(slot, false);
     let mut st = ExchangeState::new(req, Some(Box::new(mp)), responder);
     st.uri_abs = Some("http://example.test/".to_owned());
     assert!(st.req.is_some());
@@ -683,4 +677,28 @@ fn release_request_drops_request_and_multipart_arena() {
     assert!(st.req.is_none());
     assert!(st.uri_abs.is_none());
     assert!(matches!(st.multipart, Multipart::None));
+}
+
+#[test]
+fn head_builder_pre_sizes_headers_flags_hop_by_hop_and_interim_ignores_cl() {
+    let single = hdrs(&[("content-type", "text/plain")]);
+    assert_eq!(single.headers.capacity(), 1);
+    assert!(!single.has_hop_by_hop);
+    assert_eq!(single.declared_cl, Ok(None));
+
+    let cl_only = hdrs(&[("content-length", "42")]);
+    assert_eq!(cl_only.headers.capacity(), 0);
+    assert!(!cl_only.has_hop_by_hop);
+    assert_eq!(cl_only.declared_cl, Ok(Some(42)));
+
+    let with_hop = hdrs(&[("content-type", "text/plain"), ("connection", "keep-alive")]);
+    assert!(with_hop.has_hop_by_hop);
+
+    let mut a = state();
+    assert_eq!(
+        write_head_core(&mut a.state, 103, hdrs(&[("content-length", "bad")])),
+        Verb::Ok,
+        "advisory 1xx head ignores invalid framing before final head"
+    );
+    assert_eq!(write_head_core(&mut a.state, 200, empty_hdrs()), Verb::Ok);
 }

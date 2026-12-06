@@ -49,12 +49,17 @@ unsafe extern "C" {
     pub fn rapira_http_register_classes();
 }
 
+pub(super) struct CommittedHead {
+    pub(super) head: ResponseHead,
+    pub(super) has_hop_by_hop: bool,
+}
+
 /// The head locks on the first head or body write. A body write sends an implicit 200 head first.
 enum Phase {
     /// No head is written.
     Open,
     /// `writeHead()` stored the final head, and it is not sent.
-    Committed(ResponseHead),
+    Committed(CommittedHead),
     /// The head went out onto the wire.
     Sent,
     /// The exchange finished cleanly.

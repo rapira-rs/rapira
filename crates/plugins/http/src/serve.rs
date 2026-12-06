@@ -153,7 +153,8 @@ async fn handle_request(
             Err(status) => return Ok(scope.refuse(status)),
         };
 
-    let (responder, slot) = HttpResponder::pair(is_head);
+    let slot = conn.phase.take_or_alloc_slot();
+    let responder = HttpResponder::with_slot(Arc::clone(&slot), is_head);
     scope.attach_slot(slot);
     let unit = if shared.cfg.superglobals {
         Unit::Cgi(Box::new(CgiExchange::new(request, Box::new(responder))))
