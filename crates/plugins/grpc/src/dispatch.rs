@@ -221,11 +221,13 @@ async fn unary(
     request: Payload,
     format: CodecFormat,
 ) -> Result<EncodedResponse, ConnectError> {
-    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr.as_ref());
+    let span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr.as_ref());
     let res = unary_inner(schema, intake, method, path, ctx, request, format).await;
-    match &res {
-        Ok(_) => span.finish_ok(),
-        Err(err) => span.finish_err(err),
+    if let Some(span) = span {
+        match &res {
+            Ok(_) => span.finish_ok(),
+            Err(err) => span.finish_err(err),
+        }
     }
     res
 }
@@ -306,7 +308,7 @@ async fn server_streaming(
     request: Bytes,
     format: CodecFormat,
 ) -> Result<Response<EncodedStream>, ConnectError> {
-    let mut span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr.as_ref());
+    let span = GrpcSpan::start(tracer.as_ref(), &path, &mut ctx, server_addr.as_ref());
     match server_streaming_head(&schema, &intake, method, &path, &mut ctx, request, format).await {
         Ok((head, parts, until)) => {
             let body = Body {
@@ -328,7 +330,9 @@ async fn server_streaming(
             Ok(response)
         }
         Err(err) => {
-            span.finish_err(&err);
+            if let Some(span) = span {
+                span.finish_err(&err);
+            }
             Err(err)
         }
     }
@@ -389,12 +393,18 @@ struct Body {
     method: Method,
     path: Arc<str>,
     format: CodecFormat,
-    span: GrpcSpan,
+    span: Option<GrpcSpan>,
     /// The handler returns at the head, so the body keeps the call in the count of the drain until the stream ends.
     _counted: InFlight,
 }
 
 impl Body {
+    fn finish_span_err(&mut self, err: &ConnectError) {
+        if let Some(span) = self.span.take() {
+            span.finish_err(err);
+        }
+    }
+
     /// Returns one message of the response stream, with the body for the next step. Returns None when PHP ended the stream with success. An error ends the stream and drops the body.
     async fn next(mut self) -> Result<Option<(EncodedBody, Self)>, ConnectError> {
         let part = match self.until {
@@ -402,14 +412,14 @@ impl Body {
             // timeout_at polls recv first, so this check ends the stream at the deadline even when the generator always has a message ready.
             Some(until) if Instant::now() >= until => {
                 let err = deadline();
-                self.span.finish_err(&err);
+                self.finish_span_err(&err);
                 return Err(err);
             }
             Some(until) => match timeout_at(until.into(), self.parts.recv()).await {
                 Ok(part) => part,
                 Err(_) => {
                     let err = deadline();
-                    self.span.finish_err(&err);
+                    self.finish_span_err(&err);
                     return Err(err);
                 }
             },
@@ -419,22 +429,24 @@ impl Body {
                 match encode(&self.schema, self.method, &self.path, self.format, message) {
                     Ok(message) => Ok(Some((EncodedBody::from(message), self))),
                     Err(err) => {
-                        self.span.finish_err(&err);
+                        self.finish_span_err(&err);
                         Err(err)
                     }
                 }
             }
             Some(Part::End) => {
-                self.span.finish_ok();
+                if let Some(span) = self.span.take() {
+                    span.finish_ok();
+                }
                 Ok(None)
             }
             Some(Part::Fail(err)) => {
-                self.span.finish_err(&err);
+                self.finish_span_err(&err);
                 Err(err)
             }
             None => {
                 let err = missing_reply(&self.path, self.until);
-                self.span.finish_err(&err);
+                self.finish_span_err(&err);
                 Err(err)
             }
         }
