@@ -192,6 +192,8 @@ pub(crate) struct ConnPhase {
     awaiting_flush: Cell<Option<Rc<LocalInflight>>>,
     /// Host span kept open until `ShardIo::poll_flush` drains buffered bytes or errors.
     awaiting_span: Cell<Option<HttpSpan>>,
+    /// First write failure recorded while the active span is still owned by `RequestScope` or `TrackBody`.
+    pending_abort: Cell<Option<(&'static str, &'static str)>>,
 }
 
 impl ConnPhase {
@@ -202,17 +204,20 @@ impl ConnPhase {
             pending_complete: Cell::new(None),
             awaiting_flush: Cell::new(None),
             awaiting_span: Cell::new(None),
+            pending_abort: Cell::new(None),
         })
     }
 
     #[inline]
     pub(crate) fn enter_request(&self) {
         self.phase.set(IoPhase::InRequest);
+        self.pending_abort.set(None);
     }
 
     #[inline]
     pub(crate) fn leave_request(&self) {
         self.phase.set(IoPhase::ReadHead);
+        self.pending_abort.set(None);
         self.epoch.set(self.epoch.get().wrapping_add(1));
     }
 
@@ -252,6 +257,7 @@ impl ConnPhase {
         if let Some(span) = self.awaiting_span.take() {
             span.finish();
         }
+        self.pending_abort.set(None);
         self.finish_flush();
     }
 
@@ -263,6 +269,8 @@ impl ConnPhase {
         }
         if let Some(span) = self.awaiting_span.take() {
             span.abort(error_type, message);
+        } else if self.pending_abort.get().is_none() {
+            self.pending_abort.set(Some((error_type, message)));
         }
         self.finish_flush();
     }
@@ -335,7 +343,12 @@ impl Drop for RequestLease {
                 self.phase.arm_flush(inflight, span);
             } else {
                 if let Some(span) = span {
-                    span.abort("client_disconnected", "client disconnected");
+                    let (error_type, message) = self
+                        .phase
+                        .pending_abort
+                        .take()
+                        .unwrap_or(("client_disconnected", "client disconnected"));
+                    span.abort(error_type, message);
                 }
                 self.phase.leave_request();
                 inflight.dec();

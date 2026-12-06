@@ -15,7 +15,7 @@ pub mod config;
 pub mod intake;
 mod io;
 pub mod multipart;
-mod otel;
+pub mod otel;
 pub mod php;
 mod responder;
 mod serve;
