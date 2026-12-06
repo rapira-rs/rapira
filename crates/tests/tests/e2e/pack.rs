@@ -423,6 +423,8 @@ if (is_string($out) && $out !== '') {
     assert_eq!(obd["dangling_in_filetype"], "link", "{obd}");
     assert_eq!(obd["dangling_in_lstat"], true, "{obd}");
     assert_eq!(obd["dangling_in_stat"], true, "{obd}");
+    assert_eq!(obd["missing_fopen_obd"], true, "{obd}");
+    assert_eq!(obd["missing_opendir_obd"], true, "{obd}");
     assert_eq!(obd["shadow_line"], "embedded-static-asset", "{obd}");
     assert_eq!(obd["shadow_pathname"], "asset.txt", "{obd}");
     assert_eq!(obd["file_wrapper_called"], true, "{obd}");

@@ -159,6 +159,12 @@ while (true) {
         error_clear_last();
         $danglingInStat = @stat('/app/public/dangling-in') === false
             && !str_contains((string) (error_get_last()['message'] ?? ''), 'open_basedir');
+        error_clear_last();
+        $missingFopenObd = @fopen('/app/config/missing-secret.txt', 'r') === false
+            && str_contains((string) (error_get_last()['message'] ?? ''), 'Operation not permitted');
+        error_clear_last();
+        $missingOpendirObd = @opendir('/app/config/missing-dir') === false
+            && str_contains((string) (error_get_last()['message'] ?? ''), 'Operation not permitted');
 
         // Include-path shadow in a forbidden host dir must not bypass open_basedir.
         $prevIncShadow = get_include_path();
@@ -224,6 +230,8 @@ while (true) {
             'dangling_in_filetype' => $danglingInFiletype,
             'dangling_in_lstat' => $danglingInLstat,
             'dangling_in_stat' => $danglingInStat,
+            'missing_fopen_obd' => $missingFopenObd,
+            'missing_opendir_obd' => $missingOpendirObd,
             'shadow_line' => $shadowLine,
             'shadow_pathname' => $shadowPathname,
             'file_wrapper_called' => $fileWrapperCalled,

@@ -484,6 +484,7 @@ static int rapira_vfs_check_open_basedir(const char *path, size_t path_len,
             "allowed path(s): (%s)",
             (int)path_len, path, obd);
     }
+    errno = EPERM;
     return -1;
 }
 
@@ -813,6 +814,11 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
 
     if (rapira_mode_is_write(mode)) {
         if (rapira_rs_vfs_is_under_root(path, path_len, cwd, cwd_len)) {
+            if (!(options & STREAM_DISABLE_OPEN_BASEDIR) &&
+                rapira_vfs_check_open_basedir(path, path_len, cwd, cwd_len,
+                                              true)) {
+                return NULL;
+            }
             errno = EROFS;
             rapira_vfs_wrapper_error(wrapper, context, options, EROFS);
             return NULL;
@@ -853,14 +859,17 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
         return rapira_orig_plain_wops->stream_opener(
             wrapper, path, mode, options, opened_path, context STREAMS_REL_CC);
     }
+    if (!(options & STREAM_DISABLE_OPEN_BASEDIR) &&
+        rapira_vfs_check_open_basedir(rc == RAPIRA_VFS_FOUND ? canon : path,
+                                      rc == RAPIRA_VFS_FOUND ? canon_len
+                                                             : path_len,
+                                      cwd, cwd_len, true)) {
+        return NULL;
+    }
     if (rc != RAPIRA_VFS_FOUND) {
         int err = rapira_vfs_errno(rc);
         errno = err;
         rapira_vfs_wrapper_error(wrapper, context, options, err);
-        return NULL;
-    }
-    if (!(options & STREAM_DISABLE_OPEN_BASEDIR) &&
-        rapira_vfs_check_open_basedir(canon, canon_len, cwd, cwd_len, true)) {
         return NULL;
     }
 
@@ -901,21 +910,23 @@ static int rapira_vfs_url_stat(php_stream_wrapper *wrapper, const char *url,
     rapira_vfs_stat_t st;
     char canon[MAXPATHLEN];
     size_t canon_len = 0;
-    int rc = rapira_rs_vfs_stat(url, strlen(url), cwd, cwd_len,
+    size_t url_len = strlen(url);
+    int rc = rapira_rs_vfs_stat(url, url_len, cwd, cwd_len,
                                 (flags & PHP_STREAM_URL_STAT_LINK) == 0, &st,
                                 canon, sizeof(canon), &canon_len);
     if (rc == RAPIRA_VFS_OUTSIDE) {
         return rapira_orig_plain_wops->url_stat(wrapper, url, flags, ssb,
                                                 context);
     }
-    if (rc != RAPIRA_VFS_FOUND) {
-        errno = rapira_vfs_errno(rc);
+    if ((flags & PHP_STREAM_URL_STAT_IGNORE_OPEN_BASEDIR) == 0 &&
+        rapira_vfs_check_open_basedir(
+            rc == RAPIRA_VFS_FOUND ? canon : url,
+            rc == RAPIRA_VFS_FOUND ? canon_len : url_len, cwd, cwd_len,
+            (flags & PHP_STREAM_URL_STAT_QUIET) == 0)) {
         return -1;
     }
-    if ((flags & PHP_STREAM_URL_STAT_IGNORE_OPEN_BASEDIR) == 0 &&
-        rapira_vfs_check_open_basedir(canon, canon_len, cwd, cwd_len,
-                                      (flags & PHP_STREAM_URL_STAT_QUIET) ==
-                                          0)) {
+    if (rc != RAPIRA_VFS_FOUND) {
+        errno = rapira_vfs_errno(rc);
         return -1;
     }
     rapira_vfs_fill_stat(&st, &ssb->sb);
@@ -940,20 +951,24 @@ rapira_vfs_dir_opener(php_stream_wrapper *wrapper, const char *path,
     size_t count = 0;
     char canon[MAXPATHLEN];
     size_t canon_len = 0;
-    int rc = rapira_rs_vfs_opendir(path, strlen(path), cwd, cwd_len, &entries,
+    size_t path_len = strlen(path);
+    int rc = rapira_rs_vfs_opendir(path, path_len, cwd, cwd_len, &entries,
                                    &count, canon, sizeof(canon), &canon_len);
     if (rc == RAPIRA_VFS_OUTSIDE) {
         return rapira_orig_plain_wops->dir_opener(
             wrapper, path, mode, options, opened_path, context STREAMS_REL_CC);
     }
+    if (!(options & STREAM_DISABLE_OPEN_BASEDIR) &&
+        rapira_vfs_check_open_basedir(rc == RAPIRA_VFS_FOUND ? canon : path,
+                                      rc == RAPIRA_VFS_FOUND ? canon_len
+                                                             : path_len,
+                                      cwd, cwd_len, true)) {
+        return NULL;
+    }
     if (rc != RAPIRA_VFS_FOUND) {
         int err = rapira_vfs_errno(rc);
         errno = err;
         rapira_vfs_wrapper_error(wrapper, context, options, err);
-        return NULL;
-    }
-    if (!(options & STREAM_DISABLE_OPEN_BASEDIR) &&
-        rapira_vfs_check_open_basedir(canon, canon_len, cwd, cwd_len, true)) {
         return NULL;
     }
     rapira_vfs_dir_handle_t *h = emalloc(sizeof(*h));
