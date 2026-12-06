@@ -1,14 +1,14 @@
 //! In-process mock OTLP HTTP/gRPC collector and query helpers for OpenTelemetry E2E tests.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::Read as _;
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use http::{HeaderMap, StatusCode};
@@ -25,8 +25,7 @@ use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use prost::Message as _;
-use tests::wire::submit;
-use tests::{Resp, drain_resp_deadline, poll, req};
+use tests::poll;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 
@@ -387,30 +386,6 @@ fn decode_grpc_request(
         payload.to_vec()
     };
     Ok(ExportTraceServiceRequest::decode(raw.as_slice())?)
-}
-
-pub(crate) fn send_req(addr: SocketAddr, request: http::Request<Vec<u8>>) -> Resp {
-    let uri = request.uri().to_string();
-    let mut rx = submit(addr, request).unwrap_or_else(|e| panic!("HTTP {uri}: {e}"));
-    drain_resp_deadline(&mut rx, Instant::now() + REQ_TIMEOUT)
-        .unwrap_or_else(|| panic!("HTTP {uri}: no response within {REQ_TIMEOUT:?}"))
-}
-
-pub(crate) fn get(addr: SocketAddr, path: &str) -> Resp {
-    send_req(addr, req(path))
-}
-
-pub(crate) fn scrape(addr: SocketAddr) -> BTreeMap<String, u64> {
-    let resp = get(addr, "/metrics");
-    assert_eq!(resp.status(), 200, "{}", resp.body_string());
-    tests::metrics::samples(&resp.body_string())
-}
-
-pub(crate) fn wait_observability(srv: &Server, addr: SocketAddr) {
-    poll(REQ_TIMEOUT, || {
-        TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()
-    })
-    .unwrap_or_else(|| panic!("observability did not open\n{}", diagnostics(srv)));
 }
 
 pub(crate) fn wait_spans(

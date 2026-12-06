@@ -14,7 +14,7 @@ use tests::{StatusBody, drain, drain_resp, fixture, poll, req, server_log};
 
 use crate::harness::{
     Server, Spawn, fixture_path, parse_status_and_body, patterned, pool_line, scratch_dir, signal,
-    slot_line, wait_log_contains,
+    slot_line, spooled_files, wait_log_contains,
 };
 
 /// The read timeout of a raw socket exchange.
@@ -391,32 +391,6 @@ fn uploads_server(fixture_name: &str) -> Server {
     Spawn::http(Mode::Dispatcher, fixture(fixture_name))
         .http_extra("[http.uploads]\ndir = \"uploads\"")
         .spawn()
-}
-
-/// The files in the subdirectories of the server's spool directory, read again until they are gone, for at most 5 s.
-/// The client can get the last byte of the response before seal() unlinks the spool files.
-fn spooled_files(srv: &Server) -> Vec<PathBuf> {
-    let spool = srv
-        .dir
-        .join("uploads")
-        .join(format!("rapira-spool-{}", srv.pid()));
-    let entries = |dir: &Path| -> Vec<PathBuf> {
-        std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-            .map(|e| e.expect("spool dir entry").path())
-            .collect()
-    };
-    let read = || -> Vec<PathBuf> {
-        let mut files = Vec::new();
-        for subdir in entries(&spool) {
-            files.extend(entries(&subdir));
-        }
-        files
-    };
-    poll(Duration::from_secs(5), || {
-        Some(read()).filter(Vec::is_empty)
-    })
-    .unwrap_or_else(read)
 }
 
 /// A lost unit that holds a plugin-parsed multipart body must unlink its spool as soon as the exchange ends.

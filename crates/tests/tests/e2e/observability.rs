@@ -1,24 +1,23 @@
 //! The observability thread serves `/metrics`, `/livez` and `/readyz`.
 
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpStream};
-use std::time::{Duration, Instant};
+use std::net::SocketAddr;
+use std::time::Duration;
 
 use rapira_config::Mode;
 use rapira_net::ListenAddr;
-use tests::wire::submit;
-use tests::{Resp, StatusBody, drain_resp_deadline, poll, req};
+use tests::{StatusBody, poll};
 
 use crate::harness::{
-    Exited, Server, Spawn, diagnostics, fixture_path, free_port, http_get, http_raw, php_version,
-    rapira_version, signal, wait_log_contains, wait_serving,
+    Exited, Server, Spawn, diagnostics, fixture_path, free_port, get, http_get, http_raw,
+    php_version, rapira_version, scrape, signal, wait_log_contains, wait_observability,
+    wait_serving,
 };
 
 const REQ: Duration = Duration::from_secs(10);
 /// `/?hang=1` holds the PHP thread. Other requests get a short response.
 const HANG: &str = "lifecycle/hang-worker.php";
 const PROBE_TYPE: &str = "text/plain; charset=utf-8";
-const METRICS_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 const REQUESTS: &str = r#"rapira_requests_total{pool="http"}"#;
 const CONFIGURED: &str = r#"rapira_workers_configured{pool="http"}"#;
 const QUEUED: &str = r#"rapira_requests_queued{pool="http"}"#;
@@ -43,31 +42,8 @@ fn spawn(fixture: &str, pool: &str, tables: &str) -> ObservedServer {
             "[observability]\nlisten = \"{observability}\"\n{tables}\n"
         ))
         .spawn();
-    poll(REQ, || {
-        TcpStream::connect_timeout(&observability, Duration::from_millis(200)).ok()
-    })
-    .unwrap_or_else(|| panic!("observability listener did not open\n{}", diagnostics(&srv)));
+    wait_observability(&srv, observability);
     ObservedServer { srv, observability }
-}
-
-/// Sends one `GET` on its own connection.
-fn get(addr: SocketAddr, path: &str) -> Resp {
-    let mut rx = submit(addr, req(path)).unwrap_or_else(|e| panic!("GET {path}: {e}"));
-    drain_resp_deadline(&mut rx, Instant::now() + REQ)
-        .unwrap_or_else(|| panic!("GET {path}: no response within {REQ:?}"))
-}
-
-/// The samples of one `GET /metrics`.
-fn scrape(addr: SocketAddr) -> BTreeMap<String, u64> {
-    let resp = get(addr, "/metrics");
-    assert_eq!(resp.status(), 200, "{}", resp.body_string());
-    assert_eq!(
-        resp.header("content-type").as_deref(),
-        Some(METRICS_TYPE),
-        "{}",
-        resp.body_string()
-    );
-    tests::metrics::samples(&resp.body_string())
 }
 
 /// The value of `series`. A missing series fails the test.

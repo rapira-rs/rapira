@@ -10,10 +10,9 @@ use opentelemetry_proto::tonic::trace::v1::{Status, span, status};
 use rapira_config::Mode;
 use tests::{fixture, poll, server_log};
 
-use crate::harness::{Spawn, diagnostics, free_port};
+use crate::harness::{Spawn, diagnostics, free_port, get, scrape, wait_observability};
 use crate::otel_collector::{
-    CollectorProto, MockCollector, REQ_TIMEOUT, attrs_map, find_span, get, scrape,
-    wait_observability, wait_spans,
+    CollectorProto, MockCollector, REQ_TIMEOUT, attrs_map, find_span, wait_spans,
 };
 
 #[test]
@@ -477,9 +476,8 @@ fn otel_queue_full_drops_increment_metrics_counter() {
     assert_eq!(burst.status(), 200, "{}", diagnostics(&srv));
     assert_eq!(burst.body_string(), "burst-ok");
 
-    let metrics = poll(REQ_TIMEOUT, || {
-        let m = scrape(obs);
-        (m.get("rapira_otel_spans_dropped_total").copied() == Some(5)).then_some(m)
+    poll(REQ_TIMEOUT, || {
+        (scrape(obs).get("rapira_otel_spans_dropped_total").copied() == Some(5)).then_some(())
     })
     .unwrap_or_else(|| {
         let m = scrape(obs);
@@ -488,11 +486,6 @@ fn otel_queue_full_drops_increment_metrics_counter() {
             diagnostics(&srv)
         );
     });
-    assert_eq!(
-        metrics.get("rapira_otel_spans_dropped_total").copied(),
-        Some(5),
-        "{metrics:#?}"
-    );
 
     gate.release();
     let _ = wait_spans(&srv, &collector, 3);

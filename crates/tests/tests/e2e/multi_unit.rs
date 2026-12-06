@@ -2,7 +2,7 @@
 use std::io::{Read, Write};
 #[cfg(not(target_os = "macos"))]
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 #[cfg(not(target_os = "macos"))]
 use std::time::Instant;
@@ -12,13 +12,13 @@ use rapira_config::Mode;
 use serde_json::Value;
 use tests::grpc::{Conn as GrpcConn, ECHO_PATH, Fields, WATCH_PATH, Wire, envelope, envelopes};
 use tests::wire::submit;
-use tests::{StatusBody, drain, poll, req, server_log};
+use tests::{StatusBody, drain, req, server_log};
 #[cfg(not(target_os = "macos"))]
 use tests::{drain_resp_deadline, fixture};
 
 use crate::harness::{
-    Conn, Head, Server, Spawn, diagnostics, fixture_path, http_get, listen, signal, slot_line,
-    stop, wait_log_contains, wait_serving,
+    Conn, Head, Spawn, diagnostics, fixture_path, http_get, listen, signal, slot_line,
+    spooled_files, stop, wait_log_contains, wait_serving,
 };
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -34,31 +34,6 @@ fn timeout_ini() -> String {
 fn echo_proto(text: &str) -> Vec<u8> {
     assert!(text.len() < 128);
     [&[0x0a, text.len() as u8], text.as_bytes()].concat()
-}
-
-/// Reads remaining files under the server's spool directory until empty or 5 s pass.
-fn spooled_files(srv: &Server) -> Vec<PathBuf> {
-    let spool = srv
-        .dir
-        .join("uploads")
-        .join(format!("rapira-spool-{}", srv.pid()));
-    let entries = |dir: &Path| -> Vec<PathBuf> {
-        std::fs::read_dir(dir)
-            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-            .map(|e| e.expect("spool dir entry").path())
-            .collect()
-    };
-    let read = || -> Vec<PathBuf> {
-        let mut files = Vec::new();
-        for subdir in entries(&spool) {
-            files.extend(entries(&subdir));
-        }
-        files
-    };
-    poll(Duration::from_secs(5), || {
-        Some(read()).filter(Vec::is_empty)
-    })
-    .unwrap_or_else(read)
 }
 
 /// Counts Linux anonymous Fiber C-stack VMA pairs: a 4 KiB `---p` guard immediately before a >= 2 MiB `rw-p` anonymous mapping.

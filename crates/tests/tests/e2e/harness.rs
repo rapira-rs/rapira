@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -13,7 +14,8 @@ use std::time::{Duration, Instant};
 use rapira_config::Mode;
 use rapira_net::ListenAddr;
 use serde_json::Value;
-use tests::{StatusBody, poll, server_log};
+use tests::wire::submit;
+use tests::{Resp, StatusBody, drain_resp_deadline, poll, req, server_log};
 
 /// The boot timeout is long enough for slow macOS CI hosts.
 pub const BOOT: Duration = Duration::from_secs(30);
@@ -1368,4 +1370,67 @@ pub async fn exited(mut srv: Server) -> Server {
 pub async fn stop(srv: Server) -> Server {
     signal(srv.pid(), libc::SIGQUIT);
     exited(srv).await
+}
+
+const METRICS_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+const OBSERVABILITY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Files remaining under the server spool directory, polled until empty or 5 s pass.
+/// Clients can receive the final response bytes before `seal()` unlinks the spool files.
+pub fn spooled_files(srv: &Server) -> Vec<PathBuf> {
+    let spool = srv
+        .dir
+        .join("uploads")
+        .join(format!("rapira-spool-{}", srv.pid()));
+    let entries = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .map(|e| e.expect("spool dir entry").path())
+            .collect()
+    };
+    let read = || -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for subdir in entries(&spool) {
+            files.extend(entries(&subdir));
+        }
+        files
+    };
+    poll(Duration::from_secs(5), || {
+        Some(read()).filter(Vec::is_empty)
+    })
+    .unwrap_or_else(read)
+}
+
+/// Sends one HTTP request on `addr` and panics on transport errors or timeout.
+pub fn send_req(addr: SocketAddr, request: http::Request<Vec<u8>>) -> Resp {
+    let uri = request.uri().to_string();
+    let mut rx = submit(addr, request).unwrap_or_else(|e| panic!("HTTP {uri}: {e}"));
+    drain_resp_deadline(&mut rx, Instant::now() + OBSERVABILITY_TIMEOUT)
+        .unwrap_or_else(|| panic!("HTTP {uri}: no response within {OBSERVABILITY_TIMEOUT:?}"))
+}
+
+/// Sends one `GET` request for `path` on `addr` and panics on errors or timeout.
+pub fn get(addr: SocketAddr, path: &str) -> Resp {
+    send_req(addr, req(path))
+}
+
+/// Scrapes `/metrics` on `addr`, checks status and content type, and parses integer samples.
+pub fn scrape(addr: SocketAddr) -> BTreeMap<String, u64> {
+    let resp = get(addr, "/metrics");
+    assert_eq!(resp.status(), 200, "{}", resp.body_string());
+    assert_eq!(
+        resp.header("content-type").as_deref(),
+        Some(METRICS_TYPE),
+        "{}",
+        resp.body_string()
+    );
+    tests::metrics::samples(&resp.body_string())
+}
+
+/// Waits until the observability TCP listener accepts a connection.
+pub fn wait_observability(srv: &Server, addr: SocketAddr) {
+    poll(OBSERVABILITY_TIMEOUT, || {
+        TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()
+    })
+    .unwrap_or_else(|| panic!("observability did not open\n{}", diagnostics(srv)));
 }
