@@ -1113,6 +1113,100 @@ fn a_bad_static_root_refuses_to_boot() {
     }
 }
 
+#[test]
+fn large_static_file_modified_mid_stream_aborts_cleanly() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::os::fd::AsRawFd;
+
+    const SIZE: u64 = 8 * 1024 * 1024 - 17;
+    let root = scratch_dir();
+    let trunc_path = root.join("trunc.bin");
+    let grow_path = root.join("grow.bin");
+    let clean_path = root.join("clean.bin");
+    std::fs::File::create(&trunc_path)
+        .expect("create trunc.bin")
+        .set_len(SIZE)
+        .expect("size trunc.bin");
+    std::fs::File::create(&grow_path)
+        .expect("create grow.bin")
+        .set_len(SIZE)
+        .expect("size grow.bin");
+    let clean_bytes = vec![b'z'; 400 * 1024];
+    std::fs::write(&clean_path, &clean_bytes).expect("write clean.bin");
+
+    let srv = spawn_echo_loop(&root, None);
+
+    for (target, file_path, new_len) in [
+        ("/trunc.bin", &trunc_path, 64 * 1024),
+        ("/grow.bin", &grow_path, SIZE + 1024 * 1024),
+    ] {
+        let mut client = TcpStream::connect_timeout(&srv.addr, T).expect("connect");
+        client.set_read_timeout(Some(T)).expect("read timeout");
+        client.set_write_timeout(Some(T)).expect("write timeout");
+        // Cap the receive window above one loopback segment (64 KiB) to avoid delayed-ACK stalls while holding the stream open before file mutation.
+        let rcvbuf: libc::c_int = 256 * 1024;
+        // SAFETY: client owns the socket fd and rcvbuf is a valid c_int.
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    client.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&rcvbuf as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&rcvbuf) as libc::socklen_t,
+                )
+            },
+            0
+        );
+        write!(
+            client,
+            "GET {target} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n"
+        )
+        .expect("send request");
+        client.flush().expect("flush request");
+
+        let mut prefix = [0u8; 4096];
+        client
+            .read_exact(&mut prefix)
+            .expect("read head and prefix");
+        assert!(prefix.starts_with(b"HTTP/1.1 200 "));
+        let head_end = prefix
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("response head");
+        assert!(head_end + 4 < prefix.len());
+        let expected_cl = format!("content-length: {SIZE}");
+        assert!(
+            String::from_utf8_lossy(&prefix[..head_end])
+                .to_ascii_lowercase()
+                .contains(&expected_cl),
+            "{target}: missing {expected_cl}"
+        );
+
+        std::fs::File::options()
+            .write(true)
+            .open(file_path)
+            .expect("open for mutation")
+            .set_len(new_len)
+            .expect("resize file");
+
+        let mut rest = Vec::new();
+        let _ = client.read_to_end(&mut rest);
+        let total = (prefix.len() - head_end - 4) + rest.len();
+        assert!(
+            total < SIZE as usize,
+            "{target}: expected aborted transfer < {SIZE}, got {total}"
+        );
+    }
+
+    let ok = http_get(srv.addr, "/clean.bin", T).expect("GET /clean.bin after aborts");
+    assert_eq!(ok.status, 200, "{}", diagnostics(&srv));
+    assert_eq!(ok.body.len(), clean_bytes.len());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A dispatcher pool over the echo loop behind the static middleware on `root`. The echo
 /// loop sets `x-rapira-target` and echoes the method and the body, so an answer from PHP is
 /// visible. `forbid` is the TOML value of `http.static.forbid`. None leaves the key out.
