@@ -33,11 +33,14 @@ pub struct Settings {
     pub log: LogSettings,
 }
 
-pub fn resolve(path: &Path) -> anyhow::Result<Settings> {
+pub(crate) fn load_file_config(path: &Path) -> anyhow::Result<FileConfig> {
     let text = rapira_bundle::read_to_string(path)
         .with_context(|| format!("reading config file {}", path.display()))?;
-    let file: FileConfig =
-        toml::from_str(&text).with_context(|| format!("parsing config file {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing config file {}", path.display()))
+}
+
+pub fn resolve(path: &Path) -> anyhow::Result<Settings> {
+    let file = load_file_config(path)?;
     // The parent of a bare file name is empty. `absolute` keeps symlinks, so a config under a switched `current` link resolves against that link.
     let path = std::path::absolute(path)
         .with_context(|| format!("resolving config file {}", path.display()))?;
