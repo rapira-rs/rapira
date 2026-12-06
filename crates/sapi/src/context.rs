@@ -119,16 +119,10 @@ server_strings! {
 }
 
 impl ServerStrings {
-    /// Returns the pre-interned `HTTP_*` meta-variable name for an ASCII header name (case-insensitive).
-    pub(crate) fn http_header_ci(&self, field: &[u8]) -> Option<Permanent> {
-        let mut lower = [0u8; 32];
-        if field.len() > lower.len() {
-            return None;
-        }
-        for (dst, &b) in lower[..field.len()].iter_mut().zip(field) {
-            *dst = b.to_ascii_lowercase();
-        }
-        match &lower[..field.len()] {
+    /// Returns the pre-interned `HTTP_*` meta-variable name for a lowercase `HeaderName` byte slice.
+    pub(crate) fn http_header(&self, field: &[u8]) -> Option<Permanent> {
+        debug_assert!(field.iter().all(|b| !b.is_ascii_uppercase()));
+        match field {
             b"host" => Some(self.http_host),
             b"user-agent" => Some(self.http_user_agent),
             b"accept" => Some(self.http_accept),
