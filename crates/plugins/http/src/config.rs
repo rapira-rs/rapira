@@ -89,7 +89,7 @@ pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
 }
 
 /// Returns the settings of `section`. It reads no file.
-pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
+fn settings(section: Section, dir: &Path) -> Result<Settings> {
     let listen = parse_listen(
         dir,
         "http",
@@ -573,7 +573,7 @@ mod tests {
     /// The documented `[http.uploads]` defaults.
     fn default_limits() -> Limits {
         Limits {
-            dir: std::env::temp_dir(),
+            dir: std::path::absolute(std::env::temp_dir()).expect("absolute temp dir"),
             max_file_size: 2 * 1024 * 1024,
             max_field_size: 256 * 1024,
             max_files: 20,
@@ -587,7 +587,7 @@ mod tests {
     fn uploads_resolve_in_dispatcher_mode_only() {
         let cases = [
             UploadsCase {
-                name: "every knob",
+                name: "all settings",
                 toml: "[pool]\nentrypoint = \"a.php\"\n[uploads]\ndir = \"spool\"\n\
                        max_file_size_mb = 3\nmax_field_size_kb = 7\nmax_files = 4\n\
                        max_parts = 9\nmax_part_headers = 5\n",
