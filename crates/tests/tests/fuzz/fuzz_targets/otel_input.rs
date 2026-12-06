@@ -3,7 +3,7 @@
 #![no_main]
 
 use std::collections::HashSet;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use arbitrary::{Arbitrary, Unstructured};
 use rapira_otel::normalize::{
@@ -273,8 +273,18 @@ fn fuzz_normalize(rest: &[u8]) {
         assert!(!span.parent_span_is_remote);
     }
 
-    assert!(span.start_time >= UNIX_EPOCH);
-    assert!(span.end_time >= span.start_time);
+    let want_start = UNIX_EPOCH
+        .checked_add(Duration::from_nanos(
+            u64::try_from(raw.start_time_ns).unwrap_or(0),
+        ))
+        .unwrap_or(UNIX_EPOCH);
+    let want_end = UNIX_EPOCH
+        .checked_add(Duration::from_nanos(
+            u64::try_from(raw.end_time_ns).unwrap_or(0),
+        ))
+        .unwrap_or(UNIX_EPOCH);
+    assert_eq!(span.start_time, want_start);
+    assert_eq!(span.end_time, want_end);
 
     match raw.status.code {
         RawStatusCode::Unset => assert_eq!(span.status, Status::Unset),

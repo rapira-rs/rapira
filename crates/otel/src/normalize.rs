@@ -224,9 +224,6 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
         scope = scope.with_attributes(scope_attrs);
     }
 
-    let start_time = nanos_to_system_time(raw.start_time_ns);
-    let end_time = nanos_to_system_time(raw.end_time_ns).max(start_time);
-
     Ok(SpanData {
         span_context,
         parent_span_id,
@@ -239,8 +236,8 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
             RawSpanKind::Consumer => SpanKind::Consumer,
         },
         name: lossy_string(&raw.name).into(),
-        start_time,
-        end_time,
+        start_time: nanos_to_system_time(raw.start_time_ns),
+        end_time: nanos_to_system_time(raw.end_time_ns),
         attributes,
         dropped_attributes_count,
         events,
@@ -713,7 +710,7 @@ mod tests {
     }
 
     #[test]
-    fn inverted_timestamps_clamp_end_to_start() {
+    fn unordered_timestamps_are_exported_as_given() {
         struct Case {
             name: &'static str,
             start_ns: i64,
@@ -723,18 +720,18 @@ mod tests {
         }
         let cases = [
             Case {
-                name: "end earlier than start clamps to start",
+                name: "end earlier than start stays unordered",
                 start_ns: 5_000,
                 end_ns: 1_000,
                 want_start: UNIX_EPOCH + Duration::from_nanos(5_000),
-                want_end: UNIX_EPOCH + Duration::from_nanos(5_000),
+                want_end: UNIX_EPOCH + Duration::from_nanos(1_000),
             },
             Case {
-                name: "negative end after positive start clamps to start",
+                name: "negative end after positive start becomes epoch",
                 start_ns: 1_000,
                 end_ns: -1,
                 want_start: UNIX_EPOCH + Duration::from_nanos(1_000),
-                want_end: UNIX_EPOCH + Duration::from_nanos(1_000),
+                want_end: UNIX_EPOCH,
             },
             Case {
                 name: "negative start and positive end stay ordered",
