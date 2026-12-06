@@ -72,6 +72,8 @@ unsafe fn flatten_throwable(dst: *mut zval, ex: *mut zend_object, depth: i32) {
                 &mut flat,
             );
         }
+        // The caller owns a __get or hook result in rv. In every other case rv stays IS_UNDEF, and the release does nothing.
+        zval_ptr_dtor(&mut rv);
     }
 }
 
