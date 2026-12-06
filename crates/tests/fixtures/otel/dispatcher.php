@@ -136,6 +136,13 @@ function exportRich(): string
         $dag = [$dag, $dag];
     }
 
+    $refVal = 'via-ref';
+    $depthOk = 1;
+    for ($i = 0; $i < 63; $i++) {
+        $depthOk = [$depthOk];
+    }
+    $depthDrop = [$depthOk];
+
     $scope = new Scope(
         name: "scope\xff",
         version: "1.\xff0",
@@ -204,11 +211,14 @@ function exportRich(): string
             'bad_res' => $res,
             'bad_cycle' => $cycle,
             'bad_dag' => $dag,
+            'depth_ok' => $depthOk,
+            'depth_drop' => $depthDrop,
+            'ref' => &$refVal,
             "dup\x80" => 'first',
             "dup\x81" => 'second',
         ],
-        events: [$ev, 'not-an-event'],
-        links: [$linkValid, $linkZero, $linkBadHex, 123],
+        events: [$ev, 'not-an-event', new \stdClass()],
+        links: [$linkValid, $linkZero, $linkBadHex, 123, $scope],
         parentIsRemote: true,
         traceState: 'rojo=00f067aa0ba902b7',
         droppedAttributesCount: 10,
@@ -232,6 +242,18 @@ function exportRich(): string
         parentIsRemote: true,
     );
     export_span($zeroParentSpan);
+
+    export_span(new Span(
+        traceId: 'fedcba9876543210fedcba9876543210',
+        spanId: '1111222233334444',
+        parentSpanId: null,
+        name: 'consumer.op',
+        kind: SpanKind::Consumer,
+        startTime: 100,
+        endTime: 200,
+        scope: new Scope('consumer.scope'),
+        status: new Status(StatusCode::Ok, 'ignored-on-ok'),
+    ));
 
     export_span(new Span(
         traceId: 'bad-trace-id',
@@ -278,6 +300,24 @@ function exportOne(): string
     return 'one-ok';
 }
 
+function exportBurst(): string
+{
+    $scope = new Scope('burst.scope');
+    for ($i = 0; $i < 5; $i++) {
+        export_span(new Span(
+            traceId: '0123456789abcdef0123456789abcdef',
+            spanId: sprintf('%016x', $i + 1),
+            parentSpanId: null,
+            name: "burst.$i",
+            kind: SpanKind::Internal,
+            startTime: 100 + $i,
+            endTime: 200 + $i,
+            scope: $scope,
+        ));
+    }
+    return 'burst-ok';
+}
+
 $d = Rapira\get_dispatcher();
 while (true) {
     try {
@@ -291,6 +331,7 @@ while (true) {
         '/types' => checkTypesAndNoop(),
         '/export-rich' => exportRich(),
         '/export-one' => exportOne(),
+        '/export-burst' => exportBurst(),
         default => 'unknown',
     };
     $ex->writeHead(200, ['content-type' => ['text/plain']]);
