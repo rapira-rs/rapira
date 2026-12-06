@@ -194,6 +194,16 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             want_public,
             "open_basedir(/app/public) raw mismatch for {raw:?} -> {canonical:?}"
         );
+        assert!(
+            vfs.check_open_basedir(canonical, canonical, cwd),
+            "canonical self open_basedir must allow {canonical:?}"
+        );
+        if !raw.contains(':') {
+            assert!(
+                vfs.check_open_basedir(raw, raw, cwd),
+                "raw self open_basedir must allow {raw:?} -> {canonical:?}"
+            );
+        }
     }
     assert!(
         !vfs.check_open_basedir("/app/public/dangling_out", "/app/public", cwd),
@@ -203,7 +213,6 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         vfs.check_open_basedir("/app/public/dangling_in", "/app/public", cwd),
         "dangling symlink staying inside open_basedir must be allowed"
     );
-    let _ = vfs.check_open_basedir(raw, raw, cwd);
 
     if let GlobLookup::Matches(paths) = vfs.glob(raw, cwd, glob_flags) {
         if glob_flags & GLOB_NOSORT == 0 {
