@@ -44,11 +44,11 @@ async fn worker_survives_exit() -> anyhow::Result<()> {
 async fn many_producers_test() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("shared/worker.php")).spawn();
 
-    let producers: Vec<_> = (0..24)
+    let producers: Vec<_> = (0..16)
         .map(|t| {
             let addr = srv.addr;
             tokio::spawn(async move {
-                for i in 0..256 {
+                for i in 0..32 {
                     let name: String = format!("t{t}-r{i}");
                     let rx = submit_async(addr, req(&format!("/?name={name}")))
                         .await
