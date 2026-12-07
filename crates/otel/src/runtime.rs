@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use http::header::HeaderName;
@@ -21,80 +21,45 @@ use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanData, Spa
 
 use crate::config::{Protocol, Settings};
 
-#[derive(Clone, Copy)]
-enum SendMode {
-    Default,
-    RecordingSpan,
-    Shutdown(Instant),
-}
-
 thread_local! {
-    static SEND_MODE: Cell<SendMode> = const { Cell::new(SendMode::Default) };
+    static RECORDING_SPAN_SEND: Cell<bool> = const { Cell::new(false) };
 }
 
-struct SendModeGuard(SendMode);
+struct SpanSendGuard(bool);
 
-impl SendModeGuard {
-    fn enter(mode: SendMode) -> Self {
-        Self(SEND_MODE.replace(mode))
+impl SpanSendGuard {
+    fn enter() -> Self {
+        Self(RECORDING_SPAN_SEND.replace(true))
     }
 }
 
-impl Drop for SendModeGuard {
+impl Drop for SpanSendGuard {
     fn drop(&mut self) {
-        SEND_MODE.set(self.0);
+        RECORDING_SPAN_SEND.set(self.0);
     }
 }
 
 #[derive(Debug)]
-struct CountingSender<T> {
-    inner: tokio::sync::mpsc::Sender<T>,
+struct CountingSender<S> {
+    inner: S,
     dropped: Arc<AtomicU64>,
-    rt: tokio::runtime::Handle,
 }
 
-impl<T: Send> TrySend for CountingSender<T> {
-    type Message = T;
+impl<S: TrySend> TrySend for CountingSender<S> {
+    type Message = S::Message;
 
     fn try_send(&self, item: Self::Message) -> std::result::Result<(), TrySendError> {
-        match self.inner.try_send(item) {
-            Ok(()) => Ok(()),
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                if matches!(SEND_MODE.get(), SendMode::RecordingSpan) {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(TrySendError::ChannelClosed)
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => match SEND_MODE.get() {
-                SendMode::RecordingSpan => {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                    Err(TrySendError::ChannelFull)
-                }
-                SendMode::Default => Err(TrySendError::ChannelFull),
-                SendMode::Shutdown(deadline) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() || tokio::runtime::Handle::try_current().is_ok() {
-                        return Err(TrySendError::ChannelFull);
-                    }
-                    match self.rt.block_on(self.inner.send_timeout(item, remaining)) {
-                        Ok(()) => Ok(()),
-                        Err(tokio::sync::mpsc::error::SendTimeoutError::Timeout(_)) => {
-                            Err(TrySendError::ChannelFull)
-                        }
-                        Err(tokio::sync::mpsc::error::SendTimeoutError::Closed(_)) => {
-                            Err(TrySendError::ChannelClosed)
-                        }
-                    }
-                }
-            },
+        let res = self.inner.try_send(item);
+        if res.is_err() && RECORDING_SPAN_SEND.get() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+        res
     }
 }
 
 #[derive(Clone)]
 struct CountingTokioRuntime {
     dropped: Arc<AtomicU64>,
-    rt: tokio::runtime::Handle,
 }
 
 impl Runtime for CountingTokioRuntime {
@@ -113,7 +78,8 @@ impl Runtime for CountingTokioRuntime {
 impl RuntimeChannel for CountingTokioRuntime {
     type Receiver<T: std::fmt::Debug + Send> =
         <opentelemetry_sdk::runtime::Tokio as RuntimeChannel>::Receiver<T>;
-    type Sender<T: std::fmt::Debug + Send> = CountingSender<T>;
+    type Sender<T: std::fmt::Debug + Send> =
+        CountingSender<<opentelemetry_sdk::runtime::Tokio as RuntimeChannel>::Sender<T>>;
 
     fn batch_message_channel<T: std::fmt::Debug + Send>(
         &self,
@@ -128,7 +94,6 @@ impl RuntimeChannel for CountingTokioRuntime {
             CountingSender {
                 inner: sender,
                 dropped: Arc::clone(&self.dropped),
-                rt: self.rt.clone(),
             },
             receiver,
         )
@@ -147,7 +112,7 @@ impl SpanProcessor for SharedSpanProcessor {
     }
 
     fn on_end(&self, span: SpanData) {
-        let _guard = SendModeGuard::enter(SendMode::RecordingSpan);
+        let _guard = SpanSendGuard::enter();
         self.0.on_end(span);
     }
 
@@ -156,8 +121,6 @@ impl SpanProcessor for SharedSpanProcessor {
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        let deadline = Instant::now() + timeout.min(Duration::from_secs(86_400));
-        let _guard = SendModeGuard::enter(SendMode::Shutdown(deadline));
         self.0.shutdown_with_timeout(timeout)
     }
 }
@@ -207,7 +170,6 @@ impl Otel {
             exporter,
             CountingTokioRuntime {
                 dropped: Arc::clone(&dropped),
-                rt: rt.clone(),
             },
         )
         .build();
@@ -250,14 +212,14 @@ impl Otel {
 
     /// Flushes and shuts down the shared processor within `timeout` from outside `rt`.
     ///
-    /// Runs shutdown on a helper thread because `BatchSpanProcessor` ignores `timeout` while flushing after its shutdown message enters the queue.
+    /// Runs shutdown on a helper thread because `BatchSpanProcessor` with async runtime ignores its timeout parameter in `opentelemetry_sdk` 0.33.1.
     pub fn shutdown(&self, timeout: Duration) {
         let provider = self.provider.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         match std::thread::Builder::new()
             .name("rapira-otel-stop".into())
             .spawn(move || {
-                let _ = tx.send(provider.shutdown_with_timeout(timeout));
+                let _ = tx.send(provider.shutdown());
             }) {
             Ok(_) => match rx.recv_timeout(timeout) {
                 Ok(Ok(())) => {}
@@ -561,22 +523,16 @@ mod tests {
                     .extend(batch.into_iter().map(|s| s.name.into_owned()));
                 first
             };
+            self.entered.notify_one();
             if should_wait {
-                self.entered.notify_one();
                 self.release.notified().await;
             }
             Ok(())
         }
     }
 
-    struct GatedOtel {
-        rt: tokio::runtime::Runtime,
-        release: Arc<tokio::sync::Notify>,
-        state: Arc<Mutex<(bool, Vec<String>)>>,
-        otel: Otel,
-    }
-
-    fn setup_gated_otel() -> GatedOtel {
+    #[test]
+    fn queue_full_drops_increment_counter_for_host_and_php_spans_but_not_flush() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -605,7 +561,6 @@ mod tests {
                 exporter,
                 CountingTokioRuntime {
                     dropped: Arc::clone(&dropped),
-                    rt: rt.handle().clone(),
                 },
             )
             .with_batch_config(config)
@@ -624,62 +579,24 @@ mod tests {
         let sink = otel.sink();
         otel.tracer().start("host-keep").end();
         sink.submit(sample_php_span("php-keep", "00f067aa0ba902b1"));
-
-        GatedOtel {
-            rt,
-            release,
-            state,
-            otel,
-        }
-    }
-
-    #[test]
-    fn queue_full_drops_increment_counter_for_host_and_php_spans_but_not_flush() {
-        let g = setup_gated_otel();
-        let sink = g.otel.sink();
-        g.otel.tracer().start("host-drop").end();
+        otel.tracer().start("host-drop").end();
         sink.submit(sample_php_span("php-drop", "00f067aa0ba902b2"));
 
-        assert!(g.otel.provider.force_flush().is_err());
+        assert!(otel.provider.force_flush().is_err());
         assert_eq!(sink.dropped(), 2);
 
-        g.release.notify_one();
-        g.otel.shutdown(Duration::from_secs(5));
-        g.rt.shutdown_background();
-
-        assert_eq!(sink.dropped(), 2);
-        let exported = g.state.lock().unwrap().1.clone();
-        assert_eq!(exported, vec!["gate", "host-keep", "php-keep"]);
-    }
-
-    #[test]
-    fn shutdown_waits_for_full_queue_slot_and_flushes() {
-        let g = setup_gated_otel();
-        let sink = g.otel.sink();
-
-        let release_bg = Arc::clone(&g.release);
-        g.rt.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            release_bg.notify_one();
+        release.notify_one();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("second batch popped from full queue");
         });
+        otel.shutdown(Duration::from_secs(5));
+        rt.shutdown_background();
 
-        g.otel.shutdown(Duration::from_secs(5));
-        g.rt.shutdown_background();
-
-        assert_eq!(sink.dropped(), 0);
-        let exported = g.state.lock().unwrap().1.clone();
+        assert_eq!(sink.dropped(), 2);
+        let exported = state.lock().unwrap().1.clone();
         assert_eq!(exported, vec!["gate", "host-keep", "php-keep"]);
-    }
-
-    #[test]
-    fn shutdown_returns_within_timeout_when_full_queue_stays_blocked() {
-        let g = setup_gated_otel();
-        let started = Instant::now();
-        g.otel.shutdown(Duration::from_millis(50));
-        assert!(started.elapsed() < Duration::from_secs(2));
-
-        g.release.notify_one();
-        g.rt.shutdown_background();
     }
 
     #[test]
