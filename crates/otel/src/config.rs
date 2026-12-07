@@ -206,7 +206,9 @@ fn resolve_grpc_uses_tls(
     if starts_with_ignore_ascii_case(effective, b"https://") {
         return true;
     }
-    if starts_with_ignore_ascii_case(effective, b"http://") {
+    if starts_with_ignore_ascii_case(effective, b"http://")
+        || starts_with_ignore_ascii_case(effective, b"unix:")
+    {
         return false;
     }
     !env("OTEL_EXPORTER_OTLP_TRACES_INSECURE")
@@ -684,6 +686,27 @@ mod tests {
                     ("OTEL_EXPORTER_OTLP_INSECURE", "true"),
                 ],
                 want: true,
+            },
+            Case {
+                name: "grpc env unix:/// disables tls",
+                toml: "protocol = \"grpc\"",
+                env: &[("OTEL_EXPORTER_OTLP_ENDPOINT", "unix:///dev/otel-grpc.sock")],
+                want: false,
+            },
+            Case {
+                name: "grpc signal env unix: disables tls",
+                toml: "protocol = \"grpc\"",
+                env: &[(
+                    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                    "unix:/run/buildkit/otel-grpc.sock",
+                )],
+                want: false,
+            },
+            Case {
+                name: "grpc env uppercase UNIX:/// disables tls",
+                toml: "protocol = \"grpc\"",
+                env: &[("OTEL_EXPORTER_OTLP_ENDPOINT", "UNIX:///dev/otel-grpc.sock")],
+                want: false,
             },
         ];
 

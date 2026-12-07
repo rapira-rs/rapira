@@ -734,4 +734,29 @@ mod tests {
             let _ = provider.shutdown();
         }
     }
+
+    #[test]
+    fn grpc_exporter_builds_for_unix_socket_without_tls() {
+        let resolved = settings_with_env(None, |key| match key {
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL" => Some("grpc".to_owned()),
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => Some("unix:///dev/otel-grpc.sock".to_owned()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolved.protocol, Protocol::Grpc);
+        assert!(!resolved.grpc_uses_tls);
+
+        let settings = Settings {
+            endpoint: Some("unix:///dev/otel-grpc.sock".to_owned()),
+            ..resolved
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _guard = rt.enter();
+        build_grpc_exporter(&settings).expect("unix gRPC endpoint builds without TLS");
+    }
 }
