@@ -169,10 +169,10 @@ jobs:
                   dnf config-manager --set-enabled crb
                   dnf -y install epel-release
                   dnf -y install \
-                    gcc-toolset-14-gcc gcc-toolset-14-gcc-c++ gcc-toolset-14-binutils make git tar gzip xz findutils autoconf bison re2c patchelf \
+                    gcc-toolset-16-gcc gcc-toolset-16-gcc-c++ gcc-toolset-16-binutils make git tar gzip xz findutils autoconf bison re2c patchelf \
                     pkgconf-pkg-config clang-devel llvm-devel \
                     openssl-devel libcurl-devel libxml2-devel zlib-devel sqlite-devel libffi-devel gettext-devel libicu-devel libpq-devel libsodium-devel
-                  echo "/opt/rh/gcc-toolset-14/root/usr/bin" >> "$GITHUB_PATH"
+                  echo "/opt/rh/gcc-toolset-16/root/usr/bin" >> "$GITHUB_PATH"
 
             - name: Install build deps (macOS)
               id: brew
@@ -223,7 +223,7 @@ jobs:
             - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
               with:
-                  prefix-key: rel-gcc14
+                  prefix-key: rel-gcc16
                   cache-on-failure: true
 
             - name: Build rapira
@@ -350,16 +350,16 @@ jobs:
                   dnf config-manager --set-enabled crb
                   dnf -y install epel-release
                   dnf -y install \
-                    gcc-toolset-14-gcc gcc-toolset-14-gcc-c++ gcc-toolset-14-binutils make git tar gzip xz findutils autoconf bison flex re2c \
+                    gcc-toolset-16-gcc gcc-toolset-16-gcc-c++ gcc-toolset-16-binutils make git tar gzip xz findutils autoconf bison flex re2c \
                     pkgconf-pkg-config clang-devel llvm-devel perl-core
-                  echo "/opt/rh/gcc-toolset-14/root/usr/bin" >> "$GITHUB_PATH"
+                  echo "/opt/rh/gcc-toolset-16/root/usr/bin" >> "$GITHUB_PATH"
 
             - name: Restore static C dependencies
               id: depscache
               uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: ${{ env.STATIC_PREFIX }}
-                  key: static-deps-gcc14-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/build-static-deps.sh') }}
+                  key: static-deps-gcc16-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/build-static-deps.sh') }}
 
             - name: Build static C dependencies
               if: steps.depscache.outputs.cache-hit != 'true'
@@ -378,7 +378,7 @@ jobs:
               uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: ${{ env.PHP_PREFIX }}
-                  key: php-zts-static-gcc14-${{ runner.os }}-${{ runner.arch }}-${{ env.PHP_FULL }}-${{ hashFiles('.github/build-static-deps.sh', '.github/build-php-static.sh', '.github/php-configure-flags.txt') }}
+                  key: php-zts-static-gcc16-${{ runner.os }}-${{ runner.arch }}-${{ env.PHP_FULL }}-${{ hashFiles('.github/build-static-deps.sh', '.github/build-php-static.sh', '.github/php-configure-flags.txt') }}
 
             - name: Build static PHP embed from release tarball
               if: steps.phpcache.outputs.cache-hit != 'true'
@@ -409,7 +409,7 @@ jobs:
             - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
               with:
-                  prefix-key: static-gcc14-${{ matrix.php_branch }}
+                  prefix-key: static-gcc16-${{ matrix.php_branch }}
                   cache-on-failure: true
 
             - name: Build static rapira
