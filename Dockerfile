@@ -52,7 +52,8 @@ RUN set -eux; \
             rm /tmp/igbinary.tgz; \
             ;; \
         8.6.*) \
-            apt-get install -y --no-install-recommends libicu-dev libonig-dev libpq-dev; \
+            apt-get install -y --no-install-recommends libicu-dev libpq-dev; \
+            docker-php-ext-configure mbstring --disable-mbregex; \
             docker-php-ext-install -j"$(nproc)" bcmath intl mbstring pdo_pgsql pgsql; \
             ;; \
         *) \

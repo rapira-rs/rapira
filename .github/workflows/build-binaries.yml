@@ -171,15 +171,15 @@ jobs:
                   dnf -y install \
                     gcc-toolset-14-gcc gcc-toolset-14-gcc-c++ gcc-toolset-14-binutils make git tar gzip xz findutils autoconf bison re2c patchelf \
                     pkgconf-pkg-config clang-devel llvm-devel \
-                    openssl-devel libcurl-devel libxml2-devel oniguruma-devel zlib-devel sqlite-devel libffi-devel gettext-devel libicu-devel libpq-devel libsodium-devel
+                    openssl-devel libcurl-devel libxml2-devel zlib-devel sqlite-devel libffi-devel gettext-devel libicu-devel libpq-devel libsodium-devel
                   echo "/opt/rh/gcc-toolset-14/root/usr/bin" >> "$GITHUB_PATH"
 
             - name: Install build deps (macOS)
               id: brew
               if: runner.os == 'macOS'
               run: |
-                  brew install autoconf bison re2c pkg-config openssl@3 curl oniguruma libxml2 sqlite libffi gettext icu4c libpq libsodium
-                  echo "libs=$(brew list --versions openssl@3 curl oniguruma libxml2 sqlite libffi gettext icu4c libpq libsodium | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+                  brew install autoconf bison re2c pkg-config openssl@3 curl libxml2 sqlite libffi gettext icu4c libpq libsodium
+                  echo "libs=$(brew list --versions openssl@3 curl libxml2 sqlite libffi gettext icu4c libpq libsodium | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
 
             - name: Restore PHP embed runtime
               id: phpcache
