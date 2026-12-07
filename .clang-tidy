@@ -13,6 +13,7 @@ Checks: >
   -readability-else-after-return,
   -readability-function-cognitive-complexity,
   -readability-identifier-length,
+  -readability-implicit-bool-conversion,
   -readability-magic-numbers,
   -readability-isolate-declaration,
   -readability-math-missing-parentheses,

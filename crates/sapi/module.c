@@ -466,7 +466,7 @@ static void rapira_activate_auto_globals(void) {
 // function has no zend_try.
 static void rapira_reset_session(void) {
     if (PS(session_status) == php_session_active) {
-        php_session_flush(1); // write and close the active session
+        php_session_flush(true); // write and close the active session
     }
     if (!Z_ISUNDEF(PS(http_session_vars))) {
         zval_ptr_dtor(&PS(http_session_vars));
@@ -802,7 +802,7 @@ void rapira_process_shutdown(void) {
 // 8.4 opcache.so can load after this module.
 static zend_function *rapira_opcache_function(const char *name) {
     const char *restrict_api =
-        zend_ini_string(ZEND_STRL("opcache.restrict_api"), 0);
+        zend_ini_string(ZEND_STRL("opcache.restrict_api"), false);
     if (restrict_api != NULL && *restrict_api != '\0') {
         return NULL;
     }
@@ -1090,7 +1090,7 @@ static void rapira_install_body(void) {
         php_stream_alloc(&rapira_body_stream_ops, cursor, 0, "rb");
     stream->flags |= PHP_STREAM_FLAG_NO_BUFFER;
     SG(request_info).request_body = stream;
-    SG(post_read) = 1;
+    SG(post_read) = true;
 }
 
 // The post reader of the urlencoded entry: the post_max_size check of
