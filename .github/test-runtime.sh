@@ -28,7 +28,7 @@ PHP
 echo 'opcache.enable=1' > "$dir/php.ini"
 if [ -f "$2/opcache.so" ]; then echo "zend_extension=$2/opcache.so" >> "$dir/php.ini"; fi
 mkdir "$dir/scan"
-PHPRC="$dir/php.ini" PHP_INI_SCAN_DIR="$dir/scan" "$1" serve "$dir/rapira.toml" > "$dir/server.log" 2>&1 &
+OTEL_SDK_DISABLED=true PHPRC="$dir/php.ini" PHP_INI_SCAN_DIR="$dir/scan" "$1" serve "$dir/rapira.toml" > "$dir/server.log" 2>&1 &
 pid=$!
 if ! body=$(curl -fsS --unix-socket "$dir/http.sock" --retry 5 --retry-all-errors --retry-delay 1 --max-time 5 http://localhost/ 2>"$dir/client.log"); then
     cat "$dir/client.log" >&2

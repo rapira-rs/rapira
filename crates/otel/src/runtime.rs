@@ -523,8 +523,8 @@ mod tests {
                     .extend(batch.into_iter().map(|s| s.name.into_owned()));
                 first
             };
+            self.entered.notify_one();
             if should_wait {
-                self.entered.notify_one();
                 self.release.notified().await;
             }
             Ok(())
@@ -586,12 +586,17 @@ mod tests {
         assert_eq!(sink.dropped(), 2);
 
         release.notify_one();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("second batch popped from full queue");
+        });
         otel.shutdown(Duration::from_secs(5));
         rt.shutdown_background();
 
         assert_eq!(sink.dropped(), 2);
-        let guard = state.lock().unwrap();
-        assert_eq!(guard.1, vec!["gate", "host-keep", "php-keep"]);
+        let exported = state.lock().unwrap().1.clone();
+        assert_eq!(exported, vec!["gate", "host-keep", "php-keep"]);
     }
 
     #[test]
@@ -733,5 +738,30 @@ mod tests {
             span.end();
             let _ = provider.shutdown();
         }
+    }
+
+    #[test]
+    fn grpc_exporter_builds_for_unix_socket_without_tls() {
+        let resolved = settings_with_env(None, |key| match key {
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL" => Some("grpc".to_owned()),
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" => Some("unix:///dev/otel-grpc.sock".to_owned()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolved.protocol, Protocol::Grpc);
+        assert!(!resolved.grpc_uses_tls);
+
+        let settings = Settings {
+            endpoint: Some("unix:///dev/otel-grpc.sock".to_owned()),
+            ..resolved
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _guard = rt.enter();
+        build_grpc_exporter(&settings).expect("unix gRPC endpoint builds without TLS");
     }
 }
