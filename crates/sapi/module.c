@@ -370,7 +370,7 @@ void rapira_timer_use_cpu_clock(void) {
     sev.sigev_signo = RAPIRA_TIMER_SIGNAL;
     // zend_timeout_handler accepts only a signal with this value.
     // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_execute_API.c#L1535
-    sev.sigev_value.sival_ptr = &EG(max_execution_timer_timer);
+    sev.sigev_value.sival_ptr = (void *)&EG(max_execution_timer_timer);
     sev.sigev_notify_thread_id = (pid_t)syscall(SYS_gettid);
     timer_t cpu;
     if (timer_create(CLOCK_THREAD_CPUTIME_ID, &sev, &cpu) == 0) {
