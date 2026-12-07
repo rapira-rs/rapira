@@ -415,7 +415,13 @@ static ssize_t rapira_vfs_dir_read(php_stream *stream, char *buf,
     h->pos++;
     memcpy(ent->d_name, name, name_len);
     ent->d_name[name_len] = '\0';
-    ent->d_type = is_symlink ? DT_LNK : (is_dir ? DT_DIR : DT_REG);
+    if (is_symlink) {
+        ent->d_type = DT_LNK;
+    } else if (is_dir) {
+        ent->d_type = DT_DIR;
+    } else {
+        ent->d_type = DT_REG;
+    }
     return (ssize_t)sizeof(php_stream_dirent);
 }
 
