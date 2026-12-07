@@ -33,7 +33,7 @@ Repository administrators can find the activation requirements in [the Vouch set
 ## Prerequisites
 
 - Rust stable - `rust-toolchain.toml` selects the exact channel for you
-- A C compiler (the build compiles `crates/sapi/*.c` and the C method shells of each plugin against the PHP headers)
+- A C23 compiler (the build compiles `crates/sapi/*.c` and the C method shells of each plugin against the PHP headers)
 - libclang for bindgen (`libclang-dev` on Debian/Ubuntu, `clang-devel` on Fedora, `clang` on Arch)
 - PHP 8.4, 8.5 or 8.6 with `--enable-zts --enable-embed=shared --disable-zend-signals`. Multiple workers with OPcache enabled require the [PHP thread-locking fix](https://github.com/php/php-src/commit/36c6d1f500f7ec477f6eae0b0f5c46b041d82347) (PHP 8.4.29, 8.5.14 or 8.6.1 or later in each minor).
 

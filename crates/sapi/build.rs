@@ -40,6 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut bindings = bindgen::Builder::default()
         .header("rapira_sapi.h")
+        .clang_arg("-std=gnu23")
         .clang_args(php.includes.iter().map(|d| format!("-I{d}")))
         .opaque_type("_zend_op");
     #[cfg(target_os = "macos")]

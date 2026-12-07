@@ -69,7 +69,7 @@ zend_compiler_globals *rapira_cg(void);
 // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_execute_API.c#L1656-L1697
 #ifdef ZEND_MAX_EXECUTION_TIMERS
 #define RAPIRA_TIMER_SIGNAL SIGRTMIN
-#elif defined(HAVE_SETITIMER)
+#elifdef HAVE_SETITIMER
 #if defined(__CYGWIN__) || defined(__PASE__) ||                                \
     (defined(__aarch64__) && defined(__APPLE__))
 #define RAPIRA_TIMER_SIGNAL SIGALRM
@@ -82,7 +82,7 @@ zend_compiler_globals *rapira_cg(void);
 
 // The saved execution timer of this thread: a POSIX timer with
 // ZEND_MAX_EXECUTION_TIMERS, else the setitimer timer of zend_set_timeout.
-#if defined(ZEND_MAX_EXECUTION_TIMERS)
+#ifdef ZEND_MAX_EXECUTION_TIMERS
 typedef struct itimerspec rapira_timer;
 #else
 typedef struct itimerval rapira_timer;

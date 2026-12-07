@@ -204,7 +204,7 @@ void rapira_extend_timeout(void) {
     if (rapira_timer_armed && (now_ms - rapira_timer_armed_ms) < rearm_ms) {
         return;
     }
-#if defined(ZEND_MAX_EXECUTION_TIMERS)
+#ifdef ZEND_MAX_EXECUTION_TIMERS
     if (!EG(pid)) {
         return;
     }
@@ -214,7 +214,7 @@ void rapira_extend_timeout(void) {
         rapira_timer_armed = true;
         rapira_timer_armed_ms = now_ms;
     }
-#elif defined(HAVE_SETITIMER)
+#elifdef HAVE_SETITIMER
     if (rapira_timeouts_disabled) {
         return;
     }
@@ -228,7 +228,7 @@ void rapira_extend_timeout(void) {
 }
 
 int rapira_timer_pause(rapira_timer *saved) {
-#if defined(ZEND_MAX_EXECUTION_TIMERS)
+#ifdef ZEND_MAX_EXECUTION_TIMERS
     // zend_max_execution_timer_settime uses the same check for a missing timer.
     if (!EG(pid) || EG(timeout_seconds) <= 0) {
         return RAPIRA_TIMER_UNARMED;
@@ -260,7 +260,7 @@ int rapira_timer_pause(rapira_timer *saved) {
     }
     rapira_timer_armed = false;
     return RAPIRA_TIMER_PAUSED;
-#elif defined(HAVE_SETITIMER)
+#elifdef HAVE_SETITIMER
     if (rapira_timeouts_disabled || EG(timeout_seconds) <= 0) {
         return RAPIRA_TIMER_UNARMED;
     }
@@ -286,9 +286,9 @@ int rapira_timer_pause(rapira_timer *saved) {
 void rapira_timer_resume(const rapira_timer *saved) {
     // Force the next unit to re-arm its full budget after a paused write.
     rapira_timer_armed = false;
-#if defined(ZEND_MAX_EXECUTION_TIMERS)
+#ifdef ZEND_MAX_EXECUTION_TIMERS
     timer_settime(EG(max_execution_timer_timer), 0, saved, NULL);
-#elif defined(HAVE_SETITIMER)
+#elifdef HAVE_SETITIMER
     setitimer(RAPIRA_ZEND_ITIMER, saved, NULL);
 #else
     (void)saved;
@@ -296,13 +296,13 @@ void rapira_timer_resume(const rapira_timer *saved) {
 }
 
 uint64_t rapira_timer_remaining_ns(const rapira_timer *saved) {
-#if defined(ZEND_MAX_EXECUTION_TIMERS)
+#ifdef ZEND_MAX_EXECUTION_TIMERS
     if (saved->it_value.tv_sec < 0 || saved->it_value.tv_nsec < 0) {
         return 0;
     }
     return (uint64_t)saved->it_value.tv_sec * 1000000000ULL +
            (uint64_t)saved->it_value.tv_nsec;
-#elif defined(HAVE_SETITIMER)
+#elifdef HAVE_SETITIMER
     if (saved->it_value.tv_sec < 0 || saved->it_value.tv_usec < 0) {
         return 0;
     }
@@ -319,12 +319,12 @@ void rapira_timer_resume_ns(uint64_t remaining_ns) {
     if (remaining_ns == 0) {
         return;
     }
-#if defined(ZEND_MAX_EXECUTION_TIMERS)
+#ifdef ZEND_MAX_EXECUTION_TIMERS
     struct itimerspec spec = {0};
     spec.it_value.tv_sec = (time_t)(remaining_ns / 1000000000ULL);
     spec.it_value.tv_nsec = (long)(remaining_ns % 1000000000ULL);
     timer_settime(EG(max_execution_timer_timer), 0, &spec, NULL);
-#elif defined(HAVE_SETITIMER)
+#elifdef HAVE_SETITIMER
     uint64_t usec =
         remaining_ns / 1000ULL + (remaining_ns % 1000ULL != 0 ? 1ULL : 0ULL);
     if (usec == 0) {
