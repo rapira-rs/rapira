@@ -7,6 +7,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let includes = rapira_php_build::discover_includes()?;
     let macros = cc::Build::new()
+        .std("gnu23")
         .includes(&includes)
         .file(HEADER)
         .flag("-dM")

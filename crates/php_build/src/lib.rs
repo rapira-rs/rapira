@@ -392,6 +392,7 @@ fn push_lib_spec(spec: &str, libs: &mut Vec<LinkDirective>) -> anyhow::Result<()
 pub fn compile(name: &str, files: &[&str], includes: &[String]) {
     let version = env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
     let mut c = cc::Build::new();
+    c.std("gnu23");
     c.flag_if_supported("-Wno-unused-parameter");
     c.define("RAPIRA_VERSION", format!("\"{version}\"").as_str());
     c.files(files);

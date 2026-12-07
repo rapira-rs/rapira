@@ -204,7 +204,7 @@ void rapira_extend_timeout(void) {
     if (rapira_timer_armed && (now_ms - rapira_timer_armed_ms) < rearm_ms) {
         return;
     }
-#if defined(ZEND_MAX_EXECUTION_TIMERS)
+#ifdef ZEND_MAX_EXECUTION_TIMERS
     if (!EG(pid)) {
         return;
     }
@@ -214,7 +214,7 @@ void rapira_extend_timeout(void) {
         rapira_timer_armed = true;
         rapira_timer_armed_ms = now_ms;
     }
-#elif defined(HAVE_SETITIMER)
+#elifdef HAVE_SETITIMER
     if (rapira_timeouts_disabled) {
         return;
     }
@@ -228,7 +228,7 @@ void rapira_extend_timeout(void) {
 }
 
 int rapira_timer_pause(rapira_timer *saved) {
-#if defined(ZEND_MAX_EXECUTION_TIMERS)
+#ifdef ZEND_MAX_EXECUTION_TIMERS
     // zend_max_execution_timer_settime uses the same check for a missing timer.
     if (!EG(pid) || EG(timeout_seconds) <= 0) {
         return RAPIRA_TIMER_UNARMED;
@@ -260,7 +260,7 @@ int rapira_timer_pause(rapira_timer *saved) {
     }
     rapira_timer_armed = false;
     return RAPIRA_TIMER_PAUSED;
-#elif defined(HAVE_SETITIMER)
+#elifdef HAVE_SETITIMER
     if (rapira_timeouts_disabled || EG(timeout_seconds) <= 0) {
         return RAPIRA_TIMER_UNARMED;
     }
@@ -286,9 +286,9 @@ int rapira_timer_pause(rapira_timer *saved) {
 void rapira_timer_resume(const rapira_timer *saved) {
     // Force the next unit to re-arm its full budget after a paused write.
     rapira_timer_armed = false;
-#if defined(ZEND_MAX_EXECUTION_TIMERS)
+#ifdef ZEND_MAX_EXECUTION_TIMERS
     timer_settime(EG(max_execution_timer_timer), 0, saved, NULL);
-#elif defined(HAVE_SETITIMER)
+#elifdef HAVE_SETITIMER
     setitimer(RAPIRA_ZEND_ITIMER, saved, NULL);
 #else
     (void)saved;
@@ -296,13 +296,13 @@ void rapira_timer_resume(const rapira_timer *saved) {
 }
 
 uint64_t rapira_timer_remaining_ns(const rapira_timer *saved) {
-#if defined(ZEND_MAX_EXECUTION_TIMERS)
+#ifdef ZEND_MAX_EXECUTION_TIMERS
     if (saved->it_value.tv_sec < 0 || saved->it_value.tv_nsec < 0) {
         return 0;
     }
     return (uint64_t)saved->it_value.tv_sec * 1000000000ULL +
            (uint64_t)saved->it_value.tv_nsec;
-#elif defined(HAVE_SETITIMER)
+#elifdef HAVE_SETITIMER
     if (saved->it_value.tv_sec < 0 || saved->it_value.tv_usec < 0) {
         return 0;
     }
@@ -319,12 +319,12 @@ void rapira_timer_resume_ns(uint64_t remaining_ns) {
     if (remaining_ns == 0) {
         return;
     }
-#if defined(ZEND_MAX_EXECUTION_TIMERS)
+#ifdef ZEND_MAX_EXECUTION_TIMERS
     struct itimerspec spec = {0};
     spec.it_value.tv_sec = (time_t)(remaining_ns / 1000000000ULL);
     spec.it_value.tv_nsec = (long)(remaining_ns % 1000000000ULL);
     timer_settime(EG(max_execution_timer_timer), 0, &spec, NULL);
-#elif defined(HAVE_SETITIMER)
+#elifdef HAVE_SETITIMER
     uint64_t usec =
         remaining_ns / 1000ULL + (remaining_ns % 1000ULL != 0 ? 1ULL : 0ULL);
     if (usec == 0) {
@@ -370,7 +370,7 @@ void rapira_timer_use_cpu_clock(void) {
     sev.sigev_signo = RAPIRA_TIMER_SIGNAL;
     // zend_timeout_handler accepts only a signal with this value.
     // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_execute_API.c#L1535
-    sev.sigev_value.sival_ptr = &EG(max_execution_timer_timer);
+    sev.sigev_value.sival_ptr = (void *)&EG(max_execution_timer_timer);
     sev.sigev_notify_thread_id = (pid_t)syscall(SYS_gettid);
     timer_t cpu;
     if (timer_create(CLOCK_THREAD_CPUTIME_ID, &sev, &cpu) == 0) {
@@ -466,7 +466,7 @@ static void rapira_activate_auto_globals(void) {
 // function has no zend_try.
 static void rapira_reset_session(void) {
     if (PS(session_status) == php_session_active) {
-        php_session_flush(1); // write and close the active session
+        php_session_flush(true); // write and close the active session
     }
     if (!Z_ISUNDEF(PS(http_session_vars))) {
         zval_ptr_dtor(&PS(http_session_vars));
@@ -802,7 +802,7 @@ void rapira_process_shutdown(void) {
 // 8.4 opcache.so can load after this module.
 static zend_function *rapira_opcache_function(const char *name) {
     const char *restrict_api =
-        zend_ini_string(ZEND_STRL("opcache.restrict_api"), 0);
+        zend_ini_string(ZEND_STRL("opcache.restrict_api"), false);
     if (restrict_api != NULL && *restrict_api != '\0') {
         return NULL;
     }
@@ -1090,7 +1090,7 @@ static void rapira_install_body(void) {
         php_stream_alloc(&rapira_body_stream_ops, cursor, 0, "rb");
     stream->flags |= PHP_STREAM_FLAG_NO_BUFFER;
     SG(request_info).request_body = stream;
-    SG(post_read) = 1;
+    SG(post_read) = true;
 }
 
 // The post reader of the urlencoded entry: the post_max_size check of

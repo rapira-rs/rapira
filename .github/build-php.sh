@@ -31,7 +31,7 @@ fi
 if [ "$(uname -s)" = Darwin ]; then
     bison_prefix="$(brew --prefix bison)"
     export PATH="$bison_prefix/bin:$PATH"
-    for lib in openssl@3 curl oniguruma libxml2 sqlite libffi icu4c libpq libsodium; do
+    for lib in openssl@3 curl libxml2 sqlite libffi icu4c libpq libsodium; do
         PKG_CONFIG_PATH="$(brew --prefix "$lib")/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
     done
     export PKG_CONFIG_PATH

@@ -234,7 +234,7 @@ PHP_RSHUTDOWN_FUNCTION(rapira) {
     // the session RSHUTDOWN runs after this one (zend_collect_module_handlers),
     // so write the session before the response leaves
     if (PS(session_status) == php_session_active) {
-        zend_try { php_session_flush(1); }
+        zend_try { php_session_flush(true); }
         zend_end_try();
     }
 #endif

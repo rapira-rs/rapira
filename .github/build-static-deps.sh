@@ -130,22 +130,7 @@ fetch_src libxml2 "https://download.gnome.org/sources/libxml2/2.15/libxml2-${LIB
 )
 rm -rf "$WORK/libxml2"
 
-# 6. oniguruma
-ONIG_VER=6.9.10
-fetch_src oniguruma "https://github.com/kkos/oniguruma/releases/download/v${ONIG_VER}/onig-${ONIG_VER}.tar.gz" \
-    2a5cfc5ae259e4e97f86b68dfffc152cdaffe94e2060b770cb827238d769fc05
-(
-    cd "$WORK/oniguruma"
-    CFLAGS="$BASE_FLAGS" ./configure \
-        --prefix="$STATIC_PREFIX" \
-        --disable-shared --enable-static --with-pic
-    make -j"$NPROC"
-    make install
-    append_license oniguruma "$ONIG_VER" COPYING
-)
-rm -rf "$WORK/oniguruma"
-
-# 7. sqlite3
+# 6. sqlite3
 SQLITE_VER=3.54.1
 fetch_src sqlite "https://sqlite.org/2026/sqlite-autoconf-3540100.tar.gz" \
     926ef8d3eab93fbf6e06011901273eec076b25594a4e1cdadd50c987f4f6d64e
@@ -166,7 +151,7 @@ fetch_src sqlite "https://sqlite.org/2026/sqlite-autoconf-3540100.tar.gz" \
 )
 rm -rf "$WORK/sqlite"
 
-# 8. libffi (--without-gcc-arch prevents host CPU probing from emitting non-baseline instructions)
+# 7. libffi (--without-gcc-arch prevents host CPU probing from emitting non-baseline instructions)
 LIBFFI_VER=3.8.2
 fetch_src libffi "https://github.com/libffi/libffi/releases/download/v${LIBFFI_VER}/libffi-${LIBFFI_VER}.tar.gz" \
     a699fda2b090c4b46cb79cf60c4dacfce480eb05742c0de66acf3af174a47f92
@@ -182,7 +167,7 @@ fetch_src libffi "https://github.com/libffi/libffi/releases/download/v${LIBFFI_V
 )
 rm -rf "$WORK/libffi"
 
-# 9. libsodium
+# 8. libsodium
 LIBSODIUM_VER=1.0.22
 fetch_src libsodium "https://download.libsodium.org/libsodium/releases/libsodium-${LIBSODIUM_VER}.tar.gz" \
     adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349
@@ -197,7 +182,7 @@ fetch_src libsodium "https://download.libsodium.org/libsodium/releases/libsodium
 )
 rm -rf "$WORK/libsodium"
 
-# 10. PostgreSQL client-only static libpq
+# 9. PostgreSQL client-only static libpq
 PG_VER=18.7
 fetch_src postgresql "https://ftp.postgresql.org/pub/source/v${PG_VER}/postgresql-${PG_VER}.tar.gz" \
     19c2dc7d8520e10532d082b43c36c4d2dcc6cd9e40506c6f598e7338f84bbde7
@@ -225,7 +210,7 @@ fetch_src postgresql "https://ftp.postgresql.org/pub/source/v${PG_VER}/postgresq
 )
 rm -rf "$WORK/postgresql"
 
-# 11. ICU4C with statically packaged data
+# 10. ICU4C with statically packaged data
 ICU_VER=79.1
 fetch_src icu "https://github.com/unicode-org/icu/releases/download/release-${ICU_VER}/icu4c-${ICU_VER}-sources.tgz" \
     06fa63ecb521048f8082f12ad988f6b678d90cbd88aafce24cbc94902b191d99
