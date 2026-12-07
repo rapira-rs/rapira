@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.11.0](https://github.com/rapira-rs/rapira/compare/v0.10.0...v0.11.0) (2026-12-07)
+
+### ⚠️ Breaking Changes
+
+- 🧹 **ZTS PHP Required (NTS Removed)**: Removed non-thread-safe (NTS) PHP support, single-worker fallback paths, and NTS build targets. Self-hosted builds must link ZTS PHP (`--enable-zts --disable-zend-signals`) and reject NTS headers at build time, [#414](https://github.com/rapira-rs/rapira/issues/414), [#416](https://github.com/rapira-rs/rapira/pull/416).
+- 🧹 **mbregex and Oniguruma Removed**: Built `mbstring` with `--disable-mbregex` and dropped Oniguruma across Linux and macOS release archives, PHP build flags, and PHP 8.6 Docker images. Replace `mb_ereg*()` and `mb_split()` calls with PCRE functions using the `/u` modifier on UTF-8 input, [#423](https://github.com/rapira-rs/rapira/pull/423).
+- 🧹 **C23 and libclang 18 Build Toolchain**: Compiled C SAPI sources and Bindgen headers with `-std=gnu23`. Building from source on Linux now requires GCC 14 or newer (or Clang 18 or newer) and `libclang` 18 or newer, [#423](https://github.com/rapira-rs/rapira/pull/423).
+
+### 🎯 Core
+
+- ✨ **Concurrent Dispatcher Units with PHP Fibers**: Allowed each HTTP and gRPC dispatcher worker thread to hold up to 128 unsettled units concurrently through `tryReceive()` and `receive()` so PHP Fibers can multiplex I/O-bound work. Added per-unit body budget leases, idle peer burst spreading, timeout and watchdog extension across open units, and leaked Fiber C-stack cleanup during unclean shutdown, FR [#364](https://github.com/rapira-rs/rapira/issues/364), [#413](https://github.com/rapira-rs/rapira/pull/413).
+- 🐛 **VFS `open_basedir`, Unix Socket Permissions, and SAPI Stability**: Resolved dangling symlinks before `open_basedir` checks and enforced `open_basedir` before missing-file errors in `/app` VFS openers. Applied Unix socket permissions before `listen()`, yielded queued units to idle workers during blocking busy receives, stopped timed-out response writes early, and fixed a temporary zval leak when flattening `Throwable::previous`, [#421](https://github.com/rapira-rs/rapira/pull/421).
+- ⚡ **SAPI and Bundle Hot Paths**: Skipped object store scans in `Rapira\get_objects()` when no filter class is loaded, reduced CGI header allocations, hashed packed bundle manifests once, and enforced payload size limits while packing directories, [#421](https://github.com/rapira-rs/rapira/pull/421).
+
+### 📊 Observability
+
+- ✨ **Native OpenTelemetry OTLP Tracing**: Added built-in OpenTelemetry trace export configured via `[otel]` or standard `OTEL_*` environment variables over OTLP `http/protobuf`, `http/json`, and `grpc` (with TLS automatically disabled on `unix:` socket endpoints) using a shared non-blocking `BatchSpanProcessor` and bounded shutdown flush, FR [#53](https://github.com/rapira-rs/rapira/issues/53) (thanks @rauanmayemir), [#417](https://github.com/rapira-rs/rapira/pull/417), [#422](https://github.com/rapira-rs/rapira/pull/422).
+- ✨ **HTTP and gRPC Server Spans**: Added host server spans for HTTP, gRPC, gRPC-Web, and ConnectRPC dispatches with W3C `traceparent` extraction and replacement into PHP requests while preserving client `tracestate` and `baggage`, [#419](https://github.com/rapira-rs/rapira/pull/419).
+- ✨ **PHP OpenTelemetry API and Drop Metric**: Added `Rapira\OpenTelemetry\export_span()` and value types (`Scope`, `Trace\Span`, `Event`, `Link`, `Status`, `SpanKind`, `StatusCode`) to export spans through the host `BatchSpanProcessor`, plus `rapira_otel_spans_dropped_total` on `/metrics` when OpenTelemetry is enabled, [#418](https://github.com/rapira-rs/rapira/pull/418).
+- ⚡ **Tracing Hot Path**: Formatted W3C `traceparent` headers on the stack, normalized PHP span attribute arrays in one pass, used static header lookups, and waited for a free batch queue slot during shutdown flush, [#421](https://github.com/rapira-rs/rapira/pull/421), [#422](https://github.com/rapira-rs/rapira/pull/422).
+
+### 📦 `http` plugin
+
+- ⚡ **Dispatcher, `sendFile`, and OTel Overhead Reduction**: Released request buffers and metadata immediately after PHP reads them, reduced dispatcher small-body and `writeHead()` allocations, validated trailers in place, moved `sendFile()` pooled buffer acquisition and `pread` off the async runtime thread, and cached connection peer and `Host` span attributes, [#413](https://github.com/rapira-rs/rapira/pull/413), [#421](https://github.com/rapira-rs/rapira/pull/421).
+
+### 📦 `grpc` plugin
+
+- 🐛 **Connect JSON Float Precision and Decode Limits**: Enabled exact `serde_json` float round-tripping so 17-digit doubles and `FLT_MAX` transcode cleanly, and bounded Connect JSON decoding to 32 MiB per field and recursion depth 100 in one streaming pass, BUG [#167](https://github.com/rapira-rs/rapira/issues/167), BUG [#177](https://github.com/rapira-rs/rapira/issues/177), [#391](https://github.com/rapira-rs/rapira/pull/391).
+- 🐛 **ErrorDetail Reflection Guard and Concurrent Stream Safety**: Blocked `ReflectionClass::newInstanceWithoutConstructor()` on `ErrorDetail` and guarded `ServerStreamingCall::respond()` against generators already running on another Fiber, [#413](https://github.com/rapira-rs/rapira/pull/413), [#421](https://github.com/rapira-rs/rapira/pull/421).
+- ⚡ **Route and Request Memory Optimizations**: Released gRPC request message buffers immediately after memoization and cached route keys and server IP addresses across calls, [#413](https://github.com/rapira-rs/rapira/pull/413), [#421](https://github.com/rapira-rs/rapira/pull/421).
+
+### 📦 `static_files` middleware
+
+- ⚡ **Miss-Path Throughput**: Checked file metadata before canonicalizing paths, skipped write locks on cache misses, rejected trailing-slash requests early, and cached the canonical static root by inode identity and TTL, [#415](https://github.com/rapira-rs/rapira/pull/415).
+
 ## [0.10.0](https://github.com/rapira-rs/rapira/compare/v0.9.2...v0.10.0) (2026-12-03)
 
 ### ⚠️ Breaking Changes
