@@ -16,6 +16,7 @@ Checks: >
   -readability-magic-numbers,
   -readability-isolate-declaration,
   -readability-math-missing-parentheses,
+  -readability-use-concise-preprocessor-directives,
   -misc-header-include-cycle,
   -misc-include-cleaner,
   -misc-use-internal-linkage,
