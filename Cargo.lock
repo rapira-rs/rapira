@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_bundle"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_compress"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1547,7 +1547,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_config"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "rapira_bundle",
@@ -1557,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_grpc"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_grpc_auth"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "connectrpc",
@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_http"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1652,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_http_middleware"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "http",
@@ -1660,7 +1660,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_net"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_observability"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "hyper",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_otel"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "http",
@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_php_build"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "cc",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_sapi"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "rapira_static_files"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2193,7 +2193,7 @@ dependencies = [
 
 [[package]]
 name = "tests"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

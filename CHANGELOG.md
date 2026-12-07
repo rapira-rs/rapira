@@ -1,5 +1,89 @@
 # Changelog
 
+## [0.11.0](https://github.com/rapira-rs/rapira/compare/v0.10.0...v0.11.0) (2026-12-07)
+
+
+### ⚠ BREAKING CHANGES
+
+* remove NTS PHP support and require ZTS
+* remove NTS PHP support and require ZTS
+
+### Features
+
+* **http,grpc:** add OpenTelemetry server spans and traceparent replacement ([36d63b6](https://github.com/rapira-rs/rapira/commit/36d63b6451b423ce2ba8b6a0230e79d5156535ff))
+* **http,grpc:** add OpenTelemetry server spans and W3C traceparent propagation ([b1e3d9d](https://github.com/rapira-rs/rapira/commit/b1e3d9d20dfebe044181aa2addc931845ea9b356))
+* **http,grpc:** add OpenTelemetry server spans and W3C traceparent propagation ([b1e3d9d](https://github.com/rapira-rs/rapira/commit/b1e3d9d20dfebe044181aa2addc931845ea9b356))
+* **otel,observability,sapi:** count queue-full span drops and apply review fixes ([3de1aef](https://github.com/rapira-rs/rapira/commit/3de1aef6ee1ed71f6b550fe55a660ca6590b617f))
+* **otel,sapi:** add W3C traceparent helpers and pass Otel to plugins ([32b6404](https://github.com/rapira-rs/rapira/commit/32b6404fd0de31d7b59240f20b1ae31d38187616))
+* **otel:** add core OpenTelemetry crate and server lifecycle ([661124b](https://github.com/rapira-rs/rapira/commit/661124b6e37152bb165e1e07d9753ce69b3a3438))
+* **otel:** add core OpenTelemetry crate and server lifecycle ([661124b](https://github.com/rapira-rs/rapira/commit/661124b6e37152bb165e1e07d9753ce69b3a3438))
+* **otel:** add core OpenTelemetry crate and server lifecycle ([bc098f3](https://github.com/rapira-rs/rapira/commit/bc098f347e30f11be913d05ff429ab45b2b24722))
+* **sapi,observability:** add PHP OpenTelemetry API and dropped-span metric ([3f7125f](https://github.com/rapira-rs/rapira/commit/3f7125f59882f834921114e76b21f518ce11ab1f))
+* **sapi,observability:** add PHP OpenTelemetry API and dropped-span metric ([3f7125f](https://github.com/rapira-rs/rapira/commit/3f7125f59882f834921114e76b21f518ce11ab1f))
+* **sapi,observability:** expose Rapira\OpenTelemetry API and drop metric ([3bf8fbc](https://github.com/rapira-rs/rapira/commit/3bf8fbc9fef84f9ec692aeb43a5bf0db49ba6ed8))
+* **sapi:** add budget lease, control peek, fair busy recv, and watchdog refresh ([8a3fbb4](https://github.com/rapira-rs/rapira/commit/8a3fbb4b1d0d53e6a383ac4ec1875d22c31a3080))
+* **sapi:** add timeout guards and leaked fiber stack cleanup ([698bf5a](https://github.com/rapira-rs/rapira/commit/698bf5adf5afb9ad0a15b1bc4474e6f5c603858b))
+* **sapi:** allow up to 128 concurrent dispatcher units per worker ([60e4001](https://github.com/rapira-rs/rapira/commit/60e4001448027e2535daaf57e97d203b5ab2683f))
+* **sapi:** allow up to 128 concurrent dispatcher units per worker ([28da836](https://github.com/rapira-rs/rapira/commit/28da8362a6ae9bfd811a16bfc065bc216dbea951))
+
+
+### Bug Fixes
+
+* **grpc:** block ReflectionClass::newInstanceWithoutConstructor on ErrorDetail ([d8ba6e9](https://github.com/rapira-rs/rapira/commit/d8ba6e95b7251fd04ce72d35773ba2cda3ea3692))
+* **grpc:** enable float_roundtrip and bound Connect JSON decode memory ([9ecae4b](https://github.com/rapira-rs/rapira/commit/9ecae4be73e5d84f6e2ccf0e6ab44386bd6396ef))
+* **grpc:** preserve Connect JSON float precision and bound decode memory ([eab7ffa](https://github.com/rapira-rs/rapira/commit/eab7ffaebd18b2fa8ee945f8df2dd823b6cd70d4))
+* **grpc:** track per-field Connect JSON budget and recursion depth ([e881a37](https://github.com/rapira-rs/rapira/commit/e881a37a61af9261a297f740b1be76e1e778c7e1))
+* **http,grpc:** release request buffers eagerly and guard concurrent streams ([9a92d1e](https://github.com/rapira-rs/rapira/commit/9a92d1eccd785e6c941e383ac6303c1e0f574b67))
+* **http,grpc:** release request metadata eagerly and cover busy blocking receives ([42bf9c3](https://github.com/rapira-rs/rapira/commit/42bf9c3a5c364c2369aadf6f31b035c20e9c7633))
+* **http:** preserve write timeout and write error span attribution during streaming ([70ba994](https://github.com/rapira-rs/rapira/commit/70ba994aeeee21dab270817adf498f1c5038be1b))
+* **net,server:** chmod Unix socket before listen and tighten wording ([a5f5b04](https://github.com/rapira-rs/rapira/commit/a5f5b0443ad2eb2b50b9c1caeca2edcd9f94da30))
+* **otel:** disable gRPC TLS for unix domain socket endpoints ([6b7406e](https://github.com/rapira-rs/rapira/commit/6b7406e292c31f2f5f9b0efa7a438f4b14caf122))
+* **otel:** disable gRPC TLS for unix domain socket endpoints ([5796155](https://github.com/rapira-rs/rapira/commit/5796155d530f8b38871a33c48ed10932c903b685))
+* **otel:** export unordered span timestamps as given per contract ([dbcea4c](https://github.com/rapira-rs/rapira/commit/dbcea4c2020ecb109047e973b90ae5eee6b4647b))
+* **otel:** mask traceparent flags to SAMPLED and document stack formatter ([0f266bb](https://github.com/rapira-rs/rapira/commit/0f266bbd887a7f784144c4f50c5588d280e2de44))
+* **otel:** match default User-Agent key in HTTP exporter ([9a030f3](https://github.com/rapira-rs/rapira/commit/9a030f3b14e7b0660b5f4179b33b79873b150437))
+* **otel:** wait for a free batch queue slot during shutdown ([72fa52d](https://github.com/rapira-rs/rapira/commit/72fa52dfccda5f3a1ae5572e376b670f52a7dfa5))
+* resolve whole-codebase critique findings across runtime, plugins, and tests ([f072e84](https://github.com/rapira-rs/rapira/commit/f072e842d48edd7258cee18fdcfceca29c63b724))
+* resolve whole-codebase critique findings across runtime, plugins, and tests ([f072e84](https://github.com/rapira-rs/rapira/commit/f072e842d48edd7258cee18fdcfceca29c63b724))
+* **sapi,tests:** harden timer refresh and fix macOS and NTS CI failures ([c7cdd96](https://github.com/rapira-rs/rapira/commit/c7cdd968250e205daa0c1a15b01d7f859f76476a))
+* **sapi:** avoid hot-path retired map churn and close timer expiry races ([385a62d](https://github.com/rapira-rs/rapira/commit/385a62d499a5d05ac4a1cd49dc3a12a3afde4e3f))
+* **sapi:** declare rapira_timeouts_disabled before rapira_extend_timeout ([710b54f](https://github.com/rapira-rs/rapira/commit/710b54f3243549238c532ca86b75a799cbc81cbd))
+* **sapi:** enforce open_basedir before not-found errors in VFS openers ([963a93a](https://github.com/rapira-rs/rapira/commit/963a93a5d92deed2e27e20c4e267604e4e9e0f33))
+* **sapi:** release temporary rv zval when flattening Throwable::previous ([0dfc192](https://github.com/rapira-rs/rapira/commit/0dfc1925cba45bec0f8357cf7e26d60d8247f87d))
+* **sapi:** return early from stream::send when execution timer expired ([6e34b0d](https://github.com/rapira-rs/rapira/commit/6e34b0de110fa61b26749c836f0ff4aa280d29b4))
+* **sapi:** yield queued units to idle peers during blocking busy receive ([341b9a9](https://github.com/rapira-rs/rapira/commit/341b9a90028fcb16086af4cd01d4c2296ab222c3))
+* **vfs:** resolve dangling symlinks before open_basedir checks ([01da524](https://github.com/rapira-rs/rapira/commit/01da524e5f12124677eeeaebf051675ef98445b2))
+
+
+### Performance Improvements
+
+* **bundle:** hash manifest JSON once and enforce MAX_PAYLOAD_BYTES during pack_dir ([ff0225c](https://github.com/rapira-rs/rapira/commit/ff0225ca00c0274138a7a3fa3998bb3971cf7c45))
+* **grpc:** reuse Arc&lt;str&gt; route keys, avoid second method lookup, and cache server IP ([3d82263](https://github.com/rapira-rs/rapira/commit/3d822637467b2d2fd79101fd676acbb052d0f4c6))
+* **http:** cache connection OTel peer and Host attributes on ConnCtx ([8474ae9](https://github.com/rapira-rs/rapira/commit/8474ae94840dd3f6da2b89ad5e353bd43edc3b7b))
+* **http:** intern root url.path and pre-size recording span attributes ([7cd8cdf](https://github.com/rapira-rs/rapira/commit/7cd8cdfe62c2b65b4ecadb9cf9360bf5840e0569))
+* **http:** move pooled buffer acquisition and pread into spawn_blocking in ActiveFile ([4d6e062](https://github.com/rapira-rs/rapira/commit/4d6e06288c229e4bcebfec7674bcb863e1bc564b))
+* **http:** parse plain Host headers without allocating Authority ([557293e](https://github.com/rapira-rs/rapira/commit/557293ef8808cbcc669f3d2d84e3756ed1d3c462))
+* **http:** reduce dispatcher small-body, ResponseSlot, and writeHead allocations ([21dcf6b](https://github.com/rapira-rs/rapira/commit/21dcf6bb9105ac493a8dcd24a9895f3702f3c971))
+* **http:** validate trailers in place without allocating HeaderMap ([8d42d6c](https://github.com/rapira-rs/rapira/commit/8d42d6cb2ccc67eb6eeda73ddc7af784a217d06c))
+* **otel:** consume owned byte buffers and classify attribute arrays in one pass ([3f8c3fb](https://github.com/rapira-rs/rapira/commit/3f8c3fb7ff9264071e40d2076eb8f12f5daf3699))
+* **otel:** format W3C traceparent on stack without propagator allocations ([b646620](https://github.com/rapira-rs/rapira/commit/b646620bd74e870e168c23d62941c0b8201db7a8))
+* **otel:** use static HeaderName lookups and fast-exit in extract_parent ([55c33eb](https://github.com/rapira-rs/rapira/commit/55c33eb0fdbb0918ba9edbb4d5fa3513f5d1df99))
+* **sapi:** match lowercase header names directly in ServerStrings::http_header ([a8017fc](https://github.com/rapira-rs/rapira/commit/a8017fc8bfa1f5e26ead2924a8935f12293352aa))
+* **sapi:** pass known CGI header name slice without NUL scanning ([f9f0b81](https://github.com/rapira-rs/rapira/commit/f9f0b81afba0b41f73f19f95e107f1302f20271a))
+* **sapi:** reuse compact_live result in Worker::receive_into ([905307b](https://github.com/rapira-rs/rapira/commit/905307b13a52a438b1664bd0c54b31bef228a670))
+* **sapi:** skip empty-array ancestor allocation and pre-size OTel vectors ([bd67118](https://github.com/rapira-rs/rapira/commit/bd6711873ff3a8bdee51a618b48bf3f031d7b5e4))
+* **sapi:** skip object store scan in Rapira_get_objects when no filter class is loaded ([ab522aa](https://github.com/rapira-rs/rapira/commit/ab522aa9bae6a7ff148345acc7678c663c210c81))
+* **static-files:** cache canonical static root by inode identity and TTL ([deeeb00](https://github.com/rapira-rs/rapira/commit/deeeb002327fee0e294b788682c248dbcbd46d4e))
+* **static-files:** check metadata before canonicalize and skip write lock on misses ([529c0c5](https://github.com/rapira-rs/rapira/commit/529c0c591dad8e4c809d8d5089b636c75c371d52))
+* **static-files:** fast-reject trailing-slash URLs in StaticFiles::eligible ([8574dde](https://github.com/rapira-rs/rapira/commit/8574dde291ca85337dbe75917cfab62c17ae7d80))
+* **static-files:** remove canonicalize and write lock overhead on misses ([59595da](https://github.com/rapira-rs/rapira/commit/59595daed5333c55d51f3be4ff24fe5a2b41b3ad))
+
+
+### Miscellaneous Chores
+
+* remove NTS PHP support and require ZTS ([7aa7926](https://github.com/rapira-rs/rapira/commit/7aa792684381da389705a90eaccb19a79aed8751))
+* remove NTS PHP support and require ZTS ([dd8113f](https://github.com/rapira-rs/rapira/commit/dd8113fcf35e85f3cfe26fef17bf710a1a87bca5))
+
 ## [0.10.0](https://github.com/rapira-rs/rapira/compare/v0.9.2...v0.10.0) (2026-12-03)
 
 ### ⚠️ Breaking Changes
