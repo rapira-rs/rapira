@@ -2,10 +2,10 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <time.h>
 
 #if PHP_VERSION_ID >= 80700
-#include <stdatomic.h>
 typedef atomic_bool rapira_interrupt_flag;
 #define rapira_store_flag atomic_store
 #else
@@ -21,6 +21,8 @@ typedef struct {
 } rapira_interrupt;
 
 #ifdef SIGRTMAX
+static atomic_bool rapira_watchdog_installed = false;
+
 static void rapira_watchdog_wake(int signo) { (void)signo; }
 #endif
 
@@ -33,14 +35,18 @@ int rapira_watchdog_install(void) {
     if (sigaction(SIGRTMAX, NULL, &current) == -1) {
         return errno;
     }
+    sigset_t set, previous;
+    sigemptyset(&set);
+    sigaddset(&set, SIGRTMAX);
+    if (current.sa_handler == rapira_watchdog_wake &&
+        atomic_load(&rapira_watchdog_installed)) {
+        return pthread_sigmask(SIG_BLOCK, &set, NULL);
+    }
     if (current.sa_handler != SIG_DFL) {
         return EBUSY;
     }
     // A caller can block a signal for sigwait() without installing a handler.
     // https://pubs.opengroup.org/onlinepubs/9799919799/functions/sigwait.html
-    sigset_t set, previous;
-    sigemptyset(&set);
-    sigaddset(&set, SIGRTMAX);
     int err = pthread_sigmask(SIG_BLOCK, &set, &previous);
     if (err != 0) {
         return err;
@@ -56,6 +62,7 @@ int rapira_watchdog_install(void) {
     if (sigaction(SIGRTMAX, &action, NULL) == -1) {
         return errno;
     }
+    atomic_store(&rapira_watchdog_installed, true);
 #endif
     return 0;
 }

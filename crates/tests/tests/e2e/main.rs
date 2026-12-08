@@ -36,6 +36,7 @@ mod otel;
 mod otel_collector;
 mod otel_trace;
 mod pack;
+mod php_cli;
 mod php_ext_tests;
 mod plugin_tests;
 mod pool_env;

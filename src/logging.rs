@@ -1,10 +1,19 @@
-use rapira_config::{LogFormat, LogSettings};
+use rapira_config::{LogFormat, LogLevel, LogSettings};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
+
+pub fn init_cli() {
+    init(&LogSettings {
+        level: LogLevel::Warn,
+        format: LogFormat::Plain,
+        targets: BTreeMap::new(),
+    });
+}
 
 pub fn init(log: &LogSettings) {
     let filter = build_filter(std::env::var("RUST_LOG").ok().as_deref(), log);

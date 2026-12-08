@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -161,6 +162,11 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         engine.set_otel_sink(otel.sink());
     }
     let (stop, _) = watch::channel(false);
+    engine.init_runtime_context(
+        rt.handle().clone(),
+        stop.subscribe(),
+        Arc::new(AtomicBool::new(true)),
+    );
     let grace = settings.server.drain_grace();
     let mut services = Vec::new();
     for (plugin, cfg) in plugins {
