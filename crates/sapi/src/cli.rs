@@ -41,7 +41,7 @@ pub struct CliIniConfig {
 }
 
 /// Formats PHP CLI hardcoded INI defaults and user `-d` directives following `php_ini_builder_define`.
-fn build_cli_ini_entries(entries: &[String]) -> anyhow::Result<String> {
+pub(crate) fn build_cli_ini_entries(entries: &[String]) -> anyhow::Result<String> {
     let mut out = String::from(CLI_HARDCODED_INI);
     for raw in entries {
         ensure!(
@@ -96,7 +96,6 @@ impl Engine {
     ) -> anyhow::Result<Self> {
         let expected_threads =
             c_int::try_from(expected_threads).context("too many PHP threads for TSRM")?;
-        let entries = build_cli_ini_entries(&ini.entries)?;
         Self::start_inner(EngineStartConfig {
             cli: true,
             register,
@@ -104,21 +103,13 @@ impl Engine {
             opcache_workers: 1,
             disable_timeouts: false,
             timed: true,
-            ini: IniConfig::Cli {
-                path: ini.path,
-                ignore_ini: ini.ignore_ini,
-                entries,
-            },
+            ini: IniConfig::Cli(ini),
         })
     }
 
     /// Runs `script` once on a dedicated `rapira-main` ZTS thread and returns PHP's exit status byte.
-    pub fn run_cli_script(
-        &self,
-        script: &Path,
-        args: &[String],
-        io: &tokio::runtime::Handle,
-    ) -> anyhow::Result<u8> {
+    pub fn run_cli_script(&self, script: &Path, args: &[String]) -> anyhow::Result<u8> {
+        let ctx = crate::runtime_context().context("host runtime context is not initialized")?;
         let script_cstr = cstring_path(script, "script")?;
         let translated = std::fs::canonicalize(script)
             .ok()
@@ -131,16 +122,12 @@ impl Engine {
             argv_storage.push(cstring_arg(arg, &format!("argument #{i}"))?);
         }
 
-        let ctx = crate::runtime_context();
-        let workers = ctx.map_or(&self.workers, |ctx| ctx.workers());
-        let default_env = ctx
-            .map(|ctx| std::sync::Arc::clone(ctx.default_env()))
-            .unwrap_or_else(|| std::sync::Arc::new(PoolEnv::new(&Default::default())));
-        let io = io.clone();
+        let default_env = std::sync::Arc::clone(ctx.default_env());
+        let io = ctx.io().clone();
         let script_buf = script.to_path_buf();
         let (tx, rx) = mpsc::sync_channel::<i32>(1);
 
-        workers.spawn(
+        ctx.workers().spawn(
             Builder::new()
                 .name("rapira-main".into())
                 .stack_size(8 << 20),

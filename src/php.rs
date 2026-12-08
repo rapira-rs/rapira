@@ -87,7 +87,7 @@ pub fn run(args: PhpArgs) -> anyhow::Result<u8> {
         })
         .context("starting the signal thread")?;
 
-    let code = engine.run_cli_script(script, &command[1..], rt.handle())?;
+    let code = engine.run_cli_script(script, &command[1..])?;
     drop(engine);
     rt.shutdown_background();
     Ok(code)

@@ -123,11 +123,7 @@ impl Workers {
 
 pub(crate) enum IniConfig {
     Server(PhpIni),
-    Cli {
-        path: Option<PathBuf>,
-        ignore_ini: bool,
-        entries: String,
-    },
+    Cli(crate::cli::CliIniConfig),
 }
 
 pub(crate) struct EngineStartConfig {
@@ -237,21 +233,17 @@ impl Engine {
                     }
                 }
             }
-            IniConfig::Cli {
-                path,
-                ignore_ini,
-                entries,
-            } => {
-                if ignore_ini {
+            IniConfig::Cli(cli) => {
+                if cli.ignore_ini {
                     module.php_ini_ignore = 1;
                 }
-                if let Some(path) = path {
+                if let Some(path) = cli.path {
                     let c_path = CString::new(path.as_os_str().as_bytes())
                         .context("php.ini path contains NUL byte")?;
                     let stored = INI_PATH_OVERRIDE.get_or_init(|| c_path);
                     module.php_ini_path_override = stored.as_ptr().cast_mut();
                 }
-                ini_entries_buf = entries;
+                ini_entries_buf = crate::cli::build_cli_ini_entries(&cli.entries)?;
             }
         }
         let ini_entries_ptr = if ini_entries_buf.is_empty() {
