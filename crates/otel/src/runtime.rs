@@ -157,7 +157,6 @@ pub struct Otel {
 impl Otel {
     /// Starts the shared OTLP exporter and async `BatchSpanProcessor` on `rt`.
     pub fn start(settings: &Settings, rt: &tokio::runtime::Handle) -> Result<Arc<Self>> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let _guard = rt.enter();
 
         let resource = build_resource(settings);
@@ -760,7 +759,6 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let _guard = rt.enter();
         build_grpc_exporter(&settings).expect("unix gRPC endpoint builds without TLS");
     }

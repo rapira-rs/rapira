@@ -82,9 +82,8 @@ ureq = { version = "3.5", default-features = false, features = ["rustls", "platf
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry-semantic-conventions = { version = "0.33.1", features = ["semconv_experimental"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime", "internal-logs"] }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "http-proto", "http-json", "reqwest-client", "gzip-http", "zstd-http", "grpc-tonic", "gzip-tonic", "zstd-tonic", "tls-ring", "tls-roots", "internal-logs"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "charset", "system-proxy"] }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "http-proto", "http-json", "reqwest-client", "gzip-http", "zstd-http", "grpc-tonic", "gzip-tonic", "zstd-tonic", "tls-aws-lc", "tls-roots", "internal-logs"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "system-proxy"] }
 url = "2"
 
 [workspace.lints.clippy]
