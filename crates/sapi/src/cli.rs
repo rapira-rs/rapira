@@ -1,13 +1,13 @@
 use std::ffi::{CStr, CString, c_int};
+use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread::Builder;
 
 use anyhow::{Context, ensure};
 
-use crate::callbacks::cli_flush;
 use crate::engine::{Engine, EngineStartConfig, IniConfig};
 use crate::env::PoolEnv;
 use crate::{
@@ -15,16 +15,6 @@ use crate::{
     rapira_request_shutdown, rapira_sg, rapira_thread_end, rapira_thread_start,
 };
 
-#[cfg(php84)]
-const CLI_HARDCODED_INI: &str = "\
-html_errors=0\n\
-implicit_flush=1\n\
-output_buffering=0\n\
-max_execution_time=0\n\
-max_input_time=-1\n\
-register_argc_argv=1\n";
-
-#[cfg(not(php84))]
 const CLI_HARDCODED_INI: &str = "\
 html_errors=0\n\
 implicit_flush=1\n\
@@ -43,48 +33,38 @@ pub struct CliIniConfig {
 /// Formats PHP CLI hardcoded INI defaults and user `-d` directives following `php_ini_builder_define`.
 pub(crate) fn build_cli_ini_entries(entries: &[String]) -> anyhow::Result<String> {
     let mut out = String::from(CLI_HARDCODED_INI);
+    #[cfg(php84)]
+    out.push_str("register_argc_argv=1\n");
     for raw in entries {
         ensure!(
             !raw.contains(['\0', '\n', '\r']),
             "INI entry contains forbidden NUL or newline characters: {raw:?}"
         );
-        if let Some((key, val)) = raw.split_once('=') {
-            let key = key.trim();
-            ensure!(!key.is_empty(), "empty INI directive key in {raw:?}");
-            out.push_str(key);
-            out.push('=');
-            // Match php_ini_builder_define (main/php_ini_builder.c): quote values whose first byte
-            // is interpreted as a comment, operator, or trimmable space in ZEND_INI_SCANNER_NORMAL.
-            let quote = val
-                .as_bytes()
-                .first()
-                .is_some_and(|&b| !b.is_ascii_alphanumeric() && b != b'"' && b != b'\'');
-            if quote {
-                out.push('"');
-                out.push_str(val);
-                out.push('"');
-            } else {
-                out.push_str(val);
-            }
-            out.push('\n');
+        let (key, val) = raw.split_once('=').unwrap_or((raw, "1"));
+        let key = key.trim();
+        ensure!(!key.is_empty(), "empty INI directive key in {raw:?}");
+        out.push_str(key);
+        out.push('=');
+        // Match php_ini_builder_define (main/php_ini_builder.c): quote values whose first byte
+        // is interpreted as a comment, operator, or trimmable space in ZEND_INI_SCANNER_NORMAL.
+        let quote = val
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| !b.is_ascii_alphanumeric() && b != b'"' && b != b'\'');
+        if quote {
+            out.push('"');
+            out.push_str(val);
+            out.push('"');
         } else {
-            let key = raw.trim();
-            ensure!(!key.is_empty(), "empty INI directive in {raw:?}");
-            out.push_str(key);
-            out.push_str("=1\n");
+            out.push_str(val);
         }
+        out.push('\n');
     }
     Ok(out)
 }
 
-fn cstring_arg(raw: &str, label: &str) -> anyhow::Result<CString> {
-    CString::new(raw.as_bytes()).with_context(|| format!("{label} contains a NUL byte"))
-}
-
-fn cstring_path(path: &Path, label: &str) -> anyhow::Result<CString> {
-    use std::os::unix::ffi::OsStrExt;
-    CString::new(path.as_os_str().as_bytes())
-        .with_context(|| format!("{label} path contains a NUL byte"))
+fn cstring(raw: impl AsRef<std::ffi::OsStr>, label: &str) -> anyhow::Result<CString> {
+    CString::new(raw.as_ref().as_bytes()).with_context(|| format!("{label} contains a NUL byte"))
 }
 
 impl Engine {
@@ -97,7 +77,6 @@ impl Engine {
         let expected_threads =
             c_int::try_from(expected_threads).context("too many PHP threads for TSRM")?;
         Self::start_inner(EngineStartConfig {
-            cli: true,
             register,
             expected_threads,
             opcache_workers: 1,
@@ -110,19 +89,19 @@ impl Engine {
     /// Runs `script` once on a dedicated `rapira-main` ZTS thread and returns PHP's exit status byte.
     pub fn run_cli_script(&self, script: &Path, args: &[String]) -> anyhow::Result<u8> {
         let ctx = crate::runtime_context().context("host runtime context is not initialized")?;
-        let script_cstr = cstring_path(script, "script")?;
+        let script_cstr = cstring(script, "script")?;
         let translated = std::fs::canonicalize(script)
             .ok()
-            .and_then(|p| cstring_path(&p, "resolved script").ok())
+            .and_then(|p| cstring(&p, "resolved script").ok())
             .unwrap_or_else(|| script_cstr.clone());
 
         let mut argv_storage = Vec::with_capacity(args.len() + 1);
         argv_storage.push(script_cstr.clone());
         for (i, arg) in args.iter().enumerate() {
-            argv_storage.push(cstring_arg(arg, &format!("argument #{i}"))?);
+            argv_storage.push(cstring(arg, &format!("argument #{i}"))?);
         }
 
-        let default_env = std::sync::Arc::clone(ctx.default_env());
+        let default_env = Arc::clone(ctx.default_env());
         let io = ctx.io().clone();
         let script_buf = script.to_path_buf();
         let (tx, rx) = mpsc::sync_channel::<i32>(1);
@@ -154,7 +133,7 @@ fn run_cli_thread(
     script_cstr: &CStr,
     translated: &CStr,
     argv_storage: &[CString],
-    default_env: std::sync::Arc<PoolEnv>,
+    default_env: Arc<PoolEnv>,
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: enters TSRM for this CLI thread with CLASSIC mode and no PHP CPU clock.
@@ -188,7 +167,6 @@ fn run_cli_thread(
             } else {
                 false
             };
-            cli_flush(null_mut());
             let _ = rapira_request_shutdown();
             let exit_status = (*rapira_eg()).exit_status;
             let code = if (!started || !opened) && exit_status == 0 {
@@ -293,12 +271,12 @@ mod tests {
             match case.want_suffix {
                 Some(suffix) => {
                     let text = got.expect(case.name);
-                    assert_eq!(
-                        text,
-                        format!("{CLI_HARDCODED_INI}{suffix}"),
-                        "case: {}",
-                        case.name
-                    );
+                    let prefix = if cfg!(php84) {
+                        format!("{CLI_HARDCODED_INI}register_argc_argv=1\n")
+                    } else {
+                        CLI_HARDCODED_INI.to_owned()
+                    };
+                    assert_eq!(text, format!("{prefix}{suffix}"), "case: {}", case.name);
                     #[cfg(php84)]
                     assert!(
                         text.contains("register_argc_argv=1\n"),

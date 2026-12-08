@@ -2,10 +2,10 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
-#include <stdatomic.h>
 #include <time.h>
 
 #if PHP_VERSION_ID >= 80700
+#include <stdatomic.h>
 typedef atomic_bool rapira_interrupt_flag;
 #define rapira_store_flag atomic_store
 #else
@@ -21,8 +21,6 @@ typedef struct {
 } rapira_interrupt;
 
 #ifdef SIGRTMAX
-static atomic_bool rapira_watchdog_installed = false;
-
 static void rapira_watchdog_wake(int signo) { (void)signo; }
 #endif
 
@@ -38,8 +36,7 @@ int rapira_watchdog_install(void) {
     sigset_t set, previous;
     sigemptyset(&set);
     sigaddset(&set, SIGRTMAX);
-    if (current.sa_handler == rapira_watchdog_wake &&
-        atomic_load(&rapira_watchdog_installed)) {
+    if (current.sa_handler == rapira_watchdog_wake) {
         return pthread_sigmask(SIG_BLOCK, &set, NULL);
     }
     if (current.sa_handler != SIG_DFL) {
@@ -62,7 +59,6 @@ int rapira_watchdog_install(void) {
     if (sigaction(SIGRTMAX, &action, NULL) == -1) {
         return errno;
     }
-    atomic_store(&rapira_watchdog_installed, true);
 #endif
     return 0;
 }

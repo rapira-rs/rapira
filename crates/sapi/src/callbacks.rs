@@ -6,7 +6,7 @@ use ::http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue};
 use core::slice;
 use std::ffi::{CStr, CString, c_void};
 use std::fmt::NumBuffer;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::os::raw::{c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
@@ -246,8 +246,9 @@ fn write_cli_stdout(data: &[u8], aborted: *mut bool) -> usize {
             };
             // SAFETY: `pfd` points to one valid pollfd struct for POSIX FD 1.
             let ready = unsafe { libc::poll(&mut pfd, 1, -1) };
-            if ready >= 0
-                || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            if ready > 0
+                || (ready < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted)
             {
                 continue;
             }
@@ -259,10 +260,8 @@ fn write_cli_stdout(data: &[u8], aborted: *mut bool) -> usize {
 }
 
 pub(crate) unsafe extern "C" fn cli_flush(_server_context: *mut c_void) {
-    guard((), || {
-        // SAFETY: fflush(NULL) flushes all open stdio output streams.
-        unsafe { libc::fflush(null_mut()) };
-    });
+    // SAFETY: fflush(NULL) flushes all open stdio output streams without touching Rust panic state.
+    unsafe { libc::fflush(null_mut()) };
 }
 
 /// # Safety
@@ -604,7 +603,6 @@ pub(crate) unsafe extern "C" fn log_message(message: *const c_char, syslog_type:
 
         let s = unsafe { CStr::from_ptr(message).to_string_lossy() };
         if crate::is_cli_mode() {
-            use std::io::Write as _;
             let _ = writeln!(std::io::stderr().lock(), "{s}");
             return;
         }

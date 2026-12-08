@@ -1,7 +1,7 @@
 use std::ffi::{CStr, CString, c_int};
 use std::marker::PhantomData;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -28,6 +28,14 @@ pub enum PhpIni {
 
 static INI_ENTRIES: OnceLock<CString> = OnceLock::new();
 static INI_PATH_OVERRIDE: OnceLock<CString> = OnceLock::new();
+
+fn set_ini_path_override(module: &mut sapi_module_struct, path: &Path) -> anyhow::Result<()> {
+    let c_path =
+        CString::new(path.as_os_str().as_bytes()).context("php.ini path contains NUL byte")?;
+    let stored = INI_PATH_OVERRIDE.get_or_init(|| c_path);
+    module.php_ini_path_override = stored.as_ptr().cast_mut();
+    Ok(())
+}
 
 unsafe extern "C" {
     fn rapira_process_init(expected_threads: c_int, disable_timeouts: bool) -> bool;
@@ -127,7 +135,6 @@ pub(crate) enum IniConfig {
 }
 
 pub(crate) struct EngineStartConfig {
-    pub(crate) cli: bool,
     pub(crate) register: &'static [unsafe extern "C" fn()],
     pub(crate) expected_threads: c_int,
     pub(crate) opcache_workers: usize,
@@ -169,7 +176,6 @@ impl Engine {
             tracing::warn!(target: "rapira", "PHP has no per-thread execution timers; using max_execution_time=0 and max_input_time=-1 for {workers} workers");
         }
         Self::start_inner(EngineStartConfig {
-            cli: false,
             register,
             expected_threads,
             opcache_workers: workers,
@@ -192,13 +198,14 @@ impl Engine {
             "the PHP engine can start only once per process"
         );
 
-        crate::runtime::set_cli_mode(cfg.cli);
+        let cli = matches!(cfg.ini, IniConfig::Cli(_));
+        crate::runtime::set_cli_mode(cli);
         // SAFETY: runs on main thread before SAPI startup and before any PHP thread exists.
-        unsafe { crate::rapira_set_cli_mode(cfg.cli) };
+        unsafe { crate::rapira_set_cli_mode(cli) };
 
-        let mut module = module::build_sapi_module(cfg.cli);
+        let mut module = module::build_sapi_module(cli);
         #[cfg(not(php84))]
-        if !cfg.cli && rapira_bundle::vfs().is_some() {
+        if !cli && rapira_bundle::vfs().is_some() {
             module.get_stat = Some(rapira_vfs_get_stat);
         }
 
@@ -224,11 +231,8 @@ impl Engine {
                     }
                     PhpIni::File(path) => {
                         if !has_phprc {
-                            let c_path = CString::new(path.as_os_str().as_bytes())
-                                .context("php.ini path contains NUL byte")?;
-                            let stored = INI_PATH_OVERRIDE.get_or_init(|| c_path);
                             module.php_ini_ignore = 1;
-                            module.php_ini_path_override = stored.as_ptr().cast_mut();
+                            set_ini_path_override(&mut module, &path)?;
                         }
                     }
                 }
@@ -238,10 +242,7 @@ impl Engine {
                     module.php_ini_ignore = 1;
                 }
                 if let Some(path) = cli.path {
-                    let c_path = CString::new(path.as_os_str().as_bytes())
-                        .context("php.ini path contains NUL byte")?;
-                    let stored = INI_PATH_OVERRIDE.get_or_init(|| c_path);
-                    module.php_ini_path_override = stored.as_ptr().cast_mut();
+                    set_ini_path_override(&mut module, &path)?;
                 }
                 ini_entries_buf = crate::cli::build_cli_ini_entries(&cli.entries)?;
             }
@@ -296,22 +297,6 @@ impl Engine {
                 .context("the request watchdog requires a free SIGRTMAX")?;
         }
         Ok(engine)
-    }
-
-    /// Installs the process-wide host runtime context shared across CLI threads and plugins.
-    pub fn init_runtime_context(
-        &self,
-        io: tokio::runtime::Handle,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-        graceful_shutdown: Arc<AtomicBool>,
-    ) {
-        crate::runtime::install_runtime_context(
-            Arc::clone(&self.workers),
-            io,
-            Arc::new(crate::env::PoolEnv::new(&std::collections::BTreeMap::new())),
-            shutdown,
-            graceful_shutdown,
-        );
     }
 
     /// Registers a callback invoked once all spawned PHP worker threads finish (or immediately if none are active).

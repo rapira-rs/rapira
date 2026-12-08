@@ -1214,9 +1214,6 @@ static int rapira_pre_request_init(void) {
 // without a content type. A multipart POST has an entry, and rfc1867 reads it
 // through read_post.
 static int rapira_activate(void) {
-    if (rapira_cli_mode) {
-        return SUCCESS;
-    }
 #if PHP_VERSION_ID >= 80700
     if (rapira_deferred_content_type != NULL) {
         SG(request_info).content_type = rapira_deferred_content_type;
@@ -1237,13 +1234,15 @@ static int rapira_activate(void) {
 // (default_post_reader on PHP < 8.7, pre_request_init on PHP >= 8.7) after
 // php_module_startup().
 void rapira_register_post_reader(void) {
+    if (!rapira_cli_mode) {
 #if PHP_VERSION_ID < 80700
-    // https://github.com/php/php-src/blob/php-8.6.0/main/php_content_types.c#L39-L46
-    sapi_register_default_post_reader(rapira_default_post_reader);
+        // https://github.com/php/php-src/blob/php-8.6.0/main/php_content_types.c#L39-L46
+        sapi_register_default_post_reader(rapira_default_post_reader);
 #else
-    sapi_module.pre_request_init = rapira_pre_request_init;
+        sapi_module.pre_request_init = rapira_pre_request_init;
 #endif
-    sapi_module.activate = rapira_activate;
+        sapi_module.activate = rapira_activate;
+    }
     php_stream_wrapper *orig = zend_hash_str_find_ptr(
         php_stream_get_url_stream_wrappers_hash_global(), "php", 3);
     if (orig != NULL && orig->wops != NULL &&
@@ -1413,7 +1412,6 @@ bool rapira_cli_execute_script(const char *script_path) {
     volatile bool stream_inited = false;
     zend_try {
         rapira_cli_register_stdio_constants();
-        zend_is_auto_global_str(ZEND_STRL("_SERVER"));
         zend_stream_init_fp(&fh, fp, script_path);
         fh.primary_script = true;
         stream_inited = true;

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use crate::engine::Workers;
+use crate::engine::{Engine, Workers};
 use crate::env::PoolEnv;
 
 static CLI_MODE: AtomicBool = AtomicBool::new(false);
@@ -22,7 +22,7 @@ pub struct RuntimeContext {
     io: tokio::runtime::Handle,
     default_env: Arc<PoolEnv>,
     shutdown: tokio::sync::watch::Receiver<bool>,
-    graceful_shutdown: Arc<AtomicBool>,
+    graceful_shutdown: AtomicBool,
 }
 
 impl RuntimeContext {
@@ -32,6 +32,10 @@ impl RuntimeContext {
 
     pub fn shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
         self.shutdown.clone()
+    }
+
+    pub fn graceful_shutdown(&self) -> bool {
+        self.graceful_shutdown.load(Ordering::Acquire)
     }
 
     pub fn enable_graceful_shutdown(&self) {
@@ -47,20 +51,22 @@ impl RuntimeContext {
     }
 }
 
-pub(crate) fn install_runtime_context(
-    workers: Arc<Workers>,
-    io: tokio::runtime::Handle,
-    default_env: Arc<PoolEnv>,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-    graceful_shutdown: Arc<AtomicBool>,
-) {
-    let _ = RUNTIME_CTX.set(RuntimeContext {
-        workers,
-        io,
-        default_env,
-        shutdown,
-        graceful_shutdown,
-    });
+impl Engine {
+    /// Installs the process-wide host runtime context shared across CLI threads and plugins.
+    pub fn init_runtime_context(
+        &self,
+        io: tokio::runtime::Handle,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        graceful_shutdown: bool,
+    ) {
+        let _ = RUNTIME_CTX.set(RuntimeContext {
+            workers: Arc::clone(&self.workers),
+            io,
+            default_env: Arc::new(PoolEnv::new(&std::collections::BTreeMap::new())),
+            shutdown,
+            graceful_shutdown: AtomicBool::new(graceful_shutdown),
+        });
+    }
 }
 
 /// Returns the process-wide host runtime context once initialized by `Engine::init_runtime_context`.

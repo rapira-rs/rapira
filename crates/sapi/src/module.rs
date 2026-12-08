@@ -97,7 +97,11 @@ pub(crate) fn build_sapi_module(cli: bool) -> sapi_module_struct {
         terminate_process: None,
         php_ini_path_override: null_mut(),
         #[cfg(not(php87))]
-        default_post_reader: Some(php_default_post_reader),
+        default_post_reader: if cli {
+            None
+        } else {
+            Some(php_default_post_reader)
+        },
         treat_data: Some(php_default_treat_data),
         executable_location: if cli {
             cli_executable_location()

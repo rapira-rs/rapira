@@ -1,6 +1,4 @@
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use clap::Args;
@@ -62,21 +60,17 @@ pub fn run(args: PhpArgs) -> anyhow::Result<u8> {
         .context("starting the IO runtime")?;
 
     let (stop, _) = watch::channel(false);
-    let graceful = Arc::new(AtomicBool::new(false));
-    engine.init_runtime_context(rt.handle().clone(), stop.subscribe(), Arc::clone(&graceful));
+    engine.init_runtime_context(rt.handle().clone(), stop.subscribe(), false);
 
-    let sig_stop = stop;
-    let sig_graceful = graceful;
-    let sig_draining = AtomicBool::new(false);
     signals
         .start(move |sig| match sig {
             libc::SIGINT | libc::SIGTERM => {
-                if !sig_graceful.load(Ordering::Acquire) {
+                if !rapira_sapi::runtime_context()
+                    .is_some_and(rapira_sapi::RuntimeContext::graceful_shutdown)
+                {
                     rapira_sapi::exit::exit(128 + sig);
                 }
-                if !sig_draining.swap(true, Ordering::AcqRel) {
-                    sig_stop.send_replace(true);
-                } else {
+                if stop.send_replace(true) {
                     rapira_sapi::exit::exit(130);
                 }
             }
