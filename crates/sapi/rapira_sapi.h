@@ -165,6 +165,10 @@ void rapira_dispatcher_release(void);
 // memo without a dtor when a bailout in RSHUTDOWN skipped the release.
 void rapira_dispatcher_forget(void);
 
+// CLI execution mode (module.c)
+void rapira_set_cli_mode(bool enabled);
+bool rapira_cli_execute_script(const char *script_path);
+
 // rust glue
 // the seal of the current CGI reply (worker.rs)
 extern void rapira_rs_finish_response(void);

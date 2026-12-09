@@ -33,14 +33,17 @@ int rapira_watchdog_install(void) {
     if (sigaction(SIGRTMAX, NULL, &current) == -1) {
         return errno;
     }
+    sigset_t set, previous;
+    sigemptyset(&set);
+    sigaddset(&set, SIGRTMAX);
+    if (current.sa_handler == rapira_watchdog_wake) {
+        return pthread_sigmask(SIG_BLOCK, &set, NULL);
+    }
     if (current.sa_handler != SIG_DFL) {
         return EBUSY;
     }
     // A caller can block a signal for sigwait() without installing a handler.
     // https://pubs.opengroup.org/onlinepubs/9799919799/functions/sigwait.html
-    sigset_t set, previous;
-    sigemptyset(&set);
-    sigaddset(&set, SIGRTMAX);
     int err = pthread_sigmask(SIG_BLOCK, &set, &previous);
     if (err != 0) {
         return err;

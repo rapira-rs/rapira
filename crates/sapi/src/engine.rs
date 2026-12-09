@@ -1,7 +1,7 @@
 use std::ffi::{CStr, CString, c_int};
 use std::marker::PhantomData;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -28,6 +28,14 @@ pub enum PhpIni {
 
 static INI_ENTRIES: OnceLock<CString> = OnceLock::new();
 static INI_PATH_OVERRIDE: OnceLock<CString> = OnceLock::new();
+
+fn set_ini_path_override(module: &mut sapi_module_struct, path: &Path) -> anyhow::Result<()> {
+    let c_path =
+        CString::new(path.as_os_str().as_bytes()).context("php.ini path contains NUL byte")?;
+    let stored = INI_PATH_OVERRIDE.get_or_init(|| c_path);
+    module.php_ini_path_override = stored.as_ptr().cast_mut();
+    Ok(())
+}
 
 unsafe extern "C" {
     fn rapira_process_init(expected_threads: c_int, disable_timeouts: bool) -> bool;
@@ -121,6 +129,20 @@ impl Workers {
     }
 }
 
+pub(crate) enum IniConfig {
+    Server(PhpIni),
+    Cli(crate::cli::CliIniConfig),
+}
+
+pub(crate) struct EngineStartConfig {
+    pub(crate) register: &'static [unsafe extern "C" fn()],
+    pub(crate) expected_threads: c_int,
+    pub(crate) opcache_workers: usize,
+    pub(crate) disable_timeouts: bool,
+    pub(crate) timed: bool,
+    pub(crate) ini: IniConfig,
+}
+
 /// The main thread owns PHP startup, the list of worker threads and PHP shutdown.
 pub struct Engine {
     pub(crate) workers: Arc<Workers>,
@@ -138,13 +160,6 @@ impl Engine {
         pools: impl IntoIterator<Item = &'a PoolSettings>,
         php_ini: PhpIni,
     ) -> anyhow::Result<Self> {
-        static STARTED: AtomicBool = AtomicBool::new(false);
-        check_linked_php()?;
-        #[cfg(php84)]
-        ensure!(
-            rapira_bundle::vfs().is_none(),
-            "in-memory VFS requires PHP 8.5 or later; use --extract-dir or RAPIRA_EXTRACT_DIR"
-        );
         let mut workers = 0usize;
         let mut timed = false;
         for pool in pools {
@@ -155,50 +170,82 @@ impl Engine {
         }
         let expected_threads = c_int::try_from(workers.saturating_add(1))
             .context("too many PHP worker threads for TSRM")?;
+        // SAFETY: reads compile-time PHP build capability flag without touching PHP state.
+        let disable_timeouts = workers > 1 && !unsafe { rapira_has_execution_timers() };
+        if disable_timeouts {
+            tracing::warn!(target: "rapira", "PHP has no per-thread execution timers; using max_execution_time=0 and max_input_time=-1 for {workers} workers");
+        }
+        Self::start_inner(EngineStartConfig {
+            register,
+            expected_threads,
+            opcache_workers: workers,
+            disable_timeouts,
+            timed,
+            ini: IniConfig::Server(php_ini),
+        })
+    }
+
+    pub(crate) fn start_inner(cfg: EngineStartConfig) -> anyhow::Result<Self> {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        check_linked_php()?;
+        #[cfg(php84)]
+        ensure!(
+            rapira_bundle::vfs().is_none(),
+            "in-memory VFS requires PHP 8.5 or later; use --extract-dir or RAPIRA_EXTRACT_DIR"
+        );
         ensure!(
             !STARTED.swap(true, Ordering::Relaxed),
             "the PHP engine can start only once per process"
         );
 
-        let has_phprc = std::env::var_os("PHPRC").is_some_and(|v| !v.is_empty());
+        let cli = matches!(cfg.ini, IniConfig::Cli(_));
+        crate::runtime::set_cli_mode(cli);
+        // SAFETY: runs on main thread before SAPI startup and before any PHP thread exists.
+        unsafe { crate::rapira_set_cli_mode(cli) };
 
-        // SAFETY: reads compile-time PHP build capability flag without touching PHP state.
-        let disable_timeouts = workers > 1 && !unsafe { rapira_has_execution_timers() };
-        let mut module = module::build_sapi_module();
+        let mut module = module::build_sapi_module(cli);
         #[cfg(not(php84))]
-        if rapira_bundle::vfs().is_some() {
+        if !cli && rapira_bundle::vfs().is_some() {
             module.get_stat = Some(rapira_vfs_get_stat);
         }
 
         let mut ini_entries_buf = String::new();
-        match php_ini {
-            PhpIni::Default => {}
-            PhpIni::Isolated => {
-                if !has_phprc {
-                    module.php_ini_ignore = 1;
-                }
-            }
-            PhpIni::Inline(text) => {
-                if !has_phprc {
-                    module.php_ini_ignore = 1;
-                    ini_entries_buf.push_str(&text);
-                    if !ini_entries_buf.ends_with('\n') {
-                        ini_entries_buf.push('\n');
+        match cfg.ini {
+            IniConfig::Server(php_ini) => {
+                let has_phprc = std::env::var_os("PHPRC").is_some_and(|v| !v.is_empty());
+                match php_ini {
+                    PhpIni::Default => {}
+                    PhpIni::Isolated => {
+                        if !has_phprc {
+                            module.php_ini_ignore = 1;
+                        }
+                    }
+                    PhpIni::Inline(text) => {
+                        if !has_phprc {
+                            module.php_ini_ignore = 1;
+                            ini_entries_buf.push_str(&text);
+                            if !ini_entries_buf.ends_with('\n') {
+                                ini_entries_buf.push('\n');
+                            }
+                        }
+                    }
+                    PhpIni::File(path) => {
+                        if !has_phprc {
+                            module.php_ini_ignore = 1;
+                            set_ini_path_override(&mut module, &path)?;
+                        }
                     }
                 }
             }
-            PhpIni::File(path) => {
-                if !has_phprc {
-                    let c_path = CString::new(path.as_os_str().as_bytes())
-                        .context("php.ini path contains NUL byte")?;
-                    let stored = INI_PATH_OVERRIDE.get_or_init(|| c_path);
+            IniConfig::Cli(cli) => {
+                if cli.ignore_ini {
                     module.php_ini_ignore = 1;
-                    module.php_ini_path_override = stored.as_ptr().cast_mut();
                 }
+                if let Some(path) = cli.path {
+                    set_ini_path_override(&mut module, &path)?;
+                }
+                ini_entries_buf = crate::cli::build_cli_ini_entries(&cli.entries)?;
             }
-        }
-        if disable_timeouts {
-            tracing::warn!(target: "rapira", "PHP has no per-thread execution timers; using max_execution_time=0 and max_input_time=-1 for {workers} workers");
         }
         let ini_entries_ptr = if ini_entries_buf.is_empty() {
             std::ptr::null()
@@ -210,10 +257,10 @@ impl Engine {
 
         // SAFETY: only this thread starts PHP. The register functions stay valid for the life of the process.
         let started = unsafe {
-            rapira_plugin_registers = register.as_ptr().cast();
-            rapira_plugin_register_count = register.len();
+            rapira_plugin_registers = cfg.register.as_ptr().cast();
+            rapira_plugin_register_count = cfg.register.len();
             ensure!(
-                rapira_process_init(expected_threads, disable_timeouts),
+                rapira_process_init(cfg.expected_threads, cfg.disable_timeouts),
                 "PHP thread startup failed"
             );
             sapi_startup(&mut module);
@@ -236,7 +283,7 @@ impl Engine {
         // Request startup sets the timeout with reset_signals enabled. https://github.com/php/php-src/blob/php-8.6.0/main/main.c#L1886-L1890
         // This can unblock the timer signal on the main thread. https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_execute_API.c#L1656-L1672
         crate::watchdog::block_timer_signal()?;
-        crate::reload::check_opcache(workers)?;
+        crate::reload::check_opcache(cfg.opcache_workers)?;
         // SAFETY: MINIT is complete and no worker can read the hooks yet.
         unsafe {
             rapira_register_post_reader();
@@ -244,7 +291,7 @@ impl Engine {
         }
         crate::env::install();
         crate::context::intern_server_strings();
-        if timed {
+        if cfg.timed {
             // The reservation blocks the wake signal on this thread, and each later thread inherits the mask.
             crate::watchdog::reserve_wake_signal()
                 .context("the request watchdog requires a free SIGRTMAX")?;

@@ -293,6 +293,16 @@ pub(crate) fn resolve_script(configured: &Path) {
     }));
 }
 
+/// Stores the raw CLI script path for `$_SERVER` (`PHP_SELF`, `SCRIPT_NAME`, `SCRIPT_FILENAME`, `PATH_TRANSLATED`).
+pub(crate) fn set_cli_script(script: &Path) {
+    let raw = Permanent::intern(script.as_os_str().as_bytes());
+    SCRIPT.set(Some(ScriptPaths {
+        server_filename: raw,
+        server_script_name: raw,
+        server_document_root: Permanent::intern(b""),
+    }));
+}
+
 pub(crate) fn script() -> ScriptPaths {
     SCRIPT
         .get()

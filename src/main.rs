@@ -1,9 +1,11 @@
 use anyhow::{Context, bail, ensure};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 mod logging;
 mod pack;
+mod php;
 mod pidfile;
 mod server;
 mod settings;
@@ -34,6 +36,8 @@ enum Commands {
     Serve(ServeArgs),
     /// Pack a PHP application directory into a standalone executable.
     Pack(pack::PackArgs),
+    /// Run a PHP script in CLI mode (`PHP_SAPI === "cli"`).
+    Php(php::PhpArgs),
 }
 
 #[derive(Args)]
@@ -43,7 +47,17 @@ struct ServeArgs {
     config: PathBuf,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> anyhow::Result<u8> {
     // Static OpenSSL uses an isolated openssldir, so probe standard host CA bundles when unset.
     #[cfg(php_static)]
     if std::env::var_os("SSL_CERT_FILE").is_none()
@@ -83,13 +97,21 @@ fn main() -> anyhow::Result<()> {
             }
             let settings = settings::resolve(&args.config)?;
             logging::init(&settings.log);
-            server::serve(settings, rapira_sapi::PhpIni::Default)
+            server::serve(settings, rapira_sapi::PhpIni::Default)?;
+            Ok(0)
         }
         Some(Commands::Pack(args)) => {
             if cli.extract_dir.is_some() {
                 bail!("--extract-dir cannot be combined with `pack`");
             }
-            pack::run(args)
+            pack::run(args)?;
+            Ok(0)
+        }
+        Some(Commands::Php(args)) => {
+            if cli.extract_dir.is_some() {
+                bail!("--extract-dir cannot be combined with `php`");
+            }
+            php::run(args)
         }
         None => {
             if let Some(raw) = rapira_bundle::find_embedded()? {
@@ -127,14 +149,137 @@ fn main() -> anyhow::Result<()> {
                 };
                 let settings = settings::resolve(&config_path)?;
                 logging::init(&settings.log);
-                return server::serve(settings, php_ini);
+                server::serve(settings, php_ini)?;
+                return Ok(0);
             }
             if cli.extract_dir.is_some() {
                 bail!("--extract-dir requires an embedded application bundle");
             }
             Cli::command().print_help()?;
             println!();
-            Ok(())
+            Ok(0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_php_flags_and_trailing_script_arguments() {
+        struct Case {
+            name: &'static str,
+            argv: &'static [&'static str],
+            want_extract_dir: bool,
+            want_ini: Option<&'static str>,
+            want_no_ini: bool,
+            want_d: &'static [&'static str],
+            want_script: &'static str,
+            want_args: &'static [&'static str],
+        }
+        let cases = [
+            Case {
+                name: "basic script without options",
+                argv: &["rapira", "php", "worker.php"],
+                want_extract_dir: false,
+                want_ini: None,
+                want_no_ini: false,
+                want_d: &[],
+                want_script: "worker.php",
+                want_args: &[],
+            },
+            Case {
+                name: "php flags before script and script flags after script",
+                argv: &[
+                    "rapira",
+                    "php",
+                    "-c",
+                    "/etc/php.ini",
+                    "-d",
+                    "memory_limit=256M",
+                    "-d",
+                    "display_errors=1",
+                    "bin/console",
+                    "cache:clear",
+                    "--env=prod",
+                    "-v",
+                ],
+                want_extract_dir: false,
+                want_ini: Some("/etc/php.ini"),
+                want_no_ini: false,
+                want_d: &["memory_limit=256M", "display_errors=1"],
+                want_script: "bin/console",
+                want_args: &["cache:clear", "--env=prod", "-v"],
+            },
+            Case {
+                name: "explicit separator before script keeps script flags verbatim",
+                argv: &["rapira", "php", "-n", "--", "script.php", "-c", "user.cfg"],
+                want_extract_dir: false,
+                want_ini: None,
+                want_no_ini: true,
+                want_d: &[],
+                want_script: "script.php",
+                want_args: &["-c", "user.cfg"],
+            },
+            Case {
+                name: "separator after script passes through like stock php cli",
+                argv: &["rapira", "php", "-n", "script.php", "--", "-c", "user.cfg"],
+                want_extract_dir: false,
+                want_ini: None,
+                want_no_ini: true,
+                want_d: &[],
+                want_script: "script.php",
+                want_args: &["--", "-c", "user.cfg"],
+            },
+            Case {
+                name: "script flags without separator pass verbatim to php",
+                argv: &["rapira", "php", "bin/console", "-c", "dev", "--help"],
+                want_extract_dir: false,
+                want_ini: None,
+                want_no_ini: false,
+                want_d: &[],
+                want_script: "bin/console",
+                want_args: &["-c", "dev", "--help"],
+            },
+            Case {
+                name: "extract-dir parses alongside php so run() rejects it",
+                argv: &["rapira", "--extract-dir", "/tmp/out", "php", "worker.php"],
+                want_extract_dir: true,
+                want_ini: None,
+                want_no_ini: false,
+                want_d: &[],
+                want_script: "worker.php",
+                want_args: &[],
+            },
+        ];
+
+        for case in cases {
+            let cli = Cli::try_parse_from(case.argv).expect(case.name);
+            assert_eq!(
+                cli.extract_dir.is_some(),
+                case.want_extract_dir,
+                "case: {}",
+                case.name
+            );
+            let Some(Commands::Php(args)) = cli.command else {
+                panic!("expected Commands::Php for case: {}", case.name);
+            };
+            assert_eq!(
+                args.php_ini.as_deref(),
+                case.want_ini.map(Path::new),
+                "case: {}",
+                case.name
+            );
+            assert_eq!(args.no_php_ini, case.want_no_ini, "case: {}", case.name);
+            assert_eq!(args.ini_entries, case.want_d, "case: {}", case.name);
+            assert_eq!(
+                Path::new(&args.command[0]),
+                Path::new(case.want_script),
+                "case: {}",
+                case.name
+            );
+            assert_eq!(&args.command[1..], case.want_args, "case: {}", case.name);
         }
     }
 }

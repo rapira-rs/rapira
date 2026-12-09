@@ -133,18 +133,27 @@ thread_local! {
     static LOCAL: RefCell<Option<Slot>> = const { RefCell::new(None) };
 }
 
-/// The guard must stay on the PHP thread that owns the flags. It keeps the signal mask that the thread inherited.
+/// Restores the calling thread's inherited signal mask when dropped before `rapira_thread_end`.
 #[must_use]
-pub(crate) struct Guard {
+pub(crate) struct SignalMaskGuard {
     inherited: libc::sigset_t,
     thread: PhantomData<Rc<()>>,
 }
 
-/// # Safety
-/// Call once after this worker's `rapira_thread_start`. Drop the guard before `rapira_thread_end`.
-pub(crate) unsafe fn enter(pool: Arc<Pool>, index: usize, timeout: Duration) -> Guard {
+impl Drop for SignalMaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: pthread_sigmask restores the mask saved by unblock_all_signals.
+        signal_result(unsafe {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &self.inherited, std::ptr::null_mut())
+        })
+        .expect("block the PHP thread signals before shutdown");
+    }
+}
+
+/// Unblocks host and timer signals on a PHP thread so SIGRTMAX and SIGRTMIN deliver cleanly.
+pub(crate) fn unblock_all_signals() -> io::Result<SignalMaskGuard> {
     // A child process inherits the signal mask of the thread that starts it, so a PHP thread blocks no signal. https://man7.org/linux/man-pages/man7/signal.7.html
-    // SAFETY: sigemptyset initializes the new mask, and pthread_sigmask writes the old mask.
+    // SAFETY: sigemptyset initializes the empty mask, and pthread_sigmask writes the old mask.
     let inherited = unsafe {
         let mut none = std::mem::zeroed();
         let mut inherited = std::mem::zeroed();
@@ -153,10 +162,25 @@ pub(crate) unsafe fn enter(pool: Arc<Pool>, index: usize, timeout: Duration) -> 
             libc::SIG_SETMASK,
             &none,
             &mut inherited,
-        ))
-        .expect("unblock the PHP thread signals");
+        ))?;
         inherited
     };
+    Ok(SignalMaskGuard {
+        inherited,
+        thread: PhantomData,
+    })
+}
+
+/// The guard must stay on the PHP thread that owns the flags. It keeps the signal mask that the thread inherited.
+#[must_use]
+pub(crate) struct Guard {
+    _mask: SignalMaskGuard,
+}
+
+/// # Safety
+/// Call once after this worker's `rapira_thread_start`. Drop the guard before `rapira_thread_end`.
+pub(crate) unsafe fn enter(pool: Arc<Pool>, index: usize, timeout: Duration) -> Guard {
+    let mask = unblock_all_signals().expect("unblock the PHP thread signals");
     if !timeout.is_zero() {
         let slot = Arc::new(Mutex::new(Worker {
             pool,
@@ -171,10 +195,7 @@ pub(crate) unsafe fn enter(pool: Arc<Pool>, index: usize, timeout: Duration) -> 
         WORKERS.lock().unwrap().push(slot.clone());
         LOCAL.set(Some(slot));
     }
-    Guard {
-        inherited,
-        thread: PhantomData,
-    }
+    Guard { _mask: mask }
 }
 
 impl Drop for Guard {
@@ -184,11 +205,6 @@ impl Drop for Guard {
             // A tick keeps this lock until its last access to the flags and the pthread ID.
             WORKERS.lock().unwrap().retain(|s| !Arc::ptr_eq(s, &slot));
         }
-        // SAFETY: pthread_sigmask copies the mask that it wrote in enter.
-        signal_result(unsafe {
-            libc::pthread_sigmask(libc::SIG_SETMASK, &self.inherited, std::ptr::null_mut())
-        })
-        .expect("block the PHP thread signals before shutdown");
     }
 }
 

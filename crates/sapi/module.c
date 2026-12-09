@@ -7,10 +7,17 @@
 #include <ctype.h>
 #include <stdatomic.h>
 #endif
+#include <fcntl.h>
+#include <main/php_network.h>
 #include <time.h>
+#include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
+
+static bool rapira_cli_mode = false;
+
+void rapira_set_cli_mode(bool enabled) { rapira_cli_mode = enabled; }
 
 // True while rapira_run_handler runs the handler and its shutdown functions.
 ZEND_TLS bool rapira_in_handler = false;
@@ -24,6 +31,9 @@ size_t rapira_ub_write(const char *str, size_t len) {
     bool aborted = false;
     size_t written = rapira_rs_ub_write(str, len, &aborted);
     if (aborted && rapira_current_mode() != RAPIRA_MODE_WORKER) {
+        if (rapira_cli_mode) {
+            EG(exit_status) = 255;
+        }
         php_handle_aborted_connection();
     } else if (aborted) {
         PG(connection_status) = PHP_CONNECTION_ABORTED;
@@ -1000,10 +1010,46 @@ static const php_stream_ops rapira_input_stream_ops = {
 
 static const php_stream_wrapper *rapira_orig_php_wrapper = NULL;
 
+static php_stream *rapira_open_dup_stdio(int target_fd, const char *mode,
+                                         int options STREAMS_DC) {
+    if (target_fd == STDIN_FILENO && (options & STREAM_OPEN_FOR_INCLUDE) &&
+        !PG(allow_url_include)) {
+        if (options & REPORT_ERRORS) {
+            php_error_docref(
+                NULL, E_WARNING,
+                "URL file-access is disabled in the server configuration");
+        }
+        return NULL;
+    }
+    int fd = fcntl(target_fd, F_DUPFD_CLOEXEC, 0);
+    if (fd == -1) {
+        return NULL;
+    }
+#ifdef S_IFSOCK
+    zend_stat_t st = {0};
+    if (zend_fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == S_IFSOCK) {
+        php_stream *stream = php_stream_sock_open_from_socket_rel(fd, NULL);
+        if (stream != NULL) {
+            stream->ops = &php_stream_socket_ops;
+            return stream;
+        }
+        close(fd);
+        return NULL;
+    }
+#endif
+    php_stream *stream =
+        _php_stream_fopen_from_fd(fd, mode, NULL, false STREAMS_REL_CC);
+    if (stream == NULL) {
+        close(fd);
+    }
+    return stream;
+}
+
 // Serves php://input directly over the zero-copy body chunks with stat()
 // support so file_get_contents('php://input') allocates the full buffer once
-// and avoids repeated 8 KiB reallocations on multi-megabyte bodies. Every other
-// php:// path delegates to stock PHP.
+// and avoids repeated 8 KiB reallocations on multi-megabyte bodies. In CLI mode
+// php://stdin, php://stdout, and php://stderr wrap F_DUPFD_CLOEXEC duplicates
+// without NO_CLOSE so ZTS threads never race or close FD 0/1/2 process-wide.
 static php_stream *
 rapira_php_stream_opener(php_stream_wrapper *wrapper, const char *path,
                          const char *mode, int options,
@@ -1012,6 +1058,20 @@ rapira_php_stream_opener(php_stream_wrapper *wrapper, const char *path,
     const char *sub = path;
     if (!strncasecmp(sub, "php://", 6)) {
         sub += 6;
+    }
+    if (rapira_cli_mode) {
+        if (!strcasecmp(sub, "stdin")) {
+            return rapira_open_dup_stdio(STDIN_FILENO, mode,
+                                         options STREAMS_REL_CC);
+        }
+        if (!strcasecmp(sub, "stdout")) {
+            return rapira_open_dup_stdio(STDOUT_FILENO, mode,
+                                         options STREAMS_REL_CC);
+        }
+        if (!strcasecmp(sub, "stderr")) {
+            return rapira_open_dup_stdio(STDERR_FILENO, mode,
+                                         options STREAMS_REL_CC);
+        }
     }
     if (!strcasecmp(sub, "input") && SG(request_info).request_body != NULL &&
         SG(request_info).request_body->ops == &rapira_body_stream_ops) {
@@ -1174,13 +1234,15 @@ static int rapira_activate(void) {
 // (default_post_reader on PHP < 8.7, pre_request_init on PHP >= 8.7) after
 // php_module_startup().
 void rapira_register_post_reader(void) {
+    if (!rapira_cli_mode) {
 #if PHP_VERSION_ID < 80700
-    // https://github.com/php/php-src/blob/php-8.6.0/main/php_content_types.c#L39-L46
-    sapi_register_default_post_reader(rapira_default_post_reader);
+        // https://github.com/php/php-src/blob/php-8.6.0/main/php_content_types.c#L39-L46
+        sapi_register_default_post_reader(rapira_default_post_reader);
 #else
-    sapi_module.pre_request_init = rapira_pre_request_init;
+        sapi_module.pre_request_init = rapira_pre_request_init;
 #endif
-    sapi_module.activate = rapira_activate;
+        sapi_module.activate = rapira_activate;
+    }
     php_stream_wrapper *orig = zend_hash_str_find_ptr(
         php_stream_get_url_stream_wrappers_hash_global(), "php", 3);
     if (orig != NULL && orig->wops != NULL &&
@@ -1313,4 +1375,53 @@ int rapira_request_shutdown(void) {
     // (main/SAPI.c). The next request can be one with no client
     SG(request_info).content_type_dup = NULL;
     return bailed;
+}
+
+static void rapira_cli_register_stdio_constant(const char *name,
+                                               size_t name_len, const char *uri,
+                                               const char *mode) {
+    php_stream *stream = php_stream_open_wrapper_ex(uri, mode, 0, NULL, NULL);
+    if (stream == NULL) {
+        return;
+    }
+    zend_constant c = {0};
+    php_stream_to_zval(stream, &c.value);
+    Z_CONSTANT_FLAGS(c.value) = 0;
+    c.name = zend_string_init_interned(name, name_len, 0);
+    zend_register_constant(&c);
+}
+
+static void rapira_cli_register_stdio_constants(void) {
+    rapira_cli_register_stdio_constant(ZEND_STRL("STDIN"), "php://stdin", "rb");
+    rapira_cli_register_stdio_constant(ZEND_STRL("STDOUT"), "php://stdout",
+                                       "wb");
+    rapira_cli_register_stdio_constant(ZEND_STRL("STDERR"), "php://stderr",
+                                       "wb");
+}
+
+bool rapira_cli_execute_script(const char *script_path) {
+    SG(options) |= SAPI_OPTION_NO_CHDIR;
+    FILE *fp = VCWD_FOPEN(script_path, "rb");
+    if (fp == NULL) {
+        fprintf(stderr, "Could not open input file: %s\n", script_path);
+        return false;
+    }
+    CG(skip_shebang) = 1;
+    PG(during_request_startup) = 0;
+    zend_file_handle fh = {0};
+    volatile bool stream_inited = false;
+    zend_try {
+        rapira_cli_register_stdio_constants();
+        zend_stream_init_fp(&fh, fp, script_path);
+        fh.primary_script = true;
+        stream_inited = true;
+        (void)php_execute_script(&fh);
+    }
+    zend_end_try();
+    if (stream_inited) {
+        zend_destroy_file_handle(&fh);
+    } else {
+        fclose(fp);
+    }
+    return true;
 }

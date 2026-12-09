@@ -6,7 +6,7 @@ use ::http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue};
 use core::slice;
 use std::ffi::{CStr, CString, c_void};
 use std::fmt::NumBuffer;
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::os::raw::{c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
@@ -224,6 +224,46 @@ impl CgiHeaders {
     }
 }
 
+fn write_cli_stdout(data: &[u8], aborted: *mut bool) -> usize {
+    let mut written = 0usize;
+    while written < data.len() {
+        let rest = &data[written..];
+        // SAFETY: `rest` is a valid readable slice and STDOUT_FILENO is POSIX FD 1.
+        let n = unsafe { libc::write(libc::STDOUT_FILENO, rest.as_ptr().cast(), rest.len()) };
+        if n > 0 {
+            written += n as usize;
+            continue;
+        }
+        let kind = std::io::Error::last_os_error().kind();
+        if n < 0 && kind == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if n < 0 && kind == std::io::ErrorKind::WouldBlock {
+            let mut pfd = libc::pollfd {
+                fd: libc::STDOUT_FILENO,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid pollfd struct for POSIX FD 1.
+            let ready = unsafe { libc::poll(&mut pfd, 1, -1) };
+            if ready > 0
+                || (ready < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted)
+            {
+                continue;
+            }
+        }
+        unsafe { *aborted = true };
+        break;
+    }
+    written
+}
+
+pub(crate) unsafe extern "C" fn cli_flush(_server_context: *mut c_void) {
+    // SAFETY: fflush(NULL) flushes all open stdio output streams without touching Rust panic state.
+    unsafe { libc::fflush(null_mut()) };
+}
+
 /// # Safety
 /// `buf` must point at `len` readable bytes and `aborted` at a writable `bool`
 #[unsafe(no_mangle)]
@@ -235,6 +275,9 @@ pub unsafe extern "C" fn rapira_rs_ub_write(
     guard(None, || {
         let data = unsafe { slice::from_raw_parts(buf.cast::<u8>(), len) };
         let Some(ex) = (unsafe { ctx() }) else {
+            if crate::is_cli_mode() {
+                return Some(write_cli_stdout(data, aborted));
+            }
             tracing::info!(target: "php", "{}", String::from_utf8_lossy(data));
             return Some(len);
         };
@@ -559,6 +602,10 @@ pub(crate) unsafe extern "C" fn log_message(message: *const c_char, syslog_type:
         }
 
         let s = unsafe { CStr::from_ptr(message).to_string_lossy() };
+        if crate::is_cli_mode() {
+            let _ = writeln!(std::io::stderr().lock(), "{s}");
+            return;
+        }
         crate::diagnostics::event_at!("php", syslog_to_level(syslog_type), "{s}");
     })
 }
