@@ -1399,6 +1399,20 @@ static void rapira_cli_register_stdio_constants(void) {
                                        "wb");
 }
 
+// Disarms any timer that php_request_startup() arms and sets
+// max_execution_time=0 for the active request so php_execute_script_ex()
+// does not re-arm it when max_input_time != -1. zend_ini_deactivate()
+// restores the INI entry during request shutdown.
+void rapira_disable_execution_timeout(void) {
+    zend_try {
+        zend_string *key = ZSTR_INIT_LITERAL("max_execution_time", false);
+        zend_alter_ini_entry_chars_ex(key, "0", 1, ZEND_INI_SYSTEM,
+                                      ZEND_INI_STAGE_RUNTIME, 1);
+        zend_string_release(key);
+    }
+    zend_end_try();
+}
+
 int rapira_cli_execute_script(const char *script_path) {
     SG(options) |= SAPI_OPTION_NO_CHDIR;
     FILE *fp = VCWD_FOPEN(script_path, "rb");
@@ -1412,9 +1426,7 @@ int rapira_cli_execute_script(const char *script_path) {
     volatile bool stream_inited = false;
     volatile bool completed = false;
     zend_try {
-        if (rapira_cli_mode) {
-            rapira_cli_register_stdio_constants();
-        }
+        rapira_cli_register_stdio_constants();
         zend_stream_init_fp(&fh, fp, script_path);
         fh.primary_script = true;
         stream_inited = true;

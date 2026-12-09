@@ -7,8 +7,11 @@ use std::thread::{Builder, JoinHandle};
 
 use anyhow::{Context, ensure};
 
+#[cfg(php84)]
+use crate::rapira_pg;
 use crate::{
-    RAPIRA_BAILOUT, RAPIRA_MODE_CLASSIC, SUCCESS, php_request_startup, rapira_cli_execute_script,
+    RAPIRA_BAILOUT, RAPIRA_MODE_CLASSIC, SUCCESS, php_request_startup, rapira_cg,
+    rapira_clear_last_error, rapira_cli_execute_script, rapira_disable_execution_timeout,
     rapira_request_shutdown, rapira_sg, rapira_thread_end, rapira_thread_start,
 };
 
@@ -20,7 +23,7 @@ pub const DEFAULT_STACK_SIZE: usize = 8 << 20;
 pub struct PhpThreadConfig {
     /// OS thread name and internal TSRM thread label.
     pub name: String,
-    /// PHP entrypoint script path run on each cycle.
+    /// PHP script path (disk or embedded `rapira pack` VFS) run on each cycle.
     pub script: PathBuf,
     /// Thread stack size in bytes, defaulting to [`DEFAULT_STACK_SIZE`].
     pub stack_size: Option<usize>,
@@ -36,6 +39,9 @@ pub enum CycleAction {
 }
 
 /// Spawns a caller-owned secondary ZTS PHP thread tracked until exit by [`crate::Engine::drop`].
+///
+/// Works in both `rapira serve` (untimed execution supporting disk and `rapira pack` VFS scripts)
+/// and `rapira php` (CLI mode with `dup()`-backed stdio streams).
 pub fn spawn_php_thread(
     config: PhpThreadConfig,
     on_cycle_start: impl FnMut() -> CycleAction + Send + 'static,
@@ -53,7 +59,7 @@ pub fn spawn_php_thread(
 
     let script_cstr = crate::cli::cstring(&config.script, "script")?;
     let ctx = crate::runtime_context().context("host runtime context is not initialized")?;
-    let translated = std::fs::canonicalize(&config.script)
+    let translated = rapira_bundle::canonicalize(&config.script)
         .ok()
         .and_then(|p| crate::cli::cstring(&p, "resolved script").ok())
         .unwrap_or_else(|| script_cstr.clone());
@@ -108,6 +114,7 @@ fn run_php_cycles(
     mut on_cycle_start: impl FnMut() -> CycleAction,
     mut on_cycle_end: impl FnMut(bool) -> CycleAction,
 ) {
+    let cli = crate::is_cli_mode();
     loop {
         if on_cycle_start() == CycleAction::Stop {
             break;
@@ -121,18 +128,36 @@ fn run_php_cycles(
             (*sg).request_info.argc = 1;
             (*sg).request_info.argv = argv.as_mut_ptr();
             (*sg).request_info.path_translated = translated.as_ptr().cast_mut();
+            // PHP 8.4 adds argv only when register_argc_argv is true (main/php_variables.c).
+            #[cfg(php84)]
+            let register_argc_argv =
+                std::ptr::replace(&raw mut (*rapira_pg()).register_argc_argv, true);
 
             let started = php_request_startup() == SUCCESS;
             let script_ok = if started {
-                rapira_cli_execute_script(script_cstr.as_ptr()) == 0
+                if cli {
+                    rapira_cli_execute_script(script_cstr.as_ptr()) == 0
+                } else {
+                    rapira_disable_execution_timeout();
+                    (*rapira_cg()).skip_shebang = true;
+                    crate::start::run_script(translated)
+                }
             } else {
                 false
             };
-            // Check fatal state before `log_and_clear_last_error` clears PG(last_error_message).
+            // Check fatal state before clearing PG(last_error_message).
             let had_fatal = crate::callbacks::fatal_error_recorded();
-            crate::worker::log_and_clear_last_error();
+            if cli {
+                rapira_clear_last_error();
+            } else {
+                crate::worker::log_and_clear_last_error();
+            }
             let shutdown_ok = rapira_request_shutdown() != RAPIRA_BAILOUT as c_int;
 
+            #[cfg(php84)]
+            {
+                (*rapira_pg()).register_argc_argv = register_argc_argv;
+            }
             (*sg).request_info.argc = 0;
             (*sg).request_info.argv = null_mut();
             (*sg).request_info.path_translated = null_mut();
