@@ -78,6 +78,11 @@ pub(crate) struct Workers {
     all_done: Condvar,
 }
 
+pub(crate) struct ClosedWorkers {
+    pub(crate) queues: Vec<Arc<PoolQueue>>,
+    pub(crate) threads: Vec<JoinHandle<()>>,
+}
+
 struct ActiveGuard(Arc<Workers>);
 
 impl Drop for ActiveGuard {
@@ -149,13 +154,13 @@ impl Workers {
         self.spawn_locked(&mut inner, builder, run)
     }
 
-    pub(crate) fn begin_close(&self) -> (Vec<Arc<PoolQueue>>, Vec<JoinHandle<()>>) {
+    pub(crate) fn begin_close(&self) -> ClosedWorkers {
         let mut inner = self.inner.lock().unwrap();
         inner.closing = true;
-        (
-            std::mem::take(&mut inner.queues),
-            std::mem::take(&mut inner.threads),
-        )
+        ClosedWorkers {
+            queues: std::mem::take(&mut inner.queues),
+            threads: std::mem::take(&mut inner.threads),
+        }
     }
 
     pub(crate) fn wait_all_done(&self) {
@@ -381,11 +386,11 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let (queues, threads) = self.workers.begin_close();
-        for queue in queues {
+        let closed = self.workers.begin_close();
+        for queue in closed.queues {
             queue.close();
         }
-        for worker in threads {
+        for worker in closed.threads {
             worker.join().expect("the worker catches its panics");
         }
         self.workers.wait_all_done();
@@ -413,9 +418,9 @@ mod tests {
             .unwrap();
         started_rx.recv().unwrap();
 
-        let (queues, threads) = workers.begin_close();
-        assert!(queues.is_empty());
-        assert!(threads.is_empty());
+        let closed = workers.begin_close();
+        assert!(closed.queues.is_empty());
+        assert!(closed.threads.is_empty());
 
         let (done_tx, done_rx) = mpsc::channel();
         let waiter_workers = Arc::clone(&workers);
@@ -457,7 +462,7 @@ mod tests {
             assert_eq!(inner.active, 1);
         }
 
-        let (_queues, _threads) = workers.begin_close();
+        let _ = workers.begin_close();
         let err = workers
             .spawn_handle(Builder::new(), || {})
             .expect_err("spawn_handle must fail after begin_close");
@@ -481,7 +486,7 @@ mod tests {
             .unwrap();
         started_rx.recv().unwrap();
 
-        let (_queues, _threads) = workers.begin_close();
+        let _ = workers.begin_close();
         workers.wait_all_done();
         assert!(handle.join().is_err());
     }

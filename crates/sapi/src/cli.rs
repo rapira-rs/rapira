@@ -71,24 +71,20 @@ impl Engine {
     /// Starts TSRM and PHP in CLI mode (`PHP_SAPI === "cli"`).
     pub fn start_cli(
         register: &'static [unsafe extern "C" fn()],
-        expected_threads: usize,
         ini: CliIniConfig,
     ) -> anyhow::Result<Self> {
-        let expected_threads =
-            c_int::try_from(expected_threads).context("too many PHP threads for TSRM")?;
         Self::start_inner(EngineStartConfig {
             register,
-            expected_threads,
+            expected_threads: 2,
             opcache_workers: 1,
             disable_timeouts: false,
-            timed: true,
+            timed: false,
             ini: IniConfig::Cli(ini),
         })
     }
 
     /// Runs `script` once on a dedicated `rapira-main` ZTS thread and returns PHP's exit status byte.
     pub fn run_cli_script(&self, script: &Path, args: &[String]) -> anyhow::Result<u8> {
-        let ctx = crate::runtime_context().context("host runtime context is not initialized")?;
         let script_cstr = cstring(script, "script")?;
         let translated = std::fs::canonicalize(script)
             .ok()
@@ -101,17 +97,15 @@ impl Engine {
             argv_storage.push(cstring(arg, &format!("argument #{i}"))?);
         }
 
-        let default_env = Arc::clone(ctx.default_env());
-        let io = ctx.io().clone();
+        let default_env = Arc::new(PoolEnv::new(&std::collections::BTreeMap::new()));
         let script_buf = script.to_path_buf();
         let (tx, rx) = mpsc::sync_channel::<i32>(1);
 
-        ctx.workers().spawn(
+        self.workers.spawn(
             Builder::new()
                 .name("rapira-main".into())
                 .stack_size(8 << 20),
             move || {
-                let _entered = io.enter();
                 let status = run_cli_thread(
                     &script_buf,
                     &script_cstr,
