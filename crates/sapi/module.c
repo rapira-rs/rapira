@@ -1413,24 +1413,23 @@ void rapira_disable_execution_timeout(void) {
     zend_end_try();
 }
 
-int rapira_cli_execute_script(const char *script_path) {
+bool rapira_cli_execute_script(const char *script_path) {
     SG(options) |= SAPI_OPTION_NO_CHDIR;
     FILE *fp = VCWD_FOPEN(script_path, "rb");
     if (fp == NULL) {
         fprintf(stderr, "Could not open input file: %s\n", script_path);
-        return -1;
+        return false;
     }
     CG(skip_shebang) = 1;
     PG(during_request_startup) = 0;
     zend_file_handle fh = {0};
     volatile bool stream_inited = false;
-    volatile bool completed = false;
     zend_try {
         rapira_cli_register_stdio_constants();
         zend_stream_init_fp(&fh, fp, script_path);
         fh.primary_script = true;
         stream_inited = true;
-        completed = php_execute_script(&fh);
+        (void)php_execute_script(&fh);
     }
     zend_end_try();
     if (stream_inited) {
@@ -1438,5 +1437,5 @@ int rapira_cli_execute_script(const char *script_path) {
     } else {
         fclose(fp);
     }
-    return completed ? 0 : 1;
+    return true;
 }

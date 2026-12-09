@@ -879,7 +879,7 @@ fn opcache_state() -> (c_int, zend_long) {
 /// After this, `argc` is 0 again so later `$_SERVER` builds do not reference a modified `$argv`.
 /// https://github.com/php/php-src/blob/php-8.5.11/sapi/cli/php_cli.c#L941
 /// https://github.com/php/php-src/blob/php-8.5.11/main/php_variables.c#L881-L887
-fn boot_request_startup() -> bool {
+pub(crate) fn boot_request_startup() -> bool {
     let mut argv = [script().filename().as_ptr().cast_mut()];
     unsafe {
         let sg = rapira_sg();

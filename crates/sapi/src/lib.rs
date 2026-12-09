@@ -80,7 +80,7 @@ unsafe extern "C" {
 
     pub(crate) fn rapira_set_cli_mode(enabled: bool);
     pub(crate) fn rapira_disable_execution_timeout();
-    pub(crate) fn rapira_cli_execute_script(script_path: *const std::os::raw::c_char) -> c_int;
+    pub(crate) fn rapira_cli_execute_script(script_path: *const std::os::raw::c_char) -> bool;
 
     pub(crate) static mut rapira_module_entry: zend_module_entry;
     // OPcache calls it in the process that schedules a restart (Zend/zend.h).

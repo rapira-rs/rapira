@@ -170,8 +170,7 @@ void rapira_set_cli_mode(bool enabled);
 // Disarms the execution timer and sets max_execution_time=0 for the active
 // request on a secondary PHP thread (module.c).
 void rapira_disable_execution_timeout(void);
-// Returns 0 on clean return, 1 on exit or bailout, or -1 if open fails.
-int rapira_cli_execute_script(const char *script_path);
+bool rapira_cli_execute_script(const char *script_path);
 
 // rust glue
 // the seal of the current CGI reply (worker.rs)
