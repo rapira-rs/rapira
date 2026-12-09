@@ -167,7 +167,8 @@ void rapira_dispatcher_forget(void);
 
 // CLI execution mode (module.c)
 void rapira_set_cli_mode(bool enabled);
-bool rapira_cli_execute_script(const char *script_path);
+// Returns 0 on clean return, 1 on exit or bailout, or -1 if open fails.
+int rapira_cli_execute_script(const char *script_path);
 
 // rust glue
 // the seal of the current CGI reply (worker.rs)

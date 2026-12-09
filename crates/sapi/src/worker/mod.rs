@@ -905,7 +905,7 @@ fn boot_request_startup() -> bool {
 }
 
 /// Logs the last unmasked PHP diagnostic that `php_error_cb` did not log, then clears it.
-fn log_and_clear_last_error() {
+pub(crate) fn log_and_clear_last_error() {
     unsafe {
         let pg = rapira_pg();
         let msg = (*pg).last_error_message;

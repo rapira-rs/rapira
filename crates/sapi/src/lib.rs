@@ -16,6 +16,7 @@ pub mod pool;
 pub mod queue;
 mod reload;
 mod runtime;
+mod spawn;
 mod start;
 pub mod stream;
 pub mod types;
@@ -33,6 +34,7 @@ pub use cli::CliIniConfig;
 pub use context::HttpIdentity;
 pub use engine::{Engine, PhpIni, linked_php_version};
 pub use runtime::{RuntimeContext, is_cli_mode, runtime_context};
+pub use spawn::{CycleAction, DEFAULT_STACK_SIZE, PhpThreadConfig, spawn_php_thread};
 pub use types::{Addr, CgiExchange, CgiResponder, Request};
 pub use watchdog::block_timer_signal;
 
@@ -77,7 +79,7 @@ unsafe extern "C" {
     ) -> *mut zend_string;
 
     pub(crate) fn rapira_set_cli_mode(enabled: bool);
-    pub(crate) fn rapira_cli_execute_script(script_path: *const std::os::raw::c_char) -> bool;
+    pub(crate) fn rapira_cli_execute_script(script_path: *const std::os::raw::c_char) -> c_int;
 
     pub(crate) static mut rapira_module_entry: zend_module_entry;
     // OPcache calls it in the process that schedules a restart (Zend/zend.h).

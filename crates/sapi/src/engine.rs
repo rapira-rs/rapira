@@ -4,7 +4,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{Builder, JoinHandle};
 
 use anyhow::{Context, ensure};
@@ -68,20 +68,25 @@ struct WorkersInner {
     threads: Vec<JoinHandle<()>>,
     queues: Vec<Arc<PoolQueue>>,
     active: usize,
+    closing: bool,
     on_all_done: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
-pub(crate) struct Workers(Mutex<WorkersInner>);
+pub(crate) struct Workers {
+    inner: Mutex<WorkersInner>,
+    all_done: Condvar,
+}
 
 struct ActiveGuard(Arc<Workers>);
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         let notify = {
-            let mut inner = self.0.0.lock().unwrap();
+            let mut inner = self.0.inner.lock().unwrap();
             inner.active -= 1;
             if inner.active == 0 {
+                self.0.all_done.notify_all();
                 inner.on_all_done.clone()
             } else {
                 None
@@ -95,7 +100,33 @@ impl Drop for ActiveGuard {
 
 impl Workers {
     pub(crate) fn register_queue(&self, queue: Arc<PoolQueue>) {
-        self.0.lock().unwrap().queues.push(queue);
+        self.inner.lock().unwrap().queues.push(queue);
+    }
+
+    fn spawn_locked(
+        self: &Arc<Self>,
+        inner: &mut WorkersInner,
+        builder: Builder,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<JoinHandle<()>> {
+        if inner.closing {
+            return Err(std::io::Error::other("PHP engine is shutting down"));
+        }
+        inner.active += 1;
+        let workers = Arc::clone(self);
+        match builder.spawn(move || {
+            let _active = ActiveGuard(workers);
+            run();
+        }) {
+            Ok(thread) => Ok(thread),
+            Err(e) => {
+                inner.active -= 1;
+                if inner.active == 0 {
+                    self.all_done.notify_all();
+                }
+                Err(e)
+            }
+        }
     }
 
     pub(crate) fn spawn(
@@ -103,26 +134,39 @@ impl Workers {
         builder: Builder,
         run: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<()> {
-        let mut inner = self.0.lock().unwrap();
-        inner.active += 1;
-        let workers = Arc::clone(self);
-        match builder.spawn(move || {
-            let _active = ActiveGuard(workers);
-            run();
-        }) {
-            Ok(thread) => {
-                inner.threads.push(thread);
-                Ok(())
-            }
-            Err(e) => {
-                inner.active -= 1;
-                Err(e)
-            }
+        let mut inner = self.inner.lock().unwrap();
+        let thread = self.spawn_locked(&mut inner, builder, run)?;
+        inner.threads.push(thread);
+        Ok(())
+    }
+
+    pub(crate) fn spawn_handle(
+        self: &Arc<Self>,
+        builder: Builder,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<JoinHandle<()>> {
+        let mut inner = self.inner.lock().unwrap();
+        self.spawn_locked(&mut inner, builder, run)
+    }
+
+    pub(crate) fn begin_close(&self) -> (Vec<Arc<PoolQueue>>, Vec<JoinHandle<()>>) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.closing = true;
+        (
+            std::mem::take(&mut inner.queues),
+            std::mem::take(&mut inner.threads),
+        )
+    }
+
+    pub(crate) fn wait_all_done(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        while inner.active > 0 {
+            inner = self.all_done.wait(inner).unwrap();
         }
     }
 
     pub(crate) fn wake(&self) {
-        let queues = self.0.lock().unwrap().queues.clone();
+        let queues = self.inner.lock().unwrap().queues.clone();
         for queue in queues {
             queue.reload();
         }
@@ -302,7 +346,7 @@ impl Engine {
     /// Registers a callback invoked once all spawned PHP worker threads finish (or immediately if none are active).
     pub fn set_workers_done_notify(&self, notify: Arc<dyn Fn() + Send + Sync>) {
         let already_done = {
-            let mut inner = self.workers.0.lock().unwrap();
+            let mut inner = self.workers.inner.lock().unwrap();
             inner.on_all_done = Some(Arc::clone(&notify));
             inner.active == 0
         };
@@ -337,20 +381,108 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let (queues, threads) = {
-            let mut inner = self.workers.0.lock().unwrap();
-            (
-                std::mem::take(&mut inner.queues),
-                std::mem::take(&mut inner.threads),
-            )
-        };
+        let (queues, threads) = self.workers.begin_close();
         for queue in queues {
             queue.close();
         }
         for worker in threads {
             worker.join().expect("the worker catches its panics");
         }
+        self.workers.wait_all_done();
         // SAFETY: this is the thread that started TSRM. Every PHP worker has joined.
         unsafe { rapira_process_shutdown() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn workers_wait_all_done_blocks_until_detached_thread_exits() {
+        let workers = Arc::new(Workers::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let handle = workers
+            .spawn_handle(Builder::new(), move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .unwrap();
+        started_rx.recv().unwrap();
+
+        let (queues, threads) = workers.begin_close();
+        assert!(queues.is_empty());
+        assert!(threads.is_empty());
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter_workers = Arc::clone(&workers);
+        let waiter = std::thread::spawn(move || {
+            waiter_workers.wait_all_done();
+            done_tx.send(()).unwrap();
+        });
+
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "wait_all_done returned while detached worker was still active"
+        );
+
+        release_tx.send(()).unwrap();
+        done_rx.recv().unwrap();
+        waiter.join().unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn workers_spawn_handle_notifies_on_all_done_and_rejects_after_close() {
+        let workers = Arc::new(Workers::default());
+        let (release_tx, release_rx) = mpsc::channel();
+        let handle = workers
+            .spawn_handle(Builder::new(), move || {
+                release_rx.recv().unwrap();
+            })
+            .unwrap();
+
+        let notified = Arc::new(AtomicBool::new(false));
+        let notified_flag = Arc::clone(&notified);
+        {
+            let mut inner = workers.inner.lock().unwrap();
+            inner.on_all_done = Some(Arc::new(move || {
+                notified_flag.store(true, Ordering::Release);
+            }));
+            assert_eq!(inner.active, 1);
+        }
+
+        let (_queues, _threads) = workers.begin_close();
+        let err = workers
+            .spawn_handle(Builder::new(), || {})
+            .expect_err("spawn_handle must fail after begin_close");
+        assert!(err.to_string().contains("shutting down"));
+
+        release_tx.send(()).unwrap();
+        workers.wait_all_done();
+        handle.join().unwrap();
+        assert!(notified.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn workers_wait_all_done_unblocks_after_detached_thread_panic() {
+        let workers = Arc::new(Workers::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let handle = workers
+            .spawn_handle(Builder::new(), move || {
+                started_tx.send(()).unwrap();
+                panic!("boom");
+            })
+            .unwrap();
+        started_rx.recv().unwrap();
+
+        let (_queues, _threads) = workers.begin_close();
+        workers.wait_all_done();
+        assert!(handle.join().is_err());
     }
 }

@@ -63,7 +63,7 @@ pub(crate) fn build_cli_ini_entries(entries: &[String]) -> anyhow::Result<String
     Ok(out)
 }
 
-fn cstring(raw: impl AsRef<std::ffi::OsStr>, label: &str) -> anyhow::Result<CString> {
+pub(crate) fn cstring(raw: impl AsRef<std::ffi::OsStr>, label: &str) -> anyhow::Result<CString> {
     CString::new(raw.as_ref().as_bytes()).with_context(|| format!("{label} contains a NUL byte"))
 }
 
@@ -163,7 +163,7 @@ fn run_cli_thread(
 
             let started = php_request_startup() == SUCCESS;
             let opened = if started {
-                rapira_cli_execute_script(script_cstr.as_ptr())
+                rapira_cli_execute_script(script_cstr.as_ptr()) >= 0
             } else {
                 false
             };
