@@ -50,37 +50,27 @@ fn build_core_runtime() -> Result<Arc<CoreRuntime>, String> {
     Ok(Arc::new(core))
 }
 
-/// Owned handle to a Temporal `CoreRuntime` held by PHP `Runtime` objects.
-pub(crate) struct RuntimeHandle {
-    _core: Arc<CoreRuntime>,
+/// Returns the shared process-wide default `CoreRuntime`.
+pub(crate) fn shared_default() -> Result<Arc<CoreRuntime>, String> {
+    let mut slot = DEFAULT_RUNTIME
+        .lock()
+        .map_err(|_| "default Temporal runtime lock poisoned".to_owned())?;
+    if let Some(core) = slot.as_ref() {
+        return Ok(Arc::clone(core));
+    }
+    let core = build_core_runtime()?;
+    *slot = Some(Arc::clone(&core));
+    Ok(core)
 }
 
-impl RuntimeHandle {
-    /// Returns the shared process-wide default `RuntimeHandle`.
-    pub(crate) fn shared_default() -> Result<Self, String> {
-        let mut slot = DEFAULT_RUNTIME
-            .lock()
-            .map_err(|_| "default Temporal runtime lock poisoned".to_owned())?;
-        if let Some(core) = slot.as_ref() {
-            return Ok(Self {
-                _core: Arc::clone(core),
-            });
-        }
-        let core = build_core_runtime()?;
-        *slot = Some(Arc::clone(&core));
-        Ok(Self { _core: core })
-    }
+/// Creates a new unshared `CoreRuntime`.
+pub(crate) fn create() -> Result<Arc<CoreRuntime>, String> {
+    build_core_runtime()
+}
 
-    /// Creates a new unshared `RuntimeHandle`.
-    pub(crate) fn create() -> Result<Self, String> {
-        let core = build_core_runtime()?;
-        Ok(Self { _core: core })
-    }
-
-    /// Returns `true` when the `rapira serve` shutdown signal has been triggered.
-    pub(crate) fn is_shutdown_requested(&self) -> bool {
-        rapira_sapi::runtime_context().is_some_and(|ctx| *ctx.shutdown().borrow())
-    }
+/// Returns `true` when the `rapira serve` shutdown signal has been triggered.
+pub(crate) fn is_shutdown_requested() -> bool {
+    rapira_sapi::runtime_context().is_some_and(|ctx| *ctx.shutdown().borrow())
 }
 
 #[cfg(test)]

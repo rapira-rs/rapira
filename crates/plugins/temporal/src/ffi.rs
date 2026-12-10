@@ -1,8 +1,11 @@
 use std::ffi::{c_char, c_void};
 use std::mem::MaybeUninit;
 use std::ptr::null_mut;
+use std::sync::Arc;
 
-use crate::runtime::RuntimeHandle;
+use temporalio_sdk_core::CoreRuntime;
+
+use crate::runtime;
 
 fn write_err_buf(err_buf: *mut c_char, err_cap: usize, msg: &str) {
     if err_buf.is_null() || err_cap == 0 {
@@ -22,13 +25,13 @@ fn write_err_buf(err_buf: *mut c_char, err_cap: usize, msg: &str) {
     }
 }
 
-fn box_runtime(
+fn into_runtime_ptr(
     err_buf: *mut c_char,
     err_cap: usize,
-    build: fn() -> Result<RuntimeHandle, String>,
+    build: fn() -> Result<Arc<CoreRuntime>, String>,
 ) -> *mut c_void {
     match build() {
-        Ok(handle) => Box::into_raw(Box::new(handle)).cast(),
+        Ok(core) => Arc::into_raw(core).cast_mut().cast(),
         Err(msg) => {
             write_err_buf(err_buf, err_cap, &msg);
             null_mut()
@@ -45,7 +48,7 @@ pub unsafe extern "C" fn rapira_temporal_rs_runtime_default(
     err_cap: usize,
 ) -> *mut c_void {
     rapira_sapi::callbacks::guard(null_mut(), || {
-        box_runtime(err_buf, err_cap, RuntimeHandle::shared_default)
+        into_runtime_ptr(err_buf, err_cap, runtime::shared_default)
     })
 }
 
@@ -58,13 +61,13 @@ pub unsafe extern "C" fn rapira_temporal_rs_runtime_create(
     err_cap: usize,
 ) -> *mut c_void {
     rapira_sapi::callbacks::guard(null_mut(), || {
-        box_runtime(err_buf, err_cap, RuntimeHandle::create)
+        into_runtime_ptr(err_buf, err_cap, runtime::create)
     })
 }
 
 /// # Safety
 ///
-/// `ptr` must be null or point to a live `RuntimeHandle` returned by
+/// `ptr` must be null or a live `Arc<CoreRuntime>` pointer returned by
 /// `rapira_temporal_rs_runtime_default` or `rapira_temporal_rs_runtime_create`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_temporal_rs_runtime_is_shutdown_requested(
@@ -73,26 +76,23 @@ pub unsafe extern "C" fn rapira_temporal_rs_runtime_is_shutdown_requested(
     if ptr.is_null() {
         return false;
     }
-    rapira_sapi::callbacks::guard(false, || {
-        // SAFETY: `ptr` points to a live `RuntimeHandle` allocated via `Box::into_raw` and not yet freed.
-        let handle = unsafe { &*ptr.cast::<RuntimeHandle>() };
-        handle.is_shutdown_requested()
-    })
+    rapira_sapi::callbacks::guard(false, runtime::is_shutdown_requested)
 }
 
 /// # Safety
 ///
-/// `ptr` must be null or a unique handle returned by `rapira_temporal_rs_runtime_default`
-/// or `rapira_temporal_rs_runtime_create` that has not yet been dropped.
+/// `ptr` must be null or a unique `Arc<CoreRuntime>` pointer returned by
+/// `rapira_temporal_rs_runtime_default` or `rapira_temporal_rs_runtime_create`
+/// that has not yet been dropped.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_temporal_rs_runtime_drop(ptr: *mut c_void) {
     if ptr.is_null() {
         return;
     }
     rapira_sapi::callbacks::guard((), || {
-        // SAFETY: `ptr` was created by `Box::into_raw(Box::new(RuntimeHandle))` and is dropped at most once.
+        // SAFETY: `ptr` was returned by `Arc::into_raw` on `Arc<CoreRuntime>` and is dropped at most once.
         unsafe {
-            drop(Box::from_raw(ptr.cast::<RuntimeHandle>()));
+            drop(Arc::from_raw(ptr.cast::<CoreRuntime>()));
         }
     });
 }
