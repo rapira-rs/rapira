@@ -731,6 +731,8 @@ bool rapira_has_execution_timers(void) {
 #endif
 }
 
+bool rapira_are_timeouts_disabled(void) { return rapira_timeouts_disabled; }
+
 // Writes a permanent global INI override during MINIT. Updates
 // configuration_hash for extensions initialized later (such as OPcache in
 // zend_startup_extensions) and any entry already in EG(ini_directives) (which
@@ -797,10 +799,35 @@ bool rapira_process_init(int expected_threads, bool disable_timeouts) {
     return true;
 }
 
+static void (*rapira_orig_error_cb)(int type, zend_string *error_filename,
+                                    const uint32_t error_lineno,
+                                    zend_string *message) = NULL;
+ZEND_TLS bool rapira_had_fatal = false;
+
+static void rapira_error_cb(int type, zend_string *error_filename,
+                            const uint32_t error_lineno, zend_string *message) {
+    if ((type & E_FATAL_ERRORS) != 0) {
+        rapira_had_fatal = true;
+    }
+    rapira_orig_error_cb(type, error_filename, error_lineno, message);
+}
+
+void rapira_clear_had_fatal(void) { rapira_had_fatal = false; }
+
+bool rapira_take_had_fatal(void) {
+    bool fatal = rapira_had_fatal;
+    rapira_had_fatal = false;
+    return fatal;
+}
+
 // Only the thread that started TSRM can shut it down.
 // https://github.com/php/php-src/blob/php-8.6.0/TSRM/TSRM.c#L194-L206
 void rapira_process_shutdown(void) {
+    if (zend_error_cb == rapira_error_cb && rapira_orig_error_cb != NULL) {
+        zend_error_cb = rapira_orig_error_cb;
+    }
     php_module_shutdown();
+    rapira_orig_error_cb = NULL;
     sapi_shutdown();
     tsrm_shutdown();
 }
@@ -1250,6 +1277,10 @@ void rapira_register_post_reader(void) {
         rapira_orig_php_wrapper = orig;
         php_unregister_url_stream_wrapper("php");
         php_register_url_stream_wrapper("php", &rapira_php_wrapper);
+    }
+    if (rapira_orig_error_cb == NULL && zend_error_cb != rapira_error_cb) {
+        rapira_orig_error_cb = zend_error_cb;
+        zend_error_cb = rapira_error_cb;
     }
 }
 

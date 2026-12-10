@@ -154,6 +154,14 @@ impl Workers {
         self.spawn_locked(&mut inner, builder, run)
     }
 
+    pub(crate) fn has_queues(&self) -> bool {
+        !self.inner.lock().unwrap().queues.is_empty()
+    }
+
+    pub(crate) fn begin_drain(&self) {
+        self.inner.lock().unwrap().closing = true;
+    }
+
     pub(crate) fn begin_close(&self) -> ClosedWorkers {
         let mut inner = self.inner.lock().unwrap();
         inner.closing = true;
@@ -377,6 +385,7 @@ impl Engine {
 
     /// Starts the drain and stops the watchdog. A worker with a unit in progress stays active until its next pull.
     pub fn begin_drain(&mut self) {
+        self.workers.begin_drain();
         for pool in &self.pools {
             pool.begin_drain();
         }
@@ -489,5 +498,25 @@ mod tests {
         let _ = workers.begin_close();
         workers.wait_all_done();
         assert!(handle.join().is_err());
+    }
+
+    #[test]
+    fn workers_begin_drain_rejects_new_spawns_and_tracks_queues() {
+        let workers = Arc::new(Workers::default());
+        assert!(!workers.has_queues());
+
+        let (queue, _intake) = PoolQueue::new();
+        workers.register_queue(queue);
+        assert!(workers.has_queues());
+
+        workers.begin_drain();
+        let err = workers
+            .spawn_handle(Builder::new(), || {})
+            .expect_err("spawn_handle must fail after begin_drain");
+        assert!(err.to_string().contains("shutting down"));
+
+        let closed = workers.begin_close();
+        assert_eq!(closed.queues.len(), 1);
+        assert!(!workers.has_queues());
     }
 }

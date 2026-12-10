@@ -9,8 +9,10 @@ use std::thread::{Builder, JoinHandle};
 use anyhow::{Context, ensure};
 
 use crate::{
-    RAPIRA_BAILOUT, RAPIRA_MODE_CLASSIC, rapira_cg, rapira_disable_execution_timeout,
-    rapira_request_shutdown, rapira_sg, rapira_thread_end, rapira_thread_start,
+    RAPIRA_BAILOUT, RAPIRA_MODE_CLASSIC, rapira_are_timeouts_disabled, rapira_cg,
+    rapira_clear_had_fatal, rapira_disable_execution_timeout, rapira_has_execution_timers,
+    rapira_request_shutdown, rapira_sg, rapira_take_had_fatal, rapira_thread_end,
+    rapira_thread_start,
 };
 
 /// Default stack size (8 MiB) for secondary ZTS PHP threads.
@@ -60,6 +62,11 @@ pub fn spawn_php_thread(
     );
 
     let ctx = crate::runtime_context().context("host runtime context is not initialized")?;
+    ensure!(
+        !ctx.workers().has_queues()
+            || unsafe { rapira_has_execution_timers() || rapira_are_timeouts_disabled() },
+        "secondary PHP threads require per-thread execution timers when a single-worker pool is active"
+    );
     let default_env = Arc::clone(ctx.default_env());
     let io = ctx.io().clone();
     let PhpThreadConfig {
@@ -121,6 +128,7 @@ fn run_php_cycles(
         let unclean = unsafe {
             let sg = rapira_sg();
             (*sg).request_info.path_translated = script_path.as_ptr().cast_mut();
+            rapira_clear_had_fatal();
 
             let started = crate::worker::boot_request_startup();
             let script_ok = if started {
@@ -131,9 +139,10 @@ fn run_php_cycles(
                 false
             };
             // Check fatal state before clearing PG(last_error_message).
-            let had_fatal = crate::callbacks::fatal_error_recorded();
+            let had_fatal_before_shutdown = crate::callbacks::fatal_error_recorded();
             crate::worker::log_and_clear_last_error();
             let shutdown_ok = rapira_request_shutdown() != RAPIRA_BAILOUT as c_int;
+            let had_fatal = had_fatal_before_shutdown || rapira_take_had_fatal();
 
             (*sg).request_info.path_translated = null_mut();
             !started || !script_ok || had_fatal || !shutdown_ok
