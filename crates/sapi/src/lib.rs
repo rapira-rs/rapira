@@ -35,7 +35,7 @@ pub use context::HttpIdentity;
 pub use engine::{Engine, PhpIni, linked_php_version};
 pub(crate) use runtime::is_cli_mode;
 pub use runtime::{RuntimeContext, runtime_context};
-pub use spawn::{CycleAction, DEFAULT_STACK_SIZE, PhpThreadConfig, spawn_php_thread};
+pub use spawn::{CycleAction, PhpThreadConfig, spawn_php_thread};
 pub use types::{Addr, CgiExchange, CgiResponder, Request};
 pub use watchdog::block_timer_signal;
 

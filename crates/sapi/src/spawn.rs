@@ -15,9 +15,6 @@ use crate::{
     rapira_thread_start,
 };
 
-/// Default stack size (8 MiB) for secondary ZTS PHP threads.
-pub const DEFAULT_STACK_SIZE: usize = 8 << 20;
-
 /// Configuration for a secondary ZTS PHP thread spawned inside `rapira serve`.
 #[derive(Debug, Clone)]
 pub struct PhpThreadConfig {
@@ -25,8 +22,6 @@ pub struct PhpThreadConfig {
     pub name: String,
     /// PHP script path (disk or embedded `rapira pack` VFS) run on each cycle.
     pub script: PathBuf,
-    /// Thread stack size in bytes, defaulting to [`DEFAULT_STACK_SIZE`].
-    pub stack_size: Option<usize>,
 }
 
 /// Control decision returned by [`spawn_php_thread`] cycle callbacks.
@@ -53,10 +48,6 @@ pub fn spawn_php_thread(
         "thread name must not contain NUL bytes"
     );
     ensure!(
-        config.stack_size != Some(0),
-        "thread stack size must be non-zero"
-    );
-    ensure!(
         !config.script.as_os_str().as_bytes().contains(&0),
         "script path must not contain NUL bytes"
     );
@@ -69,14 +60,10 @@ pub fn spawn_php_thread(
     );
     let default_env = Arc::clone(ctx.default_env());
     let io = ctx.io().clone();
-    let PhpThreadConfig {
-        name,
-        script,
-        stack_size,
-    } = config;
-    let builder_stack = stack_size.unwrap_or(DEFAULT_STACK_SIZE);
+    let PhpThreadConfig { name, script } = config;
     let thread_name = name.clone();
-    let builder = Builder::new().name(name.clone()).stack_size(builder_stack);
+    // Zend sets the PHP call stack limit from the thread stack size. 8 MiB matches start_pool and run_cli_script.
+    let builder = Builder::new().name(name.clone()).stack_size(8 << 20);
 
     ctx.workers()
         .spawn_handle(builder, move || {
@@ -165,7 +152,6 @@ mod tests {
             name: &'static str,
             thread_name: &'static str,
             script: &'static [u8],
-            stack_size: Option<usize>,
             want_err: &'static str,
         }
         let cases = [
@@ -173,35 +159,24 @@ mod tests {
                 name: "empty thread name rejects spawn",
                 thread_name: "",
                 script: b"/tmp/worker.php",
-                stack_size: None,
                 want_err: "must not be empty",
             },
             Case {
                 name: "NUL byte in thread name rejects spawn",
                 thread_name: "bad\0name",
                 script: b"/tmp/worker.php",
-                stack_size: None,
                 want_err: "NUL",
-            },
-            Case {
-                name: "zero stack size rejects spawn",
-                thread_name: "activity-0",
-                script: b"/tmp/worker.php",
-                stack_size: Some(0),
-                want_err: "non-zero",
             },
             Case {
                 name: "NUL byte in script path rejects spawn",
                 thread_name: "activity-0",
                 script: b"/tmp/\0bad.php",
-                stack_size: None,
                 want_err: "NUL",
             },
             Case {
                 name: "uninitialized runtime context fails cleanly",
                 thread_name: "activity-0",
                 script: b"/tmp/worker.php",
-                stack_size: Some(4 << 20),
                 want_err: "host runtime context is not initialized",
             },
         ];
@@ -210,7 +185,6 @@ mod tests {
             let config = PhpThreadConfig {
                 name: case.thread_name.to_owned(),
                 script: PathBuf::from(OsStr::from_bytes(case.script)),
-                stack_size: case.stack_size,
             };
             let err = spawn_php_thread(config, || CycleAction::Stop, |_| CycleAction::Stop)
                 .expect_err(case.name);
