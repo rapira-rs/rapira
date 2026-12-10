@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::Args;
-use tokio::sync::watch;
 
 use crate::logging;
 use crate::signals::Signals;
@@ -51,30 +50,11 @@ pub fn run(args: PhpArgs) -> anyhow::Result<u8> {
         ignore_ini: no_php_ini,
         entries: ini_entries,
     };
-    let engine = rapira_sapi::Engine::start_cli(&crate::PLUGIN_REGISTERS, 64, ini)?;
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("rapira-io")
-        .build()
-        .context("starting the IO runtime")?;
-
-    let (stop, _) = watch::channel(false);
-    engine.init_runtime_context(rt.handle().clone(), stop.subscribe(), false);
+    let engine = rapira_sapi::Engine::start_cli(&crate::PLUGIN_REGISTERS, ini)?;
 
     signals
         .start(move |sig| match sig {
-            libc::SIGINT | libc::SIGTERM => {
-                if !rapira_sapi::runtime_context()
-                    .is_some_and(rapira_sapi::RuntimeContext::graceful_shutdown)
-                {
-                    rapira_sapi::exit::exit(128 + sig);
-                }
-                if stop.send_replace(true) {
-                    rapira_sapi::exit::exit(130);
-                }
-            }
-            libc::SIGQUIT | libc::SIGHUP => {
+            libc::SIGINT | libc::SIGTERM | libc::SIGQUIT | libc::SIGHUP => {
                 rapira_sapi::exit::exit(128 + sig);
             }
             _ => {}
@@ -83,6 +63,5 @@ pub fn run(args: PhpArgs) -> anyhow::Result<u8> {
 
     let code = engine.run_cli_script(script, &command[1..])?;
     drop(engine);
-    rt.shutdown_background();
     Ok(code)
 }

@@ -167,6 +167,13 @@ void rapira_dispatcher_forget(void);
 
 // CLI execution mode (module.c)
 void rapira_set_cli_mode(bool enabled);
+// Returns whether startup locked execution timeouts off globally (module.c).
+bool rapira_are_timeouts_disabled(void);
+// Disarms the execution timer and sets max_execution_time=0 for the active
+// request on a secondary PHP thread (module.c).
+void rapira_disable_execution_timeout(void);
+void rapira_clear_had_fatal(void);
+bool rapira_take_had_fatal(void);
 bool rapira_cli_execute_script(const char *script_path);
 
 // rust glue
