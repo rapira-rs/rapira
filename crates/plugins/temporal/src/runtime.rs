@@ -7,21 +7,26 @@ use temporalio_sdk_core::{CoreRuntime, RuntimeOptions, TokioRuntimeBuilder};
 
 static DEFAULT_RUNTIME: Mutex<Option<Arc<CoreRuntime>>> = Mutex::new(None);
 
-fn format_runtime_version(rapira_version: &str, php_version: &str) -> String {
-    format!("rapira/{rapira_version}; php/{php_version}")
-}
+/// Creates a new unshared `CoreRuntime`.
+pub(crate) fn create() -> Result<Arc<CoreRuntime>, String> {
+    let ctx = rapira_sapi::runtime_context();
+    if ctx.is_none() && !rapira_sapi::is_cli_mode() {
+        return Err(
+            "Temporal Runtime is not available before server IO runtime initialization".to_owned(),
+        );
+    }
 
-fn build_core_runtime() -> Result<Arc<CoreRuntime>, String> {
-    let version = format_runtime_version(
+    let version = format!(
+        "rapira/{}; php/{}",
         env!("CARGO_PKG_VERSION"),
-        &rapira_sapi::linked_php_version(),
+        rapira_sapi::linked_php_version(),
     );
     let options = RuntimeOptions::default().with_runtimes(vec![Runtime {
         r#type: RuntimeType::Native as i32,
         version,
     }]);
 
-    let core = if let Some(ctx) = rapira_sapi::runtime_context() {
+    let core = if let Some(ctx) = ctx {
         let _entered = ctx.io().enter();
         CoreRuntime::new_assume_tokio(options)
     } else {
@@ -41,14 +46,9 @@ pub(crate) fn shared_default() -> Result<Arc<CoreRuntime>, String> {
     if let Some(core) = slot.as_ref() {
         return Ok(Arc::clone(core));
     }
-    let core = build_core_runtime()?;
+    let core = create()?;
     *slot = Some(Arc::clone(&core));
     Ok(core)
-}
-
-/// Creates a new unshared `CoreRuntime`.
-pub(crate) fn create() -> Result<Arc<CoreRuntime>, String> {
-    build_core_runtime()
 }
 
 /// Returns `true` when the `rapira serve` shutdown signal has been triggered.
@@ -61,34 +61,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_runtime_version_formats_host_and_php_versions() {
-        struct Case {
-            name: &'static str,
-            rapira: &'static str,
-            php: &'static str,
-            want: &'static str,
-        }
-        let cases = [
-            Case {
-                name: "release version",
-                rapira: "0.11.0",
-                php: "8.6.0",
-                want: "rapira/0.11.0; php/8.6.0",
-            },
-            Case {
-                name: "dev version",
-                rapira: "0.12.0-dev",
-                php: "8.4.26",
-                want: "rapira/0.12.0-dev; php/8.4.26",
-            },
-        ];
-        for case in cases {
-            assert_eq!(
-                format_runtime_version(case.rapira, case.php),
-                case.want,
-                "{}",
-                case.name
-            );
-        }
+    fn server_mode_rejects_runtime_before_io_context_init() {
+        let create_err = match create() {
+            Ok(_) => panic!("expected create() to reject uninitialized server IO context"),
+            Err(err) => err,
+        };
+        let default_err = match shared_default() {
+            Ok(_) => panic!("expected shared_default() to reject uninitialized server IO context"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            create_err,
+            "Temporal Runtime is not available before server IO runtime initialization"
+        );
+        assert_eq!(default_err, create_err);
+        assert!(DEFAULT_RUNTIME.lock().expect("lock").is_none());
     }
 }

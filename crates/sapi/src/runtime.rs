@@ -12,7 +12,7 @@ pub(crate) fn set_cli_mode(enabled: bool) {
 }
 
 /// Returns true when this process started in CLI mode (`rapira php`).
-pub(crate) fn is_cli_mode() -> bool {
+pub fn is_cli_mode() -> bool {
     CLI_MODE.load(Ordering::Acquire)
 }
 

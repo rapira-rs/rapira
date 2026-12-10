@@ -19,7 +19,7 @@ void rapira_temporal_register_classes(void);
 
 extern void *rapira_temporal_rs_runtime_default(char *err_buf, size_t err_cap);
 extern void *rapira_temporal_rs_runtime_create(char *err_buf, size_t err_cap);
-extern bool rapira_temporal_rs_runtime_is_shutdown_requested(const void *ptr);
+extern bool rapira_temporal_rs_runtime_is_shutdown_requested(void);
 extern void rapira_temporal_rs_runtime_drop(void *ptr);
 
 #endif // RAPIRA_TEMPORAL_H

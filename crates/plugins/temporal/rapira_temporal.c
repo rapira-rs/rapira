@@ -116,7 +116,7 @@ ZEND_METHOD(Temporal_Internal_Bridge_Runtime, isShutdownRequested) {
                              "Runtime is not initialized", 0);
         RETURN_THROWS();
     }
-    RETURN_BOOL(rapira_temporal_rs_runtime_is_shutdown_requested(obj->ptr));
+    RETURN_BOOL(rapira_temporal_rs_runtime_is_shutdown_requested());
 }
 
 void rapira_temporal_register_classes(void) {

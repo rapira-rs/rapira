@@ -65,17 +65,8 @@ pub unsafe extern "C" fn rapira_temporal_rs_runtime_create(
     })
 }
 
-/// # Safety
-///
-/// `ptr` must be null or a live `Arc<CoreRuntime>` pointer returned by
-/// `rapira_temporal_rs_runtime_default` or `rapira_temporal_rs_runtime_create`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_temporal_rs_runtime_is_shutdown_requested(
-    ptr: *const c_void,
-) -> bool {
-    if ptr.is_null() {
-        return false;
-    }
+pub extern "C" fn rapira_temporal_rs_runtime_is_shutdown_requested() -> bool {
     rapira_sapi::callbacks::guard(false, runtime::is_shutdown_requested)
 }
 
