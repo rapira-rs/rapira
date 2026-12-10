@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use rapira_sapi::HostRuntime;
 use temporalio_common::protos::temporal::api::worker::v1::environment_info::{
     Runtime, runtime::RuntimeType,
 };
@@ -9,12 +10,16 @@ static DEFAULT_RUNTIME: Mutex<Option<Arc<CoreRuntime>>> = Mutex::new(None);
 
 /// Creates a new unshared `CoreRuntime`.
 pub(crate) fn create() -> Result<Arc<CoreRuntime>, String> {
-    let ctx = rapira_sapi::runtime_context();
-    if ctx.is_none() && !rapira_sapi::is_cli_mode() {
-        return Err(
-            "Temporal Runtime is not available before server IO runtime initialization".to_owned(),
-        );
-    }
+    let ctx = match rapira_sapi::runtime_context() {
+        HostRuntime::Serve(ctx) => Some(ctx),
+        HostRuntime::Cli => None,
+        HostRuntime::Uninitialized => {
+            return Err(
+                "Temporal Runtime is not available before server IO runtime initialization"
+                    .to_owned(),
+            );
+        }
+    };
 
     let version = format!(
         "rapira/{}; php/{}",
@@ -53,7 +58,10 @@ pub(crate) fn shared_default() -> Result<Arc<CoreRuntime>, String> {
 
 /// Returns `true` when the `rapira serve` shutdown signal has been triggered.
 pub(crate) fn is_shutdown_requested() -> bool {
-    rapira_sapi::runtime_context().is_some_and(|ctx| *ctx.shutdown().borrow())
+    matches!(
+        rapira_sapi::runtime_context(),
+        HostRuntime::Serve(ctx) if *ctx.shutdown().borrow()
+    )
 }
 
 #[cfg(test)]
