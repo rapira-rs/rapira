@@ -15,9 +15,11 @@ mod signals;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The class registration functions of the linked plugins. MINIT calls them in this order.
-static PLUGIN_REGISTERS: [unsafe extern "C" fn(); 2] = [
+pub(crate) const PLUGIN_REGISTERS: &[unsafe extern "C" fn()] = &[
     rapira_http::rapira_http_register_classes,
     rapira_grpc::rapira_grpc_register_classes,
+    #[cfg(feature = "temporal")]
+    rapira_temporal::rapira_temporal_register_classes,
 ];
 
 #[derive(Parser)]

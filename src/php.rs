@@ -50,7 +50,7 @@ pub fn run(args: PhpArgs) -> anyhow::Result<u8> {
         ignore_ini: no_php_ini,
         entries: ini_entries,
     };
-    let engine = rapira_sapi::Engine::start_cli(&crate::PLUGIN_REGISTERS, ini)?;
+    let engine = rapira_sapi::Engine::start_cli(crate::PLUGIN_REGISTERS, ini)?;
 
     signals
         .start(move |sig| match sig {

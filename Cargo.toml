@@ -34,7 +34,8 @@ members = [
     "crates/net",
     "crates/otel",
     "crates/plugins/http",
-    "crates/plugins/grpc"
+    "crates/plugins/grpc",
+    "crates/plugins/temporal",
 ]
 
 [workspace.dependencies]
@@ -52,6 +53,7 @@ rapira_static_files = { path = "crates/middleware/static_files" }
 rapira_grpc_auth = { path = "crates/interceptors/auth" }
 rapira_http = { path = "crates/plugins/http" }
 rapira_grpc = { path = "crates/plugins/grpc" }
+rapira_temporal = { path = "crates/plugins/temporal" }
 rapira_net = { path = "crates/net" }
 rapira_otel = { path = "crates/otel" }
 rapira_observability = { path = "crates/observability" }
@@ -89,6 +91,9 @@ url = "2"
 [workspace.lints.clippy]
 all = "warn"
 
+[features]
+temporal = ["dep:rapira_temporal", "rapira_temporal/temporal"]
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -101,6 +106,7 @@ rapira_sapi = { workspace = true }
 rapira_config = { workspace = true }
 rapira_http = { workspace = true }
 rapira_grpc = { workspace = true }
+rapira_temporal = { workspace = true, optional = true }
 rapira_otel = { workspace = true }
 rapira_observability = { workspace = true }
 libc = { workspace = true }
