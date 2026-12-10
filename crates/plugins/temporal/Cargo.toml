@@ -15,14 +15,12 @@ temporal = [
     "dep:rapira_sapi",
     "dep:temporalio-common",
     "dep:temporalio-sdk-core",
-    "dep:tokio",
 ]
 
 [dependencies]
 rapira_sapi = { workspace = true, optional = true }
 temporalio-common = { version = "1.4.0", default-features = false, features = ["vendored-protox"], optional = true }
 temporalio-sdk-core = { version = "0.13.0", default-features = false, optional = true }
-tokio = { workspace = true, features = ["rt-multi-thread"], optional = true }
 
 [build-dependencies]
 rapira_php_build = { workspace = true }

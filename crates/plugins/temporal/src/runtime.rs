@@ -3,39 +3,15 @@ use std::sync::{Arc, Mutex};
 use temporalio_common::protos::temporal::api::worker::v1::environment_info::{
     Runtime, runtime::RuntimeType,
 };
-use temporalio_sdk_core::{CoreRuntime, RuntimeOptions};
+use temporalio_sdk_core::{CoreRuntime, RuntimeOptions, TokioRuntimeBuilder};
 
-static CLI_TOKIO: Mutex<Option<tokio::runtime::Runtime>> = Mutex::new(None);
 static DEFAULT_RUNTIME: Mutex<Option<Arc<CoreRuntime>>> = Mutex::new(None);
-
-pub(crate) fn tokio_handle() -> Result<tokio::runtime::Handle, String> {
-    if let Some(ctx) = rapira_sapi::runtime_context() {
-        return Ok(ctx.io().clone());
-    }
-    let mut slot = CLI_TOKIO
-        .lock()
-        .map_err(|_| "CLI Tokio runtime lock poisoned".to_owned())?;
-    if let Some(rt) = slot.as_ref() {
-        return Ok(rt.handle().clone());
-    }
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("rapira-temporal-io")
-        .build()
-        .map_err(|err| format!("starting Temporal IO runtime: {err}"))?;
-    let handle = rt.handle().clone();
-    *slot = Some(rt);
-    Ok(handle)
-}
 
 fn format_runtime_version(rapira_version: &str, php_version: &str) -> String {
     format!("rapira/{rapira_version}; php/{php_version}")
 }
 
 fn build_core_runtime() -> Result<Arc<CoreRuntime>, String> {
-    let handle = tokio_handle()?;
-    let _entered = handle.enter();
-
     let version = format_runtime_version(
         env!("CARGO_PKG_VERSION"),
         &rapira_sapi::linked_php_version(),
@@ -45,8 +21,15 @@ fn build_core_runtime() -> Result<Arc<CoreRuntime>, String> {
         version,
     }]);
 
-    let core = CoreRuntime::new_assume_tokio(options)
-        .map_err(|err| format!("initializing Temporal CoreRuntime: {err}"))?;
+    let core = if let Some(ctx) = rapira_sapi::runtime_context() {
+        let _entered = ctx.io().enter();
+        CoreRuntime::new_assume_tokio(options)
+    } else {
+        let mut builder = TokioRuntimeBuilder::default();
+        builder.inner.thread_name("rapira-temporal-io");
+        CoreRuntime::new(options, builder)
+    }
+    .map_err(|err| format!("initializing Temporal CoreRuntime: {err}"))?;
     Ok(Arc::new(core))
 }
 

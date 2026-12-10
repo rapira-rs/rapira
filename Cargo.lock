@@ -2559,7 +2559,6 @@ dependencies = [
  "rapira_sapi",
  "temporalio-common",
  "temporalio-sdk-core",
- "tokio",
 ]
 
 [[package]]
