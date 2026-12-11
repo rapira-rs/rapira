@@ -1,6 +1,7 @@
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::Context;
@@ -54,37 +55,45 @@ fn bind_tcp(addr: SocketAddr) -> anyhow::Result<PreparedListener> {
     })
 }
 
-/// The connect probe prevents the unlink of a live socket. WouldBlock means a full backlog on a live peer, not an absent one. The mode is 0o666, because the directory that contains the socket controls the access, and an unprivileged client must be able to connect without a uid or gid match. The reverse proxy in front of this process is such a client.
-fn bind_unix(path: &Path) -> anyhow::Result<PreparedListener> {
+fn remove_stale_socket(path: &Path, addr: &SockAddr) -> anyhow::Result<()> {
+    let before = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        before.file_type().is_socket(),
+        "{} is not a socket",
+        path.display()
+    );
+
+    // A full backlog also indicates a live listener.
     let probe = Socket::new(Domain::UNIX, Type::STREAM, None)?;
     probe.set_nonblocking(true)?;
-    match probe.connect(&SockAddr::unix(path)?) {
-        Ok(()) => {
-            anyhow::bail!("another server is already listening on {}", path.display())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-            anyhow::bail!("another server is already listening on {}", path.display())
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-            ) => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("probing {}", path.display()));
-        }
+    match probe.connect(addr) {
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
+        Err(e) if e.kind() != ErrorKind::WouldBlock => return Err(e.into()),
+        _ => anyhow::bail!("another server is already listening on {}", path.display()),
     }
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("removing stale socket {}", path.display()));
-        }
-    }
+    let after = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        after.file_type().is_socket() && before.dev() == after.dev() && before.ino() == after.ino(),
+        "socket changed while probing {}",
+        path.display()
+    );
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+fn bind_unix(path: &Path) -> anyhow::Result<PreparedListener> {
+    let addr = SockAddr::unix(path)?;
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-    socket
-        .bind(&SockAddr::unix(path)?)
-        .with_context(|| format!("bind unix:{}", path.display()))?;
+    match socket.bind(&addr) {
+        Err(e) if e.kind() == ErrorKind::AddrInUse => {
+            remove_stale_socket(path, &addr)
+                .with_context(|| format!("checking {}", path.display()))?;
+            socket.bind(&addr)
+        }
+        result => result,
+    }
+    .with_context(|| format!("bind unix:{}", path.display()))?;
+    // The parent directory controls access. A reverse proxy can run under a different uid.
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
     socket.listen(LISTEN_BACKLOG)?;
     socket.set_nonblocking(true)?;
