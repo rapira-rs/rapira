@@ -128,7 +128,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
             .context("starting signal thread")?;
     }
     let mut engine = rapira_sapi::Engine::start(
-        &crate::PLUGIN_REGISTERS,
+        crate::PLUGIN_REGISTERS,
         plugins.iter().map(|(_, pool)| pool),
         php_ini,
     )?;

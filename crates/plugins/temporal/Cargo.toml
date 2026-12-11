@@ -1,0 +1,26 @@
+[package]
+name = "rapira_temporal"
+version = "0.11.0"
+edition.workspace = true
+publish = false
+license = "MIT"
+description = "The Temporal plugin of rapira - bridges PHP to temporalio-sdk-core"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+temporal = [
+    "dep:rapira_sapi",
+    "dep:temporalio-common",
+    "dep:temporalio-sdk-core",
+]
+
+[dependencies]
+rapira_sapi = { workspace = true, optional = true }
+temporalio-common = { version = "1.4.0", default-features = false, features = ["vendored-protox"], optional = true }
+temporalio-sdk-core = { version = "0.13.0", default-features = false, optional = true }
+
+[build-dependencies]
+rapira_php_build = { workspace = true }

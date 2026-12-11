@@ -39,6 +39,7 @@ prost = "0.14"
 # cargo test -p tests --test e2e --features e2e -- --test-threads=1
 [features]
 e2e = []
+temporal = []
 
 [[test]]
 name = "e2e"
