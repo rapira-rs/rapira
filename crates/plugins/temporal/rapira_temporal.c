@@ -1,5 +1,21 @@
-#include "rapira_temporal.h"
+#include "../../sapi/rapira_sapi.h"
 #include "rapira_temporal_arginfo.h"
+
+typedef struct {
+    void *ptr;
+    zend_object std;
+} temporal_obj;
+
+static inline temporal_obj *temporal_obj_from(zend_object *std) {
+    return (temporal_obj *)((char *)std - offsetof(temporal_obj, std));
+}
+
+void rapira_temporal_register_classes(void);
+
+extern void *rapira_temporal_rs_runtime_default(char *err_buf, size_t err_cap);
+extern void *rapira_temporal_rs_runtime_create(char *err_buf, size_t err_cap);
+extern bool rapira_temporal_rs_runtime_is_shutdown_requested(void);
+extern void rapira_temporal_rs_runtime_drop(void *ptr);
 
 static zend_class_entry *temporal_ce_bridge_exception;
 static zend_class_entry *temporal_ce_rpc_exception;
