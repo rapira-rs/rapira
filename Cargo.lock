@@ -330,8 +330,9 @@ dependencies = [
 
 [[package]]
 name = "connectrpc"
-version = "0.9.0"
-source = "git+https://github.com/connectrpc/connect-rust?rev=bd2ab674786971ca10cc2c23e4808c8d56b6a458#bd2ab674786971ca10cc2c23e4808c8d56b6a458"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "179d899e8b2aa52194add45e0b7e66d6e47dfd46f56233c37b1b5770876cbf1e"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -362,8 +363,9 @@ dependencies = [
 
 [[package]]
 name = "connectrpc-health"
-version = "0.9.0"
-source = "git+https://github.com/connectrpc/connect-rust?rev=bd2ab674786971ca10cc2c23e4808c8d56b6a458#bd2ab674786971ca10cc2c23e4808c8d56b6a458"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2566c8fccd738038b8ce6f14e24be556c03e5c89821ecd54f20867b80286298"
 dependencies = [
  "buffa",
  "connectrpc",
@@ -377,8 +379,9 @@ dependencies = [
 
 [[package]]
 name = "connectrpc-reflection"
-version = "0.9.0"
-source = "git+https://github.com/connectrpc/connect-rust?rev=bd2ab674786971ca10cc2c23e4808c8d56b6a458#bd2ab674786971ca10cc2c23e4808c8d56b6a458"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b30b0285aff562a8b3dcfc6797b2a0f6fc1dbe4cf044a3d80691c0a560c1e05"
 dependencies = [
  "buffa",
  "buffa-descriptor",
@@ -1559,7 +1562,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
