@@ -58,25 +58,7 @@ impl Engine {
     }
 }
 
-/// Current host runtime state for this process.
-#[derive(Clone, Copy)]
-pub enum HostRuntime {
-    /// `rapira serve` after `Engine::init_runtime_context` has published the shared IO runtime.
-    Serve(&'static RuntimeContext),
-    /// `rapira php` classic CLI mode without a server IO runtime.
-    Cli,
-    /// Startup before `Engine::init_runtime_context` runs (for example server `opcache.preload`).
-    Uninitialized,
-}
-
-/// Returns the current host runtime state for this process.
-pub fn runtime_context() -> HostRuntime {
-    if let Some(ctx) = RUNTIME_CTX.get() {
-        return HostRuntime::Serve(ctx);
-    }
-    if is_cli_mode() {
-        HostRuntime::Cli
-    } else {
-        HostRuntime::Uninitialized
-    }
+/// Returns the process-wide host runtime context once initialized by `Engine::init_runtime_context`.
+pub fn runtime_context() -> Option<&'static RuntimeContext> {
+    RUNTIME_CTX.get()
 }

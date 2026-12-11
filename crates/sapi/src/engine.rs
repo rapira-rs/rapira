@@ -314,7 +314,11 @@ impl Engine {
 
         // SAFETY: only this thread starts PHP. The register functions stay valid for the life of the process.
         let started = unsafe {
-            rapira_plugin_registers = cfg.register.as_ptr().cast();
+            rapira_plugin_registers = if cfg.register.is_empty() {
+                std::ptr::null()
+            } else {
+                cfg.register.as_ptr().cast()
+            };
             rapira_plugin_register_count = cfg.register.len();
             ensure!(
                 rapira_process_init(cfg.expected_threads, cfg.disable_timeouts),

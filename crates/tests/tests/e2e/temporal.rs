@@ -9,101 +9,25 @@ use tests::{StatusBody, drain, fixture, req};
 use crate::harness::{Spawn, rapira_bin, scratch_dir};
 
 #[test]
-fn temporal_bridge_exceptions_and_runtime_in_cli() {
+fn temporal_bridge_classes_are_absent_in_cli() {
     let dir = scratch_dir();
-    let script = dir.join("bridge_smoke.php");
+    let script = dir.join("bridge_absent.php");
     fs::write(
         &script,
         r#"<?php
 
 declare(strict_types=1);
 
-use Temporal\Internal\Bridge\BridgeException;
-use Temporal\Internal\Bridge\DeadlockError;
-use Temporal\Internal\Bridge\RpcException;
-use Temporal\Internal\Bridge\Runtime;
-
-$prev = new \RuntimeException('root');
-$rpc = new RpcException(14, 'unavailable', "\x08\x0e", $prev);
-$rpcDefaults = new RpcException(4);
-
-class CustomRpcException extends RpcException {}
-$subRpc = new CustomRpcException(3, 'bad arg');
-
-$readonlyBlocked = false;
-try {
-    $rpc->grpcCode = 0;
-} catch (\Error) {
-    $readonlyBlocked = true;
-}
-
-$reconstructSingleError = false;
-try {
-    $rpc->__construct(1, 'again');
-} catch (\Error $e) {
-    $reconstructSingleError = $e->getPrevious() === null;
-}
-
-$bridge = new BridgeException('bridge fail');
-$deadlock = new DeadlockError('deadlock');
-
-$rtDefault = Runtime::default();
-$rtCreated = Runtime::create();
-
-$privateCtorBlocked = false;
-try {
-    new Runtime();
-} catch (\Error) {
-    $privateCtorBlocked = true;
-}
-
-$cloneBlocked = false;
-try {
-    clone $rtDefault;
-} catch (\Error) {
-    $cloneBlocked = true;
-}
-
-$serializeBlocked = false;
-try {
-    serialize($rtDefault);
-} catch (\Exception) {
-    $serializeBlocked = true;
-}
-
-$reflectionBlocked = false;
-try {
-    (new \ReflectionClass(Runtime::class))->newInstanceWithoutConstructor();
-} catch (\ReflectionException) {
-    $reflectionBlocked = true;
-}
-
 echo json_encode([
-    'bridge_is_runtime' => $bridge instanceof \RuntimeException,
-    'rpc_is_bridge' => $rpc instanceof BridgeException,
-    'rpc_code' => $rpc->grpcCode,
-    'rpc_get_code' => $rpc->getCode(),
-    'rpc_message' => $rpc->getMessage(),
-    'rpc_details_hex' => bin2hex($rpc->detailsBytes),
-    'rpc_prev' => $rpc->getPrevious() === $prev,
-    'rpc_defaults_empty' => $rpcDefaults->grpcCode === 4
-        && $rpcDefaults->getMessage() === ''
-        && $rpcDefaults->detailsBytes === ''
-        && $rpcDefaults->getPrevious() === null,
-    'sub_rpc_code' => $subRpc->grpcCode,
-    'readonly_blocked' => $readonlyBlocked,
-    'reconstruct_single_error' => $reconstructSingleError,
-    'deadlock_is_error' => $deadlock instanceof \Error && !($deadlock instanceof \Exception),
-    'default_shutdown' => $rtDefault->isShutdownRequested(),
-    'created_shutdown' => $rtCreated->isShutdownRequested(),
-    'private_ctor_blocked' => $privateCtorBlocked,
-    'clone_blocked' => $cloneBlocked,
-    'serialize_blocked' => $serializeBlocked,
-    'reflection_blocked' => $reflectionBlocked,
+    'sapi' => PHP_SAPI,
+    'bridge_exception' => class_exists(\Temporal\Internal\Bridge\BridgeException::class),
+    'rpc_exception' => class_exists(\Temporal\Internal\Bridge\RpcException::class),
+    'deadlock_error' => class_exists(\Temporal\Internal\Bridge\DeadlockError::class),
+    'runtime' => class_exists(\Temporal\Internal\Bridge\Runtime::class),
 ], JSON_THROW_ON_ERROR);
 "#,
     )
-    .expect("write temporal CLI smoke script");
+    .expect("write temporal CLI script");
 
     let out = Command::new(rapira_bin())
         .arg("php")
@@ -123,28 +47,15 @@ echo json_encode([
     );
 
     let data: Value = serde_json::from_slice(&out.stdout).expect("parse JSON stdout");
-    assert_eq!(data["bridge_is_runtime"], true);
-    assert_eq!(data["rpc_is_bridge"], true);
-    assert_eq!(data["rpc_code"], 14);
-    assert_eq!(data["rpc_get_code"], 14);
-    assert_eq!(data["rpc_message"], "unavailable");
-    assert_eq!(data["rpc_details_hex"], "080e");
-    assert_eq!(data["rpc_prev"], true);
-    assert_eq!(data["rpc_defaults_empty"], true);
-    assert_eq!(data["sub_rpc_code"], 3);
-    assert_eq!(data["readonly_blocked"], true);
-    assert_eq!(data["reconstruct_single_error"], true);
-    assert_eq!(data["deadlock_is_error"], true);
-    assert_eq!(data["default_shutdown"], false);
-    assert_eq!(data["created_shutdown"], false);
-    assert_eq!(data["private_ctor_blocked"], true);
-    assert_eq!(data["clone_blocked"], true);
-    assert_eq!(data["serialize_blocked"], true);
-    assert_eq!(data["reflection_blocked"], true);
+    assert_eq!(data["sapi"], "cli");
+    assert_eq!(data["bridge_exception"], false);
+    assert_eq!(data["rpc_exception"], false);
+    assert_eq!(data["deadlock_error"], false);
+    assert_eq!(data["runtime"], false);
 }
 
 #[test]
-fn temporal_bridge_runtime_in_serve_http() -> anyhow::Result<()> {
+fn temporal_bridge_exceptions_and_runtime_in_serve_http() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("temporal/runtime_worker.php")).spawn();
 
     for path in ["/", "/second"] {
@@ -152,8 +63,24 @@ fn temporal_bridge_runtime_in_serve_http() -> anyhow::Result<()> {
         assert_eq!(status, 200, "path={path} body={body:?}");
         let data: Value = serde_json::from_str(&body)?;
         assert_eq!(data["uri"], path);
+        assert_eq!(data["bridge_is_runtime"], true);
+        assert_eq!(data["rpc_is_bridge"], true);
+        assert_eq!(data["rpc_code"], 14);
+        assert_eq!(data["rpc_get_code"], 14);
+        assert_eq!(data["rpc_message"], "unavailable");
+        assert_eq!(data["rpc_details_hex"], "080e");
+        assert_eq!(data["rpc_prev"], true);
+        assert_eq!(data["rpc_defaults_empty"], true);
+        assert_eq!(data["sub_rpc_code"], 3);
+        assert_eq!(data["readonly_blocked"], true);
+        assert_eq!(data["reconstruct_single_error"], true);
+        assert_eq!(data["deadlock_is_error"], true);
         assert_eq!(data["default_shutdown"], false);
-        assert_eq!(data["create_shutdown"], false);
+        assert_eq!(data["created_shutdown"], false);
+        assert_eq!(data["private_ctor_blocked"], true);
+        assert_eq!(data["clone_blocked"], true);
+        assert_eq!(data["serialize_blocked"], true);
+        assert_eq!(data["reflection_blocked"], true);
     }
 
     Ok(())

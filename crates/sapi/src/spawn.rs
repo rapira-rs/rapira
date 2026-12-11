@@ -6,7 +6,7 @@ use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 
 use crate::{
     RAPIRA_BAILOUT, RAPIRA_MODE_CLASSIC, rapira_are_timeouts_disabled, rapira_cg,
@@ -52,9 +52,7 @@ pub fn spawn_php_thread(
         "script path must not contain NUL bytes"
     );
 
-    let crate::HostRuntime::Serve(ctx) = crate::runtime_context() else {
-        bail!("host runtime context is not initialized");
-    };
+    let ctx = crate::runtime_context().context("host runtime context is not initialized")?;
     ensure!(
         !ctx.workers().has_queues()
             || unsafe { rapira_has_execution_timers() || rapira_are_timeouts_disabled() },

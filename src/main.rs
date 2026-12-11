@@ -14,7 +14,7 @@ mod signals;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// The class registration functions of the linked plugins. MINIT calls them in this order.
+/// The class registration functions of the linked server plugins. MINIT calls them in this order in `rapira serve`.
 pub(crate) const PLUGIN_REGISTERS: &[unsafe extern "C" fn()] = &[
     rapira_http::rapira_http_register_classes,
     rapira_grpc::rapira_grpc_register_classes,
