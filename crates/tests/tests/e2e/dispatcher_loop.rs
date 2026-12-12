@@ -985,7 +985,19 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
     signal(first.pid(), libc::SIGKILL);
     first.wait_exit(READ).context("server did not exit")?;
     drop(upload);
+    // A server outside our PID namespace can own a directory with no visible process.
+    let locked = format!("{stale}-1");
+    let abandoned = format!("{stale}-2");
+    std::fs::create_dir(uploads.join(&abandoned))?;
     let cases = [
+        Case {
+            name: locked.clone(),
+            kept: true,
+        },
+        Case {
+            name: abandoned,
+            kept: false,
+        },
         Case {
             name: stale,
             kept: false,
@@ -1021,6 +1033,10 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
         }
     }
 
+    let owner = std::fs::File::open(uploads.join(&locked))?;
+    owner.lock_shared()?;
+    std::fs::write(uploads.join(&locked).join("active"), b"payload")?;
+
     let next = Spawn::http(Mode::Dispatcher, fixture("dispatcher/multipart-worker.php"))
         .http_extra(&config)
         .spawn();
@@ -1032,6 +1048,10 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
             case.name
         );
     }
+    assert_eq!(
+        std::fs::read(uploads.join(locked).join("active"))?,
+        b"payload"
+    );
     drop(next);
     Ok(())
 }

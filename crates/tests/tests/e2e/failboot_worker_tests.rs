@@ -8,7 +8,7 @@ use tests::{drain_resp_deadline, fixture, poll, req};
 
 use crate::harness::{
     EXIT_FAILBOOT, EXIT_OK, Exited, Spawn, assert_exit_code, diagnostics, fixture_path, http_get,
-    listen, signal, wait_log_contains, wait_serving,
+    listen, signal, storm, wait_log_contains, wait_serving,
 };
 
 // A worker with a fatal error before its receive loop must answer the queued unit with 503, and the SIGQUIT stop must not wait for a boot that retries forever.
@@ -35,6 +35,29 @@ fn failboot_worker_serves_503_and_drops_cleanly() -> anyhow::Result<()> {
     signal(srv.pid(), libc::SIGQUIT);
     let status = srv.wait_exit(deadline.saturating_duration_since(Instant::now()));
     assert_exit_code(status, EXIT_OK, &srv);
+    Ok(())
+}
+
+#[test]
+fn a_failed_boot_retries_while_requests_keep_arriving() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Worker,
+        fixture("failboot_worker_tests/fail-once-worker.php"),
+    )
+    .json_log()
+    .spawn();
+    tests::server_log::wait_app_record(&srv.log_file(), "failed first boot");
+    let load = storm(srv.addr, 8);
+    let ready = poll(Duration::from_secs(10), || {
+        let response = http_get(srv.addr, "/", Duration::from_secs(2)).ok()?;
+        (response.status != 503).then_some(response)
+    });
+    load.halt();
+    let response = ready.expect("the worker kept rejecting requests");
+    assert_eq!(
+        (response.status, response.body.as_slice()),
+        (200, b"ready".as_slice())
+    );
     Ok(())
 }
 

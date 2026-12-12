@@ -241,8 +241,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 let f = fields
                     .next()
                     .unwrap_or_else(|| panic!("missing field: {ctx}"));
-                let headers: Vec<HeaderValues> =
-                    got.field_headers(f).map(header_values).collect();
+                let headers: Vec<HeaderValues> = got.field_headers(f).map(header_values).collect();
                 assert_eq!(got.field_name(f), s.name, "field name: {ctx}");
                 assert_eq!(got.field_value(f), s.data, "field value: {ctx}");
                 assert_eq!(headers, grouped(&s.headers), "field headers: {ctx}");
@@ -257,8 +256,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                     .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
                     .map(|(_, v)| v.clone())
                     .filter(|v| !v.is_empty());
-                let headers: Vec<HeaderValues> =
-                    got.file_headers(f).map(header_values).collect();
+                let headers: Vec<HeaderValues> = got.file_headers(f).map(header_values).collect();
                 assert_eq!(got.file_name(f), s.name, "file name: {ctx}");
                 assert_eq!(
                     got.file_client_filename(f),

@@ -79,10 +79,10 @@ fn worker_survives_a_fatal_in_a_released_exception() -> anyhow::Result<()> {
             body: "ok counter=2",
         },
         Case {
-            name: "an output callback throws it at teardown, after the reply is sealed",
+            name: "an output callback throws it at teardown and seals 500 before release",
             query: "/?boom=teardown",
-            status: 200,
-            body: "buffered",
+            status: 500,
+            body: "",
         },
     ];
     let srv = Spawn::http(Mode::Worker, fixture("shared/release-fatal-worker.php")).spawn();
@@ -889,40 +889,162 @@ fn filter_raw_input_does_not_accumulate() -> anyhow::Result<()> {
 }
 
 #[test]
-fn worker_finish_request_flush_bailout_recycles() -> anyhow::Result<()> {
-    let srv = Spawn::http(
-        Mode::Worker,
-        fixture("basic_tests/finish-request-bailout-worker.php"),
-    )
-    .spawn();
-    let StatusBody {
-        status: s1,
-        body: b1,
-    } = drain(submit(srv.addr, req("/?boom=0"))?);
-    let StatusBody {
-        status: s2,
-        body: b2,
-    } = drain(submit(srv.addr, req("/?boom=1"))?);
-    let StatusBody {
-        status: s3,
-        body: b3,
-    } = drain(submit(srv.addr, req("/?boom=0"))?);
+fn finish_request_rejects_output_from_failed_handlers() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        mode: Mode,
+        query: &'static str,
+        want_status: u16,
+        want_body: &'static str,
+        want_truncated: bool,
+        want_next_body: &'static str,
+        want_slot: Option<&'static str>,
+    }
+    let cases = [
+        Case {
+            name: "worker explicit flush fatal",
+            mode: Mode::Worker,
+            query: "/?boom=fatal",
+            want_status: 500,
+            want_body: "",
+            want_truncated: false,
+            want_next_body: "ok counter=1",
+            want_slot: Some("state=idle handled=3 errors=1 recycles=1 "),
+        },
+        Case {
+            name: "worker explicit flush throw",
+            mode: Mode::Worker,
+            query: "/?boom=throw",
+            want_status: 500,
+            want_body: "",
+            want_truncated: false,
+            want_next_body: "ok counter=1",
+            want_slot: Some("state=idle handled=3 errors=1 recycles=1 "),
+        },
+        Case {
+            name: "worker explicit flush exit in ob_start",
+            mode: Mode::Worker,
+            query: "/?boom=exit",
+            want_status: 500,
+            want_body: "",
+            want_truncated: false,
+            want_next_body: "ok counter=1",
+            want_slot: Some("state=idle handled=3 errors=1 recycles=1 "),
+        },
+        Case {
+            name: "worker implicit teardown throw in ob_start",
+            mode: Mode::Worker,
+            query: "/?boom=implicit",
+            want_status: 500,
+            want_body: "",
+            want_truncated: false,
+            want_next_body: "ok counter=3",
+            want_slot: Some("state=idle handled=3 errors=1 recycles=0 "),
+        },
+        Case {
+            name: "worker explicit flush throw after partial output",
+            mode: Mode::Worker,
+            query: "/?boom=stream",
+            want_status: 200,
+            want_body: "part",
+            want_truncated: true,
+            want_next_body: "ok counter=1",
+            want_slot: Some("state=idle handled=3 errors=1 recycles=1 "),
+        },
+        Case {
+            name: "classic explicit flush fatal",
+            mode: Mode::Classic,
+            query: "/?boom=fatal",
+            want_status: 500,
+            want_body: "",
+            want_truncated: false,
+            want_next_body: "ok counter=1",
+            want_slot: None,
+        },
+        Case {
+            name: "classic explicit flush throw",
+            mode: Mode::Classic,
+            query: "/?boom=throw",
+            want_status: 500,
+            want_body: "",
+            want_truncated: false,
+            want_next_body: "ok counter=1",
+            want_slot: None,
+        },
+        Case {
+            name: "classic explicit flush exit in ob_start",
+            mode: Mode::Classic,
+            query: "/?boom=exit",
+            want_status: 500,
+            want_body: "",
+            want_truncated: false,
+            want_next_body: "ok counter=1",
+            want_slot: None,
+        },
+        Case {
+            name: "classic implicit teardown throw in ob_start",
+            mode: Mode::Classic,
+            query: "/?boom=implicit",
+            want_status: 500,
+            want_body: "",
+            want_truncated: false,
+            want_next_body: "ok counter=1",
+            want_slot: None,
+        },
+        Case {
+            name: "classic explicit flush throw after partial output",
+            mode: Mode::Classic,
+            query: "/?boom=stream",
+            want_status: 200,
+            want_body: "part",
+            want_truncated: true,
+            want_next_body: "ok counter=1",
+            want_slot: None,
+        },
+    ];
+    for case in cases {
+        let mut srv = Spawn::http(
+            case.mode,
+            fixture("basic_tests/finish-request-bailout-worker.php"),
+        )
+        .json_log()
+        .spawn();
+        let baseline = drain(submit(srv.addr, req("/"))?);
+        assert_eq!(
+            baseline,
+            StatusBody {
+                status: 200,
+                body: "ok counter=1".to_owned(),
+            },
+            "{}",
+            case.name
+        );
 
-    assert_eq!(s1, 200);
-    assert!(b1.contains("ok counter=1"), "req1 baseline (got: {b1:?})");
-    assert_eq!(
-        s2, 500,
-        "fatal during the finish_request flush must commit a 500 (got {s2}, {b2:?})"
-    );
-    assert!(
-        !b2.contains("resumed-after-fatal"),
-        "script must not resume past the bailout (got: {b2:?})"
-    );
-    assert_eq!(s3, 200, "worker must recover (got {s3})");
-    assert!(
-        b3.contains("ok counter=1"),
-        "recycle resets statics (got: {b3:?})"
-    );
+        let response = drain_resp(submit(srv.addr, req(case.query))?);
+        assert_eq!(response.status(), case.want_status, "{}", case.name);
+        assert_eq!(response.body_string(), case.want_body, "{}", case.name);
+        assert_eq!(response.truncated, case.want_truncated, "{}", case.name);
+
+        let next = drain(submit(srv.addr, req("/"))?);
+        assert_eq!(
+            next,
+            StatusBody {
+                status: 200,
+                body: case.want_next_body.to_owned(),
+            },
+            "{}",
+            case.name
+        );
+        if let Some(expected) = case.want_slot {
+            slot_line(&srv, expected);
+        }
+        srv.stop();
+        assert!(
+            server_log::app_contexts(&srv.log_file(), "resumed-after-fatal").is_empty(),
+            "{}",
+            case.name
+        );
+    }
     Ok(())
 }
 

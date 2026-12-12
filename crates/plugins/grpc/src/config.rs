@@ -173,7 +173,7 @@ impl Server {
             &settings.descriptor_set,
             settings.services.as_deref(),
         )?);
-        let mut deadlines = DeadlinePolicy::new();
+        let mut deadlines = DeadlinePolicy::new().with_enforce_on_streams(true);
         if let Some(timeout) = settings.default_timeout {
             deadlines = deadlines.with_default_timeout(timeout);
         }

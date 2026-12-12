@@ -662,7 +662,7 @@ fn release_request_drops_request_and_multipart_arena() {
         max_parts: 8,
         max_part_headers: 16,
     };
-    let mut parser = crate::multipart::Parser::new(b"B", &limits, None);
+    let mut parser = crate::multipart::Parser::new(b"B", limits, None);
     parser
         .feed(b"--B\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nvalue\r\n--B--")
         .unwrap();

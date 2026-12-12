@@ -1,15 +1,14 @@
-use std::ffi::{CStr, c_char, c_int};
-
 use tracing::Level;
 
-use crate::{
-    HashTable, IS_OBJECT, PHP_JSON_PARTIAL_OUTPUT_ON_ERROR, add_assoc_stringl_ex,
-    add_assoc_zval_ex, callbacks::guard, php_json_encode, rapira_array_init, rapira_smart_str_free,
-    smart_str, zend, zend_ce_throwable, zend_class_entry, zend_get_exception_base,
-    zend_hash_index_update, zend_object, zend_string, zval, zval_add_ref, zval_ptr_dtor,
-};
+use crate::{callbacks::guard, zend, zend_object, zend_string};
 
+/// # Safety
+/// `level` is NULL or a live LogLevel enum case.
 unsafe fn level_from_case(level: *mut zend_object) -> Level {
+    if level.is_null() {
+        return Level::INFO;
+    }
+    // SAFETY: caller guarantees `level` is a live LogLevel enum case when non-null.
     match unsafe { zend::enum_case_name(level) } {
         Some(b"Error") => Level::ERROR,
         Some(b"Warning") => Level::WARN,
@@ -20,136 +19,44 @@ unsafe fn level_from_case(level: *mut zend_object) -> Level {
     }
 }
 
-unsafe fn add_prop(
-    dst: *mut zval,
-    scope: *mut zend_class_entry,
-    ex: *mut zend_object,
-    name: &CStr,
-) {
-    unsafe {
-        let mut rv: zval = std::mem::zeroed();
-        let src = zend::read_prop(scope, ex, name, &mut rv);
-        let mut copy: zval = *src;
-        zval_add_ref(&mut copy);
-        add_assoc_zval_ex(dst, name.as_ptr(), name.count_bytes(), &mut copy);
-        // The caller owns a __get or hook result in rv. In every other case rv stays IS_UNDEF, and the release does nothing.
-        zval_ptr_dtor(&mut rv);
-    }
-}
-
-/// The state of a Throwable is in private props, which json_encode does not see, so this function flattens it into an array.
-unsafe fn flatten_throwable(dst: *mut zval, ex: *mut zend_object, depth: i32) {
-    unsafe {
-        rapira_array_init(dst, 6);
-        let name = zend::zstr_bytes((*(*ex).ce).name);
-        add_assoc_stringl_ex(
-            dst,
-            c"class".as_ptr(),
-            c"class".count_bytes(),
-            name.as_ptr().cast::<c_char>(),
-            name.len(),
-        );
-        let base = zend_get_exception_base(ex);
-        for prop in [c"message", c"code", c"file", c"line"] {
-            add_prop(dst, base, ex, prop);
+/// # Safety
+/// `level` is NULL or a live LogLevel case.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rapira_rs_log_enabled(level: *mut zend_object) -> bool {
+    guard(false, || {
+        // SAFETY: caller guarantees `level` is NULL or a live LogLevel case.
+        match unsafe { level_from_case(level) } {
+            Level::ERROR => tracing::enabled!(target: "app", Level::ERROR),
+            Level::WARN => tracing::enabled!(target: "app", Level::WARN),
+            Level::INFO => tracing::enabled!(target: "app", Level::INFO),
+            Level::DEBUG => tracing::enabled!(target: "app", Level::DEBUG),
+            Level::TRACE => tracing::enabled!(target: "app", Level::TRACE),
         }
-        if depth <= 0 {
-            return;
-        }
-        let mut rv: zval = std::mem::zeroed();
-        let prev = zend::read_prop(base, ex, c"previous", &mut rv);
-        if zend::zval_type(prev) == IS_OBJECT {
-            let mut flat: zval = std::mem::zeroed();
-            flatten_throwable(&mut flat, (*prev).value.obj, depth - 1);
-            add_assoc_zval_ex(
-                dst,
-                c"previous".as_ptr(),
-                c"previous".count_bytes(),
-                &mut flat,
-            );
-        }
-        // The caller owns a __get or hook result in rv. In every other case rv stays IS_UNDEF, and the release does nothing.
-        zval_ptr_dtor(&mut rv);
-    }
-}
-
-/// A Zend bailout longjmps through this frame, so it holds no value with Drop glue. The function creates the returned Vec after the last call that can bail out.
-unsafe fn context_json(context: *mut HashTable) -> Vec<u8> {
-    unsafe {
-        let mut rebuilt: zval = std::mem::zeroed();
-        rapira_array_init(&mut rebuilt, (*context).nNumOfElements);
-        for zend::Entry { key, val: entry } in zend::entries(context) {
-            let mut out: zval = std::mem::zeroed();
-            if zend::zval_type(entry) == IS_OBJECT
-                && zend::instanceof((*(*entry).value.obj).ce, zend_ce_throwable)
-            {
-                flatten_throwable(&mut out, (*entry).value.obj, 4);
-            } else {
-                out = *entry;
-                zval_add_ref(&mut out);
-            }
-            match key {
-                zend::Key::Str(skey) => {
-                    let kb = zend::zstr_bytes(skey);
-                    add_assoc_zval_ex(&mut rebuilt, kb.as_ptr().cast(), kb.len(), &mut out);
-                }
-                zend::Key::Index(n) => {
-                    zend_hash_index_update(rebuilt.value.arr, n, &mut out);
-                }
-            }
-        }
-
-        let mut buf: smart_str = std::mem::zeroed();
-        let _ = php_json_encode(
-            &mut buf,
-            &mut rebuilt,
-            PHP_JSON_PARTIAL_OUTPUT_ON_ERROR as c_int,
-        );
-        let json = if buf.s.is_null() {
-            Vec::new()
-        } else {
-            zend::zstr_bytes(buf.s).to_vec()
-        };
-        rapira_smart_str_free(&mut buf);
-        zval_ptr_dtor(&mut rebuilt);
-        json
-    }
+    })
 }
 
 /// # Safety
-/// `message` is a live zend_string. `level` is NULL or a LogLevel case. `context` is NULL or a live array. ZPP owns all three for the call, and the engine is active.
+/// The caller owns the message and the optional JSON string for the call.
+/// `level` is NULL or a live LogLevel case.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_log_call(
     message: *mut zend_string,
     level: *mut zend_object,
-    context: *mut HashTable,
+    context: *mut zend_string,
 ) {
-    guard((), || unsafe {
-        let lvl = if level.is_null() {
-            Level::INFO
-        } else {
-            level_from_case(level)
-        };
-        if context.is_null() || (*context).nNumOfElements == 0 {
-            crate::diagnostics::event_at!(
-                "app",
-                lvl,
-                "{}",
-                String::from_utf8_lossy(zend::zstr_bytes(message))
-            );
-        } else {
-            let json;
-            crate::diagnostics::event_at!(
-                "app",
-                lvl,
-                message = %{
-                    // A Zend bailout must not skip an owned message buffer.
-                    json = context_json(context);
-                    String::from_utf8_lossy(zend::zstr_bytes(message))
-                },
-                context = (!json.is_empty())
-                    .then(|| tracing::field::display(String::from_utf8_lossy(&json)))
-            );
+    guard((), || {
+        // SAFETY: caller owns `message`, optional `context`, and optional LogLevel `level` for the call.
+        unsafe {
+            let lvl = level_from_case(level);
+            let message = String::from_utf8_lossy(zend::zstr_bytes(message));
+            if context.is_null() {
+                crate::diagnostics::event_at!("app", lvl, "{}", message);
+            } else {
+                crate::diagnostics::event_at!(
+                    "app", lvl, message = %message,
+                    context = %String::from_utf8_lossy(zend::zstr_bytes(context))
+                );
+            }
         }
     })
 }

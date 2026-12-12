@@ -55,7 +55,7 @@ pub fn parse<P: AsRef<[u8]>>(
     boundary: &[u8],
     limits: &Limits,
 ) -> Result<MultipartBody, StatusCode> {
-    let mut parser = Parser::new(boundary, limits, None);
+    let mut parser = Parser::new(boundary, limits.clone(), None);
     for piece in pieces {
         parser.feed(piece.as_ref())?;
     }
@@ -72,10 +72,8 @@ pub fn assert_same_parse(
         (Ok(want), Ok(got)) => {
             assert_eq!(want.fields.len(), got.fields.len(), "field count: {ctx}");
             for (w, g) in want.fields.iter().zip(&got.fields) {
-                let wh: Vec<HeaderValues> =
-                    want.field_headers(w).map(header_values).collect();
-                let gh: Vec<HeaderValues> =
-                    got.field_headers(g).map(header_values).collect();
+                let wh: Vec<HeaderValues> = want.field_headers(w).map(header_values).collect();
+                let gh: Vec<HeaderValues> = got.field_headers(g).map(header_values).collect();
                 assert_eq!(
                     (want.field_name(w), want.field_value(w), wh),
                     (got.field_name(g), got.field_value(g), gh),
@@ -97,10 +95,8 @@ pub fn assert_same_parse(
                     ),
                     "file: {ctx}"
                 );
-                let wh: Vec<HeaderValues> =
-                    want.file_headers(w).map(header_values).collect();
-                let gh: Vec<HeaderValues> =
-                    got.file_headers(g).map(header_values).collect();
+                let wh: Vec<HeaderValues> = want.file_headers(w).map(header_values).collect();
+                let gh: Vec<HeaderValues> = got.file_headers(g).map(header_values).collect();
                 assert_eq!((wh, w.size), (gh, g.size), "file headers and size: {ctx}");
                 let spooled = |f: &UploadedFile| std::fs::read(&f.file.path).expect("spooled file");
                 assert_eq!(spooled(w), spooled(g), "spooled bytes: {ctx}");

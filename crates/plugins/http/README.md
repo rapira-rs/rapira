@@ -78,7 +78,7 @@ The cache computes a strong `ETag` from the SHA-256 digest of the bytes. A bundl
 ## Request handling
 
 - The request body is buffered before dispatch and capped by `max_body_size_mb`: a declared `Content-Length` over the cap answers 413 before the body is read, an over-long streamed body answers 413 when the cap is crossed.
-- In dispatcher mode the plugin parses a `multipart/form-data` body while it arrives. It writes each file part to the spool directory and holds only the field parts in memory.
+- In dispatcher mode the plugin parses a `multipart/form-data` body while it arrives. It writes each file part to a per-process `rapira-spool-<pid>` directory (adding a numeric suffix on collision) held under a shared lock, and holds only the field parts in memory. At startup it sweeps directories owned by an absent PID or its own PID only after acquiring an exclusive lock.
 - The plugin reads a connection in pieces of at most 64 KiB. A request head that does not fit into this read buffer answers 431.
 - `Expect: 100-continue` is honored by hyper: the interim 100 goes out when the body is first read and is skipped entirely when the request is refused first.
 - A missing or empty `Host` on HTTP/1.1, and more than one `Host` line in any version, answer 400 (RFC 9112 §3.2); the `Host` value is the authority. https://www.rfc-editor.org/rfc/rfc9112#section-3.2

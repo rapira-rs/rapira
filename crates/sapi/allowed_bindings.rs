@@ -23,7 +23,7 @@
     "rapira_ce_otel_link",
     "rapira_ce_otel_span",
     "rapira_has_execution_timers", "rapira_thread_start", "rapira_thread_end",
-    "rapira_sapi_getenv",
+    "rapira_sapi_getenv", "rapira_flush_failed",
     "rapira_vfs_set_cwd_from_script", "rapira_vfs_get_stat",
     // Each worker reads its dispatcher record. The engine writes the register functions before MINIT.
     "rapira_plugin",
@@ -36,10 +36,7 @@
     "zend_throw_error", "zend_value_error", "zend_type_error", "zend_throw_exception",
     // instanceof_function is inline; only its slow path is exported
     "instanceof_function_slow", "zend_zval_value_name", "IS_OBJECT",
-    "zend_read_property", "zend_get_exception_base", "zend_ce_throwable", "php_json_encode",
-    "smart_str", "PHP_JSON_PARTIAL_OUTPUT_ON_ERROR",
-    // add_assoc_str, add_index_zval and smart_str_free are inline, so the Rust side calls these exported functions and this shim
-    "add_assoc_stringl_ex", "zend_hash_index_update", "rapira_smart_str_free",
+    "zend_read_property", "zend_hash_index_update",
     // the EG(fake_scope) swap inside zend_update_property initializes readonly props
     "object_init_ex", "zend_update_property",
     // SG, EG, PG and CG are macros that read a thread-local struct on ZTS, so wrapper.c has accessors

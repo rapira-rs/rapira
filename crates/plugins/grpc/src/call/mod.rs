@@ -16,7 +16,7 @@ use connectrpc::http::header::{HeaderMap, HeaderName, HeaderValue};
 use connectrpc::{ConnectError, ErrorDetail, Protocol};
 use rapira_sapi::pool::{Event, record};
 use rapira_sapi::types::Addr;
-use rapira_sapi::work::BudgetLease;
+use rapira_sapi::work::{BudgetLease, Held};
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Copy)]
@@ -151,6 +151,44 @@ pub fn context_metadata(headers: &HeaderMap) -> Vec<MetadataField> {
         }
     }
     out
+}
+
+/// Validates a response metadata field name and text value before mutating call state.
+/// Returns the lower-case header name.
+pub fn validate_response_field(
+    binary: bool,
+    name: &[u8],
+    value: &[u8],
+) -> Result<HeaderName, &'static CStr> {
+    let Ok(name) = HeaderName::from_bytes(name) else {
+        return Err(c"the metadata name is not a valid header name");
+    };
+    // The Header-Name rule. See https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md#requests
+    if !name
+        .as_str()
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'_' | b'-' | b'.'))
+    {
+        return Err(c"a metadata name must use only 0-9 a-z _ - .");
+    }
+    if reserved(name.as_str()) {
+        return Err(c"the metadata name is reserved for the transport");
+    }
+    match (binary, is_binary(name.as_str().as_bytes())) {
+        (false, true) => {
+            return Err(
+                c"a metadata name with the -bin suffix takes binary values: use addBinaryHeader() or addBinaryTrailer()",
+            );
+        }
+        (true, false) => {
+            return Err(c"a binary metadata name must have the -bin suffix");
+        }
+        _ => {}
+    }
+    if !binary && !printable(value) {
+        return Err(c"a text metadata value must be printable ASCII");
+    }
+    Ok(name)
 }
 
 /// Response metadata in wire form. `-bin` values are base64 without padding, because implementations "should emit un-padded values" (PROTOCOL-HTTP2 Requests).
@@ -357,36 +395,11 @@ impl CallState {
 
     /// Validates one response metadata entry, then adds it to its half. Checks the entry before call state so a bad entry gives `ValueError` on a finalized call too.
     pub(crate) fn add(&mut self, trailer: bool, binary: bool, name: &[u8], value: &[u8]) -> Verb {
-        let Ok(name) = HeaderName::from_bytes(name) else {
-            return Verb::BadField(c"the metadata name is not a valid header name");
+        let name = match validate_response_field(binary, name, value) {
+            Ok(name) => name,
+            Err(error) => return Verb::BadField(error),
         };
-        // The Header-Name rule. See https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md#requests
-        if !name
-            .as_str()
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'_' | b'-' | b'.'))
-        {
-            return Verb::BadField(c"a metadata name must use only 0-9 a-z _ - .");
-        }
-        if reserved(name.as_str()) {
-            return Verb::BadField(c"the metadata name is reserved for the transport");
-        }
-        match (binary, is_binary(name.as_str().as_bytes())) {
-            (false, true) => {
-                return Verb::BadField(
-                    c"a metadata name with the -bin suffix takes binary values: use addBinaryHeader() or addBinaryTrailer()",
-                );
-            }
-            (true, false) => {
-                return Verb::BadField(c"a binary metadata name must have the -bin suffix");
-            }
-            _ => {}
-        }
-        if !binary && !printable(value) {
-            return Verb::BadField(c"a text metadata value must be printable ASCII");
-        }
-        // A call that the plugin closed keeps the entry, and finish() gives WorkDiscardedException.
-        if self.settled() {
+        if self.is_finalized() {
             return Verb::Finalized;
         }
         // The first yield of a streaming response sent the headers. It also fixed the trailers of a stream that ends with success; fail() sends a later trailer.

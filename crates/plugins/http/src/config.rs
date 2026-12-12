@@ -1,6 +1,5 @@
 //! The `[http]` settings, boot checks and listener preparation.
 
-use std::fs::{OpenOptions, remove_file};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZero;
 use std::path::{Path, PathBuf};
@@ -69,21 +68,24 @@ pub struct Settings {
     pub uploads: Option<Limits>,
     /// The containment root of sendFile(). The default is the entrypoint directory.
     pub sendfile_root: PathBuf,
-    pub middleware: Vec<String>,
-    pub static_files: Option<rapira_static_files::Settings>,
-    pub compress: Option<rapira_compress::Settings>,
+    middleware: Vec<Middleware>,
     pub pool: PoolSettings,
 }
 
-/// The boot checks run here: the entrypoint file, the uploads dir and the static root.
+#[derive(Debug)]
+enum Middleware {
+    Static(rapira_static_files::Settings),
+    Compress(rapira_compress::Settings),
+}
+
+/// Check the entrypoint and the static root before the server starts.
 pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
     let settings = settings(section, dir)?;
     check_entrypoint("http.pool", &settings.pool.entrypoint)?;
-    if let Some(st) = &settings.static_files {
-        check_static_root(&st.root)?;
-    }
-    if let Some(uploads) = &settings.uploads {
-        check_uploads_dir(&uploads.dir)?;
+    for stage in &settings.middleware {
+        if let Middleware::Static(st) = stage {
+            check_static_root(&st.root)?;
+        }
     }
     Ok(settings)
 }
@@ -134,11 +136,11 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
             .to_path_buf(),
     };
 
-    let static_files = section
+    let mut static_files = section
         .r#static
         .map(|s| rapira_static_files::resolve(s, dir))
         .transpose()?;
-    let compress_table = section.compress.map(rapira_compress::resolve).transpose()?;
+    let mut compress_table = section.compress.map(rapira_compress::resolve).transpose()?;
     check_stages(
         "http",
         "middleware",
@@ -157,11 +159,20 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
             },
         ],
     )?;
-    let compress = if section.middleware.iter().any(|n| n == "compress") {
-        Some(compress_table.unwrap_or_default())
-    } else {
-        None
-    };
+    let mut middleware = Vec::with_capacity(section.middleware.len());
+    for name in &section.middleware {
+        let stage = match name.as_str() {
+            "static" => {
+                let Some(settings) = static_files.take() else {
+                    bail!("http.middleware lists \"static\" but [http.static] is missing");
+                };
+                Middleware::Static(settings)
+            }
+            "compress" => Middleware::Compress(compress_table.take().unwrap_or_default()),
+            other => bail!("http.middleware entry \"{other}\" is unknown"),
+        };
+        middleware.push(stage);
+    }
 
     Ok(Settings {
         listen,
@@ -174,9 +185,7 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
         keepalive_timeout,
         uploads,
         sendfile_root,
-        middleware: section.middleware,
-        static_files,
-        compress,
+        middleware,
         pool,
     })
 }
@@ -233,34 +242,14 @@ fn check_static_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The plugin spools file parts here, so the dir must exist and accept a new file.
-fn check_uploads_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| anyhow!("creating http.uploads.dir {}: {e}", dir.display()))?;
-    let probe = dir.join(format!(".rapira-probe-{}", std::process::id()));
-    let _ = remove_file(&probe);
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .map_err(|e| anyhow!("http.uploads.dir {} is not writable: {e}", dir.display()))?;
-    let _ = remove_file(&probe);
-    Ok(())
-}
-
 impl Server {
     /// Prepares the HTTP listener and its settings before the workers start.
     pub fn from_settings(settings: Settings) -> Result<Self> {
-        let mut static_files = settings.static_files;
-        let mut compress = settings.compress;
         let mut middleware: Vec<std::sync::Arc<dyn rapira_http_middleware::Middleware>> =
             Vec::with_capacity(settings.middleware.len());
-        for name in &settings.middleware {
-            match name.as_str() {
-                "static" => {
-                    let st = static_files
-                        .take()
-                        .context("http.middleware lists \"static\" but [http.static] is missing")?;
+        for stage in settings.middleware {
+            match stage {
+                Middleware::Static(st) => {
                     tracing::info!(
                         target: "rapira",
                         "static files from {}, forbid {:?}",
@@ -271,10 +260,7 @@ impl Server {
                         st.root, st.forbid,
                     )));
                 }
-                "compress" => {
-                    let c = compress.take().context(
-                        "http.middleware lists \"compress\" but compress settings are missing",
-                    )?;
+                Middleware::Compress(c) => {
                     tracing::info!(
                         target: "rapira",
                         "response compression enabled (min_size={}, gzip_level={}, zstd_level={})",
@@ -284,7 +270,6 @@ impl Server {
                     );
                     middleware.push(std::sync::Arc::new(rapira_compress::Compress::new(c)));
                 }
-                other => bail!("unknown http middleware `{other}`"),
             }
         }
 
@@ -680,10 +665,16 @@ mod tests {
         ];
         for case in cases {
             let settings = settings_of(case.toml).unwrap_or_else(|e| panic!("{}: {e}", case.name));
-            let got = settings.static_files.map(|st| StaticSettings {
-                root: st.root,
-                forbid: st.forbid,
-            });
+            let got = settings
+                .middleware
+                .into_iter()
+                .find_map(|stage| match stage {
+                    Middleware::Static(st) => Some(StaticSettings {
+                        root: st.root,
+                        forbid: st.forbid,
+                    }),
+                    Middleware::Compress(_) => None,
+                });
             assert_eq!(got, case.want, "{}", case.name);
         }
     }
@@ -702,42 +693,5 @@ mod tests {
         );
         assert_eq!(http.pool.mode, Mode::Dispatcher);
         assert_eq!(http.sendfile_root, Path::new("/srv/app"));
-    }
-
-    #[test]
-    fn from_settings_rejects_unvalidated_middleware() {
-        struct Case {
-            name: &'static str,
-            middleware: Vec<String>,
-            want_err: &'static str,
-        }
-        let cases = [
-            Case {
-                name: "static listed without static_files settings",
-                middleware: vec!["static".into()],
-                want_err: "http.middleware lists \"static\" but [http.static] is missing",
-            },
-            Case {
-                name: "compress listed without compress settings",
-                middleware: vec!["compress".into()],
-                want_err: "http.middleware lists \"compress\" but compress settings are missing",
-            },
-            Case {
-                name: "unknown middleware name",
-                middleware: vec!["bogus".into()],
-                want_err: "unknown http middleware `bogus`",
-            },
-        ];
-        for case in cases {
-            let mut cfg = settings_of("[pool]\nentrypoint = \"a.php\"\n").unwrap();
-            cfg.middleware = case.middleware;
-            cfg.static_files = None;
-            cfg.compress = None;
-            let err = match Server::from_settings(cfg) {
-                Ok(_) => panic!("{}: expected Err", case.name),
-                Err(e) => format!("{e:#}"),
-            };
-            assert!(err.contains(case.want_err), "{}: {err}", case.name);
-        }
     }
 }

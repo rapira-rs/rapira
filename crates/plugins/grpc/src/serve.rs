@@ -1,11 +1,15 @@
 //! The accept loop, one connectrpc connection per socket, and the drain at the stop.
 
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
+use bytes::Bytes;
+use connectrpc::http_body::{Body, Frame, SizeHint};
 use connectrpc::server::serve_connection;
 use connectrpc::{
     Chain, CompressionRegistry, ConnectRpcBody, ConnectRpcService, ConnectionConfig,
@@ -22,8 +26,50 @@ use tokio_util::io::InspectWriter;
 use tower::Service as _;
 
 use crate::Server;
-use crate::dispatch::{InFlight, PhpDispatcher};
+use crate::dispatch::{PhpDispatcher, Routes};
 use crate::otel::ServerEndpoint;
+
+/// Counts one call in flight until it drops, also when the client leaves first.
+struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Relaxed);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Keep the call in the drain count until the transport drops the response body.
+struct ResponseBody {
+    inner: ConnectRpcBody,
+    _call: InFlight,
+}
+
+impl Body for ResponseBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 /// Everything the accept loop hands to a connection, and the drain that follows it.
 struct Serving {
@@ -31,7 +77,6 @@ struct Serving {
     connection: ConnectionConfig,
     health: watch::Sender<Status>,
     connections: Connections,
-    /// The calls whose response is not complete: a unary call until its response is ready, and a stream of PHP until its body ends.
     inflight: Arc<AtomicUsize>,
 }
 
@@ -43,7 +88,7 @@ impl Serving {
         let mut stop = self.health.subscribe();
         let draining = stop.clone();
         // Trigger hyper's graceful_shutdown only for HTTP/2 (whose first server write starts with the 0 byte of the initial SETTINGS frame length: https://www.rfc-editor.org/rfc/rfc9113#section-3.4).
-        // HTTP/1.1 keep-alive connections stay open to serve one final request with `Connection: close` (lines 63-68).
+        // HTTP/1.1 keep-alive connections stay open to serve one final request with `Connection: close`.
         let h2 = Arc::new(Notify::new());
         let mut first = Some(Arc::clone(&h2));
         let io = InspectWriter::new(io, move |bytes| {
@@ -68,8 +113,10 @@ impl Serving {
                         http::HeaderValue::from_static("close"),
                     );
                 }
-                drop(counted);
-                Ok::<_, Infallible>(response)
+                Ok::<_, Infallible>(response.map(|inner| ResponseBody {
+                    inner,
+                    _call: counted,
+                }))
             }
         });
         let connection = serve_connection(io, info, service, self.connection.clone(), async move {
@@ -151,23 +198,22 @@ pub(crate) async fn serve(
     drain_grace: Duration,
 ) -> Result<()> {
     let inflight = Arc::new(AtomicUsize::new(0));
-    let dispatcher = PhpDispatcher {
+    let dispatcher = PhpDispatcher(Arc::new(Routes {
         schema: server.schema,
         intake,
-        inflight: Arc::clone(&inflight),
         tracer: otel.as_deref().map(Otel::tracer),
         server_addr: match server.listener.addr() {
             rapira_net::ListenAddr::Tcp(sa) => Some(ServerEndpoint::from_addr(*sa)),
             rapira_net::ListenAddr::Unix(_) => None,
         },
-    };
+    }));
     // The plugin routes come first, so a configured service cannot hide health or reflection.
     let mut service = ConnectRpcService::new(Chain(server.router, dispatcher))
         .with_deadline_policy(server.deadlines)
         // The default registry offers every codec that the build compiles, zstd included.
         // The default policy compresses a reply of 1 KiB or more for a client that accepts gzip. The dispatcher turns it off per reply.
         .with_compression(CompressionRegistry::new().register(GzipProvider::default()));
-    // Interceptors cover GET and POST requests to every route: PHP, health, reflection and unknown paths.
+    // The chain applies to PHP, health, reflection and unknown RPC paths.
     for interceptor in server.interceptors {
         service = service.with_interceptor_arc(interceptor);
     }
@@ -201,13 +247,12 @@ mod tests {
             services: Vec::new(),
         });
         let inflight = Arc::new(AtomicUsize::new(0));
-        let dispatcher = PhpDispatcher {
+        let dispatcher = PhpDispatcher(Arc::new(Routes {
             schema,
             intake,
-            inflight: Arc::clone(&inflight),
             tracer: None,
             server_addr: None,
-        };
+        }));
         let service = ConnectRpcService::new(Chain(Router::new(), dispatcher));
         let (health_tx, health_rx) = watch::channel(Status::Serving);
         let serving = Serving {

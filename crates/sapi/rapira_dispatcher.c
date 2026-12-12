@@ -3,8 +3,6 @@
 // Rust functions. rapira_rs_receive and rapira_rs_try_receive return false with
 // a throw pending, except an empty tryReceive, which returns false with no
 // throw
-extern void rapira_rs_log_call(zend_string *message, zend_object *level,
-                               HashTable *context);
 extern bool rapira_rs_receive(int64_t timeout_us, zval *rv, bool *timed_out);
 extern bool rapira_rs_try_receive(zval *rv);
 extern void rapira_rs_dispatcher_counts(zend_long *pending, zend_long *active);
@@ -105,27 +103,6 @@ ZEND_FUNCTION(Rapira_handle_request) {
         zend_bailout();
     }
     RETURN_BOOL(action == RAPIRA_HANDLE_CONTINUE);
-}
-
-ZEND_FUNCTION(Rapira_log) {
-    zend_string *message = NULL;
-    zval *level = NULL;
-    HashTable *context = NULL;
-    ZEND_PARSE_PARAMETERS_START(1, 3)
-    Z_PARAM_STR(message)
-    Z_PARAM_OPTIONAL
-    // the log level is a PHP enum, so ZPP parses it as an object of that class
-    Z_PARAM_OBJECT_OF_CLASS(level, rapira_ce_log_level)
-    Z_PARAM_ARRAY_HT(context)
-    ZEND_PARSE_PARAMETERS_END();
-
-    rapira_rs_log_call(message, level ? Z_OBJ_P(level) : NULL, context);
-
-    // log() never throws, so drop an exception from a context jsonSerialize()
-    if (EG(exception) && !zend_is_unwind_exit(EG(exception)) &&
-        !zend_is_graceful_exit(EG(exception))) {
-        zend_clear_exception();
-    }
 }
 
 // The store also holds engine objects that PHP code never receives, such as

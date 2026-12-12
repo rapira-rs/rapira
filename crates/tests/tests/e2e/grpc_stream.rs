@@ -4,11 +4,13 @@ use std::time::Duration;
 
 use http::Method;
 use http_body_util::BodyExt;
+use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
 use serde_json::{Value, json};
 use tests::grpc::{Conn, Envelope, Fields, WATCH_PATH, Wire, envelope, envelopes, web_trailers};
 use tests::{fixture, poll, server_log};
 
 use crate::harness::{Server, Spawn, exited, listen, plugin_error, signal, stop};
+use crate::otel_collector::{CollectorProto, MockCollector, attrs_map, find_spans, wait_spans};
 
 const DISCARDED: &str = "Rapira\\Exception\\WorkDiscardedException";
 
@@ -680,6 +682,7 @@ async fn a_message_that_does_not_transcode_ends_a_json_stream() {
         )
         .await
         .unwrap();
+    drop(conn);
 
     assert_eq!(got.status, 200, "{got:?}");
     let mut all = envelopes(&got.body);
@@ -718,7 +721,15 @@ async fn a_passed_deadline_ends_the_stream() {
         },
     ];
 
-    let srv = stream_worker();
+    let collector = MockCollector::start(CollectorProto::Http);
+    let srv = Spawn::grpc(fixture("grpc/stream-worker.php"))
+        .env("OTEL_BSP_SCHEDULE_DELAY", "100")
+        .toml(&format!(
+            "[otel]\nendpoint = \"http://{}\"\n",
+            collector.addr
+        ))
+        .json_log()
+        .spawn();
     let log = srv.log_file();
     for case in cases {
         let before = server_log::app_contexts(&log, "returned").len();
@@ -758,6 +769,15 @@ async fn a_passed_deadline_ends_the_stream() {
             vec![DISCARDED; before + 1],
             "{}",
             case.name
+        );
+    }
+    let exports = wait_spans(&srv, &collector, 2);
+    let spans = find_spans(&exports, WATCH_PATH.trim_start_matches('/'));
+    assert_eq!(spans.len(), 2);
+    for (_, _, span) in spans {
+        assert_eq!(
+            attrs_map(&span.attributes).get("rpc.response.status_code"),
+            Some(&ProtoValue::StringValue("DEADLINE_EXCEEDED".to_owned()))
         );
     }
     stop(srv).await;
@@ -893,7 +913,15 @@ async fn a_passed_deadline_closes_the_call_when_the_client_does_not_read() {
             .expect("the next-yield record");
     let expired: Value =
         serde_json::from_str(&server_log::wait_app_record(&log, "expired")).unwrap();
-    assert_eq!(expired, json!({ "finalized": true, "cancelled": true }));
+    assert_eq!(
+        expired,
+        json!({
+            "finalized": true,
+            "cancelled": true,
+            "addBinaryHeader": "Rapira\\Exception\\AlreadyFinalizedError",
+            "addBinaryTrailer": "Rapira\\Exception\\AlreadyFinalizedError",
+        })
+    );
     let next: Value = serde_json::from_str(&next).unwrap();
     assert_eq!(next, json!({ "result": DISCARDED }));
 

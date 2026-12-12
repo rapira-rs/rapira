@@ -1,20 +1,47 @@
 <?php
-// display_errors=Off keeps fatal text out of the stream, so the observable outcome is the 500 head committed by the recycle path
+
 ini_set('display_errors', '0');
-class Counter { public static int $n = 0; }
+
+class Counter
+{
+    public static int $n = 0;
+}
+
 $handler = static function (): void {
     Counter::$n++;
-    if (($_GET['boom'] ?? '') === '1') {
-        ob_start(static function ($buf, $phase) {
-            trigger_error('fatal in flush', E_USER_ERROR); // bails out of php_output_end_all
+    $failure = $_GET['boom'] ?? '';
+    if ($failure !== '') {
+        if ($failure === 'stream') {
+            echo 'part';
+        }
+        ob_start(static function () use ($failure) {
+            if ($failure === 'fatal') {
+                trigger_error('fatal in flush', E_USER_ERROR);
+            }
+            if ($failure === 'exit') {
+                exit(0);
+            }
+            throw new RuntimeException('exception in flush');
         });
         echo 'buffered';
-        \rapira_finish_request();   // the flush runs the ob handler, which causes the fatal error
-        echo 'resumed-after-fatal'; // must never run, because the bailout ends the unit
+        if ($failure === 'implicit') {
+            return;
+        }
+        try {
+            \rapira_finish_request();
+        } catch (Throwable) {
+            // A failed flush must stop this handler even inside a try block.
+        }
+        \Rapira\log('resumed-after-fatal');
         return;
     }
     header('Content-Type: text/plain');
     echo 'ok counter=' . Counter::$n;
 };
-while (\Rapira\handle_request($handler)) {
+
+if (\Rapira\get_mode() === \Rapira\Mode::Classic) {
+    $handler();
+} else {
+    while (\Rapira\handle_request($handler)) {
+    }
 }

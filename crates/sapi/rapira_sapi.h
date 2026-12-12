@@ -30,10 +30,9 @@
 #define RAPIRA_VERSION "0.0.0-dev"
 #endif
 
-// array_init_size, smart_str_free and zend_array_is_list need C wrappers for
+// array_init_size and zend_array_is_list need C wrappers for
 // Rust.
 void rapira_array_init(zval *zv, uint32_t size);
-void rapira_smart_str_free(smart_str *s);
 bool rapira_array_is_list(HashTable *ht);
 // ZVAL_OBJ_COPY is a macro; the shim looks up the case called name in the enum
 // class ce and writes it into dst with a new reference
@@ -178,7 +177,8 @@ bool rapira_cli_execute_script(const char *script_path);
 
 // rust glue
 // the seal of the current CGI reply (worker.rs)
-extern void rapira_rs_finish_response(void);
+extern void rapira_rs_finish_response(bool flush_failed);
+bool rapira_flush_failed(void);
 // Drops the putenv() writes of the PHP request (env.rs).
 extern void rapira_rs_env_clear(void);
 // The SAPI getenv callback (rapira_env.c). PHP reads it for ${NAME} in INI

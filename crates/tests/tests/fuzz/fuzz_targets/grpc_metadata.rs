@@ -1,11 +1,11 @@
-//! Checks the conversion of request headers to `Context::$metadata` of a gRPC call. The input is one `name:value` field per line.
-//! The target gets the expected metadata from the contract and the gRPC spec, and compares it with the metadata from rapira.
+//! Check request metadata and the field rules for response headers and trailers.
+//! The input has one `name:value` field per line.
 
 #![no_main]
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
-use rapira_grpc::call::{MetadataField, context_metadata};
+use rapira_grpc::call::{MetadataField, context_metadata, validate_response_field};
 
 /// The transport-reserved names of `Context::$metadata`: https://github.com/rapira-rs/contract/blob/master/src/Grpc/Call/Context.php
 const RESERVED_PREFIXES: [&str; 4] = ["grpc-", "connect-", "content-", "trailer-"];
@@ -21,12 +21,39 @@ const RESERVED_NAMES: [&str; 9] = [
     "accept-encoding",
 ];
 
+fn reserved(name: &str) -> bool {
+    RESERVED_PREFIXES.iter().any(|p| name.starts_with(p)) || RESERVED_NAMES.contains(&name)
+}
+
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
+    // ResponseMetadata checks raw PHP bytes before it checks the call state.
+    for line in data.split(|&b| b == b'\n') {
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        let value = &line[colon + 1..];
+        let field = http::HeaderName::from_bytes(name).ok().filter(|n| {
+            !reserved(n.as_str())
+                && name
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b))
+        });
+        for binary in [false, true] {
+            let want = field.as_ref().filter(|n| {
+                binary == n.as_str().ends_with("-bin")
+                    && (binary || value.iter().all(|b| (0x20..=0x7e).contains(b)))
+            });
+            let got = validate_response_field(binary, name, value);
+            assert_eq!(got.as_ref().ok(), want);
+        }
+    }
+
     let headers = rapira_fuzz::header_map(data);
     let mut want = Vec::new();
     for name in headers.keys() {
         let n = name.as_str();
-        if RESERVED_PREFIXES.iter().any(|p| n.starts_with(p)) || RESERVED_NAMES.contains(&n) {
+        if reserved(n) {
             continue;
         }
         let mut values = Vec::new();

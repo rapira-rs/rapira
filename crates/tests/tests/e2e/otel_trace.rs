@@ -366,7 +366,9 @@ fn otel_grpc_trace_continuity_streaming_errors_and_health() {
         .spawn();
     let addr = srv.grpc.clone().expect("grpc listener");
 
-    let rt = tokio::runtime::Builder::new_current_thread()
+    // Let the client close its connections while the test waits for the server to stop.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
         .expect("tokio runtime");

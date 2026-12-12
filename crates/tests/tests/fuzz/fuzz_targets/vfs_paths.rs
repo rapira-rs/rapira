@@ -108,6 +108,15 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         return;
     };
 
+    let portable = !raw.contains(['\0', '\\'])
+        && raw
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."));
+    assert_eq!(
+        rapira_bundle::validate_relative_path(raw).ok(),
+        portable.then_some(raw)
+    );
+
     let vfs = fixture_vfs();
     let cwd = match ctrl & 3 {
         0 => None,

@@ -161,6 +161,26 @@ fn php_child_processes_inherit_no_socket() {
     );
 }
 
+/// A listener must preserve an existing file or symlink at its configured path.
+#[test]
+fn unix_listener_refuses_non_socket_paths() -> anyhow::Result<()> {
+    let dir = scratch_dir();
+    let file = dir.join("data");
+    let link = dir.join("link");
+    std::fs::write(&file, "keep")?;
+    std::os::unix::fs::symlink(&file, &link)?;
+    for path in [&file, &link] {
+        let Exited { status, log } = Spawn::http(Mode::Dispatcher, fixture_path(ECHO))
+            .http_listen(ListenAddr::Unix(path.clone()))
+            .boot_failure();
+        assert!(!status.success(), "{status:?}\n{log}");
+        assert!(log.contains("not a socket"), "{log}");
+        assert_eq!(std::fs::read_to_string(&file)?, "keep");
+        assert_eq!(std::fs::read_link(&link)?, file);
+    }
+    Ok(())
+}
+
 /// A second server refuses a live Unix socket. A new server can use the same path after a stop.
 #[test]
 fn unix_socket_file_mode_live_refusal_and_stale_reclaim() {

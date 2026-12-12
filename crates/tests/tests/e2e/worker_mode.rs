@@ -135,10 +135,16 @@ fn self_stopping_loop_recycles_and_serves_again() -> anyhow::Result<()> {
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.body_string(), "once");
     }
+    slot_line(&srv, "state=idle handled=2 errors=0 recycles=2 ");
     srv.stop();
 
     let turns = server_log::app_contexts(&srv.log_file(), "one-turn-done").len();
     assert_eq!(turns, 3, "each bootstrap must run the script to completion");
+    let pulls = server_log::app_results(&srv.log_file(), "shutdown-pull");
+    assert_eq!(
+        pulls, ["false"; 3],
+        "shutdown must leave work for the next app"
+    );
     Ok(())
 }
 

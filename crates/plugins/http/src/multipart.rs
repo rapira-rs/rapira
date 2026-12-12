@@ -1,8 +1,11 @@
 //! The multipart/form-data parser for dispatcher mode and the process spool directory. https://www.rfc-editor.org/rfc/rfc2046#section-5.1.1
 
+use anyhow::Context as _;
 use std::borrow::Cow;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write};
 use std::ops::Range;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use http::StatusCode;
@@ -187,28 +190,42 @@ pub struct Limits {
 
 pub(crate) struct SpoolDir {
     dir: PathBuf,
-    _lock: Option<std::fs::File>,
+    _lock: File,
     _cleanup: rapira_sapi::exit::CleanupGuard,
 }
 
 impl SpoolDir {
     /// Removes stale directories and sets `limits.dir` to the new process spool directory.
     pub(crate) fn prepare(limits: &mut Limits) -> anyhow::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        sweep_spool_dirs(&limits.dir);
-        let dir = limits
-            .dir
-            .join(format!("rapira-spool-{}", std::process::id()));
-        // The OS can reuse the pid of a process that left its directory behind.
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| anyhow::anyhow!("creating spool dir {}: {e}", dir.display()))?;
-        // A shared lock keeps systemd-tmpfiles from removing the directory. https://www.freedesktop.org/software/systemd/man/latest/tmpfiles.d.html#Age
-        let lock = std::fs::File::open(&dir)
-            .ok()
-            .filter(|f| f.lock_shared().is_ok());
+        let base = &limits.dir;
+        fs::create_dir_all(base)
+            .with_context(|| format!("creating http.uploads.dir {}", base.display()))?;
+        sweep_spool_dirs(base);
+        // Containers can share this directory and have the same PID.
+        let name = format!("rapira-spool-{}", std::process::id());
+        let mut dir = base.join(&name);
+        let mut suffix = 0;
+        loop {
+            match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => break,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    suffix += 1;
+                    dir = base.join(format!("{name}-{suffix}"));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("creating spool dir {}", dir.display()));
+                }
+            }
+        }
+        // Keep the lock until the last cleanup. A sweep in another PID namespace cannot rely on kill(pid, 0).
+        let lock = File::open(&dir)?;
+        lock.try_lock_shared()
+            .with_context(|| format!("locking spool dir {}", dir.display()))?;
+        anyhow::ensure!(
+            same_directory(&lock, &dir),
+            "spool dir {} changed during startup",
+            dir.display()
+        );
         limits.dir.clone_from(&dir);
         let cleanup_dir = dir.clone();
         let cleanup = rapira_sapi::exit::register(move || {
@@ -230,35 +247,54 @@ impl Drop for SpoolDir {
     }
 }
 
-/// kill(pid, 0) checks that the process exists and sends no signal. ESRCH means that the owner is gone, and EPERM means that it runs under another uid. https://man7.org/linux/man-pages/man2/kill.2.html
-fn spool_dir_reclaimable(name: &str) -> bool {
-    let Some(pid) = name
-        .strip_prefix("rapira-spool-")
-        .and_then(|p| p.parse::<i32>().ok())
-        .filter(|&p| p > 0)
-    else {
+fn same_directory(lock: &File, path: &Path) -> bool {
+    let (Ok(open), Ok(entry)) = (lock.metadata(), fs::symlink_metadata(path)) else {
         return false;
     };
-    let gone = unsafe { libc::kill(pid, 0) } == -1;
-    gone && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    entry.is_dir() && open.ino() == entry.ino() && open.dev() == entry.dev()
 }
 
-/// Removes the spool dirs under `base` whose process is gone.
+fn spool_dir_reclaimable(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("rapira-spool-") else {
+        return false;
+    };
+    let pid = match rest.split_once('-') {
+        Some((pid, suffix)) if suffix.parse::<u32>().is_ok_and(|n| n > 0) => pid,
+        Some(_) => return false,
+        None => rest,
+    };
+    let Ok(pid) = pid.parse::<i32>() else {
+        return false;
+    };
+    // A restart in a container can reuse the previous PID. The lock still protects a live owner.
+    if pid as u32 == std::process::id() {
+        return true;
+    }
+    // SAFETY: Signal zero only checks whether this PID exists.
+    pid > 0
+        && unsafe { libc::kill(pid, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 fn sweep_spool_dirs(base: &Path) {
-    match std::fs::read_dir(base) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                if !spool_dir_reclaimable(&entry.file_name().to_string_lossy()) {
-                    continue;
-                }
-                let path = entry.path();
-                if let Err(e) = std::fs::remove_dir_all(&path) {
-                    tracing::warn!(target: "rapira", "sweeping spool dir {}: {e}", path.display());
-                }
-            }
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !spool_dir_reclaimable(&entry.file_name().to_string_lossy())
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
         }
-        Err(e) => {
-            tracing::warn!(target: "rapira", "listing {} for the spool sweep: {e}", base.display());
+        let path = entry.path();
+        let Ok(lock) = File::open(&path) else {
+            continue;
+        };
+        if lock.try_lock().is_ok()
+            && same_directory(&lock, &path)
+            && let Err(e) = fs::remove_dir_all(&path)
+        {
+            tracing::warn!(target: "rapira", "sweeping spool dir {}: {e}", path.display());
         }
     }
 }
@@ -388,8 +424,8 @@ enum Sink {
 
 /// Parses a body while the transport delivers it. `feed` takes the body bytes in order, in pieces of any size, and `finish` ends the body. A file part goes to its spool file piece by piece, so the parser never holds the body.
 /// https://www.rfc-editor.org/rfc/rfc7578
-pub struct Parser<'a> {
-    limits: Cow<'a, Limits>,
+pub struct Parser {
+    limits: Limits,
     /// Finds `--boundary`.
     finder: memmem::Finder<'static>,
     state: State,
@@ -407,22 +443,8 @@ pub struct Parser<'a> {
     files: Vec<UploadedFile>,
 }
 
-impl<'a> Parser<'a> {
-    /// Creates a streaming multipart parser, optionally pre-reserving flat arena storage from a `Content-Length` hint.
-    pub fn new(boundary: &[u8], limits: &'a Limits, size_hint: Option<usize>) -> Self {
-        Self::with_limits(boundary, Cow::Borrowed(limits), size_hint)
-    }
-
-    /// Creates an owned `'static` parser suitable for running on a blocking worker thread.
-    pub(crate) fn new_owned(
-        boundary: &[u8],
-        limits: Limits,
-        size_hint: Option<usize>,
-    ) -> Parser<'static> {
-        Parser::with_limits(boundary, Cow::Owned(limits), size_hint)
-    }
-
-    fn with_limits(boundary: &[u8], limits: Cow<'a, Limits>, size_hint: Option<usize>) -> Self {
+impl Parser {
+    pub fn new(boundary: &[u8], limits: Limits, size_hint: Option<usize>) -> Self {
         let delimiter = [b"--".as_slice(), boundary].concat();
         // Pre-reserve only for medium form bodies (<= 64 KiB); larger bodies are often spooled files where arena.bytes stays tiny.
         let (bytes_cap, part_cap) = match size_hint {
@@ -496,7 +518,7 @@ impl<'a> Parser<'a> {
                         &mut self.sink,
                         &mut self.arena,
                         &mut self.fields,
-                        self.limits.as_ref(),
+                        &self.limits,
                         self.files.len(),
                         &bytes[..end],
                     );
@@ -530,7 +552,7 @@ impl<'a> Parser<'a> {
                     &mut self.sink,
                     &mut self.arena,
                     &mut self.fields,
-                    self.limits.as_ref(),
+                    &self.limits,
                     self.files.len(),
                     &self.head,
                 );
@@ -1064,6 +1086,14 @@ fn spool(dir: &Path) -> std::io::Result<(std::fs::File, SpooledFile)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_restart_can_reclaim_the_same_pid_under_lock() {
+        let name = format!("rapira-spool-{}", std::process::id());
+        assert!(spool_dir_reclaimable(&name));
+        assert!(spool_dir_reclaimable(&format!("{name}-1")));
+        assert!(!spool_dir_reclaimable(&format!("{name}-other")));
+    }
+
     #[derive(Debug, PartialEq)]
     struct HeaderValues {
         name: String,
@@ -1094,7 +1124,7 @@ mod tests {
         boundary: &[u8],
         limits: &Limits,
     ) -> Result<MultipartBody, StatusCode> {
-        let mut parser = Parser::new(boundary, limits, None);
+        let mut parser = Parser::new(boundary, limits.clone(), None);
         for piece in pieces {
             parser.feed(piece)?;
         }

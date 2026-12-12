@@ -22,12 +22,23 @@ void rapira_set_cli_mode(bool enabled) { rapira_cli_mode = enabled; }
 // True while rapira_run_handler runs the handler and its shutdown functions.
 ZEND_TLS bool rapira_in_handler = false;
 
+// PHP passes the original buffer to the SAPI when an output handler
+// throws. Keep those bytes and their headers out of the explicit flush.
+ZEND_TLS bool rapira_finishing = false;
+
+bool rapira_flush_failed(void) {
+    return rapira_finishing && EG(exception) != NULL;
+}
+
 // php_handle_aborted_connection (main.c:2722) longjmps past Rust's
 // catch_unwind. In worker mode a bailout runs the boot again, so the abort ends
 // only the unit. The handler stops as on exit(), and the teardown drops the
 // output.
 extern size_t rapira_rs_ub_write(const char *str, size_t len, bool *aborted);
 size_t rapira_ub_write(const char *str, size_t len) {
+    if (rapira_flush_failed()) {
+        return len;
+    }
     bool aborted = false;
     size_t written = rapira_rs_ub_write(str, len, &aborted);
     if (aborted && rapira_current_mode() != RAPIRA_MODE_WORKER) {
@@ -55,6 +66,8 @@ size_t rapira_ub_write(const char *str, size_t len) {
     }                                                                          \
     zend_end_try()
 
+static bool rapira_report_uncaught(bool call_handler);
+
 PHP_FUNCTION(rapira_finish_request) {
     ZEND_PARSE_PARAMETERS_NONE();
     if (rapira_current_mode() == RAPIRA_MODE_DISPATCHER) {
@@ -64,9 +77,33 @@ PHP_FUNCTION(rapira_finish_request) {
                   "mode; finalize the unit that receive() returned");
         RETURN_THROWS();
     }
-    php_output_end_all();
-    php_header(); // does nothing when SG(headers_sent) is true
-    rapira_rs_finish_response();
+    rapira_finishing = true;
+    zend_try {
+        php_output_end_all();
+        if (!EG(exception)) {
+            php_header();
+        }
+    }
+    zend_catch {
+        rapira_finishing = false;
+        rapira_rs_finish_response(true);
+        zend_bailout();
+    }
+    zend_end_try();
+    bool failed = rapira_flush_failed();
+    rapira_finishing = false;
+    rapira_rs_finish_response(failed);
+    if (failed) {
+        if (!zend_is_unwind_exit(EG(exception)) &&
+            !zend_is_graceful_exit(EG(exception))) {
+            rapira_report_uncaught(false);
+        }
+        // Let the VM release the handler frame and its arguments.
+        if (!EG(exception)) {
+            zend_throw_unwind_exit();
+        }
+        RETURN_THROWS();
+    }
     RETURN_TRUE;
 }
 
@@ -648,17 +685,22 @@ int rapira_request_teardown(void) {
     // the output is complete, so publish the response before the module and
     // SAPI teardown. One try covers both calls. After a flush bailout the head
     // stays unsent, and the seal commits the 500 head.
+    rapira_finishing = true;
     RAPIRA_GUARD(
         {
             php_output_end_all();
-            php_header();
+            if (!EG(exception)) {
+                php_header();
+            }
         },
         outcome, observed_base);
+    bool failed = rapira_flush_failed();
+    rapira_finishing = false;
     // the session write comes before the response, because a store without a
     // lock serves the old session to a request that starts when the response
     // arrives
     RAPIRA_GUARD(rapira_reset_session(), outcome, observed_base);
-    rapira_rs_finish_response();
+    rapira_rs_finish_response(failed || outcome == RAPIRA_BAILOUT);
     // the internal frame of handle_request is live, so a throw of the
     // teardown flush or of the save handler stays pending. It gets only the
     // fatal record. The record comes after the seal, so it does not cut a

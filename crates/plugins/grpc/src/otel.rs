@@ -14,7 +14,6 @@ use rapira_otel::opentelemetry_semantic_conventions::trace::{
 use rapira_sapi::Addr;
 
 /// Pre-formatted TCP listener endpoint cached once at startup for OTel span attributes.
-#[derive(Clone)]
 pub(crate) struct ServerEndpoint {
     pub(crate) addr: StringValue,
     pub(crate) port: i64,

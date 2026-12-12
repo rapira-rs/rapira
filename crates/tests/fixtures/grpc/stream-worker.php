@@ -186,17 +186,25 @@ function serve(ServerStreamingCall $call): void
             ]);
             return;
         case 'stall':
-            $call->respond((function () use ($call) {
+            $call->respond((function () use ($call, $md) {
                 // 8 MiB is more than the 5 MiB connection flow-control window of the test client, which is DEFAULT_CONN_WINDOW of the hyper 1.12 HTTP/2 client. So the connection takes no other message while the client does not read
                 yield str_repeat('x', 8 * 1024 * 1024);
                 // hyper takes this message from the body and holds it until the window has room, so it polls the body no more
                 yield reply('1');
                 // the deadline of the call passes during the sleep
                 usleep(600_000);
-                \Rapira\log('expired', context: [
+                $state = [
                     'finalized' => $call->isFinalized(),
                     'cancelled' => $call->isCancelled(),
-                ]);
+                ];
+                foreach (['addBinaryHeader', 'addBinaryTrailer'] as $method) {
+                    try {
+                        $md->$method('x-late-bin', "\xff");
+                    } catch (\Throwable $e) {
+                        $state[$method] = $e::class;
+                    }
+                }
+                \Rapira\log('expired', context: $state);
                 try {
                     yield reply('2');
                     $next = 'none';

@@ -10,7 +10,7 @@ final class Bomb implements \JsonSerializable
 }
 
 try {
-	\Rapira\log('bombed', \Rapira\LogLevel::Error, ['keep' => 'visible', 'bomb' => new Bomb()]);
+	\Rapira\log('bombed', \Rapira\LogLevel::Error, ['bomb' => new Bomb(), 'keep' => 'visible']);
 	echo 'logged';
 } catch (\Throwable $e) {
 	echo 'escaped:', $e->getMessage();
