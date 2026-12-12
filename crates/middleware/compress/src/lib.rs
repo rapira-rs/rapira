@@ -1,8 +1,8 @@
 //! Push-based HTTP response compression middleware (`gzip` and `zstd`).
 //!
-//! Phase 1 parses `Accept-Encoding` synchronously on the IO shard.
-//! Phase 2 inspects status, headers, MIME type, and known body size on the IO shard.
-//! Phase 3 encodes body slices on the IO shard, or on the blocking pool for large complete bodies, before direct socket writes.
+//! The request hook parses `Accept-Encoding`. The response hook checks the
+//! status, headers, MIME type and body size. The connection task encodes each
+//! chunk. It sends large complete bodies to the blocking pool for compression.
 
 mod config;
 
@@ -68,7 +68,11 @@ impl Middleware for Compress {
         {
             return None;
         }
-        if head.headers.contains_key(&CONTENT_ENCODING) || head.headers.contains_key(&CONTENT_RANGE)
+        if head.no_transform
+            || head.headers.contains_key(&CONTENT_ENCODING)
+            || head.headers.contains_key(&CONTENT_RANGE)
+            || head.headers.contains_key("content-digest")
+            || head.headers.contains_key("repr-digest")
         {
             return None;
         }
@@ -87,6 +91,7 @@ impl Middleware for Compress {
         }
         let known_len = head
             .known_len
+            .or(head.omitted_len)
             .or_else(|| rep_meta.and_then(|m| m.known_len));
         if known_len.is_some_and(|len| len == 0 || len < self.settings.min_size) {
             return None;
@@ -97,7 +102,10 @@ impl Middleware for Compress {
         ensure_vary_accept_encoding(head);
 
         let enc = *extensions.get::<Encoding>()?;
-        if is_not_modified {
+        // PHP can discard a HEAD body before it reaches the host. Without a size,
+        // the host cannot select the coding that GET would use.
+        // https://www.rfc-editor.org/rfc/rfc9110#section-9.3.2
+        if is_not_modified || (is_head && known_len.is_none()) {
             weaken_etag(head);
             return None;
         }

@@ -298,6 +298,31 @@ fn cached_static_files_revalidate_over_the_wire() {
         text.ends_with("\r\n\r\n"),
         "a HEAD response has no body: {text}"
     );
+    struct HeadRange {
+        name: &'static str,
+        range: &'static str,
+    }
+    for case in [
+        HeadRange {
+            name: "partial",
+            range: "bytes=0-3",
+        },
+        HeadRange {
+            name: "past the end",
+            range: "bytes=15-",
+        },
+    ] {
+        let req = format!(
+            "HEAD /app.css HTTP/1.1\r\nHost: localhost\r\nRange: {}\r\nConnection: close\r\n\r\n",
+            case.range
+        );
+        let raw = http_raw_bytes(srv.addr, req.as_bytes(), T).expect(case.name);
+        assert_eq!(split_response(&raw).status, 200, "{}", case.name);
+        assert_eq!(head_field(&raw, "content-range"), "", "{}", case.name);
+        assert_eq!(head_field(&raw, "content-length"), "15", "{}", case.name);
+        assert_eq!(head_field(&raw, "etag"), etag, "{}", case.name);
+        assert!(split_response(&raw).body.is_empty(), "{}", case.name);
+    }
 
     // The new file has a different length and a different mtime. Either one causes the
     // reload.
@@ -516,7 +541,7 @@ fn static_files_route_each_request_over_the_wire() {
         assert_eq!(body, case.body, "{}", case.name);
     }
 
-    // A HEAD with a NUL byte fails in the file-name arm. A GET answers 404 inside ServeDir.
+    // A NUL byte in the file name sends HEAD to PHP too.
     let raw = http_raw_bytes(
         srv.addr,
         b"HEAD /a%00.css HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
@@ -566,9 +591,8 @@ fn static_files_route_each_request_over_the_wire() {
     assert_eq!(head_field(&raw, "content-range"), "bytes */10");
     assert_eq!(head_field(&raw, "x-rapira-target"), "");
 
-    // ServeDir sends no multipart/byteranges, so it ignores a Range with two ranges and sends
-    // the whole file. "A server MAY ignore the Range header field" (RFC 9110 section 14.2,
-    // https://www.rfc-editor.org/rfc/rfc9110#section-14.2).
+    // The server sends the whole file for a request with more than one range.
+    // https://www.rfc-editor.org/rfc/rfc9110#section-14.2
     let raw =
         http_get_raw(srv.addr, "/data.bin", &[("Range", "bytes=0-1,3-4")], T).expect("multi-range");
     assert_eq!(
@@ -581,6 +605,34 @@ fn static_files_route_each_request_over_the_wire() {
         String::from_utf8_lossy(&raw)
     );
     assert_eq!(head_field(&raw, "content-range"), "");
+
+    // RFC 9110 section 14.2: ignore an unknown range unit and send the full representation.
+    let raw = http_get_raw(srv.addr, "/data.bin", &[("Range", "items=0-5")], T)
+        .expect("unknown range unit");
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 200,
+            body: &b"abcdefghij"[..]
+        },
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert_eq!(head_field(&raw, "content-range"), "");
+
+    // RFC 9110 section 14.1: range units are case-insensitive.
+    let raw = http_get_raw(srv.addr, "/data.bin", &[("Range", "BYTES=0-3")], T)
+        .expect("uppercase range unit");
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 206,
+            body: &b"abcd"[..]
+        },
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert_eq!(head_field(&raw, "content-range"), "bytes 0-3/10");
 
     let raw = http_get_raw(srv.addr, "/loop.css", &[], T).expect("GET /loop.css");
     assert_eq!(
@@ -820,6 +872,20 @@ fn cached_entries_answer_until_they_go_stale() {
     // A file over the 256 KiB cap gets no entry.
     let raw = get("/big.bin", &[]);
     assert_eq!(head_field(&raw, "content-length"), "262145");
+    assert_eq!(head_field(&raw, "etag"), "");
+    let resumed = get(
+        "/big.bin",
+        &[("If-Range", "\"old\""), ("Range", "bytes=10-")],
+    );
+    assert_eq!(split_response(&resumed).status, 200);
+    assert_eq!(split_response(&resumed).body, big.as_bytes());
+    let range = get("/big.bin", &[("Range", "bytes=131072-131079")]);
+    assert_eq!(split_response(&range).status, 206);
+    assert_eq!(
+        head_field(&range, "content-range"),
+        "bytes 131072-131079/262145"
+    );
+    assert_eq!(split_response(&range).body, b"xxxxxxxx");
     assert_eq!(
         split_response(&raw),
         StatusBody {
@@ -877,16 +943,19 @@ fn cached_entries_answer_until_they_go_stale() {
     assert_eq!(head_field(&inside, "etag"), rewrite_etag);
     assert_eq!(split_response(&inside).body, b"aaaaaa");
 
-    // Both writes keep the mtime. Only the length shows the difference.
+    // Both writes keep the mtime and change the length.
     let resize = root.join("resize.css");
     write_at(&resize, "aaaaaa", 1_000_000);
     assert_eq!(split_response(&get("/resize.css", &[])).body, b"aaaaaa");
     write_at(&resize, "aaaaaaaaa", 1_000_000);
 
-    // A rename puts a new file in place with the same mtime and the same length. Only the inode shows the difference.
+    // A rename puts a new inode in place with the same mtime and the same length.
     let swap = root.join("swap.css");
     write_at(&swap, "aaaaaa", 1_000_000);
-    assert_eq!(split_response(&get("/swap.css", &[])).body, b"aaaaaa");
+    let first = get("/swap.css", &[]);
+    let old = head_field(&first, "etag");
+    assert!(!old.is_empty());
+    assert_eq!(split_response(&first).body, b"aaaaaa");
     let staged = root.join("swap.css.new");
     write_at(&staged, "bbbbbb", 1_000_000);
     std::fs::rename(&staged, &swap).expect("rename over swap.css");
@@ -916,7 +985,37 @@ fn cached_entries_answer_until_they_go_stale() {
     assert_eq!(head_field(&after, "content-length"), "9");
     assert_eq!(split_response(&after).body, b"aaaaaaaaa");
 
-    assert_eq!(split_response(&get("/swap.css", &[])).body, b"bbbbbb");
+    let after = get("/swap.css", &[]);
+    assert_eq!(split_response(&after).body, b"bbbbbb");
+    let current = head_field(&after, "etag");
+    assert_ne!(current, old);
+    assert_eq!(head_field(&head("/swap.css"), "etag"), current);
+    let stale = get(
+        "/swap.css",
+        &[
+            ("If-None-Match", &old),
+            ("If-Modified-Since", &head_field(&first, "last-modified")),
+        ],
+    );
+    assert_eq!(
+        split_response(&stale),
+        StatusBody {
+            status: 200,
+            body: &b"bbbbbb"[..]
+        }
+    );
+    let resumed = get("/swap.css", &[("If-Range", &old), ("Range", "bytes=3-")]);
+    assert_eq!(
+        split_response(&resumed),
+        StatusBody {
+            status: 200,
+            body: &b"bbbbbb"[..]
+        }
+    );
+    assert_eq!(
+        split_response(&get("/swap.css", &[("If-Match", &old)])).status,
+        412
+    );
 
     // A HEAD revalidation reads only the metadata. The cached body must stay after it, so the
     // GET after the delete still answers from memory.

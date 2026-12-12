@@ -118,7 +118,7 @@ fn unzstd(data: &[u8]) -> Vec<u8> {
     zstd::stream::decode_all(data).expect("valid zstd stream")
 }
 
-/// Phase-2 and Phase-3 compression runs inline for one-shot, streaming, and sendFile PHP responses.
+/// The dispatcher can append a file slice after any non-final write.
 #[test]
 fn compress_middleware_negotiates_and_encodes_php_responses() {
     let srv = Spawn::http(Mode::Dispatcher, fixture_path("compress/worker.php"))
@@ -271,6 +271,76 @@ fn compress_middleware_negotiates_and_encodes_php_responses() {
     assert_eq!(resp.header("content-encoding").as_deref(), Some("zstd"));
     assert_eq!(resp.header("vary").as_deref(), Some("Accept-Encoding"));
     assert_eq!(String::from_utf8_lossy(&unzstd(&resp.body)), file_contents);
+
+    struct Slice {
+        name: &'static str,
+        target: &'static str,
+        suffix: &'static str,
+    }
+    for case in [
+        Slice {
+            name: "one write",
+            target: "/?case=slice",
+            suffix: "",
+        },
+        Slice {
+            name: "non-final slice",
+            target: "/?case=slice&suffix",
+            suffix: "suffix",
+        },
+    ] {
+        let resp = send(
+            srv.addr,
+            Method::GET,
+            case.target,
+            &[
+                ("Accept-Encoding", "gzip"),
+                ("X-Path", &file_path.display().to_string()),
+            ],
+        );
+        assert_eq!(resp.status(), 200, "{}", case.name);
+        assert_eq!(resp.header("content-encoding"), None, "{}", case.name);
+        let expected = format!("{}{}", &file_contents[100..2148], case.suffix);
+        assert_eq!(resp.body, expected.as_bytes(), "{}", case.name);
+    }
+}
+
+#[test]
+fn compression_preserves_the_bytes_that_php_hashed() {
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("compress/worker.php"))
+        .http_extra("middleware = [\"compress\"]")
+        .spawn();
+    struct Case {
+        name: &'static str,
+        encoding: &'static str,
+    }
+    for case in [
+        Case {
+            name: "content-digest",
+            encoding: "gzip",
+        },
+        Case {
+            name: "repr-digest",
+            encoding: "zstd",
+        },
+    ] {
+        let resp = send(
+            srv.addr,
+            Method::GET,
+            &format!("/?case={}", case.name),
+            &[("Accept-Encoding", case.encoding)],
+        );
+        assert_eq!(resp.status(), 200, "{}", case.name);
+        assert_eq!(resp.header("content-encoding"), None, "{}", case.name);
+        assert_eq!(resp.body, vec![b'D'; 4096], "{}", case.name);
+        // SHA-256 of the 4096 bytes above.
+        assert_eq!(
+            resp.header(case.name).as_deref(),
+            Some("sha-256=:Jn5dK7QhOL3yPMtfveoJOFFp3kxob3wSA0zNe7DGiZ0=:"),
+            "{}",
+            case.name
+        );
+    }
 }
 
 /// Onion order applies outer `compress` to inner `static` hits, while `static` outer to `compress` serves static hits uncompressed.
@@ -358,6 +428,43 @@ fn compress_and_static_follow_config_onion_order() {
     }
 }
 
+#[test]
+fn worker_head_omits_the_coding_when_php_discards_the_body() {
+    let srv = Spawn::http(Mode::Worker, tests::fixture("worker/hello-worker.php"))
+        .http_extra("middleware = [\"compress\"]\n[http.compress]\nmin_size = 64")
+        .spawn();
+    let headers = [("Accept-Encoding", "gzip")];
+    struct Case {
+        name: &'static str,
+        target: String,
+        encoding: Option<&'static str>,
+    }
+    for case in [
+        Case {
+            name: "short",
+            target: "/".into(),
+            encoding: None,
+        },
+        Case {
+            name: "long",
+            target: format!("/?q={}", "a".repeat(256)),
+            encoding: Some("gzip"),
+        },
+    ] {
+        let get = send(srv.addr, Method::GET, &case.target, &headers);
+        let head = send_raw_no_body(srv.addr, Method::HEAD, &case.target, &headers);
+        assert_eq!(
+            get.header("content-encoding").as_deref(),
+            case.encoding,
+            "{}",
+            case.name
+        );
+        assert_eq!(head.header("content-encoding"), None, "{}", case.name);
+        assert_eq!(head.header("content-length"), None, "{}", case.name);
+        assert!(head.body.is_empty(), "{}", case.name);
+    }
+}
+
 /// HEAD responses apply compression headers using the representation length and omit the uncompressed Content-Length.
 #[test]
 fn compress_middleware_handles_head_without_uncompressed_content_length() {
@@ -379,8 +486,18 @@ fn compress_middleware_handles_head_without_uncompressed_content_length() {
         want_encoding: Option<&'static str>,
         want_content_length: Option<&'static str>,
         want_etag: Option<&'static str>,
+        match_get: bool,
     }
     let cases = [
+        Case {
+            name: "HEAD uses the size of the omitted body for min_size",
+            target: "/?case=small",
+            accept: Some("gzip"),
+            want_encoding: None,
+            want_content_length: None,
+            want_etag: None,
+            match_get: true,
+        },
         Case {
             name: "HEAD on PHP response with gzip removes uncompressed content-length",
             target: "/?case=head_cl",
@@ -388,6 +505,7 @@ fn compress_middleware_handles_head_without_uncompressed_content_length() {
             want_encoding: Some("gzip"),
             want_content_length: None,
             want_etag: Some("W/\"v1\""),
+            match_get: false,
         },
         Case {
             name: "HEAD on static file with zstd uses file length and omits uncompressed content-length",
@@ -396,6 +514,7 @@ fn compress_middleware_handles_head_without_uncompressed_content_length() {
             want_encoding: Some("zstd"),
             want_content_length: None,
             want_etag: None,
+            match_get: false,
         },
         Case {
             name: "HEAD without Accept-Encoding keeps uncompressed content-length",
@@ -404,6 +523,7 @@ fn compress_middleware_handles_head_without_uncompressed_content_length() {
             want_encoding: None,
             want_content_length: Some("2500"),
             want_etag: Some("\"v1\""),
+            match_get: false,
         },
     ];
 
@@ -413,6 +533,14 @@ fn compress_middleware_handles_head_without_uncompressed_content_length() {
             .map(|v| vec![("Accept-Encoding", v)])
             .unwrap_or_default();
         let resp = send_raw_no_body(srv.addr, Method::HEAD, case.target, &headers);
+        if case.match_get {
+            let get = send(srv.addr, Method::GET, case.target, &headers);
+            assert_eq!(
+                get.header("content-encoding").as_deref(),
+                resp.header("content-encoding")
+            );
+            assert_eq!(get.header("vary").as_deref(), resp.header("vary"));
+        }
         assert_eq!(resp.status, 200, "{}\n{}", case.name, diagnostics(&srv));
         assert!(
             resp.body.is_empty(),

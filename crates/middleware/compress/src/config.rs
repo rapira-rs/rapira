@@ -12,7 +12,7 @@ pub struct Section {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Minimum known body size in bytes to compress. Streaming responses with unknown length compress.
+    /// Minimum size in bytes when the response length is known.
     pub min_size: u64,
     /// Gzip compression level (1..=9).
     pub gzip_level: u32,

@@ -268,7 +268,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tracing",
  "wasm-bindgen-futures",
  "zstd 0.13.6",
@@ -1577,13 +1577,16 @@ dependencies = [
  "bytes",
  "http",
  "httparse",
+ "httpdate",
  "libfuzzer-sys",
  "rapira_bundle",
+ "rapira_compress",
  "rapira_grpc",
  "rapira_http",
  "rapira_http_middleware",
  "rapira_otel",
  "rapira_sapi",
+ "rapira_static_files",
  "serde_json",
 ]
 
@@ -1727,16 +1730,20 @@ name = "rapira_static_files"
 version = "0.11.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "bytes",
  "http",
- "http-body",
+ "http-range-header",
+ "httpdate",
+ "mime_guess",
  "percent-encoding",
  "rapira_bundle",
  "rapira_config",
  "rapira_http_middleware",
  "serde",
+ "sha2",
  "tokio",
- "tower-http 0.7.1",
+ "tokio-util",
  "tracing",
 ]
 
@@ -1799,7 +1806,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -2350,31 +2357,6 @@ dependencies = [
  "tower-service",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
-dependencies = [
- "bitflags",
- "bytes",
- "futures-core",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "http-range-header",
- "httpdate",
- "mime",
- "mime_guess",
- "percent-encoding",
- "pin-project-lite",
- "tokio",
- "tokio-util",
- "tower-layer",
- "tower-service",
 ]
 
 [[package]]

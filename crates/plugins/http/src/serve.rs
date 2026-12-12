@@ -551,10 +551,12 @@ mod tests {
         }
 
         fn on_request<'a>(&'a self, _req: &'a mut RequestCtx) -> RequestStep<'a> {
-            RequestStep::Respond(ShortResponse::full(
-                ResponseHead::new(200),
-                Bytes::from(vec![b'x'; 256 << 10]),
-            ))
+            RequestStep::Async(Box::pin(async {
+                Some(ShortResponse::full(
+                    ResponseHead::new(200),
+                    Bytes::from(vec![b'x'; 256 << 10]),
+                ))
+            }))
         }
     }
 

@@ -327,10 +327,12 @@ impl Middleware for ShortCircuitMw {
     }
 
     fn on_request<'a>(&'a self, _ctx: &'a mut RequestCtx) -> RequestStep<'a> {
-        RequestStep::Respond(ShortResponse::full(
-            ResponseHead::new(202),
-            Bytes::from_static(b"short"),
-        ))
+        RequestStep::Async(Box::pin(async {
+            Some(ShortResponse::full(
+                ResponseHead::new(202),
+                Bytes::from_static(b"short"),
+            ))
+        }))
     }
 }
 

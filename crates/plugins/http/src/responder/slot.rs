@@ -495,9 +495,9 @@ impl CgiResponder for HttpResponder {
             Some(body.len() as u64)
         };
         let head = ResponseHead {
-            status: head.status,
             headers: head.headers,
             known_len,
+            ..ResponseHead::new(head.status)
         };
         let bytes = if bodiless {
             Bytes::new()

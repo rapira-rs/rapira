@@ -1,7 +1,7 @@
 //! Push-based HTTP middleware contract for Rapira.
 //!
 //! Each middleware declares its active phases at boot so unused phases cost one bit check.
-//! Request hooks run outer to inner on the IO shard; response-head hooks run inner to outer
+//! Request hooks run outer to inner. Response head hooks run inner to outer
 //! and apply only to outer middlewares `0..idx` when middleware `idx` short-circuits.
 
 use std::future::Future;
@@ -51,7 +51,7 @@ impl Phases {
     }
 }
 
-/// Mutable request context passed through Phase-1 middleware on the IO shard.
+/// The request hooks share this mutable context.
 #[derive(Debug)]
 pub struct RequestCtx {
     pub method: Method,
@@ -69,6 +69,10 @@ pub struct ResponseHead {
     pub headers: HeaderMap,
     /// Known uncompressed body length when available before streaming begins.
     pub known_len: Option<u64>,
+    /// Length of a body that PHP supplied for HEAD. Use it for negotiation only.
+    pub omitted_len: Option<u64>,
+    /// A file slice can occur in the response. Keep its bytes unchanged.
+    pub no_transform: bool,
 }
 
 impl ResponseHead {
@@ -77,6 +81,8 @@ impl ResponseHead {
             status,
             headers: HeaderMap::new(),
             known_len: None,
+            omitted_len: None,
+            no_transform: false,
         }
     }
 }
@@ -131,7 +137,6 @@ impl ShortResponse {
 /// Synchronous fast path or async future returned by `Middleware::on_request`.
 pub enum RequestStep<'a> {
     Next,
-    Respond(ShortResponse),
     Async(Pin<Box<dyn Future<Output = Option<ShortResponse>> + Send + 'a>>),
 }
 
@@ -186,7 +191,6 @@ impl MiddlewareChain {
             }
             match mw.on_request(req) {
                 RequestStep::Next => {}
-                RequestStep::Respond(response) => return Some((idx, response)),
                 RequestStep::Async(fut) => {
                     if let Some(response) = fut.await {
                         return Some((idx, response));
@@ -263,10 +267,9 @@ mod tests {
             );
             self.log.lock().unwrap().push(format!("{}-req", self.name));
             if self.short_circuit {
-                return RequestStep::Respond(ShortResponse::full(
-                    ResponseHead::new(204),
-                    Bytes::new(),
-                ));
+                return RequestStep::Async(Box::pin(async {
+                    Some(ShortResponse::full(ResponseHead::new(204), Bytes::new()))
+                }));
             }
             RequestStep::Next
         }

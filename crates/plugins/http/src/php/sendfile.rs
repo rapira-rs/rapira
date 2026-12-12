@@ -114,10 +114,11 @@ enum SendSource {
     Memory(bytes::Bytes),
 }
 
-struct FileSlice {
+pub(super) struct FileSlice {
     source: SendSource,
     /// The slice length in bytes, checked against the file size.
-    len: u64,
+    pub(super) len: u64,
+    pub(super) is_slice: bool,
 }
 
 fn slice_length(size: u64, offset: u64, length: Option<u64>) -> Result<u64, &'static CStr> {
@@ -186,6 +187,7 @@ fn open_send_file(
                 return Ok(FileSlice {
                     source: SendSource::Memory(data.slice(start..end)),
                     len,
+                    is_slice: len != meta.size,
                 });
             }
         }
@@ -211,6 +213,7 @@ fn open_send_file(
     Ok(FileSlice {
         source: SendSource::Disk(file),
         len,
+        is_slice: len != meta.len(),
     })
 }
 
@@ -227,19 +230,22 @@ pub(super) unsafe fn send_file_core(
     if let Some(verb) = closed(st) {
         return verb;
     }
-    let FileSlice { source, len } = match open_send_file(path, cwd, offset, length) {
+    let file = match open_send_file(path, cwd, offset, length) {
         Ok(opened) => opened,
         Err(msg) => return Verb::FileNotSendable(msg),
     };
     // The slice length is known here, so the call writes nothing when the slice goes past the declared length.
-    if st.declared_cl.is_some_and(|cl| st.sent_body + len > cl) {
+    if st
+        .declared_cl
+        .is_some_and(|cl| st.sent_body + file.len > cl)
+    {
         return Verb::ContentLengthExceeded;
     }
-    let finalizing = (eos && st.sent_body == 0).then_some(len);
-    if emit_head(st, finalizing).is_err() {
+    if emit_head(st, Some(&file), eos).is_err() {
         discard_unit(st);
         return Verb::Discarded;
     }
+    let FileSlice { source, len, .. } = file;
     st.sent_body += len;
     if len > 0 && !st.bodiless {
         let Some(responder) = st.responder.as_mut() else {
