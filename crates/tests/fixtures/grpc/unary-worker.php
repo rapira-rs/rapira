@@ -136,11 +136,23 @@ function serve(GrpcDispatcher $d, UnaryCall $call): void
             probe('add after respond', fn () => $md->addHeader('x-late', 'v'));
             return;
         case 'cancel':
+            $md = $call->getResponseMetadata();
             \Rapira\log('got'); // the app holds the call, and the test may drop the receiver after this record
             for ($i = 0; $i < 1000 && !$call->isCancelled(); $i++) {
                 usleep(10_000);
             }
             $state = ['cancelled' => $call->isCancelled(), 'finalized' => $call->isFinalized()];
+            try {
+                $md->addHeader('x-header', 'late');
+            } catch (AlreadyFinalizedError $e) {
+                $state['header'] = $e::class;
+            }
+            try {
+                $md->addTrailer('x-trailer', 'late');
+            } catch (AlreadyFinalizedError $e) {
+                $state['trailer'] = $e::class;
+            }
+            $state['entries'] = count($md->headers()->entries) + count($md->trailers()->entries);
             try {
                 $call->respond('late');
                 $state['respond'] = 'none';

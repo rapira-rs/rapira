@@ -946,27 +946,57 @@ async fn a_passed_deadline_drops_the_call() {
     stop(srv).await;
 }
 
+#[derive(Clone, Copy)]
+struct TimeoutHeader<'a> {
+    name: &'a str,
+    value: &'a str,
+}
+
+/// Keep the request stream open after an optional first message.
+async fn open_request(
+    addr: std::net::SocketAddr,
+    path: &str,
+    timeout: Option<TimeoutHeader<'_>>,
+    first: Option<Bytes>,
+) -> anyhow::Result<http::Response<hyper::body::Incoming>> {
+    struct Open(Option<Bytes>);
+    impl Body for Open {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            match self.0.take() {
+                Some(first) => Poll::Ready(Some(Ok(Frame::data(first)))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let (mut send, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp)).await?;
+    tokio::spawn(conn);
+    let mut req = http::Request::post(format!("http://localhost{path}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers");
+    if let Some(header) = timeout {
+        req = req.header(header.name, header.value);
+    }
+    Ok(send.send_request(req.body(Open(first))?).await?)
+}
+
 /// A request that announces a message and sends no byte of it ends at the configured deadline, on Connect over HTTP/1.1 and on gRPC over h2. Sources: the plugin README (`default_timeout_secs` is the timeout of a call that has none, `max_timeout_secs` reduces a longer client timeout to its value), the Connect protocol (`deadline_exceeded` is HTTP 504) and PROTOCOL-HTTP2 (status 4 is DEADLINE_EXCEEDED).
 #[tokio::test]
 async fn configured_timeouts_bound_a_stalled_request() {
-    /// An h2 request body that sends no frame and does not end.
-    struct Stalled;
-    impl Body for Stalled {
-        type Data = Bytes;
-        type Error = Infallible;
-        fn poll_frame(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-            Poll::Pending
-        }
-    }
     struct Case {
         name: &'static str,
         /// Http1 sends a Connect request, H2 a gRPC request.
         wire: Wire,
         /// The client timeout field.
-        timeout: Option<(&'static str, &'static str)>,
+        timeout: Option<TimeoutHeader<'static>>,
     }
     let cases = [
         Case {
@@ -977,7 +1007,10 @@ async fn configured_timeouts_bound_a_stalled_request() {
         Case {
             name: "connect, client timeout above max_timeout_secs",
             wire: Wire::Http1,
-            timeout: Some(("connect-timeout-ms", "60000")),
+            timeout: Some(TimeoutHeader {
+                name: "connect-timeout-ms",
+                value: "60000",
+            }),
         },
         Case {
             name: "grpc, no client timeout",
@@ -987,7 +1020,10 @@ async fn configured_timeouts_bound_a_stalled_request() {
         Case {
             name: "grpc, client timeout above max_timeout_secs",
             wire: Wire::H2,
-            timeout: Some(("grpc-timeout", "60S")),
+            timeout: Some(TimeoutHeader {
+                name: "grpc-timeout",
+                value: "60S",
+            }),
         },
     ];
 
@@ -1002,9 +1038,9 @@ async fn configured_timeouts_bound_a_stalled_request() {
         let started = Instant::now();
         match case.wire {
             Wire::Http1 => {
-                let field = case
-                    .timeout
-                    .map_or(String::new(), |(k, v)| format!("{k}: {v}\r\n"));
+                let field = case.timeout.map_or(String::new(), |header| {
+                    format!("{}: {}\r\n", header.name, header.value)
+                });
                 let request = format!(
                     "POST {ECHO_PATH} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\nContent-Type: application/proto\r\nContent-Length: 10\r\n{field}\r\n"
                 );
@@ -1019,21 +1055,9 @@ async fn configured_timeouts_bound_a_stalled_request() {
                 );
             }
             Wire::H2 => {
-                let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
-                let (mut send, conn) =
-                    hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tcp))
-                        .await
-                        .expect("h2 handshake");
-                tokio::spawn(conn);
-                let mut req = http::Request::post(format!("http://localhost{ECHO_PATH}"))
-                    .header("content-type", "application/grpc")
-                    .header("te", "trailers");
-                if let Some((k, v)) = case.timeout {
-                    req = req.header(k, v);
-                }
-                let req = req.body(Stalled).expect("request");
                 let got = tokio::time::timeout(Duration::from_secs(10), async {
-                    let (parts, body) = send.send_request(req).await?.into_parts();
+                    let response = open_request(addr, ECHO_PATH, case.timeout, None).await?;
+                    let (parts, body) = response.into_parts();
                     let collected = body.collect().await?;
                     anyhow::Ok(Response {
                         status: parts.status.as_u16(),
@@ -1060,6 +1084,8 @@ async fn configured_timeouts_bound_a_stalled_request() {
     stop(srv).await;
 }
 
+const REFLECTION: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
+
 /// Sources: `grpc/health/v1/health.proto` (`HealthCheckRequest.service` and `HealthCheckResponse.status` are field 1, SERVING is 1), `grpc/reflection/v1/reflection.proto` (`list_services` is field 7), and PROTOCOL-HTTP2 (12 for an unknown method).
 #[tokio::test]
 async fn health_and_reflection_answer_from_the_plugin() {
@@ -1072,7 +1098,6 @@ async fn health_and_reflection_answer_from_the_plugin() {
         /// Bytes that the response body contains.
         reply: &'static [u8],
     }
-    const REFLECTION: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
     let cases = [
         Case {
             name: "health check, whole server",
@@ -1152,6 +1177,96 @@ async fn shutdown_joins_the_server_and_drops_every_intake_clone() {
         !server_log::app_contexts(&srv.log_file(), "closed").is_empty(),
         "every intake clone is gone"
     );
+}
+
+/// A reflection client sends ListServices and leaves the stream open for another request.
+async fn reflection_stream(srv: &crate::harness::Server) -> anyhow::Result<hyper::body::Incoming> {
+    let ListenAddr::Tcp(addr) = listen(srv) else {
+        panic!("expected a TCP listener");
+    };
+    let first = envelope(b"\x3a\x00");
+    let response = open_request(
+        addr,
+        REFLECTION,
+        Some(TimeoutHeader {
+            name: "grpc-timeout",
+            value: "60S",
+        }),
+        Some(first.into()),
+    )
+    .await?;
+    let mut body = response.into_body();
+    let data = body
+        .frame()
+        .await
+        .expect("reflection reply")?
+        .into_data()
+        .unwrap();
+    let service = tests::grpc::ECHO_SERVICE.as_bytes();
+    assert!(data.windows(service.len()).any(|bytes| bytes == service));
+    Ok(body)
+}
+
+#[tokio::test]
+async fn built_in_streams_end_at_the_deadline_after_the_first_reply() -> anyhow::Result<()> {
+    let srv = Spawn::grpc(wire_worker())
+        .grpc_extra("reflection = true\ndefault_timeout_secs = 1\nmax_timeout_secs = 1")
+        .spawn();
+    let mut conn = Conn::open(&listen(&srv), Wire::Http1).await?;
+    let watch = tokio::time::timeout(
+        Duration::from_secs(5),
+        conn.send(
+            Method::POST,
+            "/grpc.health.v1.Health/Watch",
+            &[("content-type", "application/connect+proto")],
+            &envelope(b""),
+        ),
+    )
+    .await??;
+    drop(conn);
+    let frames = tests::grpc::envelopes(&watch.body);
+    let [first, end] = &frames[..] else {
+        panic!("{watch:?}")
+    };
+    assert_eq!(
+        (first.flags, &first.message[..]),
+        (0, &b"\x08\x01"[..]),
+        "SERVING"
+    );
+    assert_eq!(end.flags, 2);
+    let end: Value = serde_json::from_slice(&end.message)?;
+    assert_eq!(end["error"]["code"], "deadline_exceeded");
+
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        reflection_stream(&srv)
+            .await?
+            .collect()
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await??;
+    assert_eq!(
+        response.trailers().expect("reflection trailers")["grpc-status"],
+        "4"
+    );
+    stop(srv).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn drain_reports_an_open_reflection_call() -> anyhow::Result<()> {
+    let srv = Spawn::grpc(wire_worker())
+        .grpc_extra("reflection = true")
+        .toml("[server]\nstop_timeout_secs = 1")
+        .json_log()
+        .spawn();
+    let body = tokio::time::timeout(Duration::from_secs(5), reflection_stream(&srv)).await??;
+    signal(srv.pid(), libc::SIGQUIT);
+    let srv = exited(srv).await;
+    let error = plugin_error(&srv).expect("the drain cut the reflection call");
+    assert!(error.contains("grpc drain timed out"), "{error}");
+    drop(body);
+    Ok(())
 }
 
 /// The drain grace is `[server] stop_timeout_secs` less the smaller of 5 s and half of it: 4 s gives 2 s, and 1 s gives 500 ms.

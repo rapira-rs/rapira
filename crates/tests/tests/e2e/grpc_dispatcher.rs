@@ -578,6 +578,9 @@ async fn cancel_is_visible_to_php() {
         json!({
             "cancelled": true,
             "finalized": true,
+            "header": "Rapira\\Exception\\AlreadyFinalizedError",
+            "trailer": "Rapira\\Exception\\AlreadyFinalizedError",
+            "entries": 0,
             "respond": "Rapira\\Exception\\WorkDiscardedException: the host closed the call first",
         })
     );

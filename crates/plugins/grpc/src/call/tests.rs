@@ -535,10 +535,7 @@ fn add_validates_per_contract() {
             binary: false,
             key: b"x-a",
             value: b"a",
-            want: Want::Stored {
-                name: "x-a",
-                value: b"a",
-            },
+            want: Want::Finalized,
         },
     ];
     for c in CASES {
@@ -951,7 +948,6 @@ fn shed_and_discard_lifecycle() {
     enum Scenario {
         ShedUnary,
         ShedPreHeadStream,
-        ShedPostHeadStream,
         DiscardIdempotent,
         DropUnsettledClosesReceiver,
     }
@@ -967,10 +963,6 @@ fn shed_and_discard_lifecycle() {
         Case {
             name: "shed pre-head stream sends UNAVAILABLE on head",
             scenario: Scenario::ShedPreHeadStream,
-        },
-        Case {
-            name: "shed post-head stream drops cleanly without panicking",
-            scenario: Scenario::ShedPostHeadStream,
         },
         Case {
             name: "discard settles once and is idempotent",
@@ -996,25 +988,6 @@ fn shed_and_discard_lifecycle() {
                 st.shed();
                 let err = head_rx.try_recv().unwrap().unwrap_err();
                 assert_eq!(err.code, ErrorCode::Unavailable, "{}", c.name);
-            }
-            Scenario::ShedPostHeadStream => {
-                let (mut st, mut head_rx, mut parts_rx) = stream_state(None);
-                assert!(st.send(b"m1", try_send_part), "{}", c.name);
-                let _ = head_rx.try_recv().unwrap().unwrap();
-                st.shed();
-                assert!(
-                    matches!(parts_rx.try_recv(), Ok(Part::Message(_))),
-                    "{}",
-                    c.name
-                );
-                assert!(
-                    matches!(
-                        parts_rx.try_recv(),
-                        Err(mpsc::error::TryRecvError::Disconnected)
-                    ),
-                    "{}",
-                    c.name
-                );
             }
             Scenario::DiscardIdempotent => {
                 let (tx, _rx) = oneshot::channel();

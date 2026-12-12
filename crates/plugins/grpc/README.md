@@ -7,7 +7,7 @@ The grpc plugin of the `rapira` binary. It serves unary and server-streaming RPC
 `Server` implements `rapira_sapi::plugin::Plugin`:
 
 - `name()` returns `grpc`: the TOML table and the dispatcher name that PHP sees.
-- `dispatcher()` returns the address of `rapira_grpc_plugin`, the C record of the dispatcher surface: the dispatcher classes and the busy error of `receive()`.
+- `dispatcher()` returns the address of `rapira_grpc_plugin`. This C record points to the dispatcher and dispatcher info classes.
 - `worker_init()` returns the function that binds the schema on each PHP thread before its first entrypoint. `getServices()` reads it.
 - The crate exports `rapira_grpc_register_classes`. MINIT calls it after the base classes to register the `Rapira\Grpc` classes.
 - `Server::from_settings` sets the service list, binds the listener and prepares the health and reflection routes before PHP starts.
@@ -69,7 +69,7 @@ The remote address is in the request extensions as `rapira_sapi::Addr`. PHP gets
 
 `[grpc].interceptors` lists the interceptor names in chain order. The only supported name is `"auth"`. The plugin builds each interceptor at boot and adds it to `ConnectRpcService` with `with_interceptor_arc`. The first listed interceptor runs first.
 
-The chain covers every GET and POST request to the listener: the PHP methods, health, reflection, and paths that match no method. A request with another HTTP method gets 405 or 404 from connect-rust before any interceptor runs, and never reaches PHP. connect-rust runs the `intercept_head` of each interceptor before it reads the request body. A rejection in `intercept_head` reaches the client in the format of its protocol, and PHP does not see the call. An interceptor that must change the metadata that PHP sees uses `intercept_unary`, because `intercept_head` can read the headers but not change them.
+The interceptor chain covers PHP methods, health, reflection and unknown RPC paths. ConnectRPC checks the HTTP method and protocol first. It can reject a POST with an unsupported content type before any interceptor runs. For an RPC, ConnectRPC calls `intercept_head` before it reads the request body. If the interceptor rejects the call, the client gets an error in its protocol and PHP does not see the call. To change the metadata that PHP sees, use `intercept_unary`. The headers in `intercept_head` are read-only.
 
 `rapira_grpc_auth::Auth` is the `auth` interceptor. It reads the bearer tokens from `[grpc.auth].tokens_file` at server boot. Each call needs exactly one `authorization: Bearer <token>` value with a configured token. https://www.rfc-editor.org/rfc/rfc6750#section-2.1 `grpc.health.v1.Health` needs no token, because Kubernetes gRPC probes cannot send metadata. A call without a valid token gets UNAUTHENTICATED with `www-authenticate: Bearer`: the gRPC status 16, or the HTTP status 401 for a Connect unary request. PHP still sees the `authorization` metadata of a call that passes. A token crosses the network in clear text, so put a TLS proxy in front of the listener when clients connect over a network that you do not trust. https://www.rfc-editor.org/rfc/rfc6750#section-5.3 A changed tokens file needs a stop and a start of rapira.
 
@@ -127,7 +127,7 @@ The pool runs in dispatcher mode only. `\Rapira\get_dispatcher()` returns a `Rap
 
 - `getMessage()` returns the request message. On a `UnaryCall`, `respond($bytes)` sends the response message. On a `ServerStreamingCall`, `respond()` takes a generator (see Streaming responses). `fail(new Status(StatusCode::NotFound, 'no invoice', $details))` sends an error status.
 - `getServices()` lists each configured service with all its methods, streaming methods included.
-- A worker holds one call at a time. `receive()` throws `\Error` while the current call is not finalized.
+- A worker can hold up to 128 calls that still need a result. At this limit, `tryReceive()` returns null, `receive(0)` throws `Rapira\Exception\TimeoutException` and a blocking `receive()` throws `\Error`. Finalize a call to make room for another one.
 - `getContext()` returns a `Rapira\Grpc\Call\Context`. `$method` is `package.Service/Method`. `$protocol` is `Grpc`, `GrpcWeb` or `Connect`. `$remote` is an `InetAddress`, or a `UnixAddress` on a unix socket. `$receivedAt` is the time when the plugin has read the whole request message, before it queues the call.
 
 ### Metadata
@@ -135,7 +135,8 @@ The pool runs in dispatcher mode only. `\Rapira\get_dispatcher()` returns a `Rap
 - `Context::$metadata` holds the application metadata. Names are lower case. The values of a name keep their arrival order.
 - The plugin removes the transport names from it: the prefixes `grpc-`, `connect-`, `content-` and `trailer-`, and the names `te`, `trailer`, `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`, `host` and `accept-encoding`.
 - A text value that is not printable ASCII is dropped. A `-bin` value is split on `,`, then each piece is base64-decoded, with or without padding, and PHP gets the raw bytes. A piece that does not decode is dropped. An empty piece is an empty value.
-- `getResponseMetadata()` returns the call object, which holds the response headers and trailers. While the app keeps this object, a call that is not finalized stays active: `receive()` throws the busy `\Error`, and the client gets INTERNAL when the last reference goes. `addHeader()` and `addTrailer()` take a text value: printable ASCII (0x20 to 0x7E). An empty value is permitted. The plugin removes the leading and trailing spaces of a text value when it sends it, because an HTTP/2 field value must not start or end with whitespace. https://www.rfc-editor.org/rfc/rfc9113#section-8.2.1
+- `getResponseMetadata()` returns the call object. If the app drops the last reference to an open call, the client gets INTERNAL. After finalization, all four methods that add metadata throw `Rapira\Exception\AlreadyFinalizedError` for a valid field. This also applies when the deadline passes or the client disconnects.
+- `addHeader()` and `addTrailer()` accept printable ASCII text (0x20 to 0x7E). An empty value is permitted. The plugin removes leading and trailing spaces before it sends the value. [HTTP/2 field values](https://www.rfc-editor.org/rfc/rfc9113#section-8.2.1) must not start or end with whitespace.
 - `addBinaryHeader()` and `addBinaryTrailer()` take raw bytes and need a name with the `-bin` suffix. The text methods refuse a name with this suffix. The plugin sends a `-bin` value as base64 without padding.
 - A metadata name uses only `0-9`, `a-z`, `_`, `-` and `.`. A reserved name, an invalid name or a bad value throws `\ValueError`. A repeated name adds a value.
 - On a unary call, `respond()` and `fail()` send both halves. For gRPC, the trailers are HTTP/2 trailers. For gRPC-Web, they are in the trailer frame. For Connect, each trailer is a header with the `trailer-` prefix.
@@ -143,7 +144,7 @@ The pool runs in dispatcher mode only. `\Rapira\get_dispatcher()` returns a `Rap
 ### Streaming responses
 
 - `ServerStreamingCall::respond()` takes a `\Generator`. The plugin sends each yielded string as one response message. `respond()` returns when the generator ends, and the client then gets the status OK.
-- The generator runs inside `respond()`, so the worker serves no other call until the stream ends.
+- The generator runs inside `respond()`. A worker that handles calls in sequence waits for the stream to end before it receives the next call.
 - The plugin queues one message. When the client reads slowly, the buffers of the connection fill, and the `yield` then waits until the connection takes the message before it. A `yield` that returns does not mean that the client has the message.
 - The first `yield` sends the response headers. After it, `addHeader()` and `addBinaryHeader()` throw `Rapira\Grpc\Exception\HeadersAlreadyCommittedError`.
 - The first `yield` also sets the trailers of a stream that ends with OK. A trailer that the app adds after the first `yield` goes out only with `fail()`, which sends every trailer. A generator that ends with no `yield` sends the headers and every trailer. For Connect, the trailers of a stream are in the end-of-stream message.
@@ -161,7 +162,7 @@ The pool runs in dispatcher mode only. `\Rapira\get_dispatcher()` returns a `Rap
 
 ## Deadlines
 
-A client sets a timeout with `grpc-timeout` (gRPC and gRPC-Web) or `connect-timeout-ms` (Connect). `default_timeout_secs` sets the timeout of a call that has none. `max_timeout_secs` reduces a longer client timeout to this value. Both keys are unset by default, so a call without a client timeout has no deadline.
+A client sets a timeout with `grpc-timeout` (gRPC and gRPC-Web) or `connect-timeout-ms` (Connect). `default_timeout_secs` sets the timeout of a call that has none. `max_timeout_secs` reduces a longer client timeout to this value. Both keys are unset by default, so a call without a client timeout has no deadline. The deadline applies to the full response stream, including health watches and reflection calls.
 
 `Context::$deadline` is the deadline as a Unix timestamp, or null when the call has no deadline. When the deadline passes, the client gets DEADLINE_EXCEEDED and `isCancelled()` returns true. A client that cancels the call or closes the connection has the same effect on PHP.
 
@@ -179,13 +180,13 @@ grpcurl -plaintext 127.0.0.1:50051 list
 
 ## Shutdown
 
-On the stop signal the accept loop ends, health reports NOT_SERVING, and open `Watch` streams end. Calls in flight drain within the drain window (see Config). Connections that are open after the drain window are cut. The shutdown reports an error only when a call is still in flight at the end of the window. A streaming response from PHP is in flight until it ends. An open reflection stream, for example an Evans REPL session (https://github.com/ktr0731/evans), holds its connection until the drain window ends.
+On the stop signal, the accept loop ends. Health reports NOT_SERVING and open `Watch` streams end. The plugin waits for connections to close within the drain window (see Config). It counts a call until the transport releases its response body. At the end of the window, the plugin closes the remaining connections. It reports an error if a call is still in progress. This includes an open reflection stream. An idle connection alone does not cause an error.
 
 The listener sends an HTTP/2 keepalive PING to a connection that sends no request, no request data and no PING answer for `keepalive_interval_secs`, and closes the connection when the peer does not answer within `keepalive_timeout_secs`. Both keys are 10 seconds by default. An HTTP/2 peer that is gone without a FIN keeps its connection open for at most the sum of both keys after its last frame. HTTP/1.1 has no PING, so these keys do not apply to a gRPC-Web or Connect client on HTTP/1.1.
 
 ## Limits
 
-- Concurrent calls on one HTTP/2 connection can use different workers in the same pool. A worker runs one call at a time. A streaming call holds its worker until the stream ends. When all workers are busy, other calls wait in the pool intake.
+- Concurrent calls on one HTTP/2 connection can use different workers in the same pool. A worker runs PHP on one thread. PHP fibers can interleave calls on that thread. Calls wait in the pool intake until a worker receives them.
 - The message size limit is 4 MiB, and no key changes it. A larger request answers RESOURCE_EXHAUSTED.
 - The listener does not terminate TLS. `Context::$tls` is always null. Put a TLS proxy between the clients and the listener when clients need TLS.
 - The JSON decoder (`decode_json_bounded`) bounds decoded `DynamicMessage` memory to `buffa::DEFAULT_ELEMENT_MEMORY_LIMIT` (32 MiB) and protobuf nesting depth to `buffa::RECURSION_LIMIT` (100). A Connect JSON request that exceeds either limit fails decoding and answers INVALID_ARGUMENT before PHP sees the call. The 4 MiB limit applies after decompression, so a proxy between untrusted clients and the listener must limit the decompressed request size.

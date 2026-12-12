@@ -1,4 +1,7 @@
 "-bin:"
+"X-Reply-BIN:"
+"x!reply:"
+"Grpc-Status:"
 "grpc-"
 "connect-"
 "content-"
