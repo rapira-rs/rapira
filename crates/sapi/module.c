@@ -86,6 +86,7 @@ PHP_FUNCTION(rapira_finish_request) {
     }
     zend_catch {
         rapira_finishing = false;
+        rapira_rs_finish_response(true);
         zend_bailout();
     }
     zend_end_try();
