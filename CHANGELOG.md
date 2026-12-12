@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.12.0](https://github.com/rapira-rs/rapira/compare/v0.11.0...v0.12.0) (2026-12-12)
+
+
+### Features
+
+* **sapi,cli:** add rapira php CLI subcommand ([bdf8ec3](https://github.com/rapira-rs/rapira/commit/bdf8ec3b27d25223ba82fbc9e417791b79bbb4b8))
+* **sapi,cli:** add rapira php CLI subcommand ([aaa586a](https://github.com/rapira-rs/rapira/commit/aaa586a11a5382c5bfce3d8b337756320c7463c0))
+* **sapi,cli:** add server ZTS thread spawner and decouple rapira php ([54049e9](https://github.com/rapira-rs/rapira/commit/54049e9eab1841605a5ce4ee74c5f6395121d40e))
+* **sapi:** add secondary ZTS PHP thread spawner ([3d71ff4](https://github.com/rapira-rs/rapira/commit/3d71ff4eba1851ee42744ca6a6207dbeee9f681b))
+* **sapi:** support server mode, VFS, and untimed execution in spawn_php_thread ([9d3eadc](https://github.com/rapira-rs/rapira/commit/9d3eadc47a391d05e40236897c401c670f283e2e))
+* **temporal:** add feature-gated bridge crate, exceptions, and Runtime ([b6e3c46](https://github.com/rapira-rs/rapira/commit/b6e3c469fda380fb0e1c71e4ab475206a3639aed))
+* **temporal:** add feature-gated bridge crate, exceptions, and Runtime ([086b319](https://github.com/rapira-rs/rapira/commit/086b319708415732edb3f75e461f8176a4abf7ac))
+
+
+### Bug Fixes
+
+* **grpc:** enforce stream deadlines and reject late metadata ([f66ccf2](https://github.com/rapira-rs/rapira/commit/f66ccf26b92fff6383d0dab69d488208a4f8162a))
+* harden SAPI output, gRPC deadlines, bundle paths, uploads, and listeners ([35af0e3](https://github.com/rapira-rs/rapira/commit/35af0e31c5bffbe8a085aa3ed543f673b0575741))
+* **http:** close IO dispatch senders before scheduling blocking join ([5f174a2](https://github.com/rapira-rs/rapira/commit/5f174a20d9ba8f145b369f76909a752009fcb2ee))
+* **http:** fix 304 HEAD compression, conditional date repeats, and suffix clamping ([e4a0508](https://github.com/rapira-rs/rapira/commit/e4a050802e93ed48431411022991c7d4b7fcfff3))
+* **http:** isolate upload directories and simplify multipart and middleware setup ([762341b](https://github.com/rapira-rs/rapira/commit/762341bd894e0ccf48f3107c1830403e25ec41f7))
+* **net:** preserve existing files at Unix listener startup ([d067592](https://github.com/rapira-rs/rapira/commit/d067592e691a1f1b2b79082501a64ff4d4481e5d))
+* **otel:** switch rustls crypto provider from ring to aws-lc-rs ([d26800f](https://github.com/rapira-rs/rapira/commit/d26800fa8a8f27ee5a03c0f9662975484a315283))
+* **otel:** switch rustls crypto provider from ring to aws-lc-rs ([117fec4](https://github.com/rapira-rs/rapira/commit/117fec4599a7a6014cd6700ce96061259913ef48))
+* **sapi:** harden drain, shutdown fatal tracking, and shared timer guard ([a0fb9b9](https://github.com/rapira-rs/rapira/commit/a0fb9b97c0f17c1b61d6f696cdbf8e135fdc7d31))
+* **sapi:** keep Classic error headers unless an output handler bails out ([be30242](https://github.com/rapira-rs/rapira/commit/be3024258bee5c59e7102212958945dcc4eb02ed))
+* **sapi:** stop workers cleanly and report PHP output failures ([f6eb5cd](https://github.com/rapira-rs/rapira/commit/f6eb5cd9339e9b9c1eb460c708d33ecc1699288c))
+* **temporal:** reject Runtime init before server IO context and simplify FFI ([5107708](https://github.com/rapira-rs/rapira/commit/51077080d8c21bdadbbe1e523c709280b97e4d76))
+
+
+### Performance Improvements
+
+* **http:** serve static files directly with content ETags and fix validator rules ([9ca263d](https://github.com/rapira-rs/rapira/commit/9ca263d72a53fd9735243af31490f36d4f7feda4))
+* **http:** serve static files directly with content ETags and fix validator rules ([59135de](https://github.com/rapira-rs/rapira/commit/59135dee249bdcd30927b72b952f12f441d6dbc4))
+
 ## [0.11.0](https://github.com/rapira-rs/rapira/compare/v0.10.0...v0.11.0) (2026-12-07)
 
 ### ⚠️ Breaking Changes
