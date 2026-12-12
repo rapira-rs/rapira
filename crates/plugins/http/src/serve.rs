@@ -306,6 +306,7 @@ impl Serving {
         let open = self.open.receiver_count();
         tracing::info!(target: "http", "draining {open} open connections");
         let _ = tokio::time::timeout(grace, self.open.closed()).await;
+        self.senders.clear();
         let stranded = tokio::task::spawn_blocking(move || self.join()).await??;
         ensure!(
             stranded == 0,
@@ -411,6 +412,7 @@ pub(crate) async fn serve(
     match prepared.run(stop, &serving).await {
         Ok(()) => serving.drain(drain_grace).await,
         Err(err) => {
+            serving.senders.clear();
             let _ = tokio::task::spawn_blocking(move || serving.join()).await;
             Err(err)
         }
