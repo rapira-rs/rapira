@@ -1486,29 +1486,31 @@ void rapira_disable_execution_timeout(void) {
     zend_end_try();
 }
 
+// Zend takes ownership of fp before it allocates the filename. Keep the
+// handle in the caller so it stays valid after a bailout.
+// https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/Zend/zend_stream.c#L62-L67
+static void rapira_cli_run(zend_file_handle *fh, FILE *fp, const char *path) {
+    zend_try {
+        zend_stream_init_fp(fh, fp, path);
+        fh->primary_script = true;
+        rapira_cli_register_stdio_constants();
+        (void)php_execute_script(fh);
+    }
+    zend_end_try();
+}
+
 bool rapira_cli_execute_script(const char *script_path) {
     SG(options) |= SAPI_OPTION_NO_CHDIR;
     FILE *fp = VCWD_FOPEN(script_path, "rb");
     if (fp == NULL) {
-        fprintf(stderr, "Could not open input file: %s\n", script_path);
+        (void)dprintf(STDERR_FILENO, "Could not open input file: %s\n",
+                      script_path);
         return false;
     }
     CG(skip_shebang) = 1;
     PG(during_request_startup) = 0;
     zend_file_handle fh = {0};
-    volatile bool stream_inited = false;
-    zend_try {
-        rapira_cli_register_stdio_constants();
-        zend_stream_init_fp(&fh, fp, script_path);
-        fh.primary_script = true;
-        stream_inited = true;
-        (void)php_execute_script(&fh);
-    }
-    zend_end_try();
-    if (stream_inited) {
-        zend_destroy_file_handle(&fh);
-    } else {
-        fclose(fp);
-    }
+    rapira_cli_run(&fh, fp, script_path);
+    zend_destroy_file_handle(&fh);
     return true;
 }
