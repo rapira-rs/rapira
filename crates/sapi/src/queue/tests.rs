@@ -409,6 +409,53 @@ fn pull_to_shed_respects_readiness_reload_and_close() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn boot_retry_keeps_the_next_unit_when_the_wait_expires() {
+    struct Case {
+        name: &'static str,
+        already_waiting: bool,
+    }
+    let cases = [
+        Case {
+            name: "pull_to_shed checks deadline before taking queued unit",
+            already_waiting: false,
+        },
+        Case {
+            name: "wait_loop shed checks deadline before taking queued unit",
+            already_waiting: true,
+        },
+    ];
+    for case in cases {
+        let (reply, log) = crate::types::tests::responder(false);
+        let exchange = crate::CgiExchange::new(crate::types::tests::empty_request(), reply);
+        let (queue, intake) = PoolQueue::new();
+        let slot = queue.worker_slot();
+        intake
+            .submit(Unit::Cgi(Box::new(exchange)), 0)
+            .await
+            .unwrap();
+
+        let deadline = Instant::now();
+        let result = if case.already_waiting {
+            slot.wait_loop::<{ WaitKind::Shed as u8 }>(Some(deadline), &|| false)
+        } else {
+            slot.pull_to_shed(deadline)
+        };
+        if let Pull::Unit(unit) = result {
+            unit.shed();
+        }
+        if let Pull::Unit(unit) = slot.recv(Duration::ZERO) {
+            unit.into_cgi().end(false);
+        }
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            ["respond 200 truncated=false body="],
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn dispatcher_budget_lease_holds_budget_until_unit_drops() {
     let (queue, intake) = PoolQueue::new();
     let slot = queue.worker_slot();

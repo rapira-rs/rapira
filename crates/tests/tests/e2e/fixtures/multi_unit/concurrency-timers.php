@@ -98,6 +98,16 @@ try {
             continue;
         }
 
+        if ($mode === 'busy-drain') {
+            \Rapira\log('busy-receive');
+            try {
+                $d->receive();
+            } catch (ClosedException) {
+                \Rapira\log('busy-closed');
+            }
+            return;
+        }
+
         if ($mode === 'busy-timed-timeout') {
             $timedOut = false;
             try {

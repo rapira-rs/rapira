@@ -24,7 +24,7 @@ $handler = static function (): void {
         });
     }
     if ($boom === 'teardown') {
-        // the teardown flush runs the callback; PHP passes the buffer through, and the exception stays pending
+        // the teardown flush suppresses the fallback buffer and seals 500 before releasing the pending exception
         ob_start(static function (string $buf): string {
             throw new FatalOnRelease('from an output callback');
         });

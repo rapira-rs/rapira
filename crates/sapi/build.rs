@@ -11,6 +11,7 @@ const C_FILES: &[&str] = &[
     "rapira_classes.c",
     "rapira_otel.c",
     "rapira_dispatcher.c",
+    "rapira_log.c",
     "rapira_env.c",
     "rapira_watchdog.c",
     "rapira_opcache.c",

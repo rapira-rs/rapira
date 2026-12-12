@@ -1,5 +1,11 @@
 <?php
-// a bounded worker. The entrypoint returns while the intake is still open, so the cycle must classify as Recycle and run the boot again.
+register_shutdown_function(static function (): void {
+    $result = \Rapira\handle_request(static function (): void {
+        echo 'shutdown';
+    });
+    \Rapira\log('shutdown-pull', context: ['result' => $result]);
+});
+
 \Rapira\handle_request(static function (): void {
     echo 'once';
 });

@@ -88,8 +88,7 @@ pub fn pack_dir(root_dir: &Path, opts: PackOptions) -> anyhow::Result<Vec<u8>> {
     validate_relative_path(&opts.config)
         .with_context(|| format!("invalid config path {:?}", opts.config))?;
     if let Some(path) = &opts.php_ini {
-        validate_relative_path(path)
-            .with_context(|| format!("invalid php.ini path {path:?}"))?;
+        validate_relative_path(path).with_context(|| format!("invalid php.ini path {path:?}"))?;
     }
 
     let skip_canon = opts.skip_output.as_deref().and_then(|p| {

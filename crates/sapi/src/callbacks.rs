@@ -306,6 +306,10 @@ pub unsafe extern "C" fn send_headers(h: *mut sapi_headers_struct) -> c_int {
         let Some(ex) = (unsafe { ctx() }) else {
             return SAPI_HEADER_SENT_SUCCESSFULLY as c_int;
         };
+        // SAFETY: called on an active PHP thread inside a SAPI send_headers callback.
+        if unsafe { crate::rapira_flush_failed() } {
+            return SAPI_HEADER_SENT_SUCCESSFULLY as c_int;
+        }
         ex.send_headers(|| {
             let h = unsafe { &*h };
             let mut headers = ResponseHeaders::new();

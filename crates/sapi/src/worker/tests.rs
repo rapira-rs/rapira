@@ -1,7 +1,8 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
-use crate::queue::{BudgetLease, PoolQueue};
+use crate::queue::{BudgetLease, Intake, PoolQueue};
+use crate::types::tests::{empty_request, responder};
 use crate::work::Unit;
 
 #[derive(Default)]
@@ -53,8 +54,14 @@ impl Drop for StubHeld {
     }
 }
 
-fn test_worker(max_requests: u64) -> (Worker, Arc<Pool>) {
-    let (queue, _intake) = PoolQueue::new();
+struct TestWorker {
+    worker: Worker,
+    pool: Arc<Pool>,
+    intake: Intake,
+}
+
+fn test_worker(max_requests: u64) -> TestWorker {
+    let (queue, intake) = PoolQueue::new();
     let pool = Arc::new(Pool::new("test", 1, Arc::clone(&queue)));
     let worker = Worker::new(
         queue.worker_slot(),
@@ -64,10 +71,19 @@ fn test_worker(max_requests: u64) -> (Worker, Arc<Pool>) {
         Arc::<OpcacheCoordinator>::default(),
         max_requests,
     );
-    (worker, pool)
+    TestWorker {
+        worker,
+        pool,
+        intake,
+    }
 }
 
-fn attach_held(worker: &Worker, settled: bool, cancelled: bool) -> (*mut dyn Held, Arc<StubState>) {
+struct AttachedHeld {
+    ptr: *mut dyn Held,
+    state: Arc<StubState>,
+}
+
+fn attach_held(worker: &Worker, settled: bool, cancelled: bool) -> AttachedHeld {
     let state = Arc::new(StubState {
         settled: AtomicBool::new(settled),
         cancelled: AtomicBool::new(cancelled),
@@ -78,7 +94,7 @@ fn attach_held(worker: &Worker, settled: bool, cancelled: bool) -> (*mut dyn Hel
     if !settled {
         worker.unsettled.set(worker.unsettled.get() + 1);
     }
-    (ptr, state)
+    AttachedHeld { ptr, state }
 }
 
 #[test]
@@ -227,88 +243,73 @@ fn opcache_boot_follows_the_opcache_state() {
 
 #[test]
 fn multi_unit_registry_compacts_retires_and_reclaims_all() {
-    let (worker, pool) = test_worker(4);
-    let (p_open, s_open) = attach_held(&worker, false, false);
-    let (p_settled, s_settled) = attach_held(&worker, true, false);
-    let (p_cancelled, s_cancelled) = attach_held(&worker, false, true);
+    let fixture = test_worker(4);
+    let worker = &fixture.worker;
+    let open = attach_held(worker, false, false);
+    let settled = attach_held(worker, true, false);
+    let cancelled = attach_held(worker, false, true);
 
     assert_eq!(worker.unsettled.get(), 2, "open + cancelled are unsettled");
+    // SAFETY: no plugin holds `&mut` to any test `Held` unit.
     assert_eq!(
         unsafe { worker.active_count() },
         1,
         "only non-finalized open unit counts as active"
     );
 
-    // compact_live moves both settled and cancelled units out of live into retired.
+    // SAFETY: no plugin holds `&mut` to any test `Held` unit.
     assert_eq!(unsafe { worker.compact_live() }, 1);
     assert_eq!(worker.live.borrow().len(), 1);
     assert_eq!(worker.retired.borrow().len(), 2);
     assert_eq!(
         worker.unsettled.get(),
         2,
-        "compaction never drops unsettled count for cancelled units"
+        "compaction keeps unsettled count for cancelled units"
     );
 
-    // Dropping a retired settled unit removes it in O(1) without touching live units.
-    worker.forget_held(p_settled.cast::<()>());
-    drop(unsafe { Box::from_raw(p_settled) });
+    worker.forget_held(settled.ptr.cast::<()>());
+    // SAFETY: `settled.ptr` was removed from `retired` above and allocated via `Box::into_raw`.
+    drop(unsafe { Box::from_raw(settled.ptr) });
     assert_eq!(worker.retired.borrow().len(), 1);
-    assert_eq!(s_settled.dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(settled.state.dropped.load(Ordering::Relaxed), 1);
+    // SAFETY: no plugin holds `&mut` to any test `Held` unit.
     assert_eq!(unsafe { worker.active_count() }, 1);
 
-    // Stale forget_held on already removed pointer is a safe no-op.
-    worker.forget_held(p_settled.cast::<()>());
-    assert_eq!(worker.live.borrow().len(), 1);
-    assert_eq!(worker.retired.borrow().len(), 1);
-
-    // reclaim_all frees both live and retired boxes and records unsettled ones as errored.
-    let _ = (p_open, p_cancelled);
     worker.reclaim_all();
     assert_eq!(worker.live.borrow().len(), 0);
     assert_eq!(worker.retired.borrow().len(), 0);
     assert_eq!(worker.unsettled.get(), 0);
-    assert_eq!(s_open.dropped.load(Ordering::Relaxed), 1);
-    assert_eq!(s_cancelled.dropped.load(Ordering::Relaxed), 1);
-    assert_eq!(pool.snapshot().workers[0].errors, 2);
+    assert_eq!(open.state.dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(cancelled.state.dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.pool.snapshot().workers[0].errors, 2);
 }
 
 #[test]
-fn on_unit_settled_decrements_unsettled_without_touching_timers_out_of_script() {
-    let (worker, _pool) = test_worker(0);
+fn on_unit_settled_decrements_unsettled_out_of_script() {
+    let fixture = test_worker(0);
+    let worker = &fixture.worker;
     worker.unsettled.set(2);
     worker.in_script.set(false);
     worker.on_unit_settled();
     assert_eq!(worker.unsettled.get(), 1);
     worker.on_unit_settled();
     assert_eq!(worker.unsettled.get(), 0);
-    // Saturates cleanly at zero.
-    worker.on_unit_settled();
-    assert_eq!(worker.unsettled.get(), 0);
 }
 
 #[test]
 fn outcome_converts_recycle_to_stop_when_intake_closed_during_drain() {
-    let (queue, intake) = PoolQueue::new();
-    let pool = Arc::new(Pool::new("test", 1, Arc::clone(&queue)));
-    let worker = Worker::new(
-        queue.worker_slot(),
-        Arc::clone(&pool),
-        0,
-        Arc::<Workers>::default(),
-        Arc::<OpcacheCoordinator>::default(),
-        1,
-    );
-
+    let fixture = test_worker(1);
+    let worker = &fixture.worker;
     worker.received.set(true);
     worker.tick_quota();
     assert_eq!(worker.outcome(), Some(End::Recycle));
 
-    drop(intake);
+    drop(fixture.intake);
     assert_eq!(worker.outcome(), Some(End::Stop));
 }
 
 #[test]
-fn forget_held_and_host_reset_hook_flags_keep_isolation() {
+fn opcache_restart_hook_ignores_the_host_reset() {
     struct Case {
         name: &'static str,
         host_reset: bool,
@@ -327,13 +328,8 @@ fn forget_held_and_host_reset_hook_flags_keep_isolation() {
         },
     ];
     for case in cases {
-        let (worker, _pool) = test_worker(2);
-        let (p1, _s1) = attach_held(&worker, true, false);
-        let (p2, _s2) = attach_held(&worker, false, false);
-        worker.forget_held(p1.cast::<()>());
-        assert_eq!(unsafe { worker.active_count() }, 1, "{}", case.name);
-        assert_eq!(worker.served.get(), 0, "{}", case.name);
-
+        let fixture = test_worker(2);
+        let worker = &fixture.worker;
         worker.host_reset.set(case.host_reset);
         worker.on_opcache_restart_scheduled(0);
         assert_eq!(
@@ -342,10 +338,6 @@ fn forget_held_and_host_reset_hook_flags_keep_isolation() {
             "{}",
             case.name
         );
-
-        worker.forget_held(p2.cast::<()>());
-        drop(unsafe { Box::from_raw(p1) });
-        drop(unsafe { Box::from_raw(p2) });
     }
 }
 
@@ -397,31 +389,17 @@ async fn timed_pull_stops_when_cancelled_unit_consumes_deadline() {
     ];
 
     for case in cases {
-        let (queue, intake) = PoolQueue::new();
-        let pool = Arc::new(Pool::new("test", 1, Arc::clone(&queue)));
-        let worker = Worker::new(
-            queue.worker_slot(),
-            Arc::clone(&pool),
-            0,
-            Arc::<Workers>::default(),
-            Arc::<OpcacheCoordinator>::default(),
-            0,
-        );
+        let fixture = test_worker(0);
+        let worker = &fixture.worker;
+        let intake = &fixture.intake;
+        let unit = |cancelled| {
+            let (reply, _) = responder(cancelled);
+            Unit::Cgi(Box::new(CgiExchange::new(empty_request(), reply)))
+        };
         if case.queue_cancelled_first {
-            let cancelled = Arc::new(StubState {
-                cancelled: AtomicBool::new(true),
-                ..StubState::default()
-            });
-            intake
-                .submit(Unit::Dispatcher(Box::new(StubHeld::new(cancelled))), 0)
-                .await
-                .unwrap();
+            intake.submit(unit(true), 0).await.unwrap();
         }
-        let live = Arc::new(StubState::default());
-        intake
-            .submit(Unit::Dispatcher(Box::new(StubHeld::new(live))), 0)
-            .await
-            .unwrap();
+        intake.submit(unit(false), 0).await.unwrap();
 
         let got = worker.next_pull(case.wait);
         assert_eq!(

@@ -1,7 +1,5 @@
 #include "rapira_sapi.h"
 
-#include <Zend/zend_smart_str.h>
-
 sapi_globals_struct *rapira_sg(void) {
     return (
         sapi_globals_struct *)((char *)&SG(server_context) -
@@ -26,8 +24,6 @@ zend_compiler_globals *rapira_cg(void) {
 }
 
 void rapira_array_init(zval *zv, uint32_t size) { array_init_size(zv, size); }
-
-void rapira_smart_str_free(smart_str *s) { smart_str_free(s); }
 
 bool rapira_array_is_list(HashTable *ht) { return zend_array_is_list(ht); }
 

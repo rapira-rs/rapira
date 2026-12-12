@@ -422,7 +422,7 @@ pub struct CgiExchange {
     stream: StreamState,
     /// True while the teardown flush runs. Its output does not count as a streamed body.
     tearing_down: bool,
-    /// The error result of the cycle before the C shutdown. The seal inside the shutdown reads it.
+    /// Remembers a failed early flush or a handler error through shutdown.
     errored: bool,
 }
 
@@ -499,18 +499,23 @@ impl CgiExchange {
         Ok(data.len())
     }
 
+    /// Marks the exchange as tearing down so teardown writes stay buffered instead of starting a stream.
     pub(crate) fn begin_teardown(&mut self) {
         self.tearing_down = true;
     }
 
     pub(crate) fn mark_errored(&mut self, errored: bool) {
-        self.errored = errored;
+        self.errored |= errored;
     }
 
-    /// Final seal invoked from RSHUTDOWN after shutdown functions and destructors finish.
-    pub(crate) fn finish_response(&mut self, fatal_recorded: bool) {
-        let errored = self.errored || fatal_recorded;
-        self.end(errored);
+    pub(crate) fn errored(&self) -> bool {
+        self.errored
+    }
+
+    /// Sends the response at rapira_finish_request or during shutdown.
+    pub(crate) fn finish_response(&mut self, failed: bool) {
+        self.errored |= failed;
+        self.end(self.errored);
     }
 
     /// The seal of a cycle. A failure gets a 500 head when none was sent, and a body cut mid-stream gets no content-length.

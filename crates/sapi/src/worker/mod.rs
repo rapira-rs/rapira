@@ -520,21 +520,19 @@ impl Worker {
 
     /// Probes non-blockingly first while keeping the execution timer armed; disarms only before parking or stopping.
     #[inline]
-    fn pull_timed(&self, wait: Wait) -> Pull {
+    fn pull_timed(&self) -> Pull {
         let mut disarmed = false;
         let got = self.pull_with(|w| {
             let got = w.next_pull(Wait::Never);
-            if !matches!(got, Pull::NoUnit) || matches!(wait, Wait::Never) {
+            if !matches!(got, Pull::NoUnit) {
                 return got;
             }
             unsafe { rapira_receive_untimed() };
             disarmed = true;
-            w.next_pull(wait)
+            w.next_pull(Wait::Forever)
         });
-        match got {
-            Pull::Closed | Pull::Reload if !disarmed => unsafe { rapira_receive_untimed() },
-            Pull::NoUnit if disarmed => unsafe { rapira_receive_timed() },
-            _ => {}
+        if !disarmed && matches!(got, Pull::Closed | Pull::Reload) {
+            unsafe { rapira_receive_untimed() };
         }
         got
     }
@@ -660,6 +658,10 @@ impl Worker {
 
     /// Worker-mode `handle_request()` core: tears down boot request on first call, pulls one CGI unit, runs handler, and counts quota.
     fn handle_request(&self, fci: *mut zend_fcall_info, fcc: *mut zend_fcall_info_cache) -> u32 {
+        // A shutdown function can call handle_request after the script returns.
+        if !self.in_script.get() {
+            return RAPIRA_HANDLE_STOP;
+        }
         if self.first_call.replace(false) {
             if unsafe { rapira_request_teardown() } == RAPIRA_BAILOUT as c_int {
                 error!(target: "rapira", "rapira_request_teardown() bailed on first call; recycling");
@@ -670,7 +672,7 @@ impl Worker {
             unsafe { rapira_stash_boot_shutdown_functions() };
         }
         log_and_clear_last_error();
-        let ctx = match self.pull_timed(Wait::Forever) {
+        let ctx = match self.pull_timed() {
             Pull::Unit(unit) => unit.into_cgi(),
             Pull::Closed | Pull::Reload | Pull::NoUnit | Pull::Interrupted => {
                 return RAPIRA_HANDLE_STOP;
@@ -688,27 +690,37 @@ impl Worker {
                 outcome = rapira_run_handler(fci, fcc);
             }
         }
-        unsafe {
+        // SAFETY: `bound` owns the active request's `CgiExchange` on this worker thread.
+        let failed_flush = unsafe {
             bound.with_mut(|c| {
+                let failed_flush = c.errored();
                 c.begin_teardown();
                 c.mark_errored(outcome != RAPIRA_OK as c_int);
-            });
-        }
+                failed_flush
+            })
+        };
         let teardown = unsafe { rapira_request_teardown() };
+        // SAFETY: `bound` stays valid until dropped below.
+        let exchange_errored = unsafe { bound.with_mut(|c| c.errored()) };
         drop(bound);
 
-        let recycle = [outcome, teardown].contains(&(RAPIRA_BAILOUT as c_int));
-        let errored = recycle || [outcome, teardown].contains(&(RAPIRA_THROW as c_int));
+        let bailed = [outcome, teardown].contains(&(RAPIRA_BAILOUT as c_int));
+        let errored =
+            exchange_errored || bailed || [outcome, teardown].contains(&(RAPIRA_THROW as c_int));
 
         log_and_clear_last_error();
         self.pool
             .record_worker(self.index, Event::Handled { errored });
         self.tick_quota();
-        if recycle {
-            self.mark_end(End::Recycle);
+        if !bailed && !failed_flush {
+            return RAPIRA_HANDLE_CONTINUE;
+        }
+        self.mark_end(End::Recycle);
+        // A failed flush has already unwound the handler. Only a bailout needs another longjmp.
+        if bailed {
             RAPIRA_HANDLE_RECYCLE
         } else {
-            RAPIRA_HANDLE_CONTINUE
+            RAPIRA_HANDLE_STOP
         }
     }
 
@@ -950,8 +962,10 @@ fn run_classic_unit(ctx: Box<CgiExchange>) -> bool {
         });
         rapira_request_shutdown();
         // RSHUTDOWN seals inside a zend_try; a bailout there leaves the seal to this call.
-        bound.with_mut(|c| c.end(exec_err));
-        exec_err
+        bound.with_mut(|c| {
+            c.end(exec_err);
+            c.errored()
+        })
     }
 }
 
@@ -1013,11 +1027,11 @@ pub extern "C" fn rapira_rs_handle_request(
 /// # Safety
 /// Called from C (`rapira_finish_request`) on a worker thread inside an active request whose `CgiExchange` is bound in `SG(server_context)`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rapira_rs_finish_response() {
+pub extern "C" fn rapira_rs_finish_response(flush_failed: bool) {
     guard((), || unsafe {
         if let Some(c) = ctx() {
-            // Shutdown functions, destructors, and teardown flush run after `mark_errored` is set.
-            c.finish_response(fatal_error_recorded());
+            // Shutdown functions, destructors, and the teardown flush can also report a fatal error.
+            c.finish_response(flush_failed || fatal_error_recorded());
         }
     });
 }

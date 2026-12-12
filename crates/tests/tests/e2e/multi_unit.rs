@@ -666,6 +666,30 @@ fn watchdog_during_parked_stream_write_is_not_swallowed_by_sibling_settle() -> a
     Ok(())
 }
 
+#[test]
+fn busy_receive_stops_with_idle_workers() -> anyhow::Result<()> {
+    let mut srv = Spawn::http(
+        Mode::Dispatcher,
+        fixture_path("multi_unit/concurrency-timers.php"),
+    )
+    .workers(4)
+    .toml("[server]\nstop_timeout_secs = 2")
+    .php_ini("max_execution_time = 0")
+    .json_log()
+    .spawn();
+
+    wait_serving(&srv, "http", 4);
+    let pending = submit(srv.addr, req("/?mode=busy-drain"))?;
+    server_log::wait_app_record(&srv.log_file(), "busy-receive");
+    drop(pending);
+    srv.stop();
+
+    let log = srv.log_file();
+    assert_eq!(server_log::app_contexts(&log, "busy-closed").len(), 1);
+    assert!(!std::fs::read_to_string(log)?.contains("stop deadline reached"));
+    Ok(())
+}
+
 /// Pulls inside `register_shutdown_function()` throw `ClosedException` instead of taking queued work during `php_request_shutdown()`.
 #[test]
 fn shutdown_function_pull_throws_closed_exception() -> anyhow::Result<()> {
