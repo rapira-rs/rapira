@@ -56,8 +56,20 @@ pub(super) unsafe fn throw_verb(v: Verb) -> bool {
 
 pub(super) struct Closed;
 
+fn set_length(st: &ExchangeState, head: &mut ResponseHead, len: Option<u64>) {
+    if st.bodiless {
+        head.omitted_len = len;
+    } else {
+        head.known_len = st.declared_cl.or(len);
+    }
+}
+
 /// Emits the committed or implicit 200 response head onto the wire.
-pub(super) fn emit_head(st: &mut ExchangeState, finalizing_len: Option<u64>) -> Result<(), Closed> {
+pub(super) fn emit_head(
+    st: &mut ExchangeState,
+    first_file: Option<&super::sendfile::FileSlice>,
+    eos: bool,
+) -> Result<(), Closed> {
     let (mut head, needs_hop_strip) = match std::mem::replace(&mut st.phase, Phase::Sent) {
         Phase::Open => (ResponseHead::new(200), false),
         Phase::Committed(committed) => (committed.head, committed.has_hop_by_hop),
@@ -66,11 +78,12 @@ pub(super) fn emit_head(st: &mut ExchangeState, finalizing_len: Option<u64>) -> 
             return Ok(());
         }
     };
-    head.known_len = if st.bodiless {
-        st.declared_cl
-    } else {
-        st.declared_cl.or(finalizing_len)
-    };
+    head.no_transform = first_file.is_some_and(|file| file.is_slice);
+    set_length(
+        st,
+        &mut head,
+        eos.then_some(first_file).flatten().map(|file| file.len),
+    );
     let Some(responder) = st.responder.as_mut() else {
         return Err(Closed);
     };
@@ -112,10 +125,6 @@ pub(super) unsafe fn write_trailers_core(st: &mut ExchangeState) -> Verb {
     }
     if matches!(st.phase, Phase::Committed(_)) && st.sent_body == 0 {
         return send_complete(st, &[], 0);
-    }
-    if emit_head(st, Some(st.sent_body)).is_err() {
-        discard_unit(st);
-        return Verb::Discarded;
     }
     unsafe { seal(st) };
     Verb::Ok
@@ -167,9 +176,9 @@ pub(super) fn write_head_core(st: &mut ExchangeState, status: u16, split: SplitH
     st.declared_cl = declared_cl;
     st.phase = Phase::Committed(CommittedHead {
         head: ResponseHead {
-            status,
             headers: split.headers,
             known_len: declared_cl,
+            ..ResponseHead::new(status)
         },
         has_hop_by_hop: split.has_hop_by_hop,
     });
@@ -219,11 +228,7 @@ fn send_complete(st: &mut ExchangeState, body: &[u8], accepted_len: u64) -> Verb
             unreachable!("send_complete requires Open or Committed phase");
         }
     };
-    head.known_len = if st.bodiless {
-        st.declared_cl
-    } else {
-        st.declared_cl.or(Some(accepted_len))
-    };
+    set_length(st, &mut head, Some(accepted_len));
     let Some(mut responder) = st.responder.take() else {
         discard_unit(st);
         return Verb::Discarded;
@@ -270,8 +275,7 @@ pub(super) unsafe fn write_body_core(st: &mut ExchangeState, bytes: &[u8], eos: 
             let _ = send_complete(st, &bytes[..fit], cl);
             return Verb::ContentLengthExceeded;
         }
-        if emit_head(st, Some(cl)).is_ok()
-            && fit > 0
+        if fit > 0
             && !st.bodiless
             && let Some(responder) = st.responder.as_mut()
         {
@@ -282,7 +286,7 @@ pub(super) unsafe fn write_body_core(st: &mut ExchangeState, bytes: &[u8], eos: 
         return Verb::ContentLengthExceeded;
     }
 
-    if emit_head(st, None).is_err() {
+    if emit_head(st, None, eos).is_err() {
         discard_unit(st);
         return Verb::Discarded;
     }
@@ -333,7 +337,7 @@ pub(super) fn flush_core(st: &mut ExchangeState) -> Verb {
     if let Some(verb) = closed(st) {
         return verb;
     }
-    match emit_head(st, None) {
+    match emit_head(st, None, false) {
         Ok(()) => Verb::Ok,
         Err(Closed) => {
             discard_unit(st);

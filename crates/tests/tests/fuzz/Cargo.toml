@@ -16,9 +16,12 @@ base64 = "0.23"
 buffa-descriptor = { version = "0.9.2", features = ["reflect", "json"] }
 bytes = "1"
 http = "1"
+httpdate = "1"
 httparse = "1"
 libfuzzer-sys = "0.4"
 rapira_bundle = { path = "../../../bundle" }
+rapira_compress = { path = "../../../middleware/compress" }
+rapira_static_files = { path = "../../../middleware/static_files" }
 rapira_grpc = { path = "../../../plugins/grpc" }
 rapira_http = { path = "../../../plugins/http" }
 rapira_http_middleware = { path = "../../../http_middleware" }
@@ -78,6 +81,13 @@ bench = false
 [[bin]]
 name = "otel_input"
 path = "fuzz_targets/otel_input.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_middleware"
+path = "fuzz_targets/http_middleware.rs"
 test = false
 doc = false
 bench = false

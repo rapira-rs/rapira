@@ -58,7 +58,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                target: [multipart_raw, multipart_echo, connect_json, http_request, grpc_metadata, cgi_headers, vfs_paths, otel_input]
+                target: [multipart_raw, multipart_echo, connect_json, http_request, http_middleware, grpc_metadata, cgi_headers, vfs_paths, otel_input]
         env:
             TARGET: ${{ matrix.target }}
         steps:

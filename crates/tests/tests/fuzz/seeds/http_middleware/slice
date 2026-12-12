@@ -1,0 +1,5 @@
+slice
+/file.txt
+Accept-Encoding:gzip
+Range:bytes=0-3
+If-Range:"asset"

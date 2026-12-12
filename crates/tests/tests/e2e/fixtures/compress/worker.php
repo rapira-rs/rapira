@@ -47,6 +47,25 @@ try {
             $ex->sendFile($req->headers['x-path'][0] ?? '');
             continue;
         }
+        if ($case === 'slice') {
+            $ex->writeHead(200, ['content-type' => ['text/plain']]);
+            if (isset($q['suffix'])) {
+                $ex->sendFile($req->headers['x-path'][0], 100, 2048, eos: false);
+                $ex->writeBody('suffix', eos: true);
+            } else {
+                $ex->sendFile($req->headers['x-path'][0], 100, 2048);
+            }
+            continue;
+        }
+        if ($case === 'content-digest' || $case === 'repr-digest') {
+            $body = str_repeat('D', 4096);
+            $ex->writeHead(200, [
+                'content-type' => ['text/plain'],
+                $case => ['sha-256=:' . base64_encode(hash('sha256', $body, true)) . ':'],
+            ]);
+            $ex->writeBody($body);
+            continue;
+        }
         if ($case === 'head_cl') {
             $ex->writeHead(200, [
                 'content-type' => ['text/plain; charset=utf-8'],

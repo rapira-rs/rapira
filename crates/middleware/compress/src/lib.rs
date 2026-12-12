@@ -1,8 +1,8 @@
 //! Push-based HTTP response compression middleware (`gzip` and `zstd`).
 //!
-//! Phase 1 parses `Accept-Encoding` synchronously on the IO shard.
-//! Phase 2 inspects status, headers, MIME type, and known body size on the IO shard.
-//! Phase 3 encodes body slices on the IO shard, or on the blocking pool for large complete bodies, before direct socket writes.
+//! The request hook parses `Accept-Encoding`. The response hook checks the
+//! status, headers, MIME type and body size. The connection task encodes each
+//! chunk. It sends large complete bodies to the blocking pool for compression.
 
 mod config;
 
@@ -68,7 +68,11 @@ impl Middleware for Compress {
         {
             return None;
         }
-        if head.headers.contains_key(&CONTENT_ENCODING) || head.headers.contains_key(&CONTENT_RANGE)
+        if head.no_transform
+            || head.headers.contains_key(&CONTENT_ENCODING)
+            || head.headers.contains_key(&CONTENT_RANGE)
+            || head.headers.contains_key("content-digest")
+            || head.headers.contains_key("repr-digest")
         {
             return None;
         }
@@ -87,6 +91,7 @@ impl Middleware for Compress {
         }
         let known_len = head
             .known_len
+            .or_else(|| (!is_not_modified).then_some(head.omitted_len).flatten())
             .or_else(|| rep_meta.and_then(|m| m.known_len));
         if known_len.is_some_and(|len| len == 0 || len < self.settings.min_size) {
             return None;
@@ -97,7 +102,10 @@ impl Middleware for Compress {
         ensure_vary_accept_encoding(head);
 
         let enc = *extensions.get::<Encoding>()?;
-        if is_not_modified {
+        // PHP can discard a HEAD body before it reaches the host. Without a size,
+        // the host cannot select the coding that GET would use.
+        // https://www.rfc-editor.org/rfc/rfc9110#section-9.3.2
+        if is_not_modified || (is_head && known_len.is_none()) {
             weaken_etag(head);
             return None;
         }
@@ -528,9 +536,11 @@ mod tests {
     fn on_response_head_status_and_conditional_rules() {
         struct Case {
             name: &'static str,
+            is_head: bool,
             status: u16,
             min_size: u64,
             known_len: Option<u64>,
+            omitted_len: Option<u64>,
             content_type: Option<&'static str>,
             etag: Option<&'static str>,
             accept: Option<Encoding>,
@@ -542,9 +552,11 @@ mod tests {
         let cases = [
             Case {
                 name: "205 with min_size 0 does not compress",
+                is_head: false,
                 status: 205,
                 min_size: 0,
                 known_len: Some(0),
+                omitted_len: None,
                 content_type: Some("text/plain"),
                 etag: None,
                 accept: Some(Encoding::Gzip),
@@ -555,9 +567,11 @@ mod tests {
             },
             Case {
                 name: "205 streamed without known_len does not compress",
+                is_head: false,
                 status: 205,
                 min_size: 64,
                 known_len: None,
+                omitted_len: None,
                 content_type: Some("text/plain"),
                 etag: None,
                 accept: Some(Encoding::Gzip),
@@ -568,9 +582,11 @@ mod tests {
             },
             Case {
                 name: "200 empty body with min_size 0 does not compress",
+                is_head: false,
                 status: 200,
                 min_size: 0,
                 known_len: Some(0),
+                omitted_len: None,
                 content_type: Some("text/plain"),
                 etag: Some("\"empty\""),
                 accept: Some(Encoding::Gzip),
@@ -581,9 +597,26 @@ mod tests {
             },
             Case {
                 name: "304 compressible with gzip adds vary and weakens etag",
+                is_head: false,
                 status: 304,
                 min_size: 64,
                 known_len: Some(2000),
+                omitted_len: None,
+                content_type: Some("text/plain"),
+                etag: Some("\"v1\""),
+                accept: Some(Encoding::Gzip),
+                want_encoder: false,
+                want_ce: None,
+                want_vary: true,
+                want_etag: Some("W/\"v1\""),
+            },
+            Case {
+                name: "304 on HEAD ignores omitted zero write length",
+                is_head: true,
+                status: 304,
+                min_size: 64,
+                known_len: None,
+                omitted_len: Some(0),
                 content_type: Some("text/plain"),
                 etag: Some("\"v1\""),
                 accept: Some(Encoding::Gzip),
@@ -594,9 +627,11 @@ mod tests {
             },
             Case {
                 name: "304 compressible without accept-encoding adds vary and keeps strong etag",
+                is_head: false,
                 status: 304,
                 min_size: 64,
                 known_len: Some(2000),
+                omitted_len: None,
                 content_type: Some("text/plain"),
                 etag: Some("\"v1\""),
                 accept: None,
@@ -607,9 +642,11 @@ mod tests {
             },
             Case {
                 name: "304 incompressible keeps strong etag without vary",
+                is_head: false,
                 status: 304,
                 min_size: 64,
                 known_len: Some(2000),
+                omitted_len: None,
                 content_type: Some("image/png"),
                 etag: Some("\"v1\""),
                 accept: Some(Encoding::Gzip),
@@ -620,9 +657,11 @@ mod tests {
             },
             Case {
                 name: "304 below min_size keeps strong etag without vary",
+                is_head: false,
                 status: 304,
                 min_size: 64,
                 known_len: Some(16),
+                omitted_len: None,
                 content_type: Some("text/plain"),
                 etag: Some("\"v1\""),
                 accept: Some(Encoding::Gzip),
@@ -647,6 +686,7 @@ mod tests {
             }
             let mut head = ResponseHead::new(case.status);
             head.known_len = case.known_len;
+            head.omitted_len = case.omitted_len;
             if let Some(ct) = case.content_type {
                 head.headers
                     .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
@@ -654,7 +694,7 @@ mod tests {
             if let Some(etag) = case.etag {
                 head.headers.insert(ETAG, HeaderValue::from_static(etag));
             }
-            let enc = mw.on_response_head(false, &ext, &mut head);
+            let enc = mw.on_response_head(case.is_head, &ext, &mut head);
             assert_eq!(enc.is_some(), case.want_encoder, "{}", case.name);
             assert_eq!(
                 head.headers
