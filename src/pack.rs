@@ -43,22 +43,18 @@ pub(crate) fn run(args: PackArgs) -> anyhow::Result<()> {
 
     let config_rel = validate_relative_path(&args.config)
         .with_context(|| format!("invalid --config path {:?}", args.config))?;
-    validate_config(&app_dir.join(&config_rel))?;
+    validate_config(&app_dir.join(config_rel))?;
 
-    let php_ini_rel = match &args.php_ini {
-        Some(rel) => {
-            let valid = validate_relative_path(rel)
-                .with_context(|| format!("invalid --php-ini path {rel:?}"))?;
-            let full = app_dir.join(&valid);
-            ensure!(
-                full.is_file(),
-                "php.ini file {} does not exist or is not a regular file",
-                full.display()
-            );
-            Some(valid)
-        }
-        None => None,
-    };
+    if let Some(rel) = &args.php_ini {
+        let valid = validate_relative_path(rel)
+            .with_context(|| format!("invalid --php-ini path {rel:?}"))?;
+        let full = app_dir.join(valid);
+        ensure!(
+            full.is_file(),
+            "php.ini file {} does not exist or is not a regular file",
+            full.display()
+        );
+    }
 
     let base_path = match args.base {
         Some(path) => path,
@@ -82,12 +78,12 @@ pub(crate) fn run(args: PackArgs) -> anyhow::Result<()> {
     let abs_output = std::path::absolute(&args.output)
         .with_context(|| format!("resolving output path {}", args.output.display()))?;
     let opts = PackOptions {
-        config: config_rel,
-        php_ini: php_ini_rel,
+        config: args.config,
+        php_ini: args.php_ini,
         compression_level: args.level,
         skip_output: Some(abs_output.clone()),
     };
-    let bundle_bytes = pack_dir(&app_dir, &opts)?;
+    let bundle_bytes = pack_dir(&app_dir, opts)?;
     embed_into_binary(&base_bytes, &bundle_bytes, &abs_output)?;
     println!(
         "packed {} into {} ({} bytes bundle)",

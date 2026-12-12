@@ -76,7 +76,7 @@ pub struct ExtractedBundle {
 }
 
 /// Packs `root_dir` into a versioned zstd-compressed bundle with a SHA-256 manifest.
-pub fn pack_dir(root_dir: &Path, opts: &PackOptions) -> anyhow::Result<Vec<u8>> {
+pub fn pack_dir(root_dir: &Path, opts: PackOptions) -> anyhow::Result<Vec<u8>> {
     let root_canon = fs::canonicalize(root_dir)
         .with_context(|| format!("resolving application directory {}", root_dir.display()))?;
     ensure!(
@@ -85,15 +85,12 @@ pub fn pack_dir(root_dir: &Path, opts: &PackOptions) -> anyhow::Result<Vec<u8>> 
         root_dir.display()
     );
 
-    let config_rel = validate_relative_path(&opts.config)
+    validate_relative_path(&opts.config)
         .with_context(|| format!("invalid config path {:?}", opts.config))?;
-    let php_ini_rel = match &opts.php_ini {
-        Some(path) => Some(
-            validate_relative_path(path)
-                .with_context(|| format!("invalid php.ini path {path:?}"))?,
-        ),
-        None => None,
-    };
+    if let Some(path) = &opts.php_ini {
+        validate_relative_path(path)
+            .with_context(|| format!("invalid php.ini path {path:?}"))?;
+    }
 
     let skip_canon = opts.skip_output.as_deref().and_then(|p| {
         let abs = std::path::absolute(p).ok()?;
@@ -145,8 +142,8 @@ pub fn pack_dir(root_dir: &Path, opts: &PackOptions) -> anyhow::Result<Vec<u8>> 
     }
 
     let manifest = Manifest {
-        config: config_rel,
-        php_ini: php_ini_rel,
+        config: opts.config,
+        php_ini: opts.php_ini,
         created_at,
         payload_sha256: sha256_hex(&payload),
         payload_size: payload.len() as u64,
@@ -393,18 +390,16 @@ fn check_portable_relative(raw: &str, label: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Validates a relative bundle path and returns its normalized form without a leading slash.
-pub fn validate_relative_path(raw: &str) -> anyhow::Result<String> {
+/// Checks each component of a relative bundle path.
+pub fn validate_relative_path(raw: &str) -> anyhow::Result<&str> {
     check_portable_relative(raw, "path")?;
-    let mut parts = Vec::new();
     for segment in raw.split('/') {
         ensure!(
             !segment.is_empty() && segment != "." && segment != "..",
             "path contains invalid segment: {raw:?}"
         );
-        parts.push(segment);
     }
-    Ok(parts.join("/"))
+    Ok(raw)
 }
 
 fn validate_symlink_target(link_rel_path: &str, target: &str) -> anyhow::Result<()> {
@@ -442,12 +437,7 @@ fn validate_manifest(manifest: &Manifest) -> anyhow::Result<()> {
     let mut by_path: HashMap<&str, &EntryKind> = HashMap::with_capacity(manifest.entries.len());
     let mut implicit_dirs: HashSet<&str> = HashSet::new();
     for entry in &manifest.entries {
-        let normalized = validate_relative_path(&entry.path)?;
-        ensure!(
-            normalized == entry.path,
-            "entry path {:?} is not normalized",
-            entry.path
-        );
+        validate_relative_path(&entry.path)?;
         ensure!(
             by_path.insert(entry.path.as_str(), &entry.kind).is_none(),
             "duplicate entry path {:?}",
