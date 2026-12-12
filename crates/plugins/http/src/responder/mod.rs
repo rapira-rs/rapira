@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use body::{StreamBody, run_encoders};
 
-/// Complete bodies above this size run `BodyEncoder`s on the blocking pool so the single-threaded IO shard stays responsive.
+/// The blocking pool encodes complete bodies above this size.
 const INLINE_ENCODE_MAX: usize = 128 << 10;
 
 pub(crate) use body::ResponseBody;

@@ -331,14 +331,10 @@ impl StreamBody {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, StreamAbort>>> {
-        if !self.pending_error {
-            // Yield once so hyper flushes any previously buffered chunk before dropping the socket.
-            self.pending_error = true;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        self.finished = true;
-        Poll::Ready(Some(Err(StreamAbort)))
+        // Let hyper flush the previous chunk before poll_frame reports the error.
+        self.pending_error = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -430,14 +426,6 @@ pub(crate) enum ResponseBody {
     Empty,
     Once(Option<Bytes>),
     Stream(Box<StreamBody>),
-}
-
-impl ResponseBody {
-    /// True when the entire body is already materialized in memory and cannot abort mid-stream.
-    #[inline]
-    pub(crate) fn is_complete(&self) -> bool {
-        !matches!(self, Self::Stream(_))
-    }
 }
 
 impl Body for ResponseBody {

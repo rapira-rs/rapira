@@ -1,4 +1,4 @@
-//! PHP-to-IO-shard response handoff: single-Arc lock-free oneshot slot, recycled large buffers, and `HttpResponder`.
+//! The response slot, pool of large buffers and `HttpResponder` connect PHP to the connection task.
 
 use std::cell::{RefCell, UnsafeCell};
 use std::fs::File;
@@ -100,11 +100,10 @@ const SLOT_WAKER_SET: u8 = 2;
 const SLOT_READY: u8 = 3;
 const SLOT_CLOSED: u8 = 4;
 
-/// Single-allocation lock-free oneshot + cancellation state shared between one IO shard request and one PHP worker.
+/// Single-allocation lock-free oneshot + cancellation state shared between one HTTP request and one PHP worker.
 pub(crate) struct ResponseSlot {
     slot_state: AtomicU8,
     cancelled: AtomicBool,
-    done: AtomicBool,
     waker: UnsafeCell<Option<Waker>>,
     payload: UnsafeCell<Option<Start>>,
 }
@@ -121,20 +120,18 @@ impl ResponseSlot {
         Arc::new(Self {
             slot_state: AtomicU8::new(SLOT_EMPTY),
             cancelled: AtomicBool::new(false),
-            done: AtomicBool::new(false),
             waker: UnsafeCell::new(None),
             payload: UnsafeCell::new(None),
         })
     }
 
-    /// Resets `slot` in place when the IO shard holds the sole `Arc` reference so the connection can reuse it.
+    /// Resets `slot` in place when the connection task holds the sole `Arc` reference so the connection can reuse it.
     pub(crate) fn try_reset(slot: &mut Arc<Self>) -> bool {
         let Some(inner) = Arc::get_mut(slot) else {
             return false;
         };
         *inner.slot_state.get_mut() = SLOT_EMPTY;
         *inner.cancelled.get_mut() = false;
-        *inner.done.get_mut() = false;
         *inner.waker.get_mut() = None;
         *inner.payload.get_mut() = None;
         true
@@ -183,7 +180,7 @@ impl ResponseSlot {
         }
     }
 
-    /// Sends the initial response `Start` once from the PHP thread and wakes the waiting IO shard task if parked.
+    /// Sends the initial response `Start` once from the PHP thread and wakes the waiting connection task.
     fn send(&self, start: Start) -> Result<(), ()> {
         // SAFETY: sole sender; receiver never reads `payload` until `SLOT_READY`.
         unsafe { *self.payload.get() = Some(start) };
@@ -201,7 +198,7 @@ impl ResponseSlot {
         let _ = self.transition_sender(SLOT_CLOSED);
     }
 
-    /// Polls for the initial `Start` message on the IO shard task.
+    /// Polls for the initial `Start` message on the connection task.
     pub(crate) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<Start, ()>> {
         let mut state = self.slot_state.load(Ordering::Acquire);
         loop {
@@ -284,15 +281,8 @@ impl ResponseSlot {
     }
 
     #[inline]
-    pub(crate) fn mark_done(&self) {
-        self.done.store(true, Ordering::Release);
-    }
-
-    #[inline]
-    pub(crate) fn cancel_if_incomplete(&self) {
-        if !self.done.load(Ordering::Acquire) {
-            self.cancelled.store(true, Ordering::Release);
-        }
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
     }
 
     #[inline]
@@ -301,7 +291,7 @@ impl ResponseSlot {
     }
 }
 
-/// First message sent from a PHP worker to the IO shard over `ResponseSlot`.
+/// First message sent from a PHP worker to the connection task over `ResponseSlot`.
 pub(crate) enum Start {
     /// Complete single-shot response (no `mpsc` channel allocated).
     Complete {
@@ -495,9 +485,9 @@ impl CgiResponder for HttpResponder {
             Some(body.len() as u64)
         };
         let head = ResponseHead {
-            status: head.status,
             headers: head.headers,
             known_len,
+            ..ResponseHead::new(head.status)
         };
         let bytes = if bodiless {
             Bytes::new()

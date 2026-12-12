@@ -17,15 +17,13 @@ use rapira_otel::opentelemetry_semantic_conventions::trace::{
     URL_QUERY, URL_SCHEME, USER_AGENT_ORIGINAL,
 };
 
-use crate::Config;
-
 /// Fits standard HTTP request attributes plus `http.response.status_code` and `error.type` in one allocation.
 const INITIAL_ATTR_CAPACITY: usize = 12;
 
 #[derive(Clone)]
-struct Endpoint {
-    addr: StringValue,
-    port: i64,
+pub struct Endpoint {
+    pub addr: StringValue,
+    pub port: i64,
 }
 
 struct ParsedHost<'a> {
@@ -33,21 +31,21 @@ struct ParsedHost<'a> {
     port: i64,
 }
 
-/// Per-shard OpenTelemetry server defaults with a shard-local refcounted server name.
-pub(crate) struct OtelShard {
+/// OpenTelemetry defaults and sampling state for one HTTP IO thread.
+pub struct ServerInfo {
     default_server: Endpoint,
     server_port: u16,
     likely_recording: Cell<bool>,
 }
 
-impl OtelShard {
-    pub(crate) fn new(cfg: &Config) -> Self {
+impl ServerInfo {
+    pub fn new(name: &str, server_port: u16) -> Self {
         Self {
             default_server: Endpoint {
-                addr: StringValue::from(Arc::<str>::from(cfg.server_name.as_str())),
-                port: i64::from(cfg.server_port),
+                addr: StringValue::from(Arc::<str>::from(name)),
+                port: i64::from(server_port),
             },
-            server_port: cfg.server_port,
+            server_port,
             likely_recording: Cell::new(false),
         }
     }
@@ -58,20 +56,14 @@ struct CachedHost {
     endpoint: Endpoint,
 }
 
-/// `!Send` per-connection cache for repeated OpenTelemetry peer and `Host` attributes.
-pub(crate) struct ConnCache {
+/// Per-connection cache for repeated OpenTelemetry peer and `Host` attributes.
+#[derive(Default)]
+pub struct ConnCache {
     client: OnceCell<Option<Endpoint>>,
     last_host: RefCell<Option<CachedHost>>,
 }
 
 impl ConnCache {
-    pub(crate) fn new() -> Self {
-        Self {
-            client: OnceCell::new(),
-            last_host: RefCell::new(None),
-        }
-    }
-
     fn client_endpoint(&self, remote: &PeerAddr) -> Option<Endpoint> {
         self.client
             .get_or_init(|| match remote {
@@ -87,26 +79,27 @@ impl ConnCache {
             .clone()
     }
 
-    fn server_endpoint(
+    pub fn server_endpoint(
         &self,
         headers: &HeaderMap,
         uri_authority: Option<&Authority>,
-        shard: &OtelShard,
+        info: &ServerInfo,
     ) -> Endpoint {
         let mut hosts = headers.get_all(header::HOST).iter();
         if let (Some(h), None) = (hosts.next(), hosts.next()) {
             let raw = h.as_bytes();
-            if let Some(cached) = self.last_host.borrow().as_ref()
+            let mut last_host = self.last_host.borrow_mut();
+            if let Some(cached) = last_host.as_ref()
                 && cached.raw.as_ref() == raw
             {
                 return cached.endpoint.clone();
             }
-            if let Some(parsed) = parse_host_header(h, shard.server_port) {
+            if let Some(parsed) = parse_host_header(h, info.server_port) {
                 let endpoint = Endpoint {
                     addr: StringValue::from(Arc::<str>::from(parsed.host.as_ref())),
                     port: parsed.port,
                 };
-                *self.last_host.borrow_mut() = Some(CachedHost {
+                *last_host = Some(CachedHost {
                     raw: Box::from(raw),
                     endpoint: endpoint.clone(),
                 });
@@ -117,7 +110,7 @@ impl ConnCache {
         if let Some(auth) = uri_authority {
             let host = auth.host().trim_start_matches('[').trim_end_matches(']');
             if !host.is_empty() {
-                let port = auth.port_u16().unwrap_or(shard.server_port);
+                let port = auth.port_u16().unwrap_or(info.server_port);
                 return Endpoint {
                     addr: StringValue::from(host.to_owned()),
                     port: i64::from(port),
@@ -125,7 +118,7 @@ impl ConnCache {
             }
         }
 
-        shard.default_server.clone()
+        info.default_server.clone()
     }
 }
 
@@ -172,7 +165,7 @@ fn collect_request_attributes(
     canonical_method: Option<&'static str>,
     remote: &PeerAddr,
     conn_cache: &ConnCache,
-    shard: &OtelShard,
+    info: &ServerInfo,
 ) {
     out.push(KeyValue::new(
         HTTP_REQUEST_METHOD,
@@ -200,7 +193,7 @@ fn collect_request_attributes(
         protocol_version(parts.version),
     ));
 
-    let server = conn_cache.server_endpoint(&parts.headers, parts.uri.authority(), shard);
+    let server = conn_cache.server_endpoint(&parts.headers, parts.uri.authority(), info);
     out.push(KeyValue::new(SERVER_ADDRESS, server.addr));
     out.push(KeyValue::new(SERVER_PORT, server.port));
 
@@ -224,14 +217,14 @@ pub(crate) fn start_request(
     parts: &mut Parts,
     remote: &PeerAddr,
     conn_cache: &ConnCache,
-    shard: &OtelShard,
+    info: &ServerInfo,
 ) -> Option<HttpSpan> {
     let parent_cx = rapira_otel::extract_parent(&parts.headers);
     let canonical_method = known_method(&parts.method);
     let span_name = canonical_method.unwrap_or("HTTP");
 
     let mut builder = SpanBuilder::from_name(span_name).with_kind(SpanKind::Server);
-    let prebuilt = shard.likely_recording.get();
+    let prebuilt = info.likely_recording.get();
     if prebuilt {
         let mut attrs = Vec::with_capacity(INITIAL_ATTR_CAPACITY);
         collect_request_attributes(
@@ -240,7 +233,7 @@ pub(crate) fn start_request(
             canonical_method,
             remote,
             conn_cache,
-            shard,
+            info,
         );
         builder.attributes = Some(attrs);
     }
@@ -249,7 +242,7 @@ pub(crate) fn start_request(
     rapira_otel::replace_traceparent(&span, &mut parts.headers);
     let recording = span.is_recording();
     if recording != prebuilt {
-        shard.likely_recording.set(recording);
+        info.likely_recording.set(recording);
     }
     if !recording {
         return None;
@@ -263,7 +256,7 @@ pub(crate) fn start_request(
             canonical_method,
             remote,
             conn_cache,
-            shard,
+            info,
         );
         span.set_attributes(attrs);
     }
@@ -368,30 +361,6 @@ fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<ParsedHost<'_>> {
         host: Cow::Owned(host.to_owned()),
         port: i64::from(port),
     })
-}
-
-pub fn server_address_port(
-    headers: &HeaderMap,
-    uri_authority: Option<&Authority>,
-    cfg_name: &str,
-    cfg_port: u16,
-) -> (String, i64) {
-    let mut hosts = headers.get_all(header::HOST).iter();
-    if let (Some(h), None) = (hosts.next(), hosts.next())
-        && let Some(parsed) = parse_host_header(h, cfg_port)
-    {
-        return (parsed.host.into_owned(), parsed.port);
-    }
-
-    if let Some(auth) = uri_authority {
-        let host = auth.host().trim_start_matches('[').trim_end_matches(']');
-        if !host.is_empty() {
-            let port = auth.port_u16().unwrap_or(cfg_port);
-            return (host.to_owned(), i64::from(port));
-        }
-    }
-
-    (cfg_name.to_owned(), i64::from(cfg_port))
 }
 
 #[cfg(test)]
@@ -579,33 +548,17 @@ mod tests {
                 headers.append(header::HOST, h.parse().unwrap());
             }
             let uri_auth = case.uri_auth.map(|s| Authority::from_str(s).unwrap());
-            let (addr, port) =
-                server_address_port(&headers, uri_auth.as_ref(), "configured.local", 8000);
-            assert_eq!(addr, case.want_addr, "{}", case.name);
-            assert_eq!(port, case.want_port, "{}", case.name);
+            let info = ServerInfo::new("configured.local", 8000);
+            let server = ConnCache::default().server_endpoint(&headers, uri_auth.as_ref(), &info);
+            assert_eq!(server.addr.as_str(), case.want_addr, "{}", case.name);
+            assert_eq!(server.port, case.want_port, "{}", case.name);
         }
     }
 
     #[test]
     fn conn_cache_caches_host_and_client_attributes() {
-        use rapira_net::ListenAddr;
-        use std::path::PathBuf;
-        use std::time::Duration;
-
-        let cfg = Config {
-            listen: ListenAddr::Tcp(([127, 0, 0, 1], 8000).into()),
-            server_name: "configured.local".to_owned(),
-            server_port: 8000,
-            max_body_size: 1024,
-            superglobals: false,
-            write_timeout: Duration::from_secs(1),
-            keepalive_timeout: Duration::from_secs(1),
-            middleware: Vec::new(),
-            uploads: None,
-            sendfile_root: PathBuf::new(),
-        };
-        let shard = OtelShard::new(&cfg);
-        let cache = ConnCache::new();
+        let info = ServerInfo::new("configured.local", 8000);
+        let cache = ConnCache::default();
 
         struct Step {
             name: &'static str,
@@ -641,7 +594,7 @@ mod tests {
                 want_cached_raw: Some(b"one.example:8080"),
             },
             Step {
-                name: "duplicate Host falls back to shard default without poisoning cache",
+                name: "duplicate Host falls back to info default without poisoning cache",
                 hosts: &["a.test", "b.test"],
                 uri_auth: None,
                 want_addr: "configured.local",
@@ -664,7 +617,7 @@ mod tests {
                 headers.append(header::HOST, h.parse().unwrap());
             }
             let uri_auth = step.uri_auth.map(|s| Authority::from_str(s).unwrap());
-            let server = cache.server_endpoint(&headers, uri_auth.as_ref(), &shard);
+            let server = cache.server_endpoint(&headers, uri_auth.as_ref(), &info);
             assert_eq!(server.addr.as_str(), step.want_addr, "{}", step.name);
             assert_eq!(server.port, step.want_port, "{}", step.name);
             assert_eq!(
@@ -687,17 +640,14 @@ mod tests {
             .expect("OnceCell must reuse cached inet endpoint");
         assert_eq!(cached_client.addr.as_str(), "10.0.0.5");
         assert_eq!(cached_client.port, 54321);
-        let unix_cache = ConnCache::new();
+        let unix_cache = ConnCache::default();
         assert!(unix_cache.client_endpoint(&PeerAddr::Unix(None)).is_none());
     }
 
     #[test]
     fn start_request_prebuilt_and_lazy_paths_export_identical_attributes() {
-        use std::path::PathBuf;
         use std::sync::Mutex;
-        use std::time::Duration;
 
-        use rapira_net::ListenAddr;
         use rapira_otel::opentelemetry::InstrumentationScope;
         use rapira_otel::opentelemetry::trace::TracerProvider as _;
         use rapira_otel::opentelemetry_sdk::error::OTelSdkResult;
@@ -730,18 +680,6 @@ mod tests {
         let tracer_off =
             provider_off.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
 
-        let cfg = Config {
-            listen: ListenAddr::Tcp(([127, 0, 0, 1], 8000).into()),
-            server_name: "configured.local".to_owned(),
-            server_port: 8000,
-            max_body_size: 1024,
-            superglobals: false,
-            write_timeout: Duration::from_secs(1),
-            keepalive_timeout: Duration::from_secs(1),
-            middleware: Vec::new(),
-            uploads: None,
-            sendfile_root: PathBuf::new(),
-        };
         let remote = PeerAddr::Inet(([127, 0, 0, 1], 40000).into());
 
         struct Case {
@@ -766,9 +704,9 @@ mod tests {
         ];
 
         for case in cases {
-            let shard = OtelShard::new(&cfg);
-            let cache = ConnCache::new();
-            assert!(!shard.likely_recording.get(), "{}", case.name);
+            let info = ServerInfo::new("configured.local", 8000);
+            let cache = ConnCache::default();
+            assert!(!info.likely_recording.get(), "{}", case.name);
 
             for _ in 0..2 {
                 let (mut parts, ()) = http::Request::builder()
@@ -779,9 +717,9 @@ mod tests {
                     .body(())
                     .unwrap()
                     .into_parts();
-                let mut span = start_request(&tracer_on, &mut parts, &remote, &cache, &shard)
+                let mut span = start_request(&tracer_on, &mut parts, &remote, &cache, &info)
                     .expect("AlwaysOn span must record");
-                assert!(shard.likely_recording.get(), "{}", case.name);
+                assert!(info.likely_recording.get(), "{}", case.name);
                 span.record_status(StatusCode::OK);
                 span.finish();
             }
@@ -810,8 +748,8 @@ mod tests {
             assert_eq!(pair[1].attributes, want, "{} (prebuilt)", case.name);
         }
 
-        let shard = OtelShard::new(&cfg);
-        let cache = ConnCache::new();
+        let info = ServerInfo::new("configured.local", 8000);
+        let cache = ConnCache::default();
         let (mut warm_parts, ()) = http::Request::builder()
             .method("GET")
             .uri("/")
@@ -819,10 +757,10 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        start_request(&tracer_on, &mut warm_parts, &remote, &cache, &shard)
+        start_request(&tracer_on, &mut warm_parts, &remote, &cache, &info)
             .unwrap()
             .finish();
-        assert!(shard.likely_recording.get());
+        assert!(info.likely_recording.get());
         let count_before_off = exported.lock().unwrap().len();
 
         let (mut off_parts, ()) = http::Request::builder()
@@ -832,8 +770,8 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        assert!(start_request(&tracer_off, &mut off_parts, &remote, &cache, &shard).is_none());
-        assert!(!shard.likely_recording.get());
+        assert!(start_request(&tracer_off, &mut off_parts, &remote, &cache, &info).is_none());
+        assert!(!info.likely_recording.get());
         assert_eq!(exported.lock().unwrap().len(), count_before_off);
 
         let _ = provider_on.shutdown();
