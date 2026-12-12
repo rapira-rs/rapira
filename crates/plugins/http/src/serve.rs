@@ -1,15 +1,15 @@
-//! Accept loop, sharded `current_thread` `LocalSet` IO runtimes running `hyper` 1.x, and graceful drain.
+//! The shared listener sends each HTTP connection to one local Tokio runtime.
 
 use std::cell::Cell;
+
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc as std_mpsc;
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, ensure};
 use http::{Extensions, Method, Request as HttpRequest, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -20,13 +20,13 @@ use rapira_otel::Otel;
 use rapira_otel::opentelemetry_sdk::trace::SdkTracer;
 use rapira_sapi::CgiExchange;
 use rapira_sapi::work::{Intake, Refused, Unit, now_unix_f64};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::LocalSet;
 
 use crate::intake::{self, Admit, IntakeLimits, Prepared};
-use crate::io::{
-    ConnPhase, Inflight, InflightShard, LocalInflight, RawIo, RequestScope, ShardIo, TrackBody,
-};
+use crate::io::{ConnPhase, RequestScope, TimedIo, TrackBody};
 use crate::php::ExchangeState;
 use crate::responder::{HttpResponder, ResponseBody, build_php_response, build_short_response};
 use crate::{Config, Server};
@@ -34,58 +34,36 @@ use crate::{Config, Server};
 /// Maximum HTTP/1.x request head size in bytes (`431 Request Header Fields Too Large` above this).
 const MAX_HEADER_BYTES: usize = 64 << 10;
 
-/// State shared across every HTTP IO shard.
-pub(crate) struct Shared {
-    pub cfg: Config,
-    pub intake: Intake,
-    pub chain: Arc<MiddlewareChain>,
-    pub inflight: Arc<Inflight>,
-    pub tracer: Option<SdkTracer>,
-    /// True while the listener drains. Each response then closes its connection.
-    pub closing: Arc<AtomicBool>,
+struct Shared {
+    cfg: Config,
+    // Keep the directory locked until the last connection releases the settings.
+    _spool: Option<crate::multipart::SpoolDir>,
+    intake: Intake,
+    chain: MiddlewareChain,
+    builder: http1::Builder,
+    tracer: Option<SdkTracer>,
+    closing: AtomicBool,
 }
 
-/// `!Send` state owned by one `LocalSet` IO shard to avoid cross-core atomics and `watch` mutexes.
-pub(crate) struct ShardState {
-    pub shared: Arc<Shared>,
-    pub otel: crate::otel::OtelShard,
-    pub inflight: Rc<LocalInflight>,
-    local_open: Cell<usize>,
-    draining: Cell<bool>,
-    drained: Notify,
+struct Shard {
+    shared: Arc<Shared>,
+    otel: crate::otel::ServerInfo,
+    inflight: Rc<Cell<usize>>,
 }
 
-impl ShardState {
-    #[inline]
-    fn inc_open(&self) {
-        self.local_open.set(self.local_open.get() + 1);
-    }
-
-    #[inline]
-    fn dec_open(&self) {
-        let next = self.local_open.get() - 1;
-        self.local_open.set(next);
-        if next == 0 && self.draining.get() {
-            self.drained.notify_one();
-        }
-    }
+struct Connection {
+    shard: Rc<Shard>,
+    phase: Rc<ConnPhase>,
+    otel: crate::otel::ConnCache,
+    remote: PeerAddr,
+    server: PeerAddr,
 }
 
-/// `!Send` per-connection context passed by `Rc::clone` into `service_fn`, avoiding per-request `Arc` atomics.
-pub(crate) struct ConnCtx {
-    pub shard: Rc<ShardState>,
-    pub phase: Rc<ConnPhase>,
-    pub otel: crate::otel::ConnCache,
-    pub remote: PeerAddr,
-    pub server: PeerAddr,
-}
-
-/// Handles one HTTP request on the connection's IO shard.
 async fn handle_request(
-    conn: Rc<ConnCtx>,
+    conn: Rc<Connection>,
     mut req: HttpRequest<Incoming>,
 ) -> Result<Response<TrackBody<ResponseBody>>, std::convert::Infallible> {
-    let mut scope = RequestScope::new(Rc::clone(&conn.phase), Rc::clone(&conn.shard.inflight));
+    let mut scope = RequestScope::new(Rc::clone(&conn.phase));
     let shared = &conn.shard.shared;
     if let Some(tracer) = &shared.tracer {
         let (mut parts, body) = req.into_parts();
@@ -153,9 +131,7 @@ async fn handle_request(
             Err(status) => return Ok(scope.refuse(status)),
         };
 
-    let slot = conn.phase.take_or_alloc_slot();
-    let responder = HttpResponder::with_slot(Arc::clone(&slot), is_head);
-    scope.attach_slot(slot);
+    let responder = HttpResponder::with_slot(scope.response_slot(), is_head);
     let unit = if shared.cfg.superglobals {
         Unit::Cgi(Box::new(CgiExchange::new(request, Box::new(responder))))
     } else {
@@ -181,328 +157,225 @@ async fn handle_request(
     )
 }
 
-struct OpenConnGuard(Rc<ShardState>);
+enum Socket {
+    Tcp(std::net::TcpStream),
+    Unix(std::os::unix::net::UnixStream),
+}
 
-impl Drop for OpenConnGuard {
-    fn drop(&mut self) {
-        self.0.dec_open();
+struct Accepted {
+    socket: Socket,
+    remote: PeerAddr,
+    server: PeerAddr,
+    // Count the connection from acceptance until the task releases the socket.
+    open: watch::Receiver<()>,
+}
+
+impl Connection {
+    fn spawn(shard: &Rc<Shard>, accepted: Accepted) {
+        let conn = Rc::new(Self {
+            shard: Rc::clone(shard),
+            phase: ConnPhase::new(Rc::clone(&shard.inflight)),
+            otel: crate::otel::ConnCache::default(),
+            remote: accepted.remote,
+            server: accepted.server,
+        });
+        // Register the socket on this thread. Hyper uses the concrete stream for all IO.
+        match accepted.socket {
+            Socket::Tcp(s) => {
+                tokio::task::spawn_local(conn.serve(TcpStream::from_std(s), accepted.open))
+            }
+            Socket::Unix(s) => {
+                tokio::task::spawn_local(conn.serve(UnixStream::from_std(s), accepted.open))
+            }
+        };
+    }
+
+    async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+        self: Rc<Self>,
+        stream: std::io::Result<S>,
+        _open: watch::Receiver<()>,
+    ) {
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(e) => {
+                tracing::debug!(target: "http", "registering connection from {:?}: {e}", self.remote);
+                return;
+            }
+        };
+        let shared = &self.shard.shared;
+        let io = TimedIo::new(
+            stream,
+            Rc::clone(&self.phase),
+            shared.cfg.keepalive_timeout,
+            shared.cfg.write_timeout,
+        );
+        let svc = service_fn(|req| handle_request(Rc::clone(&self), req));
+        if let Err(err) = shared.builder.serve_connection(io, svc).await {
+            tracing::debug!(target: "http", "connection closed with error: {err}");
+        }
     }
 }
 
-enum Accepted {
-    Tcp {
-        stream: std::net::TcpStream,
-        peer: std::net::SocketAddr,
-    },
-    Unix {
-        stream: std::os::unix::net::UnixStream,
-        peer: Option<PathBuf>,
-    },
-}
-
-/// Runs one dedicated single-threaded IO shard (`current_thread` runtime + `!Send` `LocalSet`).
 fn run_shard(
     shared: Arc<Shared>,
-    inflight_atomic: Arc<InflightShard>,
     mut rx: mpsc::UnboundedReceiver<Accepted>,
-    mut cut: watch::Receiver<bool>,
-    ready: std_mpsc::SyncSender<std::io::Result<()>>,
-    rx_drained: oneshot::Sender<usize>,
-    done: oneshot::Sender<()>,
-) {
+    ready: oneshot::Sender<std::io::Result<()>>,
+) -> usize {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        Ok(rt) => {
-            let _ = ready.send(Ok(()));
-            rt
-        }
+        Ok(rt) => rt,
         Err(e) => {
-            tracing::error!(target: "http", "failed to start HTTP IO shard runtime: {e}");
             let _ = ready.send(Err(e));
-            let _ = done.send(());
-            return;
+            return 0;
         }
     };
-
-    let mut builder = http1::Builder::new();
-    builder
-        .keep_alive(true)
-        .auto_date_header(true)
-        .writev(true)
-        .max_buf_size(MAX_HEADER_BYTES)
-        .max_header_size(MAX_HEADER_BYTES)
-        .header_read_timeout(None);
-    let builder = Rc::new(builder);
-
-    // Cache the local address when bound to a specific non-ephemeral TCP socket to skip per-accept `getsockname`.
-    let fixed_tcp_local = match shared.cfg.listen {
-        ListenAddr::Tcp(a) if !a.ip().is_unspecified() && a.port() != 0 => Some(PeerAddr::Inet(a)),
-        _ => None,
-    };
-    let unix_local = match &shared.cfg.listen {
-        ListenAddr::Unix(p) => Some(PeerAddr::Unix(Some(p.clone()))),
-        ListenAddr::Tcp(_) => None,
-    };
-
-    let otel = crate::otel::OtelShard::new(&shared.cfg);
-    let shard_state = Rc::new(ShardState {
+    let _ = ready.send(Ok(()));
+    let shard = Rc::new(Shard {
+        otel: crate::otel::ServerInfo::new(&shared.cfg.server_name, shared.cfg.server_port),
         shared,
-        otel,
-        inflight: Rc::new(LocalInflight::new(inflight_atomic)),
-        local_open: Cell::new(0),
-        draining: Cell::new(false),
-        drained: Notify::new(),
+        inflight: Rc::default(),
     });
-
-    let local = LocalSet::new();
-    rt.block_on(local.run_until(async move {
-        while let Some(accepted) = rx.recv().await {
-            match accepted {
-                Accepted::Tcp { stream, peer } => {
-                    let server = match &fixed_tcp_local {
-                        Some(addr) => addr.clone(),
-                        None => {
-                            // On macOS, getsockname fails with EINVAL on a socket that is shut down. https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getsockname.2.html
-                            match stream.local_addr() {
-                                Ok(server) => PeerAddr::Inet(server),
-                                Err(e) => {
-                                    tracing::debug!(target: "http", "connection from {peer} dropped: {e}");
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-                    let raw = match RawIo::from_tcp(stream) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::debug!(target: "http", "registering tcp connection from {peer}: {e}");
-                            continue;
-                        }
-                    };
-                    spawn_shard_conn(&builder, &shard_state, raw, PeerAddr::Inet(peer), server);
+    let stranded = rt.block_on(async {
+        let tasks = LocalSet::new();
+        tasks
+            .run_until(async {
+                while let Some(accepted) = rx.recv().await {
+                    Connection::spawn(&shard, accepted);
                 }
-                Accepted::Unix { stream, peer } => {
-                    let raw = match RawIo::from_unix(stream) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::debug!(target: "http", "registering unix connection: {e}");
-                            continue;
-                        }
-                    };
-                    spawn_shard_conn(
-                        &builder,
-                        &shard_state,
-                        raw,
-                        PeerAddr::Unix(peer),
-                        unix_local.clone().expect("unix listener has unix addr"),
-                    );
-                }
-            }
-        }
-        shard_state.draining.set(true);
-        let _ = rx_drained.send(shard_state.local_open.get());
-        if shard_state.local_open.get() > 0 {
-            let drained = shard_state.drained.notified();
-            tokio::select! {
-                biased;
-                _ = cut.wait_for(|&c| c) => {}
-                () = drained => {}
-            }
-        }
-    }));
-    {
-        let _enter = rt.enter();
-        drop(local);
-    }
+            })
+            .await;
+        // Count unfinished requests before the local tasks drop their request scopes.
+        shard.inflight.get()
+    });
+    // A blocking file operation must not delay the server past its stop deadline.
     rt.shutdown_background();
-    let _ = done.send(());
+    stranded
 }
 
-fn spawn_shard_conn(
-    builder: &Rc<http1::Builder>,
-    shard_state: &Rc<ShardState>,
-    raw: RawIo,
-    remote: PeerAddr,
-    server: PeerAddr,
-) {
-    shard_state.inc_open();
-    let open_guard = OpenConnGuard(Rc::clone(shard_state));
-    let builder = Rc::clone(builder);
-    let phase = ConnPhase::new();
-    let keepalive = shard_state.shared.cfg.keepalive_timeout;
-    let write_timeout = shard_state.shared.cfg.write_timeout;
-    let conn = Rc::new(ConnCtx {
-        shard: Rc::clone(shard_state),
-        phase: Rc::clone(&phase),
-        otel: crate::otel::ConnCache::new(),
-        remote,
-        server,
-    });
-    tokio::task::spawn_local(async move {
-        let _open_guard = open_guard;
-        let io = ShardIo::new(raw, phase, keepalive, write_timeout);
-        let svc = service_fn(move |req| handle_request(Rc::clone(&conn), req));
-        if let Err(err) = builder.serve_connection(io, svc).await {
-            tracing::debug!(target: "http", "connection closed with error: {err}");
-        }
-    });
-}
-
-/// Everything the accept loop hands to the IO shards, and the drain that follows it.
 struct Serving {
     shared: Arc<Shared>,
+    open: watch::Sender<()>,
     senders: Vec<mpsc::UnboundedSender<Accepted>>,
+    threads: Vec<thread::JoinHandle<usize>>,
     next: AtomicUsize,
-    cut: watch::Sender<bool>,
-    rx_drained_rxs: Vec<oneshot::Receiver<usize>>,
-    done_rxs: Vec<oneshot::Receiver<()>>,
-    handles: Vec<thread::JoinHandle<()>>,
 }
 
-impl Drop for Serving {
-    fn drop(&mut self) {
-        self.senders.clear();
-        self.cut.send_replace(true);
-        for handle in self.handles.drain(..) {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn wait_shards_ready(ready_rxs: Vec<std_mpsc::Receiver<std::io::Result<()>>>) -> Result<()> {
-    for (i, ready_rx) in ready_rxs.into_iter().enumerate() {
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                return Err(e).with_context(|| format!("starting HTTP IO shard {i} runtime"));
-            }
-            Err(_) => {
-                return Err(anyhow!("HTTP IO shard {i} exited before runtime startup"));
-            }
-        }
+async fn wait_shards_ready(ready: Vec<oneshot::Receiver<std::io::Result<()>>>) -> Result<()> {
+    for (i, status) in ready.into_iter().enumerate() {
+        status
+            .await
+            .with_context(|| format!("HTTP IO thread {i} exited during startup"))?
+            .with_context(|| format!("starting HTTP IO runtime {i}"))?;
     }
     Ok(())
 }
 
 impl Serving {
-    fn start(intake: Intake, mut config: Config, otel: Option<Arc<Otel>>) -> Result<Self> {
-        let cpus = thread::available_parallelism().map_or(1, usize::from);
-        let num_shards = cpus.clamp(1, 16);
-        let chain = Arc::new(MiddlewareChain::new(std::mem::take(&mut config.middleware)));
-        let shared = Arc::new(Shared {
-            cfg: config,
-            intake,
-            chain,
-            inflight: Arc::new(Inflight::with_shards(num_shards)),
-            tracer: otel.as_deref().map(Otel::tracer),
-            closing: Arc::new(AtomicBool::new(false)),
-        });
-        let (cut, _) = watch::channel(false);
+    async fn start(shared: Arc<Shared>) -> Result<Self> {
+        let count = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(16);
         let mut serving = Self {
             shared,
-            senders: Vec::with_capacity(num_shards),
+            open: watch::Sender::default(),
+            senders: Vec::with_capacity(count),
+            threads: Vec::with_capacity(count),
             next: AtomicUsize::new(0),
-            cut,
-            rx_drained_rxs: Vec::with_capacity(num_shards),
-            done_rxs: Vec::with_capacity(num_shards),
-            handles: Vec::with_capacity(num_shards),
         };
-        let mut ready_rxs = Vec::with_capacity(num_shards);
-        for i in 0..num_shards {
+        let mut ready = Vec::with_capacity(count);
+        for i in 0..count {
             let (tx, rx) = mpsc::unbounded_channel();
-            let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
-            let (rx_drained_tx, rx_drained_rx) = oneshot::channel();
-            let (done_tx, done_rx) = oneshot::channel();
-            let shard = serving.shared.inflight.shard_at(i);
-            let shared_clone = Arc::clone(&serving.shared);
-            let cut_rx = serving.cut.subscribe();
-            let handle = thread::Builder::new()
+            let (started, status) = oneshot::channel();
+            let shared = Arc::clone(&serving.shared);
+            let thread = thread::Builder::new()
                 .name(format!("rapira-io-{i}"))
-                .spawn(move || {
-                    run_shard(
-                        shared_clone,
-                        shard,
-                        rx,
-                        cut_rx,
-                        ready_tx,
-                        rx_drained_tx,
-                        done_tx,
-                    );
-                })
-                .with_context(|| format!("spawning HTTP IO shard {i}"))?;
+                .spawn(move || run_shard(shared, rx, started))
+                .with_context(|| format!("spawning HTTP IO thread {i}"))?;
             serving.senders.push(tx);
-            serving.rx_drained_rxs.push(rx_drained_rx);
-            serving.done_rxs.push(done_rx);
-            serving.handles.push(handle);
-            ready_rxs.push(ready_rx);
+            serving.threads.push(thread);
+            ready.push(status);
         }
-        wait_shards_ready(ready_rxs)?;
+        wait_shards_ready(ready).await?;
         Ok(serving)
     }
 
-    /// Assigns accepted connections round-robin across IO shards without cross-core counter scans.
-    fn dispatch(&self, conn: Accepted) {
-        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
-        let _ = self.senders[idx].send(conn);
-    }
-
-    async fn join_shards(&mut self) {
-        self.senders.clear();
-        self.cut.send_replace(true);
-        let handles = std::mem::take(&mut self.handles);
-        let _ = tokio::task::spawn_blocking(move || {
-            for handle in handles {
-                let _ = handle.join();
-            }
-        })
-        .await;
-    }
-
-    /// A held connection closes after its next response. An idle connection can stay open for the full grace period.
     async fn drain(mut self, grace: Duration) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + grace;
         self.shared.closing.store(true, Ordering::Release);
-        self.senders.clear();
-        let rx_drained_rxs = std::mem::take(&mut self.rx_drained_rxs);
-        let mut open = 0usize;
-        let _ = tokio::time::timeout_at(deadline, async {
-            for rx in rx_drained_rxs {
-                if let Ok(n) = rx.await {
-                    open += n;
-                }
-            }
-        })
-        .await;
+        let open = self.open.receiver_count();
         tracing::info!(target: "http", "draining {open} open connections");
-        let done_rxs = std::mem::take(&mut self.done_rxs);
-        let _ = tokio::time::timeout_at(deadline, async move {
-            for rx in done_rxs {
-                let _ = rx.await;
-            }
-        })
-        .await;
-        let stranded = self.shared.inflight.count();
-        self.join_shards().await;
-        if stranded > 0 {
-            return Err(anyhow!(
-                "http drain timed out after {grace:?} with {stranded} request(s) in flight; \
-                 their responses were cut short"
-            ));
-        }
+        let _ = tokio::time::timeout(grace, self.open.closed()).await;
+        self.senders.clear();
+        let stranded = tokio::task::spawn_blocking(move || self.join()).await??;
+        ensure!(
+            stranded == 0,
+            "http drain timed out after {grace:?} with {stranded} request(s) in flight; their responses were cut short"
+        );
         tracing::info!(target: "http", "drained cleanly; accept loop stopped");
         Ok(())
+    }
+
+    fn dispatch(&self, socket: Socket, remote: PeerAddr, server: PeerAddr) {
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
+        let _ = self.senders[i].send(Accepted {
+            socket,
+            remote,
+            server,
+            open: self.open.subscribe(),
+        });
+    }
+
+    fn join(&mut self) -> Result<usize> {
+        self.senders.clear();
+        let mut stranded = 0;
+        let mut failed = false;
+        for thread in self.threads.drain(..) {
+            match thread.join() {
+                Ok(count) => stranded += count,
+                Err(_) => failed = true,
+            }
+        }
+        ensure!(!failed, "HTTP IO thread panicked");
+        Ok(stranded)
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        // Also join threads if another thread fails to start.
+        let _ = self.join();
     }
 }
 
 impl Serve for Serving {
     fn spawn_tcp(&self, stream: std::net::TcpStream, peer: std::net::SocketAddr) {
-        self.dispatch(Accepted::Tcp { stream, peer });
+        let local = match self.shared.cfg.listen {
+            ListenAddr::Tcp(addr) if !addr.ip().is_unspecified() => addr,
+            _ => match stream.local_addr() {
+                Ok(addr) => addr,
+                Err(e) => {
+                    tracing::debug!(target: "http", "connection from {peer} dropped: {e}");
+                    return;
+                }
+            },
+        };
+        self.dispatch(
+            Socket::Tcp(stream),
+            PeerAddr::Inet(peer),
+            PeerAddr::Inet(local),
+        );
     }
 
     fn spawn_unix(&self, stream: std::os::unix::net::UnixStream, peer: Option<PathBuf>) {
-        self.dispatch(Accepted::Unix { stream, peer });
+        let ListenAddr::Unix(path) = &self.shared.cfg.listen else {
+            unreachable!("unix connection on a TCP listener");
+        };
+        self.dispatch(
+            Socket::Unix(stream),
+            PeerAddr::Unix(peer),
+            PeerAddr::Unix(Some(path.clone())),
+        );
     }
 }
 
@@ -514,16 +387,34 @@ pub(crate) async fn serve(
     drain_grace: Duration,
 ) -> Result<()> {
     let Server {
-        config,
+        mut config,
         prepared,
-        spool: _spool,
+        spool,
     } = server;
-    let mut serving = Serving::start(intake, config, otel)?;
+    let mut builder = http1::Builder::new();
+    builder
+        .keep_alive(true)
+        .auto_date_header(true)
+        .writev(true)
+        .max_buf_size(MAX_HEADER_BYTES)
+        .max_header_size(MAX_HEADER_BYTES)
+        .header_read_timeout(None);
+    let shared = Arc::new(Shared {
+        builder,
+        chain: MiddlewareChain::new(std::mem::take(&mut config.middleware)),
+        tracer: otel.as_deref().map(Otel::tracer),
+        closing: AtomicBool::new(false),
+        cfg: config,
+        _spool: spool,
+        intake,
+    });
+    let mut serving = Serving::start(shared).await?;
     match prepared.run(stop, &serving).await {
         Ok(()) => serving.drain(drain_grace).await,
-        Err(e) => {
-            serving.join_shards().await;
-            Err(e)
+        Err(err) => {
+            serving.senders.clear();
+            let _ = tokio::task::spawn_blocking(move || serving.join()).await;
+            Err(err)
         }
     }
 }
@@ -532,7 +423,7 @@ pub(crate) async fn serve(
 mod tests {
     use std::io::{self, Write};
     use std::os::unix::net::UnixStream;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, mpsc as std_mpsc};
     use std::time::Instant;
 
     use bytes::Bytes;
@@ -551,10 +442,12 @@ mod tests {
         }
 
         fn on_request<'a>(&'a self, _req: &'a mut RequestCtx) -> RequestStep<'a> {
-            RequestStep::Respond(ShortResponse::full(
-                ResponseHead::new(200),
-                Bytes::from(vec![b'x'; 256 << 10]),
-            ))
+            RequestStep::Async(Box::pin(async {
+                Some(ShortResponse::full(
+                    ResponseHead::new(200),
+                    Bytes::from(vec![b'x'; 256 << 10]),
+                ))
+            }))
         }
     }
 
@@ -617,7 +510,7 @@ mod tests {
                 want_err: false,
             },
             Case {
-                name: "drain deadline cuts off stuck spawn_blocking task without hanging join_shards",
+                name: "drain deadline cuts off stuck spawn_blocking task without hanging join",
                 block_encode: true,
                 want_err: true,
             },
@@ -650,7 +543,24 @@ mod tests {
                 uploads: None,
                 sendfile_root: PathBuf::from("."),
             };
-            let serving = Serving::start(intake, config, None).expect("start serving");
+            let mut builder = http1::Builder::new();
+            builder
+                .keep_alive(true)
+                .auto_date_header(true)
+                .writev(true)
+                .max_buf_size(MAX_HEADER_BYTES)
+                .max_header_size(MAX_HEADER_BYTES)
+                .header_read_timeout(None);
+            let shared = Arc::new(Shared {
+                builder,
+                chain: MiddlewareChain::new(config.middleware.clone()),
+                tracer: None,
+                closing: AtomicBool::new(false),
+                cfg: config,
+                _spool: None,
+                intake,
+            });
+            let serving = Serving::start(shared).await.expect("start serving");
 
             let _client = if case.block_encode {
                 let (mut client, server_stream) = UnixStream::pair().expect("unix socketpair");
@@ -683,8 +593,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wait_shards_ready_propagates_startup_failures() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_shards_ready_propagates_startup_failures() {
         enum Outcome {
             Ok,
             BuildErr,
@@ -704,19 +614,19 @@ mod tests {
             Case {
                 name: "shard runtime build error returns Err with shard index",
                 shards: &[Outcome::Ok, Outcome::BuildErr],
-                want_err_contains: Some("starting HTTP IO shard 1 runtime"),
+                want_err_contains: Some("starting HTTP IO runtime 1"),
             },
             Case {
                 name: "shard exiting before signaling returns Err with shard index",
                 shards: &[Outcome::Exited, Outcome::Ok],
-                want_err_contains: Some("HTTP IO shard 0 exited before runtime startup"),
+                want_err_contains: Some("HTTP IO thread 0 exited during startup"),
             },
         ];
 
         for case in cases {
             let mut rxs = Vec::with_capacity(case.shards.len());
             for outcome in case.shards {
-                let (tx, rx) = std_mpsc::sync_channel(1);
+                let (tx, rx) = oneshot::channel();
                 match outcome {
                     Outcome::Ok => tx.send(Ok(())).unwrap(),
                     Outcome::BuildErr => tx
@@ -726,7 +636,7 @@ mod tests {
                 }
                 rxs.push(rx);
             }
-            let got = wait_shards_ready(rxs);
+            let got = wait_shards_ready(rxs).await;
             match case.want_err_contains {
                 None => assert!(got.is_ok(), "{}: got={got:?}", case.name),
                 Some(needle) => {

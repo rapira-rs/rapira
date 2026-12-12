@@ -106,6 +106,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         .map(rapira_observability::Server::from_settings)
         .transpose()
         .context("preparing observability")?;
+    let has_grpc = settings.grpc.is_some();
     let mut plugins: Vec<(Box<dyn Plugin>, PoolSettings)> = Vec::new();
     if let Some(http) = settings.http {
         let pool = http.pool.clone();
@@ -139,16 +140,17 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         .map(PidFile::write)
         .transpose()
         .context("writing pidfile")?;
-    let has_grpc = plugins.iter().any(|(plugin, _)| plugin.name() == "grpc");
-    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
-    rt_builder.enable_all();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
     if has_grpc {
-        rt_builder.thread_name("rapira-io");
+        runtime.thread_name("rapira-io");
     } else {
-        // HTTP runs its own sharded single-threaded IO runtimes, so the control runtime only needs one thread for accept and timer support.
-        rt_builder.worker_threads(1).thread_name("rapira-ctrl");
+        // HTTP runs connections on its own threads. One thread can run the listener and timers.
+        runtime.worker_threads(1).thread_name("rapira-ctrl");
     }
-    let rt = rt_builder.build().context("starting the IO runtime")?;
+    let rt = runtime
+        .enable_all()
+        .build()
+        .context("starting the IO runtime")?;
     let otel = or_exit(
         settings
             .otel
@@ -161,6 +163,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         engine.set_otel_sink(otel.sink());
     }
     let (stop, _) = watch::channel(false);
+    #[cfg(feature = "temporal")]
     engine.init_runtime_context(rt.handle().clone(), stop.subscribe());
     let grace = settings.server.drain_grace();
     let mut services = Vec::new();
@@ -271,13 +274,12 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         thread.join().expect("observability caught its panic");
     }
     drop(engine);
+    let deadline = deadline.expect("the server set a deadline when it started the drain");
     if let Some(otel) = otel {
-        let left = deadline
-            .expect("Action::Finish only occurs after Action::BeginDrain sets deadline")
-            .saturating_duration_since(Instant::now());
-        otel.shutdown(left);
+        otel.shutdown(deadline.saturating_duration_since(Instant::now()));
     }
-    rt.shutdown_background();
+    // Join the IO threads within the time left after PHP and tracing stop.
+    rt.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
     ensure!(!failed, "a server listener stopped");
     Ok(())
 }

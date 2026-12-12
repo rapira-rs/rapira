@@ -625,7 +625,7 @@ fn a_timed_worker_can_recycle_before_a_completed_body_is_read() -> std::io::Resu
 }
 
 /// A client reads nothing after the head. The write timeout closes the connection, and the cut body has no chunked terminator. max_requests = 1 is a quota of 2, so the app instance ends after the large unit.
-/// With 64 KiB pieces, the PHP thread waits on the full spill channel until the cut. With 12 pieces of 1 MiB, all pieces fit in the spill buffer, so the worker recycles without waiting for the stalled client while the IO shard cuts the connection at the write timeout.
+/// With 64 KiB pieces, the PHP thread waits on the full spill channel until the cut. With 12 pieces of 1 MiB, all pieces fit in the spill buffer, so the worker recycles without waiting for the stalled client while the server cuts the connection at the write timeout.
 #[test]
 fn the_write_timeout_cuts_a_stalled_client_before_the_app_instance_ends() {
     struct Case {
@@ -640,7 +640,7 @@ fn the_write_timeout_cuts_a_stalled_client_before_the_app_instance_ends() {
             waits_for_cut: true,
         },
         Case {
-            name: "12 pieces of 1 MiB: the spill buffer accepts the chunks and the IO shard cuts the stalled client",
+            name: "12 pieces of 1 MiB: the spill buffer accepts the chunks and the server cuts the stalled client",
             probe: "stall",
             waits_for_cut: false,
         },

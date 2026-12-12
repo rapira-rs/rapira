@@ -419,7 +419,7 @@ fn interim_head_sends_nothing_and_leaves_the_final_head_open() {
 #[test]
 fn gone_client_discards_once_and_stays_discarded() {
     let mut a = state();
-    a.slot.cancel_if_incomplete();
+    a.slot.cancel();
     let v = unsafe { write_body_core(&mut a.state, b"x", false) };
     assert_eq!(v, Verb::Discarded);
     let v = unsafe { write_body_core(&mut a.state, b"y", true) };

@@ -10,7 +10,7 @@ use http::uri::Authority as UriAuthority;
 use http::{HeaderMap, Method, Uri, Version};
 use rapira_fuzz::safe_name;
 use rapira_http::intake::{build_request, check_request};
-use rapira_http::otel::server_address_port;
+use rapira_http::otel::{ConnCache, ServerInfo};
 use rapira_http::php::uri_abs;
 use rapira_http_middleware::{Peer, PeerAddr};
 use rapira_otel::opentelemetry::InstrumentationScope;
@@ -50,8 +50,18 @@ fn header_values(headers: &HeaderMap, name: &str) -> Vec<Vec<u8>> {
 fn check_otel_and_server_addr(parts: &http::request::Parts, flags: u8) {
     let cfg_name = if flags & 1 == 0 { "127.0.0.1" } else { "::1" };
     let cfg_port = if flags & 1 == 0 { 8000 } else { 8123 };
-    let (addr, port) =
-        server_address_port(&parts.headers, parts.uri.authority(), cfg_name, cfg_port);
+    let info = ServerInfo::new(cfg_name, cfg_port);
+    let cache = ConnCache::default();
+    let server = cache.server_endpoint(&parts.headers, parts.uri.authority(), &info);
+    let addr = server.addr.as_str();
+    let port = server.port;
+    let repeat = cache.server_endpoint(&parts.headers, parts.uri.authority(), &info);
+    assert_eq!((addr, port), (repeat.addr.as_str(), repeat.port));
+    let fallback = cache.server_endpoint(&HeaderMap::new(), None, &info);
+    assert_eq!(
+        (fallback.addr.as_str(), fallback.port),
+        (cfg_name, i64::from(cfg_port))
+    );
     assert!(!addr.is_empty(), "server.address must be non-empty");
     assert!(
         !addr.starts_with('[') && !addr.ends_with(']'),

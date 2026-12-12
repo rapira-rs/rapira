@@ -11,7 +11,7 @@ The http plugin of the `rapira` binary. It terminates HTTP/1.1 on the configured
 - `worker_init()` returns the function that binds the server name and port on each PHP thread before its first entrypoint.
 - The crate exports `rapira_http_register_classes`. MINIT calls it after the base classes to register the `Rapira\Http` classes.
 - `Server::from_settings` sets the server identity and `sendFile()` root, removes spool directories of dead server processes and binds the listener before PHP starts.
-- `serve()` runs the accept loop on the control runtime and dispatches sockets round-robin to dedicated single-threaded `LocalSet` IO shards (`rapira-io-{i}`). It receives the HTTP pool's `Intake`, the stop flag and the connection drain timeout.
+- `serve()` runs the accept loop on the control runtime and sends each new HTTP connection to the next HTTP IO thread (`rapira-io-{i}`, up to 16). Each thread runs its own single-threaded Tokio runtime with a `LocalSet`. It receives the HTTP pool's `Intake`, the stop flag and the connection drain timeout.
 
 `PreparedListener::run` accepts connections and distributes them across the IO shards. Each request goes through head admission and the middleware chain in `intake`. `PendingIntake` reads the body (offloading multipart spooling to the blocking pool) and submits the unit to the pool: a `CgiExchange` in classic and worker modes, or an `ExchangeState` in dispatcher mode. Any available worker can serve it, including a later request on the same connection. PHP writes response handoffs (`Start::{Complete, Stream, Error}` and `Chunk::{Data, File, End}`), which the shard writes to the socket as they arrive.
 
@@ -36,8 +36,8 @@ The HTTP pool shares 1,024 intake slots and a 64 MiB budget for pending request 
 - `rapira_exchange.c`: the method shells of `Exchange`.
 - `src/lib.rs`: `Config`, `Server` and its `Plugin` impl.
 - `src/config.rs`: `Section` (the `[http]` table), `Settings`, `resolve` with the boot checks, and `Server::from_settings`.
-- `src/serve.rs`: the accept loop, dedicated single-threaded `LocalSet` IO shards running `hyper` 1.x, and the drain.
-- `src/io/`: the per-connection `ShardIo`, `ConnPhase`, `RequestScope`, `TrackBody`, keepalive/write timeouts, and flush completion (`mod.rs`, `tests.rs`).
+- `src/serve.rs`: the accept loop, dedicated single-threaded `LocalSet` IO threads running `hyper` 1.x, and the drain.
+- `src/io/`: the per-connection `TimedIo`, `ConnPhase`, `RequestScope`, `TrackBody`, keepalive/write timeouts, and flush completion (`mod.rs`, `tests.rs`).
 - `src/intake/`: head admission checks (`Host`, field names, declared length), Phase-1 middleware execution, request body reading, SAPI `Request` construction, and multipart offload (`mod.rs`, `tests.rs`).
 - `src/responder/`: the response normalizer (`mod.rs`), lock-free `ResponseSlot`, large-buffer pool, and `HttpResponder` (`slot.rs`), unified `ResponseBody`/`StreamBody`, `sendFile` reads, and `BodyEncoder` framing (`body.rs`), plus unit tests (`tests.rs`).
 - `src/multipart.rs`: the streaming multipart parser and the spool dirs of dispatcher mode.

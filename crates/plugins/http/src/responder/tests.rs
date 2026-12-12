@@ -233,35 +233,6 @@ fn response_slot_interleavings() {
 }
 
 #[test]
-fn response_slot_cancel_respects_mark_done() {
-    struct Case {
-        name: &'static str,
-        mark_done_first: bool,
-        want_cancelled: bool,
-    }
-    let cases = [
-        Case {
-            name: "cancel before mark_done sets cancelled",
-            mark_done_first: false,
-            want_cancelled: true,
-        },
-        Case {
-            name: "cancel after mark_done does not set cancelled",
-            mark_done_first: true,
-            want_cancelled: false,
-        },
-    ];
-    for case in cases {
-        let slot = ResponseSlot::new();
-        if case.mark_done_first {
-            slot.mark_done();
-        }
-        slot.cancel_if_incomplete();
-        assert_eq!(slot.is_cancelled(), case.want_cancelled, "{}", case.name);
-    }
-}
-
-#[test]
 fn response_slot_cross_thread_stress() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     for i in 0..1000u16 {
@@ -740,7 +711,7 @@ async fn complete_response_encoding_offloads_large_bodies() {
     }
     let cases = [
         Case {
-            name: "body at inline threshold encodes on shard thread",
+            name: "body at inline threshold encodes on the current thread",
             size: INLINE_ENCODE_MAX,
             want_offloaded: false,
         },
@@ -751,7 +722,7 @@ async fn complete_response_encoding_offloads_large_bodies() {
         },
     ];
 
-    let shard_tid = std::thread::current().id();
+    let current_tid = std::thread::current().id();
     for case in cases {
         let seen = Arc::new(Mutex::new(None));
         let chain = MiddlewareChain::new(vec![Arc::new(ThreadRecordingMw {
@@ -777,7 +748,7 @@ async fn complete_response_encoding_offloads_large_bodies() {
         let got: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
         assert_eq!(got, payload, "{}", case.name);
         let ran_on = seen.lock().unwrap().expect("encoder ran");
-        assert_eq!(ran_on != shard_tid, case.want_offloaded, "{}", case.name);
+        assert_eq!(ran_on != current_tid, case.want_offloaded, "{}", case.name);
     }
 }
 

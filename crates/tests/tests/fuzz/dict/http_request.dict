@@ -35,3 +35,4 @@
 "rojo=00f067aa0ba902b7"
 "userId=alice"
 "Host: [::1]:9090"
+"Host: host.test:8012\x0d\x0a"
