@@ -634,6 +634,20 @@ fn static_files_route_each_request_over_the_wire() {
     );
     assert_eq!(head_field(&raw, "content-range"), "bytes 0-3/10");
 
+    // RFC 9110 section 14.1.2: a suffix longer than the representation selects the whole file.
+    let raw = http_get_raw(srv.addr, "/data.bin", &[("Range", "bytes=-20")], T)
+        .expect("oversized suffix range");
+    assert_eq!(
+        split_response(&raw),
+        StatusBody {
+            status: 206,
+            body: &b"abcdefghij"[..]
+        },
+        "{}",
+        String::from_utf8_lossy(&raw)
+    );
+    assert_eq!(head_field(&raw, "content-range"), "bytes 0-9/10");
+
     let raw = http_get_raw(srv.addr, "/loop.css", &[], T).expect("GET /loop.css");
     assert_eq!(
         split_response(&raw),
@@ -781,7 +795,11 @@ fn the_forbid_list_decides_which_sources_reach_php() {
 /// Each check deletes or rewrites the file after the first request, so only the HTTP cache can give the old answer. The entries expire after one second.
 #[test]
 fn cached_entries_answer_until_they_go_stale() {
-    let big = "x".repeat(262_145);
+    let big = format!(
+        "{}MARKER01{}",
+        "x".repeat(131_072),
+        "x".repeat(262_145 - 131_072 - 8)
+    );
     let root = static_root(&[
         ("memory.css", "body{}"),
         ("data.bin", "abcdefghij"),
@@ -885,7 +903,7 @@ fn cached_entries_answer_until_they_go_stale() {
         head_field(&range, "content-range"),
         "bytes 131072-131079/262145"
     );
-    assert_eq!(split_response(&range).body, b"xxxxxxxx");
+    assert_eq!(split_response(&range).body, b"MARKER01");
     assert_eq!(
         split_response(&raw),
         StatusBody {

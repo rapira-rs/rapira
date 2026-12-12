@@ -52,6 +52,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         ));
     }
     if !headers.contains_key(header::IF_MATCH)
+        && !headers.contains_key(header::IF_UNMODIFIED_SINCE)
         && headers
             .get(header::IF_NONE_MATCH)
             .is_some_and(|v| v == "W/\"asset\"" || v == tag)
@@ -66,10 +67,20 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     {
         assert!(matches!(get, Selection::Full));
     }
+    if !matches!(get, Selection::PreconditionFailed | Selection::NotModified)
+        && size > 0
+        && headers.get(header::IF_RANGE).is_none_or(|v| v == tag)
+        && headers
+            .get(header::RANGE)
+            .is_some_and(|v| v == "bytes=-99999")
+    {
+        assert!(matches!(get, Selection::Partial(ref r) if *r == (0..size)));
+    }
     if modified.is_some()
         && !headers.contains_key(header::IF_MATCH)
         && !headers.contains_key(header::IF_UNMODIFIED_SINCE)
         && !headers.contains_key(header::IF_NONE_MATCH)
+        && headers.get_all(header::IF_MODIFIED_SINCE).iter().count() == 1
         && headers
             .get(header::IF_MODIFIED_SINCE)
             .is_some_and(|v| v == "Tue, 14 Nov 2023 22:13:20 GMT")

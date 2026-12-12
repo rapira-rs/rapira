@@ -210,7 +210,13 @@ pub fn select(
     modified: Option<HttpDate>,
     size: u64,
 ) -> Selection {
-    let date = |name| headers.get(name)?.to_str().ok()?.parse::<HttpDate>().ok();
+    let date = |name| {
+        let mut values = headers.get_all(name).iter();
+        match (values.next(), values.next()) {
+            (Some(value), None) => value.to_str().ok()?.parse::<HttpDate>().ok(),
+            _ => None,
+        }
+    };
     if headers.contains_key(header::IF_MATCH) {
         if !headers
             .get_all(header::IF_MATCH)
@@ -261,15 +267,24 @@ pub fn select(
     } else {
         Cow::Owned(format!("bytes={rest}"))
     };
-    let Ok(parsed) = http_range_header::parse_range_header(&normalized) else {
+    let Ok(mut parsed) = http_range_header::parse_range_header(&normalized) else {
         return Selection::Unsatisfiable;
     };
     // This server sends one range or the full file.
     if parsed.ranges.len() > 1 {
         return Selection::Full;
     }
-    if size != 0
-        && let Ok(ranges) = parsed.validate(size)
+    if size == 0 {
+        return Selection::Unsatisfiable;
+    }
+    // RFC 9110 section 14.1.2: a suffix longer than the representation selects the whole file.
+    // https://www.rfc-editor.org/rfc/rfc9110#section-14.1.2
+    if let [range] = parsed.ranges.as_mut_slice()
+        && let http_range_header::StartPosition::FromLast(suffix) = &mut range.start
+    {
+        *suffix = (*suffix).min(size);
+    }
+    if let Ok(ranges) = parsed.validate(size)
         && let [range] = ranges.as_slice()
     {
         Selection::Partial(*range.start()..*range.end() + 1)
@@ -565,6 +580,42 @@ mod tests {
                 method: Method::GET,
                 headers: &[("if-unmodified-since", "Tue, 14 Nov 2023 22:13:19 GMT")],
                 want: Want::PreconditionFailed,
+            },
+            Case {
+                name: "repeated If-Modified-Since headers are ignored",
+                method: Method::GET,
+                headers: &[
+                    ("if-modified-since", "Tue, 14 Nov 2023 22:13:20 GMT"),
+                    ("if-modified-since", "Tue, 14 Nov 2023 22:13:20 GMT"),
+                ],
+                want: Want::Full,
+            },
+            Case {
+                name: "repeated If-Unmodified-Since headers are ignored",
+                method: Method::GET,
+                headers: &[
+                    ("if-unmodified-since", "Tue, 14 Nov 2023 22:13:19 GMT"),
+                    ("if-unmodified-since", "Tue, 14 Nov 2023 22:13:19 GMT"),
+                ],
+                want: Want::Full,
+            },
+            Case {
+                name: "suffix range exceeding file length selects whole file",
+                method: Method::GET,
+                headers: &[("range", "bytes=-20")],
+                want: Want::Partial(0, 10),
+            },
+            Case {
+                name: "suffix range within file length selects tail",
+                method: Method::GET,
+                headers: &[("range", "bytes=-4")],
+                want: Want::Partial(6, 10),
+            },
+            Case {
+                name: "zero suffix range returns 416",
+                method: Method::GET,
+                headers: &[("range", "bytes=-0")],
+                want: Want::Unsatisfiable,
             },
         ];
         for case in cases {

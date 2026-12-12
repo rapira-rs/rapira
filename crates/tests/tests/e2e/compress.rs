@@ -453,6 +453,8 @@ fn worker_head_omits_the_coding_when_php_discards_the_body() {
     ] {
         let get = send(srv.addr, Method::GET, &case.target, &headers);
         let head = send_raw_no_body(srv.addr, Method::HEAD, &case.target, &headers);
+        assert_eq!(get.status(), 200, "{}", case.name);
+        assert_eq!(head.status, 200, "{}", case.name);
         assert_eq!(
             get.header("content-encoding").as_deref(),
             case.encoding,
@@ -496,6 +498,15 @@ fn compress_middleware_handles_head_without_uncompressed_content_length() {
             want_encoding: None,
             want_content_length: None,
             want_etag: None,
+            match_get: true,
+        },
+        Case {
+            name: "HEAD compresses when omitted body exceeds min_size without Content-Length",
+            target: "/?case=text",
+            accept: Some("gzip"),
+            want_encoding: Some("gzip"),
+            want_content_length: None,
+            want_etag: Some("W/\"v1\""),
             match_get: true,
         },
         Case {
