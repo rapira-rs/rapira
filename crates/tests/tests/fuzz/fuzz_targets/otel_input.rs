@@ -191,12 +191,18 @@ fn is_scalar_homogeneous_list(entries: &[(RawAttrKey, RawAttrValue)]) -> bool {
     if entries.is_empty() {
         return true;
     }
-    entries.iter().all(|(_, v)| matches!(v, RawAttrValue::Bool(_)))
-        || entries.iter().all(|(_, v)| matches!(v, RawAttrValue::Int(_)))
+    entries
+        .iter()
+        .all(|(_, v)| matches!(v, RawAttrValue::Bool(_)))
+        || entries
+            .iter()
+            .all(|(_, v)| matches!(v, RawAttrValue::Int(_)))
         || entries
             .iter()
             .all(|(_, v)| matches!(v, RawAttrValue::Int(_) | RawAttrValue::Float(_)))
-        || entries.iter().all(|(_, v)| matches!(v, RawAttrValue::Bytes(_)))
+        || entries
+            .iter()
+            .all(|(_, v)| matches!(v, RawAttrValue::Bytes(_)))
 }
 
 fn has_unsupported_or_deep(val: &RawAttrValue, depth: usize) -> bool {
@@ -303,10 +309,17 @@ fn fuzz_normalize(rest: &[u8]) {
     for kv in &span.attributes {
         if json_fallback_keys.contains(kv.key.as_str()) {
             let Value::String(s) = &kv.value else {
-                panic!("non-homogeneous array `{}` must encode to JSON string", kv.key.as_str());
+                panic!(
+                    "non-homogeneous array `{}` must encode to JSON string",
+                    kv.key.as_str()
+                );
             };
             let parsed: serde_json::Value = serde_json::from_str(s.as_str()).unwrap_or_else(|e| {
-                panic!("invalid JSON in `{}` ({}): {e}", kv.key.as_str(), s.as_str())
+                panic!(
+                    "invalid JSON in `{}` ({}): {e}",
+                    kv.key.as_str(),
+                    s.as_str()
+                )
             });
             assert!(parsed.is_array() || parsed.is_object());
             seen_json_keys.insert(kv.key.as_str().to_owned());
