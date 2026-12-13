@@ -214,8 +214,10 @@ impl Serve for Serving {
 
 /// A gRPC error carries its whole status in the trailers. connectrpc also copies the code and the message into the head. A client that takes the status from the head, such as tonic, then drops the details and the trailers. See https://github.com/connectrpc/connect-rust/issues/286. Only that copy puts these fields in a head, because PHP cannot set a `grpc-` field.
 fn status_in_trailers(headers: &mut http::HeaderMap) {
-    headers.remove("grpc-status");
-    headers.remove("grpc-message");
+    const GRPC_STATUS: http::HeaderName = http::HeaderName::from_static("grpc-status");
+    if headers.remove(&GRPC_STATUS).is_some() {
+        headers.remove("grpc-message");
+    }
 }
 
 pub(crate) async fn serve(
