@@ -1,4 +1,4 @@
-//! Process-wide cleanup hooks executed right before an abnormal `libc::_exit`.
+//! Process cleanup for resources that can outlive the server.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +8,7 @@ type CleanupFn = Box<dyn FnOnce() + Send>;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static CLEANUPS: Mutex<Vec<(u64, CleanupFn)>> = Mutex::new(Vec::new());
 
-/// Deregisters an abnormal-exit cleanup hook on normal drop.
+/// Remove a cleanup hook when its owner drops.
 pub struct CleanupGuard {
     id: u64,
 }
@@ -22,7 +22,7 @@ impl Drop for CleanupGuard {
     }
 }
 
-/// Registers a cleanup closure to run if a thread calls [`exit`].
+/// Register a cleanup closure for process exit.
 /// Drop the returned guard during normal teardown to deregister the hook.
 pub fn register(f: impl FnOnce() + Send + 'static) -> CleanupGuard {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -38,7 +38,12 @@ fn run_cleanups(list: &mut Vec<(u64, CleanupFn)>) {
     }
 }
 
-/// Runs all registered abnormal-exit cleanup hooks and terminates the process with `libc::_exit`.
+/// A blocking task can still hold a guard after its runtime stops.
+pub fn cleanup() {
+    run_cleanups(&mut CLEANUPS.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Run the remaining cleanup hooks and terminate the process with `libc::_exit`.
 /// Holds the registry lock until `_exit` so concurrent failing threads wait for cleanup to finish.
 pub fn exit(code: i32) -> ! {
     let mut list = CLEANUPS.lock().unwrap_or_else(|e| e.into_inner());

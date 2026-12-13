@@ -338,14 +338,14 @@ impl Middleware for ShortCircuitMw {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn prepare_body_limits_coalescing_and_multipart() {
-    let upload_limits = multipart::Limits {
+    let uploads = multipart::tests::field_uploads(multipart::Limits {
         dir: PathBuf::from("/nonexistent"),
         max_file_size: 4096,
         max_field_size: 4096,
         max_files: 4,
         max_parts: 16,
         max_part_headers: 16,
-    };
+    });
 
     enum BodySpec {
         EmptyEndStream,
@@ -567,7 +567,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
             superglobals: false,
             max_body_size: case.max_body_size,
             body_timeout: Duration::from_millis(50),
-            uploads: case.use_uploads.then_some(&upload_limits),
+            uploads: case.use_uploads.then_some(&uploads),
         };
 
         let out = match admit(req, peer(), &chain, &limits) {

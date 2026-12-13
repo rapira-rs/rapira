@@ -36,8 +36,6 @@ const MAX_HEADER_BYTES: usize = 64 << 10;
 
 struct Shared {
     cfg: Config,
-    // Keep the directory locked until the last connection releases the settings.
-    _spool: Option<crate::multipart::SpoolDir>,
     intake: Intake,
     chain: MiddlewareChain,
     builder: http1::Builder,
@@ -389,7 +387,6 @@ pub(crate) async fn serve(
     let Server {
         mut config,
         prepared,
-        spool,
     } = server;
     let mut builder = http1::Builder::new();
     builder
@@ -405,7 +402,6 @@ pub(crate) async fn serve(
         tracer: otel.as_deref().map(Otel::tracer),
         closing: AtomicBool::new(false),
         cfg: config,
-        _spool: spool,
         intake,
     });
     let mut serving = Serving::start(shared).await?;
@@ -557,7 +553,6 @@ mod tests {
                 tracer: None,
                 closing: AtomicBool::new(false),
                 cfg: config,
-                _spool: None,
                 intake,
             });
             let serving = Serving::start(shared).await.expect("start serving");

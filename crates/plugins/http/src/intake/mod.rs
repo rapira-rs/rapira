@@ -6,6 +6,7 @@ mod tests;
 use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -35,7 +36,7 @@ pub(crate) struct IntakeLimits<'a> {
     pub superglobals: bool,
     pub max_body_size: usize,
     pub body_timeout: Duration,
-    pub uploads: Option<&'a multipart::Limits>,
+    pub uploads: Option<&'a Arc<multipart::Uploads>>,
 }
 
 /// Result of synchronous head admission: either ready immediately on the empty-body fast path, or pending async work.
@@ -280,18 +281,15 @@ enum BodyMode<'a> {
     /// Runs `multipart::Parser` on the blocking thread pool so file spooling and error-path unlinks run outside the IO task.
     Multipart {
         content_type: &'a [u8],
-        limits: &'a multipart::Limits,
+        uploads: &'a Arc<multipart::Uploads>,
         size_hint: Option<usize>,
         parser: ParserGuard,
     },
 }
 
 /// Returns the `Content-Type` bytes for a single multipart upload header, rejecting repeated multipart `Content-Type` headers.
-fn multipart_content_type<'a>(
-    headers: &'a HeaderMap,
-    uploads: Option<&multipart::Limits>,
-) -> Result<Option<&'a [u8]>, StatusCode> {
-    if uploads.is_none() {
+fn multipart_content_type(headers: &HeaderMap, enabled: bool) -> Result<Option<&[u8]>, StatusCode> {
+    if !enabled {
         return Ok(None);
     }
     let mut cts = headers.get_all(CONTENT_TYPE).iter();
@@ -404,7 +402,7 @@ where
             }
             BodyMode::Multipart {
                 content_type,
-                limits,
+                uploads,
                 size_hint,
                 parser,
             } => {
@@ -412,7 +410,7 @@ where
                     Some(current) => current,
                     None => Box::new(multipart::Parser::new(
                         &multipart::boundary(content_type)?,
-                        (*limits).clone(),
+                        Arc::clone(uploads),
                         *size_hint,
                     )),
                 };
@@ -491,7 +489,7 @@ pub(crate) fn admit<B: Body>(
     let admitted = check_request(&mut parts, limits.superglobals, limits.max_body_size)?;
 
     if !chain.has_request() && body.is_end_stream() {
-        multipart_content_type(&parts.headers, limits.uploads)?;
+        multipart_content_type(&parts.headers, limits.uploads.is_some())?;
         let request = build_request(
             parts.method,
             parts.uri,
@@ -564,21 +562,18 @@ where
             )
         };
 
+        let content_type = multipart_content_type(&headers, limits.uploads.is_some())?;
         let read = if body.is_end_stream() {
-            multipart_content_type(&headers, limits.uploads)?;
             ReadBody {
                 chunks: Chunks::default(),
                 multipart: None,
                 budget_bytes: 0,
             }
         } else {
-            let mode = match (
-                multipart_content_type(&headers, limits.uploads)?,
-                limits.uploads,
-            ) {
+            let mode = match (content_type, limits.uploads) {
                 (Some(content_type), Some(uploads)) => BodyMode::Multipart {
                     content_type,
-                    limits: uploads,
+                    uploads,
                     size_hint: admitted
                         .content_length
                         .and_then(|n| usize::try_from(n).ok()),

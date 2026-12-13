@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use rapira_http::multipart::{HeaderRef, Limits, MultipartBody, Parser, UploadedFile};
+use rapira_http::multipart::{HeaderRef, Limits, MultipartBody, Parser, UploadedFile, Uploads};
 
 /// The field lines of one name in a part header section, in field line order.
 #[derive(Debug, PartialEq)]
@@ -24,11 +24,9 @@ pub fn header_values(h: HeaderRef<'_>) -> HeaderValues {
 /// The largest input of connect_json and multipart_echo. The CI runs use the same -max_len.
 pub const MAX_LEN: usize = 4096;
 
-/// Returns one spool dir for all runs. A parsed body removes its spooled files when it drops.
+/// Each parse claims a directory under the same base.
 pub fn spool_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join("rapira-fuzz-spool");
-    std::fs::create_dir_all(&dir).expect("creating the spool dir");
-    dir
+    std::env::temp_dir().join("rapira-fuzz-spool")
 }
 
 /// Splits the body into up to 8 parts. Each split position is the little-endian u16 of the two bytes at index 0, 97, 194 and so on, modulo len + 1; a position of 0 or len gives an empty part, which the parser accepts and the transport never delivers.
@@ -55,11 +53,20 @@ pub fn parse<P: AsRef<[u8]>>(
     boundary: &[u8],
     limits: &Limits,
 ) -> Result<MultipartBody, StatusCode> {
-    let mut parser = Parser::new(boundary, limits.clone(), None);
+    let uploads = Uploads::prepare(limits.clone()).expect("claim spool directory");
+    let mut parser = Parser::new(boundary, uploads, None);
     for piece in pieces {
         parser.feed(piece.as_ref())?;
     }
-    parser.finish()
+    // The parser has released its directory. Each file must still be readable.
+    let form = parser.finish()?;
+    for file in &form.files {
+        assert_eq!(
+            file.file.path().metadata().expect("retained upload").len(),
+            file.size
+        );
+    }
+    Ok(form)
 }
 
 /// Asserts that two parses of one body agree: the rejection status, or each field and each file with the bytes of its spooled file.
@@ -98,7 +105,8 @@ pub fn assert_same_parse(
                 let wh: Vec<HeaderValues> = want.file_headers(w).map(header_values).collect();
                 let gh: Vec<HeaderValues> = got.file_headers(g).map(header_values).collect();
                 assert_eq!((wh, w.size), (gh, g.size), "file headers and size: {ctx}");
-                let spooled = |f: &UploadedFile| std::fs::read(&f.file.path).expect("spooled file");
+                let spooled =
+                    |f: &UploadedFile| std::fs::read(f.file.path()).expect("spooled file");
                 assert_eq!(spooled(w), spooled(g), "spooled bytes: {ctx}");
             }
         }
