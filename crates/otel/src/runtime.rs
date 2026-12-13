@@ -2,8 +2,8 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -18,7 +18,7 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::runtime::{Runtime, RuntimeChannel, TrySend, TrySendError};
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanData, SpanProcessor};
-use tokio::sync::mpsc::{OwnedPermit, Sender};
+use tokio::sync::mpsc::{Sender, error::TrySendError as SendError};
 
 use crate::config::{Protocol, Settings};
 
@@ -51,7 +51,6 @@ impl Drop for SendGuard {
 #[derive(Debug)]
 struct CountingSender<T> {
     inner: Sender<T>,
-    shutdown: Mutex<Option<OwnedPermit<T>>>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -59,22 +58,25 @@ impl<T: Send> TrySend for CountingSender<T> {
     type Message = T;
 
     fn try_send(&self, item: T) -> std::result::Result<(), TrySendError> {
-        let kind = SEND_KIND.get();
-        if kind == SendKind::Shutdown {
-            let permit = self
-                .shutdown
-                .lock()
-                .unwrap()
-                .take()
-                .ok_or(TrySendError::ChannelClosed)?;
-            permit.send(item);
-            return Ok(());
+        match self.inner.try_reserve() {
+            Ok(permit) => permit.send(item),
+            Err(SendError::Full(())) if SEND_KIND.get() == SendKind::Shutdown => {
+                // Only the shutdown thread can wait for a free slot.
+                self.inner
+                    .blocking_send(item)
+                    .map_err(|_| TrySendError::ChannelClosed)?;
+            }
+            Err(error) => {
+                if SEND_KIND.get() == SendKind::Span {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(match error {
+                    SendError::Full(()) => TrySendError::ChannelFull,
+                    SendError::Closed(()) => TrySendError::ChannelClosed,
+                });
+            }
         }
-        let res = TrySend::try_send(&self.inner, item);
-        if res.is_err() && kind == SendKind::Span {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-        res
+        Ok(())
     }
 }
 
@@ -108,17 +110,11 @@ impl RuntimeChannel for CountingTokioRuntime {
         let (sender, receiver) =
             <opentelemetry_sdk::runtime::Tokio as RuntimeChannel>::batch_message_channel(
                 &opentelemetry_sdk::runtime::Tokio,
-                capacity + 1,
+                capacity,
             );
-        // The provider accepts shutdown only once. Reserve its slot before the first span.
-        let shutdown = sender
-            .clone()
-            .try_reserve_owned()
-            .expect("new batch channel");
         (
             CountingSender {
                 inner: sender,
-                shutdown: Mutex::new(Some(shutdown)),
                 dropped: Arc::clone(&self.dropped),
             },
             receiver,
@@ -147,7 +143,6 @@ impl SpanProcessor for SharedSpanProcessor {
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        let _guard = SendGuard::enter(SendKind::Shutdown);
         self.0.shutdown_with_timeout(timeout)
     }
 }
@@ -245,6 +240,7 @@ impl Otel {
         match std::thread::Builder::new()
             .name("rapira-otel-stop".into())
             .spawn(move || {
+                let _guard = SendGuard::enter(SendKind::Shutdown);
                 let _ = tx.send(provider.shutdown());
             }) {
             Ok(_) => match rx.recv_timeout(timeout) {
@@ -420,6 +416,7 @@ mod tests {
     };
     use opentelemetry::trace::Tracer as _;
     use opentelemetry_sdk::trace::SpanExporter;
+    use std::sync::Mutex;
 
     #[derive(Clone, Debug)]
     struct RecordingExporter {
