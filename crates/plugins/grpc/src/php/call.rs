@@ -235,13 +235,14 @@ unsafe fn build_context(dst: *mut zval, st: &mut CallState) {
     }
 }
 
-/// Reads a string property of an `ErrorDetail`, returning `None` when not an initialized string.
+/// Read a declared slot directly. A Zend property read can allocate while Rust owns the details.
 /// # Safety
-/// `obj` is a live `ErrorDetail`. The borrow must not outlive it.
+/// `obj` is a live `ErrorDetail`. The class declares `name`. The borrow must not outlive the object.
 unsafe fn detail_prop<'a>(obj: *mut zend_object, name: &CStr) -> Option<&'a [u8]> {
+    // SAFETY: ErrorDetail is final. Its two readonly string properties have no hooks.
     unsafe {
-        let mut rv: zval = std::mem::zeroed();
-        let zv = zend::read_prop(rapira_ce_grpc_error_detail, obj, name, &mut rv);
+        let offset = zend::prop_offset(rapira_ce_grpc_error_detail, name);
+        let zv = obj.byte_add(offset as usize).cast::<zval>();
         (zend::zval_type(zv) == IS_STRING).then(|| zend::zstr_bytes((*zv).value.str_))
     }
 }
@@ -256,17 +257,14 @@ unsafe fn read_details(
     unsafe {
         let mut out = Vec::new();
         for zend::Entry { val: item, .. } in zend::entries(details) {
-            let pair = if zend::zval_type(item) == IS_OBJECT
-                && zend::instanceof((*(*item).value.obj).ce, rapira_ce_grpc_error_detail)
+            if zend::zval_type(item) != IS_OBJECT
+                || (*(*item).value.obj).ce != rapira_ce_grpc_error_detail
             {
-                let obj = (*item).value.obj;
-                detail_prop(obj, c"typeUrl").zip(detail_prop(obj, c"value"))
-            } else {
-                None
-            };
-            let Some((url, value)) = pair else {
                 return Err(item);
-            };
+            }
+            let obj = (*item).value.obj;
+            let url = detail_prop(obj, c"typeUrl").ok_or(item)?;
+            let value = detail_prop(obj, c"value").ok_or(item)?;
             out.push(normalize_error_detail(protocol, url, value));
         }
         Ok(out)
