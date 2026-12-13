@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -101,6 +102,13 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     rapira_sapi::block_timer_signal()?;
     info!(target: "rapira", "rapira_core v{} starting", env!("CARGO_PKG_VERSION"));
 
+    let pidfile = settings
+        .server
+        .pidfile
+        .as_deref()
+        .map(PidFile::claim)
+        .transpose()
+        .context("claiming pidfile")?;
     let obs = settings
         .observability
         .map(rapira_observability::Server::from_settings)
@@ -128,18 +136,31 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
             })
             .context("starting signal thread")?;
     }
-    let mut engine = rapira_sapi::Engine::start(
+    // OPcache can call exit() before PHP startup returns. A forked child
+    // must leave the server's pidfile and uploads in place.
+    // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/ext/opcache/zend_accelerator_debug.c#L91
+    static STARTING: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn cleanup_startup() {
+        if STARTING.load(Ordering::Relaxed) == std::process::id() {
+            rapira_sapi::exit::cleanup();
+        }
+    }
+    // SAFETY: The callback has C linkage and uses only process-wide state.
+    ensure!(
+        unsafe { libc::atexit(cleanup_startup) } == 0,
+        "registering startup cleanup"
+    );
+    STARTING.store(std::process::id(), Ordering::Relaxed);
+    let engine = rapira_sapi::Engine::start(
         crate::PLUGIN_REGISTERS,
         plugins.iter().map(|(_, pool)| pool),
         php_ini,
-    )?;
-    let _pidfile = settings
-        .server
-        .pidfile
-        .as_deref()
-        .map(PidFile::write)
-        .transpose()
-        .context("writing pidfile")?;
+    );
+    STARTING.store(0, Ordering::Relaxed);
+    let mut engine = engine?;
+    if let Some(pidfile) = &pidfile {
+        pidfile.publish().context("writing pidfile")?;
+    }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     if has_grpc {
         runtime.thread_name("rapira-io");

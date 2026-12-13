@@ -212,6 +212,64 @@ fn the_pidfile_names_the_server_until_its_exit() {
     }
 }
 
+#[test]
+fn a_fatal_opcache_exit_removes_the_pidfile_and_spool() -> anyhow::Result<()> {
+    let dir = scratch_dir();
+    let pidfile = dir.join("rapira.pid");
+    let uploads = dir.join("uploads");
+    let ini = std::fs::read_to_string(tests::fixture("ini/shared/php.ini"))?;
+    let Exited { status, log } =
+        Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
+            .toml(&format!("[server]\npidfile = \"{}\"", pidfile.display()))
+            .http_extra(&format!("[http.uploads]\ndir = \"{}\"", uploads.display()))
+            .php_ini(&format!(
+                "{ini}\nopcache.enable = 1\nopcache.file_cache = missing\n"
+            ))
+            .boot_failure();
+    assert_eq!(status.code(), Some(254), "{log}");
+    assert!(log.contains("opcache.file_cache"), "{log}");
+    assert!(!pidfile.try_exists()?);
+    assert!(std::fs::read_dir(uploads)?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn a_replacement_pidfile_survives_the_previous_server() -> anyhow::Result<()> {
+    let dir = scratch_dir();
+    let path = dir.join("rapira.pid");
+    let config = format!("[server]\npidfile = \"{}\"", path.display());
+    let server = || {
+        Spawn::http(
+            Mode::Worker,
+            fixture_path("lifecycle/boot-log-handle-worker.php"),
+        )
+        .toml(&config)
+    };
+    let mut first = server().spawn();
+    wait_serving(&first, "http", 1);
+    let peer = server().boot_failure();
+    assert!(
+        !peer.status.success() && peer.log.contains("claiming pidfile"),
+        "{}",
+        peer.log
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path)?,
+        format!("{}\n", first.pid())
+    );
+    std::fs::rename(&path, dir.join("old.pid"))?;
+    let mut second = server().spawn();
+    wait_serving(&second, "http", 1);
+    first.stop();
+    assert_eq!(
+        std::fs::read_to_string(&path)?.trim(),
+        second.pid().to_string()
+    );
+    second.stop();
+    assert!(!path.exists());
+    Ok(())
+}
+
 /// max_requests = 2 is a quota of 3. A served unit uses the quota, but a queued unit whose client left does not. After A and two such units, the count probe still reaches the app instance that served A.
 #[test]
 fn queued_clients_gone_do_not_use_the_max_requests_quota() -> anyhow::Result<()> {
@@ -384,7 +442,6 @@ fn a_boot_failure_limit_in_one_worker_stops_a_pool_that_never_served() {
 /// One worker serves each request while the other retries past the boot failure limit.
 #[test]
 fn a_failing_worker_retries_next_to_a_serving_worker() {
-    let observability = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
     let srv = Spawn::http(
         Mode::Dispatcher,
         fixture_path("lifecycle/lock-boot-worker.php"),
@@ -392,10 +449,9 @@ fn a_failing_worker_retries_next_to_a_serving_worker() {
     .workers(2)
     .http_pool("max_boot_failures = 2")
     .json_log()
-    .toml(&format!(
-        "[observability]\nlisten = \"{observability}\"\n[observability.probes]"
-    ))
+    .observability("[observability.probes]")
     .spawn();
+    let observability = srv.observability_addr();
     wait_serving(&srv, "http", 1);
     poll(Duration::from_secs(10), || {
         (server_log::app_contexts(&srv.log_file(), "boot lock held").len() >= 3).then_some(())

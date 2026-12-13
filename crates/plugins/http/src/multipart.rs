@@ -237,27 +237,18 @@ impl Uploads {
             else {
                 continue;
             };
-            let spool = RemoveSpool(Arc::new(lock));
-            // Both paths drop the directory under the exit lock. A forced
-            // exit must wait for removal if normal cleanup has started.
+            let spool = Arc::new(lock);
             return Ok(Arc::new(Self {
                 limits,
-                lock: Arc::downgrade(&spool.0),
-                _cleanup: rapira_sapi::exit::register(move || drop(spool)),
+                lock: Arc::downgrade(&spool),
+                _cleanup: rapira_sapi::exit::register(move || {
+                    if let Err(e) = spool.remove() {
+                        tracing::warn!(target: "rapira", "removing spool dir {}: {e}", spool.path.display());
+                    }
+                }),
             }));
         }
         anyhow::bail!("no free spool directory under {}", base.display())
-    }
-}
-
-// Cleanup must start even if a blocking task still holds the directory open.
-struct RemoveSpool(Arc<LockedDir>);
-
-impl Drop for RemoveSpool {
-    fn drop(&mut self) {
-        if let Err(e) = self.0.remove() {
-            tracing::warn!(target: "rapira", "removing spool dir {}: {e}", self.0.path.display());
-        }
     }
 }
 
