@@ -9,9 +9,11 @@ use opentelemetry_proto::tonic::trace::v1::{Status, span, status};
 use rapira_config::Mode;
 use tests::{fixture, poll, server_log};
 
-use crate::harness::{Spawn, diagnostics, get, scrape};
+use crate::harness::{
+    EXIT_OK, Server, Spawn, assert_exit_code, diagnostics, get, scrape, signal, wait_log_contains,
+};
 use crate::otel_collector::{
-    CollectorProto, MockCollector, REQ_TIMEOUT, attrs_map, find_span, wait_spans,
+    CollectorProto, ExportGate, MockCollector, REQ_TIMEOUT, attrs_map, find_span, wait_spans,
 };
 
 #[test]
@@ -445,16 +447,15 @@ fn otel_classic_mode_and_shutdown_flush() {
     );
 }
 
-#[test]
-fn otel_queue_full_drops_increment_metrics_counter() {
-    let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
-    let mut srv = Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php"))
-        .env("OTEL_BSP_MAX_QUEUE_SIZE", "2")
-        .env("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "1")
+fn stop_with_full_queue(collector: &MockCollector, gate: &ExportGate) -> Server {
+    let srv = Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php"))
+        .env("OTEL_BSP_MAX_QUEUE_SIZE", "3")
+        .env("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "2")
         .env("OTEL_BSP_SCHEDULE_DELAY", "60000")
         .observability("[observability.metrics]")
         .toml(&format!(
-            "[otel]\nendpoint = \"http://{}\"\nprotocol = \"http/protobuf\"\n\
+            "[server]\nstop_timeout_secs = 1\n\
+             [otel]\nendpoint = \"http://{}\"\nprotocol = \"http/protobuf\"\n\
              service_name = \"queue-drop-svc\"\n",
             collector.addr
         ))
@@ -470,19 +471,56 @@ fn otel_queue_full_drops_increment_metrics_counter() {
     assert_eq!(burst.status(), 200, "{}", diagnostics(&srv));
     assert_eq!(burst.body_string(), "burst-ok");
 
+    // The first export holds both spans from /export-one. The queue accepts
+    // three of the five PHP spans and drops the rest and the host span.
     poll(REQ_TIMEOUT, || {
-        (scrape(obs).get("rapira_otel_spans_dropped_total").copied() == Some(5)).then_some(())
+        (scrape(obs).get("rapira_otel_spans_dropped_total").copied() == Some(3)).then_some(())
     })
     .unwrap_or_else(|| {
         let m = scrape(obs);
         panic!(
-            "expected 5 dropped spans, got {m:#?}\n{}",
+            "expected 3 dropped spans, got {m:#?}\n{}",
             diagnostics(&srv)
         );
     });
 
+    signal(srv.pid(), libc::SIGQUIT);
+    srv
+}
+
+#[test]
+fn otel_stop_exports_accepted_spans_in_order_when_the_collector_resumes() {
+    let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
+    let mut srv = stop_with_full_queue(&collector, &gate);
+    assert!(
+        wait_log_contains(&srv, "BatchSpanProcessor.Shutdown", REQ_TIMEOUT),
+        "{}",
+        diagnostics(&srv)
+    );
     gate.release();
-    let _ = wait_spans(&srv, &collector, 3);
-    srv.stop();
-    assert_eq!(collector.span_count(), 3);
+    let status = srv.wait_exit(Duration::from_secs(4));
+    assert_exit_code(status, EXIT_OK, &srv);
+    let log = std::fs::read_to_string(srv.log_file()).expect("read server log");
+    assert!(!log.contains("OpenTelemetry shutdown"), "{log}");
+
+    // Shutdown must flush the last span before the scheduled export.
+    let exports = collector.exports();
+    assert_eq!(exports.len(), 3, "{log}");
+    assert_eq!(collector.span_count(), 5, "{log}");
+    find_span(&exports[..1], "simple.op");
+    find_span(&exports[..1], "GET");
+    let (_, burst, _) = find_span(&exports[1..2], "burst.0");
+    assert_eq!(burst.spans[0].name, "burst.0");
+    assert_eq!(burst.spans[1].name, "burst.1");
+    find_span(&exports[2..], "burst.2");
+}
+
+#[test]
+fn otel_full_queue_counts_drops_and_keeps_the_stop_deadline() {
+    let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
+    let mut srv = stop_with_full_queue(&collector, &gate);
+    let status = srv.wait_exit(Duration::from_secs(4));
+    assert_exit_code(status, EXIT_OK, &srv);
+    let log = std::fs::read_to_string(srv.log_file()).expect("read server log");
+    assert!(log.contains("OpenTelemetry shutdown timed out"), "{log}");
 }

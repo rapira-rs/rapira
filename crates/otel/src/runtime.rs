@@ -2,8 +2,8 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -18,39 +18,60 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::runtime::{Runtime, RuntimeChannel, TrySend, TrySendError};
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanData, SpanProcessor};
+use tokio::sync::mpsc::{OwnedPermit, Sender};
 
 use crate::config::{Protocol, Settings};
 
-thread_local! {
-    static RECORDING_SPAN_SEND: Cell<bool> = const { Cell::new(false) };
+// The SDK keeps its message type private. It calls try_send on the calling thread.
+#[derive(Clone, Copy, PartialEq)]
+enum SendKind {
+    Control,
+    Span,
+    Shutdown,
 }
 
-struct SpanSendGuard(bool);
+thread_local! {
+    static SEND_KIND: Cell<SendKind> = const { Cell::new(SendKind::Control) };
+}
 
-impl SpanSendGuard {
-    fn enter() -> Self {
-        Self(RECORDING_SPAN_SEND.replace(true))
+struct SendGuard(SendKind);
+
+impl SendGuard {
+    fn enter(kind: SendKind) -> Self {
+        Self(SEND_KIND.replace(kind))
     }
 }
 
-impl Drop for SpanSendGuard {
+impl Drop for SendGuard {
     fn drop(&mut self) {
-        RECORDING_SPAN_SEND.set(self.0);
+        SEND_KIND.set(self.0);
     }
 }
 
 #[derive(Debug)]
-struct CountingSender<S> {
-    inner: S,
+struct CountingSender<T> {
+    inner: Sender<T>,
+    shutdown: Mutex<Option<OwnedPermit<T>>>,
     dropped: Arc<AtomicU64>,
 }
 
-impl<S: TrySend> TrySend for CountingSender<S> {
-    type Message = S::Message;
+impl<T: Send> TrySend for CountingSender<T> {
+    type Message = T;
 
-    fn try_send(&self, item: Self::Message) -> std::result::Result<(), TrySendError> {
-        let res = self.inner.try_send(item);
-        if res.is_err() && RECORDING_SPAN_SEND.get() {
+    fn try_send(&self, item: T) -> std::result::Result<(), TrySendError> {
+        let kind = SEND_KIND.get();
+        if kind == SendKind::Shutdown {
+            let permit = self
+                .shutdown
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or(TrySendError::ChannelClosed)?;
+            permit.send(item);
+            return Ok(());
+        }
+        let res = TrySend::try_send(&self.inner, item);
+        if res.is_err() && kind == SendKind::Span {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         res
@@ -78,8 +99,7 @@ impl Runtime for CountingTokioRuntime {
 impl RuntimeChannel for CountingTokioRuntime {
     type Receiver<T: std::fmt::Debug + Send> =
         <opentelemetry_sdk::runtime::Tokio as RuntimeChannel>::Receiver<T>;
-    type Sender<T: std::fmt::Debug + Send> =
-        CountingSender<<opentelemetry_sdk::runtime::Tokio as RuntimeChannel>::Sender<T>>;
+    type Sender<T: std::fmt::Debug + Send> = CountingSender<T>;
 
     fn batch_message_channel<T: std::fmt::Debug + Send>(
         &self,
@@ -88,11 +108,17 @@ impl RuntimeChannel for CountingTokioRuntime {
         let (sender, receiver) =
             <opentelemetry_sdk::runtime::Tokio as RuntimeChannel>::batch_message_channel(
                 &opentelemetry_sdk::runtime::Tokio,
-                capacity,
+                capacity + 1,
             );
+        // The provider accepts shutdown only once. Reserve its slot before the first span.
+        let shutdown = sender
+            .clone()
+            .try_reserve_owned()
+            .expect("new batch channel");
         (
             CountingSender {
                 inner: sender,
+                shutdown: Mutex::new(Some(shutdown)),
                 dropped: Arc::clone(&self.dropped),
             },
             receiver,
@@ -112,7 +138,7 @@ impl SpanProcessor for SharedSpanProcessor {
     }
 
     fn on_end(&self, span: SpanData) {
-        let _guard = SpanSendGuard::enter();
+        let _guard = SendGuard::enter(SendKind::Span);
         self.0.on_end(span);
     }
 
@@ -121,6 +147,7 @@ impl SpanProcessor for SharedSpanProcessor {
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        let _guard = SendGuard::enter(SendKind::Shutdown);
         self.0.shutdown_with_timeout(timeout)
     }
 }
@@ -393,7 +420,6 @@ mod tests {
     };
     use opentelemetry::trace::Tracer as _;
     use opentelemetry_sdk::trace::SpanExporter;
-    use std::sync::Mutex;
 
     #[derive(Clone, Debug)]
     struct RecordingExporter {
@@ -502,100 +528,6 @@ mod tests {
             dropped_links_count: 0,
         })
         .unwrap()
-    }
-
-    #[derive(Clone, Debug)]
-    struct GatedExporter {
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-        state: Arc<Mutex<(bool, Vec<String>)>>,
-    }
-
-    impl SpanExporter for GatedExporter {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            let should_wait = {
-                let mut guard = self.state.lock().unwrap();
-                let first = !guard.0;
-                guard.0 = true;
-                guard
-                    .1
-                    .extend(batch.into_iter().map(|s| s.name.into_owned()));
-                first
-            };
-            self.entered.notify_one();
-            if should_wait {
-                self.release.notified().await;
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn queue_full_drops_increment_counter_for_host_and_php_spans_but_not_flush() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let state = Arc::new(Mutex::new((false, Vec::new())));
-        let exporter = GatedExporter {
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-            state: Arc::clone(&state),
-        };
-        let dropped = Arc::new(AtomicU64::new(0));
-        let resource = Resource::builder().with_service_name("queue-test").build();
-
-        let otel = {
-            let _guard = rt.enter();
-            let config = opentelemetry_sdk::trace::BatchConfigBuilder::default()
-                .with_max_queue_size(2)
-                .with_max_export_batch_size(1)
-                .with_scheduled_delay(Duration::from_secs(60))
-                .build();
-            let mut bsp = BatchSpanProcessor::builder(
-                exporter,
-                CountingTokioRuntime {
-                    dropped: Arc::clone(&dropped),
-                },
-            )
-            .with_batch_config(config)
-            .build();
-            bsp.set_resource(&resource);
-            Otel::from_processor(resource, Arc::new(bsp), dropped)
-        };
-
-        otel.tracer().start("gate").end();
-        rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
-                .await
-                .expect("exporter gate reached");
-        });
-
-        let sink = otel.sink();
-        otel.tracer().start("host-keep").end();
-        sink.submit(sample_php_span("php-keep", "00f067aa0ba902b1"));
-        otel.tracer().start("host-drop").end();
-        sink.submit(sample_php_span("php-drop", "00f067aa0ba902b2"));
-
-        assert!(otel.provider.force_flush().is_err());
-        assert_eq!(sink.dropped(), 2);
-
-        release.notify_one();
-        rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
-                .await
-                .expect("second batch popped from full queue");
-        });
-        otel.shutdown(Duration::from_secs(5));
-        rt.shutdown_background();
-
-        assert_eq!(sink.dropped(), 2);
-        let exported = state.lock().unwrap().1.clone();
-        assert_eq!(exported, vec!["gate", "host-keep", "php-keep"]);
     }
 
     #[test]
