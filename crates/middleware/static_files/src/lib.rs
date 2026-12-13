@@ -18,7 +18,7 @@ use rapira_http_middleware::{
     BodyStream, Middleware, Phases, RepresentationMeta, RequestCtx, RequestStep, ResponseHead,
     ShortResponse,
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom, Take};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf, SeekFrom, Take};
 
 use cache::{CachedFile, CachingBackend, FileBody, VfsBackend};
 
@@ -35,6 +35,7 @@ pub struct StaticFiles {
 }
 
 const CHUNK: usize = 64 * 1024;
+const DISK_CHUNK: usize = 128 * 1024;
 
 /// Keep large bundle responses in bounded chunks during compression.
 struct MemoryStream(Bytes);
@@ -52,7 +53,6 @@ impl BodyStream for MemoryStream {
 struct DiskStream {
     file: Take<tokio::fs::File>,
     buf: BytesMut,
-    remaining: u64,
     check_growth: bool,
 }
 
@@ -62,31 +62,33 @@ impl BodyStream for DiskStream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Bytes>>> {
         let this = self.get_mut();
-        if this.remaining == 0 && !this.check_growth {
-            return Poll::Ready(None);
+        if this.buf.is_empty() {
+            let remaining = this.file.limit();
+            if remaining == 0 {
+                return Poll::Ready(None);
+            }
+            this.buf.reserve(remaining.min(DISK_CHUNK as u64) as usize);
+            let len = ready!(tokio_util::io::poll_read_buf(
+                Pin::new(&mut this.file),
+                cx,
+                &mut this.buf
+            ))?;
+            if len == 0 {
+                return Poll::Ready(Some(Err(io::ErrorKind::UnexpectedEof.into())));
+            }
         }
-        // Reserve one byte past remaining on full responses to detect growth without a 64 KiB EOF allocation.
-        let cap = if this.check_growth {
-            this.remaining.saturating_add(1).min(CHUNK as u64) as usize
-        } else {
-            this.remaining.min(CHUNK as u64) as usize
-        };
-        this.buf.reserve(cap);
-        let len = ready!(tokio_util::io::poll_read_buf(
-            Pin::new(&mut this.file),
-            cx,
-            &mut this.buf
-        ))? as u64;
-        if len == 0 {
-            return if this.remaining == 0 {
-                Poll::Ready(None)
-            } else {
-                Poll::Ready(Some(Err(io::ErrorKind::UnexpectedEof.into())))
-            };
+        // The consumer stops at Content-Length. Hold the last chunk until the EOF check completes.
+        if this.file.limit() == 0 && this.check_growth {
+            let mut byte = [0];
+            let mut probe = ReadBuf::new(&mut byte);
+            ready!(Pin::new(this.file.get_mut()).poll_read(cx, &mut probe))?;
+            if !probe.filled().is_empty() {
+                return Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "static file grew during read",
+                ))));
+            }
         }
-        this.remaining = this.remaining.checked_sub(len).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "static file grew during read")
-        })?;
         Poll::Ready(Some(Ok(this.buf.split().freeze())))
     }
 }
@@ -372,21 +374,17 @@ async fn respond(
             if range.start != 0 {
                 file.seek(SeekFrom::Start(range.start)).await?;
             }
-            // Read past the expected end on a full response to detect file growth.
-            let check_growth = head.status != 206;
-            let limit = if check_growth { u64::MAX } else { len };
             DiskStream {
-                file: file.take(limit),
+                file: file.take(len),
                 buf: BytesMut::new(),
-                remaining: len,
-                check_growth,
+                check_growth: head.status != 206,
             }
         }
     };
     let body = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next_chunk(cx))
         .await
         .ok_or(io::ErrorKind::UnexpectedEof)??;
-    if stream.remaining == 0 {
+    if stream.file.limit() == 0 {
         return Ok(ShortResponse::full(head, body));
     }
     Ok(ShortResponse {
