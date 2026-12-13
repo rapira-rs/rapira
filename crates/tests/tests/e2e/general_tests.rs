@@ -65,16 +65,18 @@ fn client_disconnect_aborts_request() -> anyhow::Result<()> {
     Ok(())
 }
 
-// sapi_deactivate_module() only sets SG(request_info).request_body to NULL, so without a sweep every POST in a resident worker grows EG(regular_list) by one temp stream.
+// PHP clears the request body pointer. The Worker must release its reference.
 #[test]
 fn post_temp_streams_do_not_accumulate() -> anyhow::Result<()> {
     let srv = Spawn::http(Mode::Worker, fixture("general_tests/resources-worker.php")).spawn();
 
     let send = |srv: &Server| -> anyhow::Result<i64> {
         let b = drain(submit(srv.addr, post(b"x=1".to_vec()))?).body;
-        b.split_once("streams=")
-            .and_then(|(_, n)| n.trim().parse().ok())
-            .ok_or_else(|| anyhow::anyhow!("fixture must print streams=N (got: {b:?})"))
+        b.strip_prefix("x=1::streams=")
+            .and_then(|n| n.trim().parse().ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!("expected the original input and an empty new stream, got {b:?}")
+            })
     };
 
     let first = send(&srv)?;
@@ -398,7 +400,11 @@ fn worker_releases_post_body_stream_before_parking_idle() -> anyhow::Result<()> 
 
     let mut post = req("/");
     *post.method_mut() = http::Method::POST;
-    *post.body_mut() = b"hello world".to_vec();
+    post.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-www-form-urlencoded"),
+    );
+    *post.body_mut() = b"hello=world".to_vec();
     let StatusBody { status, body } = drain(submit(srv.addr, post)?);
     assert_eq!((status, body.trim()), (200, "len=11"));
 

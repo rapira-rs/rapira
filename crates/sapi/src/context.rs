@@ -395,5 +395,5 @@ pub(crate) unsafe fn populate_request_context(ctx: &mut CgiExchange) {
     ri.request_uri = reqc.uri.as_ptr() as *mut c_char;
     ri.path_translated = script().filename().as_ptr() as *mut c_char;
     ri.content_type = reqc.ctype.as_ref().map_or(null(), |s| s.as_ptr());
-    ri.content_length = reqc.body.len() as i64;
+    ri.content_length = reqc.body.len as i64;
 }

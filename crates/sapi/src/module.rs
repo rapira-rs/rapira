@@ -88,7 +88,7 @@ pub(crate) fn build_sapi_module(cli: bool) -> sapi_module_struct {
         header_handler: None,
         send_headers: Some(callbacks::send_headers),
         send_header: None,
-        read_post: Some(callbacks::read_post),
+        read_post: Some(callbacks::rapira_rs_read_post),
         read_cookies: Some(callbacks::read_cookies),
         register_server_variables: Some(callbacks::register_server_variables),
         log_message: Some(callbacks::log_message),
