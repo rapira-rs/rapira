@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use http::Method;
@@ -8,7 +7,7 @@ use serde_json::Value;
 use tests::wire::submit;
 use tests::{StatusBody, drain, drain_resp, drain_resp_deadline, fixture, poll, req, server_log};
 
-use crate::harness::{Spawn, fixture_path, free_port, http_get, pool_line, slot_line};
+use crate::harness::{Spawn, fixture_path, http_get, pool_line, slot_line};
 
 /// Superglobals are rebuilt for each unit in the resident loop. Query state must not leak.
 #[test]
@@ -256,14 +255,12 @@ fn classic_queued_client_gone_is_discarded_before_the_script_runs() -> anyhow::R
 /// The bodies that wait for PHP share a 64 MiB budget per pool. A body that does not fit gets 503 at once.
 #[test]
 fn waiting_bodies_share_a_byte_budget() -> anyhow::Result<()> {
-    let observability = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let srv = Spawn::http(Mode::Worker, fixture("worker/held-worker.php"))
         .json_log()
         .http_extra("max_body_size_mb = 40")
-        .toml(&format!(
-            "[observability]\nlisten = \"{observability}\"\n[observability.metrics]"
-        ))
+        .observability("[observability.metrics]")
         .spawn();
+    let observability = srv.observability_addr();
     let release = srv.log_file().with_file_name("release");
     let path = format!("/?release={}", release.display());
     let post = |size: usize| {

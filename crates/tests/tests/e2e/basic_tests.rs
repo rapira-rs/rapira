@@ -1,12 +1,11 @@
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use http::{Method, Version};
 use rapira_config::Mode;
-use std::net::SocketAddr;
 use std::time::Duration;
 use tests::wire::submit;
 use tests::{StatusBody, drain, drain_resp, fixture, poll, req, server_log};
 
-use crate::harness::{Server, Spawn, diagnostics, free_port, http_get, scratch_dir, slot_line};
+use crate::harness::{Server, Spawn, diagnostics, http_get, scratch_dir, slot_line};
 
 #[test]
 fn fibers_stress_classic() -> anyhow::Result<()> {
@@ -689,7 +688,6 @@ fn a_throw_from_the_session_write_is_uncaught() -> anyhow::Result<()> {
     ];
     let shared = std::fs::read_to_string(fixture("ini/shared/php.ini"))?;
     for case in &cases {
-        let observability = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let mut srv = Spawn::http(
             Mode::Worker,
             fixture("basic_tests/session-write-throw-worker.php"),
@@ -697,10 +695,9 @@ fn a_throw_from_the_session_write_is_uncaught() -> anyhow::Result<()> {
         .php_ini(&format!("{shared}\ndisplay_errors = Off\n{}\n", case.ini))
         .env("APP_EXCEPTION_HANDLER", case.exception_handler)
         .json_log()
-        .toml(&format!(
-            "[observability]\nlisten = \"{observability}\"\n[observability.metrics]"
-        ))
+        .observability("[observability.metrics]")
         .spawn();
+        let observability = srv.observability_addr();
         let resp = drain_resp(submit(srv.addr, req("/"))?);
         // the slot counts the unit after its response goes out
         let failed = poll(Duration::from_secs(10), || {

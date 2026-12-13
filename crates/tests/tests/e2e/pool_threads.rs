@@ -12,9 +12,7 @@ use tests::{drain_async, fixture, req, server_log, wire};
 use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
 
-use crate::harness::{
-    Server, Spawn, free_port, listen, logged_remote, stop, wait_log_contains, wait_serving,
-};
+use crate::harness::{Server, Spawn, listen, logged_remote, stop, wait_log_contains, wait_serving};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -71,14 +69,12 @@ async fn a_free_worker_answers_a_second_http_connection() -> anyhow::Result<()> 
 
 #[tokio::test]
 async fn the_worker_that_waited_last_answers_the_next_request() -> anyhow::Result<()> {
-    let obs = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let srv = Spawn::http(Mode::Dispatcher, fixture("pool_threads/overlap/http.php"))
         .workers(4)
         .json_log()
-        .toml(&format!(
-            "[observability]\nlisten = \"{obs}\"\n[observability.metrics]\n"
-        ))
+        .observability("[observability.metrics]")
         .spawn();
+    let obs = srv.observability_addr();
     wait_serving(&srv, "http", 4);
     let mut apps = Vec::new();
     for _ in 0..8 {

@@ -10,8 +10,7 @@ use tests::{StatusBody, poll};
 
 use crate::harness::{
     Exited, Server, Spawn, diagnostics, fixture_path, free_port, get, http_get, http_raw,
-    php_version, rapira_version, scrape, signal, wait_log_contains, wait_observability,
-    wait_serving,
+    php_version, rapira_version, scrape, signal, wait_log_contains, wait_serving,
 };
 
 const REQ: Duration = Duration::from_secs(10);
@@ -35,14 +34,11 @@ struct ObservedServer {
 
 /// Spawns one `[http]` pool of one worker over `fixture`, with `pool` keys in `[http.pool]` and an `[observability]` listener on a free port. `tables` follows the `listen` key: more `[observability]` keys, the sub-tables and other tables.
 fn spawn(fixture: &str, pool: &str, tables: &str) -> ObservedServer {
-    let observability = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let srv = Spawn::http(Mode::Dispatcher, fixture_path(fixture))
         .http_pool(pool)
-        .toml(&format!(
-            "[observability]\nlisten = \"{observability}\"\n{tables}\n"
-        ))
+        .observability(tables)
         .spawn();
-    wait_observability(&srv, observability);
+    let observability = srv.observability_addr();
     ObservedServer { srv, observability }
 }
 
