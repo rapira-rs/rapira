@@ -4,7 +4,9 @@
 use http::{HeaderValue, Method, Version, header};
 use httpdate::HttpDate;
 use rapira_compress::{Compress, Settings};
-use rapira_http_middleware::{Middleware, Peer, PeerAddr, RequestCtx, ResponseHead};
+use rapira_http_middleware::{
+    Middleware, Peer, PeerAddr, RepresentationMeta, RequestCtx, ResponseHead,
+};
 use rapira_static_files::{Selection, StaticFiles, select};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
@@ -28,12 +30,57 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         assert!(!rel.to_ascii_lowercase().ends_with(".php"));
     }
 
+    let mut req = RequestCtx {
+        method: Method::GET,
+        uri: "/".parse().unwrap(),
+        version: Version::HTTP_11,
+        peer: Peer {
+            remote: PeerAddr::Unix(None),
+            server: PeerAddr::Unix(None),
+            https: false,
+            received_at: 0.0,
+        },
+        headers,
+        extensions: Default::default(),
+    };
+    let compress = Compress::new(Settings::default());
+    compress.on_request(&mut req);
+    let headers = &req.headers;
     let tag = HeaderValue::from_static("\"asset\"");
-    let size = if shape == b"empty" { 0 } else { 4096 };
+    let size = match shape {
+        b"empty" => 0,
+        b"tiny" => 4,
+        _ => 4096,
+    };
+    let full = RepresentationMeta {
+        content_type: HeaderValue::from_static("text/plain"),
+        len: size,
+    };
     let modified = (shape != b"nodate")
         .then(|| HttpDate::from(UNIX_EPOCH + Duration::from_secs(1_700_000_000)));
-    let get = select(&Method::GET, &headers, Some(&tag), modified, size);
-    let head = select(&Method::HEAD, &headers, Some(&tag), modified, size);
+    let negotiated = req.extensions.get();
+    let get = select(
+        &Method::GET,
+        headers,
+        Some(&tag),
+        modified,
+        &full,
+        negotiated,
+    );
+    let head = select(
+        &Method::HEAD,
+        headers,
+        Some(&tag),
+        modified,
+        &full,
+        negotiated,
+    );
+    let coded = negotiated.is_some() && size >= 1024;
+    if headers.get_all(header::IF_MATCH).iter().count() == 1
+        && headers.get(header::IF_MATCH) == Some(&tag)
+    {
+        assert_eq!(matches!(get, Selection::PreconditionFailed), coded);
+    }
     match get {
         Selection::PreconditionFailed => assert!(matches!(head, Selection::PreconditionFailed)),
         Selection::NotModified => assert!(matches!(head, Selection::NotModified)),
@@ -42,10 +89,40 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     if let Selection::Partial(range) = &get {
         assert!(headers.contains_key(header::RANGE));
         assert!(range.start < range.end && range.end <= size);
-        assert!(headers.get(header::IF_RANGE).is_none_or(|v| v == tag));
+        let mut partial = ResponseHead::new(206);
+        partial.known_len = Some(range.end - range.start);
+        partial.headers.insert(
+            header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", range.start, range.end - 1, size)
+                .parse()
+                .unwrap(),
+        );
+        partial.headers.insert(header::ETAG, tag.clone());
+        partial
+            .headers
+            .insert(header::CONTENT_TYPE, full.content_type.clone());
+        let mut ext = req.extensions.clone();
+        ext.insert(full.clone());
+        assert!(
+            compress
+                .on_response_head(false, &ext, &mut partial)
+                .is_none()
+        );
+        assert_eq!(partial.headers.get(header::ETAG), Some(&tag));
+        assert!(!partial.headers.contains_key(header::CONTENT_ENCODING));
+        assert_eq!(partial.headers.contains_key(header::VARY), size >= 1024);
+    }
+    let can_resume = headers
+        .get(header::IF_RANGE)
+        .is_none_or(|v| !coded && v == tag);
+    if !can_resume {
+        assert!(!matches!(
+            get,
+            Selection::Partial(_) | Selection::Unsatisfiable
+        ));
     }
     if headers.contains_key(header::IF_RANGE) {
-        let untagged = select(&Method::GET, &headers, None, modified, size);
+        let untagged = select(&Method::GET, headers, None, modified, &full, negotiated);
         assert!(!matches!(
             untagged,
             Selection::Partial(_) | Selection::Unsatisfiable
@@ -69,12 +146,23 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     }
     if !matches!(get, Selection::PreconditionFailed | Selection::NotModified)
         && size > 0
-        && headers.get(header::IF_RANGE).is_none_or(|v| v == tag)
-        && headers
-            .get(header::RANGE)
-            .is_some_and(|v| v == "bytes=-99999")
+        && can_resume
+        && headers.get_all(header::RANGE).iter().count() == 1
+        && let Some(spec) = headers.get(header::RANGE)
     {
-        assert!(matches!(get, Selection::Partial(ref r) if *r == (0..size)));
+        match spec.as_bytes() {
+            b"bytes=-99999" | b"bytes=-00099999" => {
+                assert!(matches!(&get, Selection::Partial(r) if *r == (0..size)))
+            }
+            b"bytes=0001-0002" | b"bytes=, 1-2,," => {
+                assert!(matches!(&get, Selection::Partial(r) if *r == (1..3)))
+            }
+            b"bytes=0002-18446744073709551616" => {
+                assert!(matches!(&get, Selection::Partial(r) if *r == (2..size)))
+            }
+            b"bytes=+1-3" | b"bytes=-0000" => assert!(matches!(get, Selection::Unsatisfiable)),
+            _ => {}
+        }
     }
     if modified.is_some()
         && !headers.contains_key(header::IF_MATCH)
@@ -88,34 +176,17 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         assert!(matches!(get, Selection::NotModified));
     }
 
-    let mut req = RequestCtx {
-        method: Method::GET,
-        uri: "/".parse().unwrap(),
-        version: Version::HTTP_11,
-        peer: Peer {
-            remote: PeerAddr::Unix(None),
-            server: PeerAddr::Unix(None),
-            https: false,
-            received_at: 0.0,
-        },
-        headers,
-        extensions: Default::default(),
-    };
-    let compress = Compress::new(Settings::default());
-    compress.on_request(&mut req);
     let mut get = ResponseHead::new(200);
-    get.headers
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    get.headers.insert(header::CONTENT_TYPE, full.content_type);
     for field in ["content-digest", "repr-digest"] {
         if let Some(value) = req.headers.get(field) {
             get.headers.insert(field, value.clone());
         }
     }
     get.no_transform = shape == b"slice";
-    let len = if shape == b"tiny" { 4 } else { size };
     let mut head = get.clone();
-    head.omitted_len = (shape != b"unknown").then_some(len);
-    get.known_len = Some(len);
+    head.omitted_len = (shape != b"unknown").then_some(size);
+    get.known_len = Some(size);
     let encoded = compress
         .on_response_head(false, &req.extensions, &mut get)
         .is_some();
@@ -131,7 +202,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     }
     assert_eq!(encoded, get.headers.contains_key(header::CONTENT_ENCODING));
     if shape == b"slice"
-        || len < 1024
+        || size < 1024
         || req.headers.contains_key("content-digest")
         || req.headers.contains_key("repr-digest")
     {

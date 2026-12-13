@@ -1,0 +1,6 @@
+full
+/file.css
+Accept-Encoding:gzip
+If-Match:"asset"
+If-None-Match:*
+Range:bytes=0-3

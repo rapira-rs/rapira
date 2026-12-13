@@ -3,7 +3,6 @@ mod config;
 
 pub use config::{Section, Settings, resolve};
 
-use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -14,6 +13,7 @@ use std::task::{Context, Poll, ready};
 use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, HeaderValue, Method, header};
 use httpdate::HttpDate;
+use rapira_http_middleware::coding::{NegotiatedEncoding, compressible};
 use rapira_http_middleware::{
     BodyStream, Middleware, Phases, RepresentationMeta, RequestCtx, RequestStep, ResponseHead,
     ShortResponse,
@@ -210,7 +210,8 @@ pub fn select(
     headers: &HeaderMap,
     tag: Option<&HeaderValue>,
     modified: Option<HttpDate>,
-    size: u64,
+    full: &RepresentationMeta,
+    negotiated: Option<&NegotiatedEncoding>,
 ) -> Selection {
     let date = |name| {
         let mut values = headers.get_all(name).iter();
@@ -219,11 +220,21 @@ pub fn select(
             _ => None,
         }
     };
+    // Both If-Match and If-Range compare the selected representation.
+    // A coded response has only a weak tag.
+    let strong_tag = || {
+        tag.filter(|_| {
+            !negotiated.is_some_and(|enc| {
+                compressible(full.content_type.as_bytes(), Some(full.len), enc.min_size)
+            })
+        })
+    };
     if headers.contains_key(header::IF_MATCH) {
+        let strong = strong_tag();
         if !headers
             .get_all(header::IF_MATCH)
             .iter()
-            .any(|v| tag_matches(v, tag, false))
+            .any(|v| tag_matches(v, strong, false))
         {
             return Selection::PreconditionFailed;
         }
@@ -245,54 +256,75 @@ pub fn select(
     {
         return Selection::NotModified;
     }
-    // Only GET supports ranges. If-Range requires the current strong tag.
-    if method != Method::GET
-        || headers
-            .get(header::IF_RANGE)
-            .is_some_and(|v| Some(v) != tag)
+    if method != Method::GET {
+        return Selection::Full;
+    }
+    let mut values = headers.get_all(header::RANGE).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return Selection::Full;
+    };
+    // https://www.rfc-editor.org/rfc/rfc9110#section-13.1.5
+    if headers
+        .get(header::IF_RANGE)
+        .is_some_and(|v| Some(v) != strong_tag())
     {
         return Selection::Full;
     }
-    let Some(value) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
-        return Selection::Full;
-    };
     // RFC 9110 section 14.2: ignore a Range header with an unknown range unit.
     // https://www.rfc-editor.org/rfc/rfc9110#section-14.2
-    let Some((unit, rest)) = value.split_once('=') else {
+    let Some((unit, rest)) = value.to_str().ok().and_then(|v| v.split_once('=')) else {
         return Selection::Full;
     };
     if !unit.eq_ignore_ascii_case("bytes") {
         return Selection::Full;
     }
-    let normalized = if unit == "bytes" {
-        Cow::Borrowed(value)
-    } else {
-        Cow::Owned(format!("bytes={rest}"))
-    };
-    let Ok(mut parsed) = http_range_header::parse_range_header(&normalized) else {
+    // Ignore empty list elements. https://www.rfc-editor.org/rfc/rfc9110#section-5.6.1.2
+    let mut specs = rest
+        .split(',')
+        .map(|s| s.trim_matches([' ', '\t']))
+        .filter(|s| !s.is_empty())
+        .peekable();
+    let Some(range) = specs.next().and_then(|s| byte_range(s, full.len)) else {
         return Selection::Unsatisfiable;
     };
-    // This server sends one range or the full file.
-    if parsed.ranges.len() > 1 {
-        return Selection::Full;
+    // Ignore a valid list. This server sends only single ranges.
+    if specs.peek().is_some() {
+        return if specs.all(|s| byte_range(s, full.len).is_some()) {
+            Selection::Full
+        } else {
+            Selection::Unsatisfiable
+        };
     }
-    if size == 0 {
-        return Selection::Unsatisfiable;
-    }
-    // RFC 9110 section 14.1.2: a suffix longer than the representation selects the whole file.
-    // https://www.rfc-editor.org/rfc/rfc9110#section-14.1.2
-    if let [range] = parsed.ranges.as_mut_slice()
-        && let http_range_header::StartPosition::FromLast(suffix) = &mut range.start
-    {
-        *suffix = (*suffix).min(size);
-    }
-    if let Ok(ranges) = parsed.validate(size)
-        && let [range] = ranges.as_slice()
-    {
-        Selection::Partial(*range.start()..*range.end() + 1)
-    } else {
+    if range.is_empty() {
         Selection::Unsatisfiable
+    } else {
+        Selection::Partial(range)
     }
+}
+
+/// Decimal positions can exceed u64. A large start is outside the file.
+/// A large end or suffix includes all remaining bytes.
+/// https://www.rfc-editor.org/rfc/rfc9110#section-14.1.2
+fn byte_range(spec: &str, size: u64) -> Option<Range<u64>> {
+    fn decimal(value: &str) -> Option<u64> {
+        if value.is_empty() || !value.as_bytes().iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        Some(value.parse().unwrap_or(u64::MAX))
+    }
+
+    let (first, last) = spec.split_once('-')?;
+    if first.is_empty() {
+        let suffix = decimal(last)?;
+        return (suffix != 0).then(|| size.saturating_sub(suffix)..size);
+    }
+    let start = decimal(first)?;
+    let end = if last.is_empty() {
+        size
+    } else {
+        decimal(last)?.saturating_add(1).min(size)
+    };
+    Some(start..end)
 }
 
 async fn respond(
@@ -305,12 +337,17 @@ async fn respond(
         || req.headers.contains_key(header::IF_MODIFIED_SINCE))
     .then(|| file.meta.modified().map(HttpDate::from))
     .flatten();
+    let full = RepresentationMeta {
+        content_type: mime,
+        len: size,
+    };
     let selected = select(
         &req.method,
         &req.headers,
         file.etag.as_ref(),
         modified,
-        size,
+        &full,
+        req.extensions.get(),
     );
     let mut head = ResponseHead::new(200);
     if let Some(tag) = file.etag {
@@ -324,10 +361,7 @@ async fn respond(
             return Ok(ShortResponse::full(ResponseHead::new(412), Bytes::new()));
         }
         Selection::NotModified => {
-            req.extensions.insert(RepresentationMeta {
-                content_type: mime,
-                known_len: Some(size),
-            });
+            req.extensions.insert(full);
             head.status = 304;
             return Ok(ShortResponse::full(head, Bytes::new()));
         }
@@ -340,6 +374,7 @@ async fn respond(
             return Ok(ShortResponse::full(head, Bytes::new()));
         }
         Selection::Partial(range) => {
+            req.extensions.insert(full.clone());
             head.status = 206;
             let value = format!("bytes {}-{}/{size}", range.start, range.end - 1);
             head.headers.insert(
@@ -354,7 +389,7 @@ async fn respond(
     head.known_len = Some(len);
     head.headers
         .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    head.headers.insert(header::CONTENT_TYPE, mime);
+    head.headers.insert(header::CONTENT_TYPE, full.content_type);
     if req.method == Method::HEAD || len == 0 {
         return Ok(ShortResponse::full(head, Bytes::new()));
     }
@@ -512,19 +547,15 @@ mod tests {
 
     #[test]
     fn select_handles_range_units_and_preconditions() {
-        #[derive(Debug, PartialEq, Eq)]
-        enum Want {
-            Full,
-            Partial(u64, u64),
-            Unsatisfiable,
-            NotModified,
-            PreconditionFailed,
-        }
+        let full = RepresentationMeta {
+            content_type: HeaderValue::from_static("text/plain"),
+            len: 10,
+        };
         struct Case {
             name: &'static str,
             method: Method,
             headers: &'static [(&'static str, &'static str)],
-            want: Want,
+            want: Selection,
         }
         let modified = Some(HttpDate::from(
             std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
@@ -535,49 +566,85 @@ mod tests {
                 name: "unknown range unit is ignored per RFC 9110 section 14.2",
                 method: Method::GET,
                 headers: &[("range", "items=0-5")],
-                want: Want::Full,
+                want: Selection::Full,
             },
             Case {
                 name: "syntactically invalid header without equals is ignored",
                 method: Method::GET,
                 headers: &[("range", "not-a-range")],
-                want: Want::Full,
+                want: Selection::Full,
             },
             Case {
                 name: "uppercase BYTES range unit is accepted",
                 method: Method::GET,
                 headers: &[("range", "BYTES=0-3")],
-                want: Want::Partial(0, 4),
+                want: Selection::Partial(0..4),
+            },
+            Case {
+                name: "empty elements do not turn one range into a list",
+                method: Method::GET,
+                headers: &[("range", "bytes=, 0-3 ,\t,")],
+                want: Selection::Partial(0..4),
+            },
+            Case {
+                name: "positions with leading zeroes are decimal",
+                method: Method::GET,
+                headers: &[("range", "bytes=0002-0008")],
+                want: Selection::Partial(2..9),
+            },
+            Case {
+                name: "an open range can start with zeroes",
+                method: Method::GET,
+                headers: &[("range", "bytes=0009-")],
+                want: Selection::Partial(9..10),
+            },
+            Case {
+                name: "the suffix length can start with zeroes",
+                method: Method::GET,
+                headers: &[("range", "bytes=-0004")],
+                want: Selection::Partial(6..10),
+            },
+            Case {
+                name: "a last position above u64 ends at the file end",
+                method: Method::GET,
+                headers: &[("range", "bytes=3-18446744073709551616")],
+                want: Selection::Partial(3..10),
+            },
+            Case {
+                name: "a leading plus sign is not a digit",
+                method: Method::GET,
+                headers: &[("range", "bytes=+1-3")],
+                want: Selection::Unsatisfiable,
             },
             Case {
                 name: "invalid bytes range spec returns 416",
                 method: Method::GET,
                 headers: &[("range", "bytes=bad")],
-                want: Want::Unsatisfiable,
+                want: Selection::Unsatisfiable,
             },
             Case {
                 name: "out of bounds bytes range returns 416",
                 method: Method::GET,
                 headers: &[("range", "bytes=100-200")],
-                want: Want::Unsatisfiable,
+                want: Selection::Unsatisfiable,
             },
             Case {
                 name: "HEAD ignores Range",
                 method: Method::HEAD,
                 headers: &[("range", "bytes=0-3")],
-                want: Want::Full,
+                want: Selection::Full,
             },
             Case {
                 name: "If-Modified-Since equal to modified returns 304",
                 method: Method::GET,
                 headers: &[("if-modified-since", "Tue, 14 Nov 2023 22:13:20 GMT")],
-                want: Want::NotModified,
+                want: Selection::NotModified,
             },
             Case {
                 name: "If-Unmodified-Since older than modified returns 412",
                 method: Method::GET,
                 headers: &[("if-unmodified-since", "Tue, 14 Nov 2023 22:13:19 GMT")],
-                want: Want::PreconditionFailed,
+                want: Selection::PreconditionFailed,
             },
             Case {
                 name: "repeated If-Modified-Since headers are ignored",
@@ -586,7 +653,7 @@ mod tests {
                     ("if-modified-since", "Tue, 14 Nov 2023 22:13:20 GMT"),
                     ("if-modified-since", "Tue, 14 Nov 2023 22:13:20 GMT"),
                 ],
-                want: Want::Full,
+                want: Selection::Full,
             },
             Case {
                 name: "repeated If-Unmodified-Since headers are ignored",
@@ -595,25 +662,25 @@ mod tests {
                     ("if-unmodified-since", "Tue, 14 Nov 2023 22:13:19 GMT"),
                     ("if-unmodified-since", "Tue, 14 Nov 2023 22:13:19 GMT"),
                 ],
-                want: Want::Full,
+                want: Selection::Full,
             },
             Case {
                 name: "suffix range exceeding file length selects whole file",
                 method: Method::GET,
                 headers: &[("range", "bytes=-20")],
-                want: Want::Partial(0, 10),
+                want: Selection::Partial(0..10),
             },
             Case {
                 name: "suffix range within file length selects tail",
                 method: Method::GET,
                 headers: &[("range", "bytes=-4")],
-                want: Want::Partial(6, 10),
+                want: Selection::Partial(6..10),
             },
             Case {
                 name: "zero suffix range returns 416",
                 method: Method::GET,
                 headers: &[("range", "bytes=-0")],
-                want: Want::Unsatisfiable,
+                want: Selection::Unsatisfiable,
             },
         ];
         for case in cases {
@@ -624,14 +691,18 @@ mod tests {
                     HeaderValue::from_str(value).unwrap(),
                 );
             }
-            let got = match select(&case.method, &headers, Some(&tag), modified, 10) {
-                Selection::Full => Want::Full,
-                Selection::Partial(r) => Want::Partial(r.start, r.end),
-                Selection::Unsatisfiable => Want::Unsatisfiable,
-                Selection::NotModified => Want::NotModified,
-                Selection::PreconditionFailed => Want::PreconditionFailed,
-            };
-            assert_eq!(got, case.want, "{}", case.name);
+            let got = select(&case.method, &headers, Some(&tag), modified, &full, None);
+            match (got, case.want) {
+                (Selection::Partial(got), Selection::Partial(want)) => {
+                    assert_eq!(got, want, "{}", case.name)
+                }
+                (got, want) => assert_eq!(
+                    std::mem::discriminant(&got),
+                    std::mem::discriminant(&want),
+                    "{}",
+                    case.name
+                ),
+            }
         }
     }
 }

@@ -15,18 +15,12 @@ use http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_TYPE, ETAG, HeaderValue, VARY,
 };
+use rapira_http_middleware::coding::{Encoding, NegotiatedEncoding, compressible};
 use rapira_http_middleware::{
     BodyEncoder, Middleware, Phases, RepresentationMeta, RequestCtx, RequestStep, ResponseHead,
 };
 
 pub use config::{Section, Settings, resolve};
-
-/// Negotiated response content coding stored in `RequestCtx::extensions`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Encoding {
-    Gzip,
-    Zstd,
-}
 
 /// Compresses eligible HTTP responses with `zstd` or `gzip`.
 pub struct Compress {
@@ -51,7 +45,10 @@ impl Middleware for Compress {
                 .iter()
                 .map(HeaderValue::as_bytes),
         ) {
-            req.extensions.insert(enc);
+            req.extensions.insert(NegotiatedEncoding {
+                encoding: enc,
+                min_size: self.settings.min_size,
+            });
         }
         RequestStep::Next
     }
@@ -62,9 +59,23 @@ impl Middleware for Compress {
         extensions: &Extensions,
         head: &mut ResponseHead,
     ) -> Option<Box<dyn BodyEncoder>> {
+        // A byte range uses the identity bytes and the full response's Vary.
+        // https://www.rfc-editor.org/rfc/rfc9110#section-15.3.7
+        if head.status == 206 {
+            if let Some(full) = extensions.get::<RepresentationMeta>()
+                && compressible(
+                    full.content_type.as_bytes(),
+                    Some(full.len),
+                    self.settings.min_size,
+                )
+            {
+                ensure_vary_accept_encoding(head);
+            }
+            return None;
+        }
         let is_not_modified = head.status == 304;
         if !is_not_modified
-            && (!(200..300).contains(&head.status) || matches!(head.status, 204..=206))
+            && (!(200..300).contains(&head.status) || matches!(head.status, 204 | 205))
         {
             return None;
         }
@@ -86,14 +97,11 @@ impl Middleware for Compress {
             .headers
             .get(&CONTENT_TYPE)
             .or_else(|| rep_meta.map(|m| &m.content_type))?;
-        if !is_compressible_mime(ct.as_bytes()) {
-            return None;
-        }
         let known_len = head
             .known_len
             .or_else(|| (!is_not_modified).then_some(head.omitted_len).flatten())
-            .or_else(|| rep_meta.and_then(|m| m.known_len));
-        if known_len.is_some_and(|len| len == 0 || len < self.settings.min_size) {
+            .or_else(|| rep_meta.map(|m| m.len));
+        if !compressible(ct.as_bytes(), known_len, self.settings.min_size) {
             return None;
         }
 
@@ -101,7 +109,7 @@ impl Middleware for Compress {
         // https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5
         ensure_vary_accept_encoding(head);
 
-        let enc = *extensions.get::<Encoding>()?;
+        let enc = extensions.get::<NegotiatedEncoding>()?.encoding;
         // PHP can discard a HEAD body before it reaches the host. Without a size,
         // the host cannot select the coding that GET would use.
         // https://www.rfc-editor.org/rfc/rfc9110#section-9.3.2
@@ -257,34 +265,6 @@ fn parse_qvalue(raw: &[u8]) -> Option<u16> {
         }
         _ => None,
     }
-}
-
-/// Returns true for text and structured media types that compress cleanly.
-fn is_compressible_mime(content_type: &[u8]) -> bool {
-    let media = content_type
-        .split(|&b| b == b';')
-        .next()
-        .unwrap_or_default()
-        .trim_ascii();
-    if media.len() >= 5 && media[..5].eq_ignore_ascii_case(b"text/") {
-        return true;
-    }
-    const TYPES: [&[u8]; 8] = [
-        b"application/json",
-        b"application/javascript",
-        b"application/xml",
-        b"application/xhtml+xml",
-        b"application/rss+xml",
-        b"application/atom+xml",
-        b"application/wasm",
-        b"image/svg+xml",
-    ];
-    if TYPES.iter().any(|t| media.eq_ignore_ascii_case(t)) {
-        return true;
-    }
-    let len = media.len();
-    (len > 5 && media[len - 5..].eq_ignore_ascii_case(b"+json"))
-        || (len > 4 && media[len - 4..].eq_ignore_ascii_case(b"+xml"))
 }
 
 enum CompressEncoder {
@@ -472,7 +452,7 @@ mod tests {
             },
         ];
         for case in cases {
-            assert_eq!(is_compressible_mime(case.mime), case.want, "{}", case.name);
+            assert_eq!(compressible(case.mime, None, 0), case.want, "{}", case.name);
         }
     }
 
@@ -681,8 +661,11 @@ mod tests {
                 .unwrap(),
             );
             let mut ext = Extensions::new();
-            if let Some(enc) = case.accept {
-                ext.insert(enc);
+            if let Some(encoding) = case.accept {
+                ext.insert(NegotiatedEncoding {
+                    encoding,
+                    min_size: case.min_size,
+                });
             }
             let mut head = ResponseHead::new(case.status);
             head.known_len = case.known_len;
