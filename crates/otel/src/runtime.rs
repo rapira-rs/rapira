@@ -56,22 +56,30 @@ struct CountingSender<T> {
     runtime: Handle,
 }
 
+impl<T> CountingSender<T> {
+    // Keep the shutdown future off the stack of each span producer.
+    #[cold]
+    fn send_shutdown(&self, item: T) -> std::result::Result<(), TrySendError> {
+        self.runtime.block_on(async {
+            self.inner
+                .send(item)
+                .await
+                .map_err(|_| TrySendError::ChannelClosed)?;
+            // The SDK can acknowledge shutdown before concurrent exports finish.
+            // The worker keeps the receiver until it completes all exports.
+            self.inner.closed().await;
+            Ok(())
+        })
+    }
+}
+
 impl<T: Send> TrySend for CountingSender<T> {
     type Message = T;
 
     fn try_send(&self, item: T) -> std::result::Result<(), TrySendError> {
         let kind = SEND_KIND.get();
         if kind == SendKind::Shutdown {
-            return self.runtime.block_on(async {
-                self.inner
-                    .send(item)
-                    .await
-                    .map_err(|_| TrySendError::ChannelClosed)?;
-                // The SDK can acknowledge shutdown before concurrent exports finish.
-                // The worker keeps the receiver until it completes all exports.
-                self.inner.closed().await;
-                Ok(())
-            });
+            return self.send_shutdown(item);
         }
         let result = TrySend::try_send(&self.inner, item);
         if result.is_err() && kind == SendKind::Span {
