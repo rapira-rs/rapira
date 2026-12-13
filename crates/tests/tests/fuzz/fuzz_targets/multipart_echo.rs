@@ -153,14 +153,36 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         Ok(b) => assert_eq!(b, bnd, "boundary of {}", content_type.escape_ascii()),
         Err(_) => panic!("boundary rejected: {}", content_type.escape_ascii()),
     }
-    for invalid in [
-        b"; BoUnDaRy=B".as_slice(),
-        b"; NOTE=b",
-        b"; filename",
-        b"; =x",
+    struct InvalidParameter {
+        name: &'static str,
+        suffix: &'static [u8],
+    }
+    for case in [
+        InvalidParameter {
+            name: "repeated boundary",
+            suffix: b"; BoUnDaRy=B",
+        },
+        InvalidParameter {
+            name: "repeated extension",
+            suffix: b"; NOTE=b",
+        },
+        InvalidParameter {
+            name: "missing equals sign",
+            suffix: b"; filename",
+        },
+        InvalidParameter {
+            name: "empty parameter name",
+            suffix: b"; =x",
+        },
     ] {
-        let invalid = [&content_type[..], invalid].concat();
-        assert_eq!(boundary(&invalid), Err(StatusCode::BAD_REQUEST));
+        let invalid = [&content_type[..], case.suffix].concat();
+        assert_eq!(
+            boundary(&invalid),
+            Err(StatusCode::BAD_REQUEST),
+            "{}: {}",
+            case.name,
+            invalid.escape_ascii()
+        );
     }
 
     let delim = [b"--", &bnd[..]].concat();
