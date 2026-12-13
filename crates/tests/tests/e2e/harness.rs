@@ -482,6 +482,7 @@ impl Spawn {
     fn start(&self, mut cmd: Command, dir: PathBuf, first_pool: &'static str) -> Server {
         let log = File::create(dir.join("server.log")).expect("create server.log");
         cmd.current_dir(&dir);
+        cmd.env_remove("OTEL_TRACES_SAMPLER");
         if self.phprc {
             cmd.env("PHPRC", &dir);
         } else {
