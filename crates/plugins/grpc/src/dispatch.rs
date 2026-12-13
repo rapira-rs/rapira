@@ -16,7 +16,7 @@ use rapira_sapi::Addr;
 use rapira_sapi::work::{Intake, Unit, now_unix_f64};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::call::{Call, CallState, Deadline, Head, Part, Reply, StreamReply, expired};
+use crate::call::{Call, CallState, Deadline, Head, Part, Reply, StreamReply, UnaryReply, expired};
 use crate::otel::{GrpcSpan, ServerEndpoint};
 use crate::schema::{Method, Schema};
 
@@ -69,11 +69,19 @@ impl Dispatcher for PhpDispatcher {
                 "{path} is a streaming method"
             )))
         };
+        let call = match prepared {
+            Ok(call) => call,
+            Err(err) => {
+                return Box::pin(async move {
+                    TimedReply::stage(deadline, span, Some(&err));
+                    Err(err)
+                });
+            }
+        };
+        let (tx, reply) = oneshot::channel();
+        let state = Box::new(CallState::new(call, Reply::Unary(tx)));
         Box::pin(async move {
-            let result = match prepared {
-                Ok(call) => routes.unary(method, call, format, plain).await,
-                Err(err) => Err(err),
-            };
+            let result = routes.unary(method, state, reply, format, plain).await;
             TimedReply::stage(deadline, span, result.as_ref().err());
             result
         })
@@ -245,29 +253,27 @@ fn missing_reply(path: &str, until: Option<Instant>) -> ConnectError {
 }
 
 impl Routes {
-    fn submit(&self, call: Call, reply: Reply) -> impl Future<Output = Result<(), ConnectError>> {
-        let bytes = call.message.len();
-        let unit = Unit::Dispatcher(Box::new(CallState::new(call, reply)));
-        async move {
-            self.intake
-                .submit(unit, bytes)
-                .await
-                .map_err(|e| ConnectError::unavailable(e.to_string()))
-        }
+    async fn submit(&self, state: Box<CallState>) -> Result<(), ConnectError> {
+        let bytes = state.request().message.len();
+        self.intake
+            .submit(Unit::Dispatcher(state), bytes)
+            .await
+            .map_err(|e| ConnectError::unavailable(e.to_string()))
     }
 
     async fn unary(
         &self,
         method: Method,
-        call: Call,
+        state: Box<CallState>,
+        reply: oneshot::Receiver<UnaryReply>,
         format: CodecFormat,
         plain_reply: bool,
     ) -> Result<EncodedResponse, ConnectError> {
+        let call = state.request();
         let path = Arc::clone(&call.method);
         let protocol = call.protocol;
         let until = call.until();
-        let (tx, reply) = oneshot::channel();
-        self.submit(call, Reply::Unary(tx)).await?;
+        self.submit(state).await?;
         // A closed channel means that PHP lost the call. The drop of this future closes the call for PHP.
         let Ok(reply) = reply.await else {
             return Err(missing_reply(&path, until));
@@ -356,7 +362,8 @@ impl Routes {
         // The channel holds one message. When the buffers of the connection are full, hyper stops the poll of the body, so the generator waits at its yield.
         let (parts_tx, parts) = mpsc::channel(1);
         let reply = StreamReply::new(head_tx, parts_tx);
-        self.submit(call, Reply::Stream(reply)).await?;
+        self.submit(Box::new(CallState::new(call, Reply::Stream(reply))))
+            .await?;
         // This future holds both receivers until the head arrives, so its drop closes the call for PHP.
         let head = head.await.map_err(|_| missing_reply(path, until))??;
         Ok(PreparedStream { head, parts, until })
