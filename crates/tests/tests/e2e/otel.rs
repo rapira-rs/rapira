@@ -447,10 +447,13 @@ fn otel_classic_mode_and_shutdown_flush() {
     );
 }
 
-fn stop_with_full_queue(collector: &MockCollector, gate: &ExportGate) -> Server {
+fn start_gated_export(collector: &MockCollector, gate: &ExportGate, concurrency: &str) -> Server {
     let srv = Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php"))
         .env("OTEL_BSP_MAX_QUEUE_SIZE", "3")
         .env("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "2")
+        .env("OTEL_BSP_MAX_CONCURRENT_EXPORTS", concurrency)
+        .env("OTEL_BSP_EXPORT_TIMEOUT", "10000")
+        .env("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "10000")
         .env("OTEL_BSP_SCHEDULE_DELAY", "60000")
         .observability("[observability.metrics]")
         .toml(&format!(
@@ -460,13 +463,16 @@ fn stop_with_full_queue(collector: &MockCollector, gate: &ExportGate) -> Server 
             collector.addr
         ))
         .spawn();
-    let obs = srv.observability_addr();
-
     let resp = get(srv.addr, "/export-one");
     assert_eq!(resp.status(), 200, "{}", diagnostics(&srv));
     assert_eq!(resp.body_string(), "one-ok");
     gate.wait_entered(&srv);
+    srv
+}
 
+fn fill_queue(collector: &MockCollector, gate: &ExportGate) -> Server {
+    let srv = start_gated_export(collector, gate, "1");
+    let obs = srv.observability_addr();
     let burst = get(srv.addr, "/export-burst");
     assert_eq!(burst.status(), 200, "{}", diagnostics(&srv));
     assert_eq!(burst.body_string(), "burst-ok");
@@ -484,23 +490,27 @@ fn stop_with_full_queue(collector: &MockCollector, gate: &ExportGate) -> Server 
         );
     });
 
-    signal(srv.pid(), libc::SIGQUIT);
     srv
+}
+
+fn wait_for_stop(mut srv: Server) -> String {
+    let status = srv.wait_exit(Duration::from_secs(2));
+    assert_exit_code(status, EXIT_OK, &srv);
+    std::fs::read_to_string(srv.log_file()).expect("read server log")
 }
 
 #[test]
 fn otel_stop_exports_accepted_spans_in_order_when_the_collector_resumes() {
     let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
-    let mut srv = stop_with_full_queue(&collector, &gate);
+    let srv = fill_queue(&collector, &gate);
+    signal(srv.pid(), libc::SIGQUIT);
     assert!(
         wait_log_contains(&srv, "BatchSpanProcessor.Shutdown", REQ_TIMEOUT),
         "{}",
         diagnostics(&srv)
     );
     gate.release();
-    let status = srv.wait_exit(Duration::from_secs(4));
-    assert_exit_code(status, EXIT_OK, &srv);
-    let log = std::fs::read_to_string(srv.log_file()).expect("read server log");
+    let log = wait_for_stop(srv);
     assert!(!log.contains("OpenTelemetry shutdown"), "{log}");
 
     // Shutdown must flush the last span before the scheduled export.
@@ -515,12 +525,26 @@ fn otel_stop_exports_accepted_spans_in_order_when_the_collector_resumes() {
     find_span(&exports[2..], "burst.2");
 }
 
+fn assert_export_timeout(srv: Server) {
+    let start = Instant::now();
+    signal(srv.pid(), libc::SIGQUIT);
+    let log = wait_for_stop(srv);
+    assert!(log.contains("OpenTelemetry shutdown timed out"), "{log}");
+    let elapsed = start.elapsed();
+    assert!(
+        (Duration::from_millis(900)..Duration::from_secs(2)).contains(&elapsed),
+        "shutdown took {elapsed:?}\n{log}"
+    );
+}
+
 #[test]
 fn otel_full_queue_counts_drops_and_keeps_the_stop_deadline() {
     let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
-    let mut srv = stop_with_full_queue(&collector, &gate);
-    let status = srv.wait_exit(Duration::from_secs(4));
-    assert_exit_code(status, EXIT_OK, &srv);
-    let log = std::fs::read_to_string(srv.log_file()).expect("read server log");
-    assert!(log.contains("OpenTelemetry shutdown timed out"), "{log}");
+    assert_export_timeout(fill_queue(&collector, &gate));
+}
+
+#[test]
+fn otel_stop_waits_for_an_in_flight_concurrent_export_with_an_empty_queue() {
+    let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
+    assert_export_timeout(start_gated_export(&collector, &gate, "2"));
 }

@@ -18,7 +18,8 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::runtime::{Runtime, RuntimeChannel, TrySend, TrySendError};
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanData, SpanProcessor};
-use tokio::sync::mpsc::{Sender, error::TrySendError as SendError};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::Sender;
 
 use crate::config::{Protocol, Settings};
 
@@ -52,31 +53,31 @@ impl Drop for SendGuard {
 struct CountingSender<T> {
     inner: Sender<T>,
     dropped: Arc<AtomicU64>,
+    runtime: Handle,
 }
 
 impl<T: Send> TrySend for CountingSender<T> {
     type Message = T;
 
     fn try_send(&self, item: T) -> std::result::Result<(), TrySendError> {
-        match self.inner.try_reserve() {
-            Ok(permit) => permit.send(item),
-            Err(SendError::Full(())) if SEND_KIND.get() == SendKind::Shutdown => {
-                // Only the shutdown thread can wait for a free slot.
+        let kind = SEND_KIND.get();
+        if kind == SendKind::Shutdown {
+            return self.runtime.block_on(async {
                 self.inner
-                    .blocking_send(item)
+                    .send(item)
+                    .await
                     .map_err(|_| TrySendError::ChannelClosed)?;
-            }
-            Err(error) => {
-                if SEND_KIND.get() == SendKind::Span {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-                return Err(match error {
-                    SendError::Full(()) => TrySendError::ChannelFull,
-                    SendError::Closed(()) => TrySendError::ChannelClosed,
-                });
-            }
+                // The SDK can acknowledge shutdown before concurrent exports finish.
+                // The worker keeps the receiver until it completes all exports.
+                self.inner.closed().await;
+                Ok(())
+            });
         }
-        Ok(())
+        let result = TrySend::try_send(&self.inner, item);
+        if result.is_err() && kind == SendKind::Span {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 }
 
@@ -116,6 +117,7 @@ impl RuntimeChannel for CountingTokioRuntime {
             CountingSender {
                 inner: sender,
                 dropped: Arc::clone(&self.dropped),
+                runtime: Handle::current(),
             },
             receiver,
         )
@@ -178,7 +180,7 @@ pub struct Otel {
 
 impl Otel {
     /// Starts the shared OTLP exporter and async `BatchSpanProcessor` on `rt`.
-    pub fn start(settings: &Settings, rt: &tokio::runtime::Handle) -> Result<Arc<Self>> {
+    pub fn start(settings: &Settings, rt: &Handle) -> Result<Arc<Self>> {
         let _guard = rt.enter();
 
         let resource = build_resource(settings);
