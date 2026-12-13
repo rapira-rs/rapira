@@ -493,16 +493,15 @@ fn fill_queue(collector: &MockCollector, gate: &ExportGate) -> Server {
     srv
 }
 
-fn wait_for_stop(mut srv: Server) -> String {
+fn wait_for_stop(srv: &mut Server) {
     let status = srv.wait_exit(Duration::from_secs(2));
-    assert_exit_code(status, EXIT_OK, &srv);
-    std::fs::read_to_string(srv.log_file()).expect("read server log")
+    assert_exit_code(status, EXIT_OK, srv);
 }
 
 #[test]
 fn otel_stop_exports_accepted_spans_in_order_when_the_collector_resumes() {
     let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
-    let srv = fill_queue(&collector, &gate);
+    let mut srv = fill_queue(&collector, &gate);
     signal(srv.pid(), libc::SIGQUIT);
     assert!(
         wait_log_contains(&srv, "BatchSpanProcessor.Shutdown", REQ_TIMEOUT),
@@ -510,7 +509,8 @@ fn otel_stop_exports_accepted_spans_in_order_when_the_collector_resumes() {
         diagnostics(&srv)
     );
     gate.release();
-    let log = wait_for_stop(srv);
+    wait_for_stop(&mut srv);
+    let log = std::fs::read_to_string(srv.log_file()).expect("read server log");
     assert!(!log.contains("OpenTelemetry shutdown"), "{log}");
 
     // Shutdown must flush the last span before the scheduled export.
@@ -525,12 +525,13 @@ fn otel_stop_exports_accepted_spans_in_order_when_the_collector_resumes() {
     find_span(&exports[2..], "burst.2");
 }
 
-fn assert_export_timeout(srv: Server) {
+fn assert_export_timeout(mut srv: Server) {
     let start = Instant::now();
     signal(srv.pid(), libc::SIGQUIT);
-    let log = wait_for_stop(srv);
-    assert!(log.contains("OpenTelemetry shutdown timed out"), "{log}");
+    wait_for_stop(&mut srv);
     let elapsed = start.elapsed();
+    let log = std::fs::read_to_string(srv.log_file()).expect("read server log");
+    assert!(log.contains("OpenTelemetry shutdown timed out"), "{log}");
     assert!(
         (Duration::from_millis(900)..Duration::from_secs(2)).contains(&elapsed),
         "shutdown took {elapsed:?}\n{log}"
