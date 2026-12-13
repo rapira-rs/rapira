@@ -9,11 +9,13 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
+use connectrpc::envelope::HEADER_SIZE;
 use connectrpc::http_body::{Body, Frame, SizeHint};
 use connectrpc::server::serve_connection;
+use connectrpc::service::DEFAULT_MAX_MESSAGE_SIZE;
 use connectrpc::{
     Chain, CompressionRegistry, ConnectRpcBody, ConnectRpcService, ConnectionConfig,
-    ConnectionInfo, GzipProvider, Router, http,
+    ConnectionInfo, GzipProvider, Limits, Router, http,
 };
 use connectrpc_health::Status;
 use rapira_net::{Connections, Serve};
@@ -209,6 +211,10 @@ pub(crate) async fn serve(
     }));
     // The plugin routes come first, so a configured service cannot hide health or reflection.
     let mut service = ConnectRpcService::new(Chain(server.router, dispatcher))
+        // Only the wire limit includes the envelope. ConnectRPC checks the message size separately.
+        .with_limits(
+            Limits::default().with_max_request_body_size(DEFAULT_MAX_MESSAGE_SIZE + HEADER_SIZE),
+        )
         .with_deadline_policy(server.deadlines)
         // The default registry offers every codec that the build compiles, zstd included.
         // The default policy compresses a reply of 1 KiB or more for a client that accepts gzip. The dispatcher turns it off per reply.
