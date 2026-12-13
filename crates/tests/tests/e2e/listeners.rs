@@ -13,7 +13,8 @@ use tests::{StatusBody, poll};
 
 use crate::harness::{
     BOOT, EXIT_OK, Exited, Server, Spawn, assert_exit_code, diagnostics, fixture_path, free_port,
-    http_get, parse_status_and_body, scratch_dir, signal, wait_log_contains, wait_serving,
+    http_get, parse_status_and_body, scratch_dir, signal, unix_get, wait_log_contains,
+    wait_serving,
 };
 
 const REQ: Duration = Duration::from_secs(10);
@@ -181,7 +182,7 @@ fn unix_listener_refuses_non_socket_paths() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A second server refuses a live Unix socket. A new server can use the same path after a stop.
+/// Only one of two servers can start on the same socket. A restart can reuse the path.
 #[test]
 fn unix_socket_file_mode_live_refusal_and_stale_reclaim() {
     let dir = scratch_dir();
@@ -191,13 +192,23 @@ fn unix_socket_file_mode_live_refusal_and_stale_reclaim() {
             .http_listen(ListenAddr::Unix(sock.clone()))
     };
 
-    let mut live = spawn().spawn();
+    let [mut left, mut right] = std::thread::scope(|scope| {
+        let peer = scope.spawn(|| spawn().spawn_without_waiting());
+        [spawn().spawn_without_waiting(), peer.join().unwrap()]
+    });
+    let status = poll(BOOT, || left.try_status().or_else(|| right.try_status()))
+        .expect("one server must refuse the Unix socket");
+    assert!(!status.success());
+    let [mut live, loser] = if left.try_status().is_some() {
+        [right, left]
+    } else {
+        [left, right]
+    };
+    let log = std::fs::read_to_string(loser.log_file()).expect("read startup error");
+    assert!(log.contains("already listening"), "{log}");
     wait_serving(&live, "http", 1);
     assert_eq!(mode(&sock), 0o666);
 
-    let Exited { status, log } = spawn().boot_failure();
-    assert!(!status.success(), "{status:?}\n{log}");
-    assert!(log.contains("already listening"), "{log}");
     assert_eq!(
         unix_get(&sock, "/").expect("GET / over the socket").status,
         200,
@@ -208,7 +219,11 @@ fn unix_socket_file_mode_live_refusal_and_stale_reclaim() {
     live.stop();
     assert!(sock.exists(), "a stopped server leaves its socket file");
 
+    // A replacement service account can read the lock but cannot write it.
+    let lock = dir.join("http.sock.rapira-lock");
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
     let next = spawn().spawn();
+    assert_eq!(mode(&lock), 0o444);
     assert_eq!(mode(&sock), 0o666);
     assert_eq!(
         unix_get(&sock, "/").expect("GET / over the socket").status,
@@ -299,12 +314,28 @@ fn signals_during_the_boot_reach_the_server() {
         ini.push_str("opcache.preload_user = root\n");
     }
 
+    let dir = scratch_dir();
+    let pidfile = dir.join("rapira.pid");
+    std::fs::write(&pidfile, "123456789\n").expect("write stale PID");
+    let config = format!("[server]\npidfile = \"{}\"", pidfile.display());
     let srv = Spawn::http(Mode::Dispatcher, fixture_path(ECHO))
+        .toml(&config)
         .php_ini(&ini)
         .spawn();
     let marker = srv.dir.join("preloading");
     poll(BOOT, || marker.is_file().then_some(()))
         .unwrap_or_else(|| panic!("PHP did not enter preload\n{}", diagnostics(&srv)));
+    let Exited { status, log } = Spawn::http(Mode::Dispatcher, fixture_path(ECHO))
+        .toml(&config)
+        .boot_failure();
+    assert!(
+        !status.success() && log.contains("claiming pidfile"),
+        "{log}"
+    );
+    assert!(
+        std::fs::read(&pidfile).unwrap().is_empty(),
+        "PHP is still starting"
+    );
     signal(srv.pid(), libc::SIGHUP);
     signal(srv.pid(), libc::SIGUSR1);
     signal(srv.pid(), libc::SIGUSR2);
@@ -323,6 +354,10 @@ fn signals_during_the_boot_reach_the_server() {
     .unwrap_or_else(|| panic!("expected both reload signals\n{}", diagnostics(&srv)));
     let code = http_get(srv.addr, "/", REQ).expect("GET /").status;
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
+    assert_eq!(
+        std::fs::read_to_string(pidfile).unwrap().trim(),
+        srv.pid().to_string()
+    );
 }
 
 /// The server closes the Unix listener while a request is in flight. The held request still gets its response.
@@ -368,17 +403,4 @@ fn mode(path: &Path) -> u32 {
         .permissions()
         .mode()
         & 0o777
-}
-
-/// One HTTP/1.0 GET of `target` over the unix socket `sock`.
-fn unix_get(sock: &Path, target: &str) -> std::io::Result<StatusBody<Vec<u8>>> {
-    let mut stream = UnixStream::connect(sock)?;
-    stream.set_read_timeout(Some(REQ))?;
-    write!(stream, "GET {target} HTTP/1.0\r\n\r\n")?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    parse_status_and_body(&raw).map(|StatusBody { status, body }| StatusBody {
-        status,
-        body: body.to_vec(),
-    })
 }

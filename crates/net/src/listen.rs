@@ -1,7 +1,8 @@
+use std::fs::{File, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::Context;
@@ -83,6 +84,35 @@ fn remove_stale_socket(path: &Path, addr: &SockAddr) -> anyhow::Result<()> {
 
 fn bind_unix(path: &Path) -> anyhow::Result<PreparedListener> {
     let addr = SockAddr::unix(path)?;
+    // A socket between bind and listen also refuses connections. Keep the
+    // lock file across restarts so all starters lock the same inode.
+    let mut name = path.as_os_str().to_owned();
+    name.push(".rapira-lock");
+    // A replacement service account only needs read access to take the lock.
+    let lock = match File::create_new(&name) {
+        Ok(file) => file
+            .set_permissions(Permissions::from_mode(0o644))
+            .map(|()| file),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&name),
+        result => result,
+    }
+    .with_context(|| format!("opening startup lock for {}", path.display()))?;
+    anyhow::ensure!(lock.metadata()?.is_file(), "{name:?} is not a regular file");
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            anyhow::bail!(
+                "another server is binding or already listening on {}",
+                path.display()
+            )
+        }
+        Err(TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("locking {}", path.display()));
+        }
+    }
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
     match socket.bind(&addr) {
         Err(e) if e.kind() == ErrorKind::AddrInUse => {
@@ -94,7 +124,7 @@ fn bind_unix(path: &Path) -> anyhow::Result<PreparedListener> {
     }
     .with_context(|| format!("bind unix:{}", path.display()))?;
     // The parent directory controls access. A reverse proxy can run under a different uid.
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    std::fs::set_permissions(path, Permissions::from_mode(0o666))?;
     socket.listen(LISTEN_BACKLOG)?;
     socket.set_nonblocking(true)?;
     let addr = ListenAddr::Unix(path.to_owned());
