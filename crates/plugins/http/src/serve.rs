@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use futures_util::future::select_all;
 use http::{Extensions, Method, Request as HttpRequest, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -235,7 +236,7 @@ fn run_shard(
         shared,
         inflight: Rc::default(),
     });
-    let stranded = rt.block_on(async {
+    let run = async move {
         let tasks = LocalSet::new();
         tasks
             .run_until(async {
@@ -246,10 +247,14 @@ fn run_shard(
             .await;
         // Count unfinished requests before the local tasks drop their request scopes.
         shard.inflight.get()
-    });
-    // A blocking file operation must not delay the server past its stop deadline.
+    };
+    // Dropping the runtime during unwinding waits for blocking file operations.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(run)));
     rt.shutdown_background();
-    stranded
+    match result {
+        Ok(stranded) => stranded,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 struct Serving {
@@ -316,6 +321,7 @@ impl Serving {
 
     fn dispatch(&self, socket: Socket, remote: PeerAddr, server: PeerAddr) {
         let i = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
+        // The listener monitors receiver closure even when no connection arrives.
         let _ = self.senders[i].send(Accepted {
             socket,
             remote,
@@ -405,11 +411,19 @@ pub(crate) async fn serve(
         intake,
     });
     let mut serving = Serving::start(shared).await?;
-    match prepared.run(stop, &serving).await {
+    let result = tokio::select! {
+        biased;
+        result = prepared.run(stop, &serving) => result,
+        (_, i, _) = select_all(serving.senders.iter().map(|tx| Box::pin(tx.closed()))) => {
+            Err(anyhow::anyhow!("HTTP IO thread {i} exited while serving"))
+        }
+    };
+    match result {
         Ok(()) => serving.drain(drain_grace).await,
         Err(err) => {
             serving.senders.clear();
-            let _ = tokio::task::spawn_blocking(move || serving.join()).await;
+            // Report the failure now. The server starts its stop deadline on this error.
+            tokio::task::spawn_blocking(move || drop(serving));
             Err(err)
         }
     }
