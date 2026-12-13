@@ -53,52 +53,28 @@ impl Drop for SpooledFile {
     }
 }
 
-/// A half-open index range into one of the flat buffers of `MultipartBody`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Span {
-    start: u32,
-    end: u32,
-}
-
-impl Span {
-    #[inline]
-    fn new(start: usize, end: usize) -> Self {
-        debug_assert!(start <= end && end <= u32::MAX as usize);
-        Self {
-            start: start as u32,
-            end: end as u32,
-        }
-    }
-
-    #[inline]
-    fn range(self) -> Range<usize> {
-        (self.start as usize)..(self.end as usize)
-    }
-}
-
 /// One grouped header entry inside `MultipartBody`.
-#[derive(Debug, Clone, Copy)]
 struct HeaderGroup {
-    name: Span,
-    values: Span,
+    name: Range<usize>,
+    values: Range<usize>,
 }
 
 /// Flat contiguous storage for all field names, field values, header names, header values and upload metadata in one multipart body.
 struct Arena {
     bytes: Vec<u8>,
-    header_values: Vec<Span>,
+    header_values: Vec<Range<usize>>,
     headers: Vec<HeaderGroup>,
 }
 
 impl Arena {
-    fn push_bytes(&mut self, data: &[u8]) -> Span {
+    fn push_bytes(&mut self, data: &[u8]) -> Range<usize> {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(data);
-        Span::new(start, self.bytes.len())
+        start..self.bytes.len()
     }
 
-    fn slice(&self, span: Span) -> &[u8] {
-        &self.bytes[span.range()]
+    fn slice(&self, range: &Range<usize>) -> &[u8] {
+        &self.bytes[range.clone()]
     }
 }
 
@@ -106,37 +82,37 @@ impl Arena {
 #[derive(Clone, Copy)]
 pub struct HeaderRef<'a> {
     body: &'a MultipartBody,
-    group: HeaderGroup,
+    group: &'a HeaderGroup,
 }
 
 impl<'a> HeaderRef<'a> {
     pub fn name(&self) -> &'a str {
         // SAFETY: httparse validates field names as RFC 9110 ASCII tokens before open_part copies them into the arena.
-        unsafe { std::str::from_utf8_unchecked(self.body.arena.slice(self.group.name)) }
+        unsafe { std::str::from_utf8_unchecked(self.body.arena.slice(&self.group.name)) }
     }
 
     pub fn values(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + 'a {
         let body = self.body;
-        body.arena.header_values[self.group.values.range()]
+        body.arena.header_values[self.group.values.clone()]
             .iter()
-            .map(move |&span| body.arena.slice(span))
+            .map(move |range| body.arena.slice(range))
     }
 }
 
 pub struct FormField {
-    name: Span,
-    value: Span,
+    name: Range<usize>,
+    value: Range<usize>,
     /// One entry per name in first-seen order.
-    headers: Span,
+    headers: Range<usize>,
 }
 
 pub struct UploadedFile {
-    name: Span,
-    client_filename: Span,
+    name: Range<usize>,
+    client_filename: Range<usize>,
     /// The content-type value, verbatim. The parser maps an empty or OWS-only value to None.
-    client_media_type: Option<Span>,
+    client_media_type: Option<Range<usize>>,
     /// One entry per name in first-seen order.
-    headers: Span,
+    headers: Range<usize>,
     pub file: SpooledFile,
     /// The number of bytes written to disk. The FFI edge assumes a 64-bit zend_long.
     pub size: u64,
@@ -150,41 +126,43 @@ pub struct MultipartBody {
 
 impl MultipartBody {
     pub fn field_name<'a>(&'a self, field: &FormField) -> &'a [u8] {
-        self.arena.slice(field.name)
+        self.arena.slice(&field.name)
     }
 
     pub fn field_value<'a>(&'a self, field: &FormField) -> &'a [u8] {
-        self.arena.slice(field.value)
+        self.arena.slice(&field.value)
     }
 
     pub fn field_headers<'a>(
         &'a self,
         field: &FormField,
     ) -> impl ExactSizeIterator<Item = HeaderRef<'a>> + 'a {
-        self.arena.headers[field.headers.range()]
-            .iter()
-            .map(move |&group| HeaderRef { body: self, group })
+        self.headers(field.headers.clone())
     }
 
     pub fn file_name<'a>(&'a self, file: &UploadedFile) -> &'a [u8] {
-        self.arena.slice(file.name)
+        self.arena.slice(&file.name)
     }
 
     pub fn file_client_filename<'a>(&'a self, file: &UploadedFile) -> &'a [u8] {
-        self.arena.slice(file.client_filename)
+        self.arena.slice(&file.client_filename)
     }
 
     pub fn file_client_media_type<'a>(&'a self, file: &UploadedFile) -> Option<&'a [u8]> {
-        file.client_media_type.map(|s| self.arena.slice(s))
+        file.client_media_type.as_ref().map(|r| self.arena.slice(r))
     }
 
     pub fn file_headers<'a>(
         &'a self,
         file: &UploadedFile,
     ) -> impl ExactSizeIterator<Item = HeaderRef<'a>> + 'a {
-        self.arena.headers[file.headers.range()]
+        self.headers(file.headers.clone())
+    }
+
+    fn headers(&self, range: Range<usize>) -> impl ExactSizeIterator<Item = HeaderRef<'_>> {
+        self.arena.headers[range]
             .iter()
-            .map(move |&group| HeaderRef { body: self, group })
+            .map(move |group| HeaderRef { body: self, group })
     }
 
     /// Drops parsed field bytes and metadata, returning only the spooled upload files to keep alive until finalize or drop.
@@ -782,10 +760,9 @@ impl Parser {
             Sink::Field => {
                 let field = self.body.fields.last_mut().expect("open field");
                 let data = &mut self.body.arena.bytes;
-                let len = data.len() - (field.value.start as usize);
-                if len + bytes.len() <= self.uploads.limits.max_field_size {
+                if field.value.len() + bytes.len() <= self.uploads.limits.max_field_size {
                     data.extend_from_slice(bytes);
-                    field.value.end = data.len() as u32;
+                    field.value.end = data.len();
                     return;
                 }
                 StatusCode::PAYLOAD_TOO_LARGE
@@ -909,17 +886,17 @@ fn open_part(
         }
         arena.headers.push(HeaderGroup {
             name: name_span,
-            values: Span::new(values_start, arena.header_values.len()),
+            values: values_start..arena.header_values.len(),
         });
     }
-    let headers = Span::new(headers_start, arena.headers.len());
+    let headers = headers_start..arena.headers.len();
 
     let name_span = arena.push_bytes(&name);
     let Some(client_filename) = filename else {
         let value_start = arena.bytes.len();
         fields.push(FormField {
             name: name_span,
-            value: Span::new(value_start, value_start),
+            value: value_start..value_start,
             headers,
         });
         return Ok(Sink::Field);
