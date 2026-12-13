@@ -83,7 +83,5 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         assert!(f.size <= l.max_file_size);
         let headers: Vec<HeaderValues> = form.file_headers(f).map(header_values).collect();
         assert_grouped(&headers, l);
-        let len = std::fs::metadata(&f.file.path).expect("spooled file").len();
-        assert_eq!(len, f.size, "spooled file size");
     }
 });

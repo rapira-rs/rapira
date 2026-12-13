@@ -34,7 +34,7 @@ pub struct Config {
     /// `[http].middleware` in config order. The first entry is outermost.
     pub middleware: Vec<Arc<dyn Middleware>>,
     /// The multipart limits and the process spool directory for dispatcher mode.
-    pub uploads: Option<multipart::Limits>,
+    pub uploads: Option<Arc<multipart::Uploads>>,
     /// The containment root of sendFile().
     pub sendfile_root: PathBuf,
 }
@@ -42,7 +42,6 @@ pub struct Config {
 pub struct Server {
     config: Config,
     prepared: PreparedListener,
-    spool: Option<multipart::SpoolDir>,
 }
 
 impl Plugin for Server {

@@ -270,7 +270,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 );
                 assert_eq!(headers, grouped(&s.headers), "file headers: {ctx}");
                 assert_eq!(f.size, s.data.len() as u64, "file size: {ctx}");
-                let spooled = std::fs::read(&f.file.path).expect("spooled file");
+                let spooled = std::fs::read(f.file.path()).expect("spooled file");
                 assert_eq!(spooled, s.data, "spooled bytes: {ctx}");
             }
         }

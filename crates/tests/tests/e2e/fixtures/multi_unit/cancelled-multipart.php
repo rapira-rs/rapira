@@ -2,6 +2,11 @@
 
 use Rapira\Exception\ClosedException;
 
+function uploadBytes(string $path): string
+{
+    return file_exists($path) ? file_get_contents($path) : 'MISSING';
+}
+
 $d = \Rapira\get_dispatcher();
 
 try {
@@ -12,7 +17,6 @@ try {
 
         $ex1->writeHead(200);
         $ex1->writeBody("started\n", eos: false);
-        \Rapira\log('started');
 
         $deadline = microtime(true) + 15.0;
         while (!$ex1->isCancelled() && microtime(true) < $deadline) {
@@ -20,11 +24,11 @@ try {
         }
 
         $activeWhileCancelled = $d->getInfo()->activeCount();
-        $beforePull = file_exists($spool) ? file_get_contents($spool) : 'MISSING';
+        $beforePull = uploadBytes($spool);
 
         // Pull unit #2 while cancelled unit #1 is still in scope.
         $ex2 = $d->receive();
-        $afterPull = file_exists($spool) ? file_get_contents($spool) : 'MISSING';
+        $afterPull = uploadBytes($spool);
         $activeWithTwo = $d->getInfo()->activeCount();
 
         // Dropping unit #1 discards it once and unlinks its spool file.
@@ -36,4 +40,13 @@ try {
         );
     }
 } catch (ClosedException) {
+    if (isset($ex1)) {
+        $bytes = uploadBytes($spool);
+        unset($ex1);
+        \Rapira\log('after drain', context: ['bytes' => $bytes, 'removed' => !file_exists($spool)]);
+        // Keep the worker alive for the final status report.
+        while (!file_exists(__DIR__ . '/release')) {
+            usleep(1_000);
+        }
+    }
 }

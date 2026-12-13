@@ -955,6 +955,14 @@ fn multipart_parse_outcomes_leave_no_spool_file() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn held_upload_server(config: &str) -> Server {
+    Spawn::http(Mode::Dispatcher, fixture("dispatcher/held-worker.php"))
+        .http_listen(ListenAddr::Tcp(([127, 0, 0, 1], 0).into()))
+        .http_extra(config)
+        .json_log()
+        .spawn()
+}
+
 /// At boot the server removes the spool directory of a process that died with an upload in progress. It keeps directories for live processes and unrelated names.
 #[test]
 fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
@@ -964,10 +972,7 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
     }
     let uploads = scratch_dir();
     let config = format!("[http.uploads]\ndir = \"{}\"", uploads.display());
-    let mut first = Spawn::http(Mode::Dispatcher, fixture("dispatcher/held-worker.php"))
-        .http_extra(&config)
-        .json_log()
-        .spawn();
+    let mut first = held_upload_server(&config);
     let release = first.dir.join("release");
     let upload = submit(
         first.addr,
@@ -1053,6 +1058,61 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
         b"payload"
     );
     drop(next);
+    Ok(())
+}
+
+/// Two servers can share an upload base. A stop removes only the directory that the server locked.
+#[test]
+fn concurrent_upload_servers_own_separate_directories() -> anyhow::Result<()> {
+    let uploads = scratch_dir();
+    let config = format!("[http.uploads]\ndir = \"{}\"", uploads.display());
+    let start = || held_upload_server(&config);
+    let [mut first, mut second] = std::thread::scope(|scope| {
+        let peer = scope.spawn(start);
+        [start(), peer.join().unwrap()]
+    });
+    let dir = |srv: &Server| uploads.join(format!("rapira-spool-{}", srv.pid()));
+    let first_dir = dir(&first);
+    let second_dir = dir(&second);
+    let peer = std::fs::File::open(&first_dir).context("open first server's spool directory")?;
+    assert!(matches!(
+        peer.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(peer);
+    first.stop();
+    assert!(!first_dir.exists());
+    let part = Part {
+        headers: "content-disposition: form-data; name=f; filename=a",
+        content: "payload",
+    };
+    let release = second.dir.join("release");
+    let uri = format!("/?release={}", release.display());
+    let reply = submit(second.addr, multipart(&uri, std::slice::from_ref(&part)))?;
+    server_log::wait_app_record(&second.log_file(), "held");
+    let only_entry = |dir: &Path| -> anyhow::Result<PathBuf> {
+        let mut entries =
+            std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?;
+        let path = entries.next().context("missing upload entry")??.path();
+        assert!(entries.next().is_none(), "extra entry in {}", dir.display());
+        Ok(path)
+    };
+    let subdir = only_entry(&second_dir)?;
+    let file = only_entry(&subdir)?;
+    assert_eq!(std::fs::read(&file)?, b"payload");
+
+    // A replacement server can use the same file name while PHP holds the first upload.
+    let moved = uploads.join("moved");
+    std::fs::rename(&second_dir, &moved)?;
+    std::fs::create_dir_all(&subdir)?;
+    std::fs::write(&file, b"keep")?;
+    std::fs::write(release, "")?;
+    assert_eq!(drain(reply).body, "done");
+    let next = drain(submit(second.addr, multipart(&uri, &[part]))?);
+    assert_eq!(next.status, 500);
+    second.stop();
+    assert_eq!(std::fs::read(&file)?, b"keep");
+    assert!(!moved.join(file.strip_prefix(second_dir)?).exists());
     Ok(())
 }
 
