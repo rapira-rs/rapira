@@ -42,6 +42,8 @@ $cases = [
     ['name' => 'metadata rejects a non-ASCII key', 'run' => fn () => $rejects(["x-\xc3\xa9" => ['v']])],
     ['name' => 'metadata rejects a non-ASCII text value', 'run' => fn () => $rejects(['x-a' => ["caf\xc3\xa9"]])],
     ['name' => 'metadata rejects a control byte in a text value', 'run' => fn () => $rejects(['x-a' => ["a\tb"]])],
+    ['name' => 'metadata list error keeps the full key', 'run' => fn () => $rejects(["x\0a" => null])],
+    ['name' => 'metadata value error keeps the full key', 'run' => fn () => $rejects(["x\0a" => ["\t"]])],
     [
         'name' => 'metadata accepts an empty text value',
         'run' => fn () => (new Metadata(['x-a' => ['']]))->values('x-a') === [''] ? 'ok' : 'changed',
