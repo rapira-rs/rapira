@@ -5,6 +5,7 @@
 use std::sync::LazyLock;
 
 use arbitrary::{Arbitrary, Unstructured};
+use http::StatusCode;
 use rapira_fuzz::{HeaderValues, MAX_LEN, header_values};
 use rapira_http::multipart::{Limits, boundary, is_multipart};
 
@@ -141,20 +142,31 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     if bnd.is_empty() {
         bnd.push(b'B');
     }
+    let prefix = br#"multipart/form-data; note="a\"; boundary=x"; boundary="#;
     let content_type = if bnd.iter().any(|&b| !is_tchar(b)) {
-        [b"multipart/form-data; boundary=\"", &bnd[..], b"\""].concat()
+        [&prefix[..], b"\"", &bnd[..], b"\""].concat()
     } else {
-        [b"multipart/form-data; boundary=", &bnd[..]].concat()
+        [&prefix[..], &bnd[..]].concat()
     };
     assert!(is_multipart(&content_type));
     match boundary(&content_type) {
         Ok(b) => assert_eq!(b, bnd, "boundary of {}", content_type.escape_ascii()),
         Err(_) => panic!("boundary rejected: {}", content_type.escape_ascii()),
     }
+    for invalid in [
+        b"; BoUnDaRy=B".as_slice(),
+        b"; NOTE=b",
+        b"; filename",
+        b"; =x",
+    ] {
+        let invalid = [&content_type[..], invalid].concat();
+        assert_eq!(boundary(&invalid), Err(StatusCode::BAD_REQUEST));
+    }
 
     let delim = [b"--", &bnd[..]].concat();
     let mut body = delim.clone();
     let mut sent = Vec::new();
+    let mut media_end = None;
     for p in form.parts.iter().take(MAX_PARTS) {
         let mut name = quoted(p.name);
         if name.value.is_empty() {
@@ -164,15 +176,26 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             };
         }
         let filename = p.filename.map(quoted);
-        let mut disposition = [b"form-data; name=\"", &name.wire[..], b"\""].concat();
+        let mut disposition = [
+            b"form-data; note=\"; name=x\"; name=\"",
+            &name.wire[..],
+            b"\"",
+        ]
+        .concat();
         if let Some(f) = &filename {
             disposition.extend_from_slice(b"; filename=\"");
             disposition.extend_from_slice(&f.wire);
             disposition.push(b'"');
         }
         let mut headers = vec![("Content-Disposition".to_owned(), disposition)];
-        if let Some(v) = p.content_type.map(value_bytes).filter(|v| !v.is_empty()) {
-            headers.push(("Content-Type".to_owned(), v));
+        if let Some(note) = p.content_type.map(quoted) {
+            let media = [
+                b"text/plain (a; b); note=\"".as_slice(),
+                &note.wire,
+                br#"" (hint (a\)b))"#,
+            ]
+            .concat();
+            headers.push(("Content-Type".to_owned(), media));
         }
         for (n, v) in p.headers.iter().take(MAX_EXTRA_HEADERS) {
             let n: String = n
@@ -180,7 +203,10 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 .filter(|&&b| is_tchar(b))
                 .map(|&b| b as char)
                 .collect();
-            if n.is_empty() || n.eq_ignore_ascii_case("content-disposition") {
+            if n.is_empty()
+                || n.eq_ignore_ascii_case("content-disposition")
+                || n.eq_ignore_ascii_case("content-type")
+            {
                 continue;
             }
             headers.push((n, value_bytes(v)));
@@ -190,6 +216,10 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             part.extend_from_slice(n.as_bytes());
             part.extend_from_slice(b": ");
             part.extend_from_slice(v);
+            if n == "Content-Type" {
+                // The CRLF before this part is not in the body yet.
+                media_end = Some(body.len() + 2 + part.len());
+            }
             part.extend_from_slice(b"\r\n");
         }
         part.extend_from_slice(b"\r\n");
@@ -213,6 +243,14 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         });
     }
     body.extend_from_slice(b"--\r\n");
+
+    if let Some(end) = media_end {
+        let duplicate = [&body[..end], b"; (copy) NOTE=x", &body[end..]];
+        assert_eq!(
+            rapira_fuzz::parse(&duplicate, &bnd, &LIMITS).err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+    }
 
     let ctx = body.escape_ascii();
     let whole = rapira_fuzz::parse(&[&body[..]], &bnd, &LIMITS);

@@ -2,6 +2,7 @@
 
 use anyhow::Context as _;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use http::StatusCode;
-use memchr::memmem;
+use memchr::{memchr, memchr2, memmem};
 
 /// The exchange removes the upload at finalization. Drop also covers a PHP bailout.
 pub struct SpooledFile {
@@ -358,33 +359,12 @@ pub fn is_multipart(content_type: &[u8]) -> bool {
         .eq_ignore_ascii_case(b"multipart/form-data")
 }
 
-/// Reads the boundary parameter as php-src does. The parameter name is case-insensitive. A quoted value loses its quotes, and a `,` ends an unquoted value. https://github.com/php/php-src/blob/php-8.5.8/main/rfc1867.c#L707-L751
-pub fn boundary(content_type: &[u8]) -> Result<Vec<u8>, StatusCode> {
-    for seg in content_type.split(|&b| b == b';').skip(1) {
-        let Some(eq) = memchr::memchr(b'=', seg) else {
-            continue;
-        };
-        if !seg[..eq].trim_ascii().eq_ignore_ascii_case(b"boundary") {
-            continue;
-        }
-        let val = seg[eq + 1..].trim_ascii();
-        let val = if let [b'"', inner @ ..] = val {
-            match memchr::memchr(b'"', inner) {
-                Some(end) => &inner[..end],
-                None => return Err(StatusCode::BAD_REQUEST),
-            }
-        } else {
-            match memchr::memchr(b',', val) {
-                Some(end) => val[..end].trim_ascii(),
-                None => val,
-            }
-        };
-        if val.is_empty() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        return Ok(val.to_vec());
-    }
-    Err(StatusCode::BAD_REQUEST)
+/// Read all parameters before accepting a boundary. A second boundary is an error.
+pub fn boundary(content_type: &[u8]) -> Result<Cow<'_, [u8]>, StatusCode> {
+    parameters(content_type)?
+        .boundary
+        .filter(|value| !value.is_empty())
+        .ok_or(StatusCode::BAD_REQUEST)
 }
 
 /// Maximum transport padding bytes (spaces or tabs) accepted on one delimiter line.
@@ -857,15 +837,20 @@ fn open_part(
             if disposition.replace(h.value).is_some() {
                 return Err(StatusCode::BAD_REQUEST);
             }
-        } else if h.name.eq_ignore_ascii_case("content-type") && media_type.is_none() {
-            media_type = Some(h.value);
+        } else if h.name.eq_ignore_ascii_case("content-type") {
+            // Validate each line, but keep the original bytes for PHP.
+            if memchr2(b';', b'(', h.value).is_some() {
+                parameters(&without_comments(h.value)?)?;
+            }
+            media_type.get_or_insert(h.value);
         }
     }
     let Some(disposition) = disposition else {
         return Err(StatusCode::BAD_REQUEST);
     };
 
-    let Disposition { name, filename } = disposition_params(disposition)?;
+    let disposition = without_comments(disposition)?;
+    let Parameters { name, filename, .. } = parameters(&disposition)?;
     let Some(name) = name.filter(|n| !n.is_empty()) else {
         return Err(StatusCode::BAD_REQUEST);
     };
@@ -924,86 +909,136 @@ fn open_part(
     Ok(Sink::File(out))
 }
 
-/// The name and filename parameters of a content-disposition value.
-struct Disposition<'a> {
+/// A MIME comment separates tokens. Parentheses inside a quoted value are data.
+/// https://www.rfc-editor.org/rfc/rfc2045#section-5.1
+fn without_comments(header: &[u8]) -> Result<Cow<'_, [u8]>, StatusCode> {
+    if !header.contains(&b'(') {
+        return Ok(Cow::Borrowed(header));
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0;
+    let mut quoted = false;
+    let mut bytes = header.iter().enumerate();
+    while let Some((i, byte)) = bytes.next() {
+        match byte {
+            b'\\' if quoted || depth > 0 => {
+                bytes.next();
+            }
+            b'"' if depth == 0 => quoted = !quoted,
+            b'(' if !quoted => {
+                if depth == 0 {
+                    out.extend_from_slice(&header[start..i]);
+                    out.push(b' ');
+                }
+                depth += 1;
+            }
+            b')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    start = i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if start == 0 {
+        return Ok(Cow::Borrowed(header));
+    }
+    out.extend_from_slice(&header[start..]);
+    Ok(Cow::Owned(out))
+}
+
+#[derive(Default)]
+struct Parameters<'a> {
+    boundary: Option<Cow<'a, [u8]>>,
     name: Option<Cow<'a, [u8]>>,
     filename: Option<Cow<'a, [u8]>>,
 }
 
-#[inline]
-fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
-    haystack.iter().position(|&b| b == needle)
-}
-
-#[inline]
-fn find_quote_or_bs(haystack: &[u8]) -> Option<usize> {
-    haystack.iter().position(|&b| b == b'"' || b == b'\\')
-}
-
-/// Reads the name and filename parameters whatever the disposition type says, as php-src does. https://github.com/php/php-src/blob/php-8.5.8/main/rfc1867.c#L804-L815
-fn disposition_params(v: &[u8]) -> Result<Disposition<'_>, StatusCode> {
-    let mut name: Option<Cow<'_, [u8]>> = None;
-    let mut filename: Option<Cow<'_, [u8]>> = None;
-    let mut i = find_byte(v, b';').map(|i| i + 1).unwrap_or(v.len());
-    while i < v.len() {
-        let Some(eq) = find_byte(&v[i..], b'=').map(|o| o + i) else {
-            break;
-        };
-        let key = v[i..eq].trim_ascii();
-        let mut j = eq + 1;
-        while matches!(v.get(j), Some(b' ' | b'\t')) {
-            j += 1;
+/// Parameter names ignore case. A semicolon inside quotes belongs to the value.
+/// https://www.rfc-editor.org/rfc/rfc9110#section-5.6.6
+fn parameters(header: &[u8]) -> Result<Parameters<'_>, StatusCode> {
+    let mut params = Parameters::default();
+    let Some(start) = memchr(b';', header) else {
+        return Ok(params);
+    };
+    let mut rest = &header[start..];
+    let mut extensions = BTreeSet::new();
+    while let Some(next) = rest.strip_prefix(b";") {
+        rest = next.trim_ascii_start();
+        if rest.is_empty() || rest.starts_with(b";") {
+            continue;
         }
-        let (val, next) = if v.get(j) == Some(&b'"') {
-            let start = j + 1;
-            let rest = &v[start..];
-            match find_quote_or_bs(rest) {
-                None => return Err(StatusCode::BAD_REQUEST),
-                Some(pos) if rest[pos] == b'"' => (Cow::Borrowed(&rest[..pos]), start + pos + 1),
-                Some(pos) => {
-                    let mut out = Vec::with_capacity(pos + 16);
-                    out.extend_from_slice(&rest[..pos]);
-                    let mut k = start + pos;
-                    loop {
-                        match v.get(k) {
-                            None => return Err(StatusCode::BAD_REQUEST),
-                            Some(b'"') => break (Cow::Owned(out), k + 1),
-                            // php-src unescapes only \\ and \" and keeps every other '\'. https://github.com/php/php-src/blob/php-8.5.8/main/rfc1867.c#L495
-                            // A '\' at the end of a value escapes the closing quote, as in php-src.
-                            Some(b'\\') if matches!(v.get(k + 1), Some(b'\\' | b'"')) => {
-                                out.push(v[k + 1]);
-                                k += 2;
-                            }
-                            Some(&byte) => {
-                                out.push(byte);
-                                k += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let end = find_byte(&v[j..], b';').map(|o| o + j).unwrap_or(v.len());
-            (Cow::Borrowed(v[j..end].trim_ascii()), end)
-        };
-        let slot = if key.len() == 4 && key.eq_ignore_ascii_case(b"name") {
-            Some(&mut name)
-        } else if key.len() == 8 && key.eq_ignore_ascii_case(b"filename") {
-            Some(&mut filename)
-        } else {
-            None
-        };
-        if let Some(slot) = slot {
-            if slot.is_some() {
+        let eq = memchr2(b'=', b';', rest).ok_or(StatusCode::BAD_REQUEST)?;
+        let key = rest[..eq].trim_ascii_end();
+        if rest[eq] != b'=' || key.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        rest = rest[eq + 1..].trim_ascii_start();
+        let value = if let Some(quoted) = rest.strip_prefix(b"\"") {
+            rest = quoted;
+            let value = quoted_value(&mut rest)?;
+            rest = rest.trim_ascii_start();
+            if !rest.is_empty() && !rest.starts_with(b";") {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            *slot = Some(val);
+            value
+        } else {
+            let end = memchr(b';', rest).unwrap_or(rest.len());
+            let mut value = &rest[..end];
+            rest = &rest[end..];
+            if key.eq_ignore_ascii_case(b"boundary")
+                && let Some(comma) = memchr(b',', value)
+            {
+                value = &value[..comma];
+            }
+            Cow::Borrowed(value.trim_ascii_end())
+        };
+        let repeated = if key.eq_ignore_ascii_case(b"name") {
+            params.name.replace(value).is_some()
+        } else if key.eq_ignore_ascii_case(b"filename") {
+            params.filename.replace(value).is_some()
+        } else if key.eq_ignore_ascii_case(b"boundary") {
+            params.boundary.replace(value).is_some()
+        } else {
+            !extensions.insert(key.to_ascii_lowercase())
+        };
+        if repeated {
+            return Err(StatusCode::BAD_REQUEST);
         }
-        i = find_byte(&v[next..], b';')
-            .map(|o| o + next + 1)
-            .unwrap_or(v.len());
     }
-    Ok(Disposition { name, filename })
+    Ok(params)
+}
+
+/// php-src decodes only an escaped quote or backslash. Keep other backslashes.
+/// https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/main/rfc1867.c#L519-L534
+fn quoted_value<'a>(rest: &mut &'a [u8]) -> Result<Cow<'a, [u8]>, StatusCode> {
+    let bytes = *rest;
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while let Some(pos) = memchr2(b'"', b'\\', &bytes[i..]) {
+        i += pos;
+        if bytes[i] == b'"' {
+            *rest = &bytes[i + 1..];
+            if start == 0 {
+                return Ok(Cow::Borrowed(&bytes[..i]));
+            }
+            out.extend_from_slice(&bytes[start..i]);
+            return Ok(Cow::Owned(out));
+        }
+        if matches!(bytes.get(i + 1), Some(b'\\' | b'"')) {
+            out.extend_from_slice(&bytes[start..i]);
+            i += 1;
+            start = i;
+        }
+        i += 1;
+    }
+    Err(StatusCode::BAD_REQUEST)
 }
 
 /// The number of subdirectories of the spool directory. A file create and an unlink take the lock of their directory. With one directory, all IO threads and PHP threads wait for the same lock.
@@ -1171,10 +1206,9 @@ pub(crate) mod tests {
 
     #[test]
     fn quoted_boundary_and_charset_field_parse() {
-        let ct = b"multipart/form-data; boundary=\"B\"";
-        assert_eq!(boundary(ct).unwrap(), b"B");
-        let body =
-            b"--B\r\ncontent-disposition: form-data; name=\"_charset_\"\r\n\r\nutf-8\r\n--B--";
+        let ct = br#"multipart/form-data; note="a\"; boundary=other"; boundary="B""#;
+        assert_eq!(boundary(ct).unwrap().as_ref(), b"B");
+        let body = b"--B\r\ncontent-disposition: form-data; note=\"; name=x\"; name=\"_charset_\"\r\n\r\nutf-8\r\n--B--";
         let mb = ok(body);
         assert_eq!(mb.field_name(&mb.fields[0]), b"_charset_");
     }
@@ -1323,6 +1357,14 @@ pub(crate) mod tests {
                     ("x-a", &[b"2"]),
                 ],
             },
+            Case {
+                name: "part headers keep comments and quoted parentheses",
+                body: b"--B\r\ncontent-disposition: form-data; name=x\r\ncontent-type: text/plain (a; b); charset=\"utf-8\" (hint (a\\)b)); note=\"(a;b)\"\r\n\r\nv\r\n--B--",
+                want: &[
+                    ("content-disposition", &[b"form-data; name=x"]),
+                    ("content-type", &[b"text/plain (a; b); charset=\"utf-8\" (hint (a\\)b)); note=\"(a;b)\""]),
+                ],
+            },
         ];
         for case in cases {
             let mut want = Vec::new();
@@ -1367,6 +1409,26 @@ pub(crate) mod tests {
                 body: b"--B\r\ncontent-disposition: form-data; name=a; name=b\r\n\r\nv\r\n--B--",
             },
             Case {
+                name: "filename without an equals sign",
+                body: b"--B\r\ncontent-disposition: form-data; filename; name=a\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "parameter without a value at the end",
+                body: b"--B\r\ncontent-disposition: form-data; name=a; filename\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "repeated extension parameter after a quoted value",
+                body: b"--B\r\ncontent-disposition: form-data; note=\"a; b\"; name=x; NOTE=c\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "a comment before a repeated media parameter",
+                body: b"--B\r\ncontent-disposition: form-data; name=x\r\ncontent-type: text/plain; charset=utf-8; (copy) CHARSET=ascii\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "an open comment in the part media type",
+                body: b"--B\r\ncontent-disposition: form-data; name=x\r\ncontent-type: text/plain; charset=utf-8 (a\r\n\r\nv\r\n--B--",
+            },
+            Case {
                 name: "part without a header/body separator",
                 body: b"--B\r\nheaderwithoutseparator",
             },
@@ -1390,7 +1452,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn missing_or_empty_boundary_rejects_with_400() {
+    fn invalid_multipart_parameters_reject_with_400() {
         struct Case {
             name: &'static str,
             content_type: &'static [u8],
@@ -1403,6 +1465,14 @@ pub(crate) mod tests {
             Case {
                 name: "empty boundary parameter",
                 content_type: b"multipart/form-data; boundary=",
+            },
+            Case {
+                name: "a second boundary with the same value",
+                content_type: br#"multipart/form-data; boundary=B; BOUNDARY="B""#,
+            },
+            Case {
+                name: "repeated extension parameter around the boundary",
+                content_type: b"multipart/form-data; x=A; boundary=B; X=C",
             },
         ];
         for case in cases {
@@ -1495,7 +1565,7 @@ pub(crate) mod tests {
     #[test]
     fn non_utf8_boundary_bytes_round_trip() {
         let b = boundary(b"multipart/form-data; boundary=RAP\xff\xfeIRA").unwrap();
-        assert_eq!(b, b"RAP\xff\xfeIRA");
+        assert_eq!(b.as_ref(), b"RAP\xff\xfeIRA");
         let mut body = Vec::new();
         body.extend_from_slice(b"--RAP\xff\xfeIRA\r\ncontent-disposition: form-data; name=x\r\n\r\nv\r\n--RAP\xff\xfeIRA--");
         let mb = parse(&[&body], &b, &limits())

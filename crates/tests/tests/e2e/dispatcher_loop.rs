@@ -1139,6 +1139,20 @@ fn rejected_bodies_never_reach_php() -> anyhow::Result<()> {
             status: Some(400),
         },
         Case {
+            name: "two boundary parameters with different values",
+            method: "POST",
+            content_type: &["multipart/form-data; boundary=B; Boundary=C"],
+            body: b"--B--\r\n".to_vec(),
+            status: Some(400),
+        },
+        Case {
+            name: "duplicate parameters in a file part media type",
+            method: "POST",
+            content_type: &[MULTIPART],
+            body: b"--B\r\nContent-Disposition: form-data; name=f; filename=a\r\nContent-Type: text/plain; charset=utf-8; CHARSET=ascii\r\n\r\nx\r\n--B--".to_vec(),
+            status: Some(400),
+        },
+        Case {
             name: "file part over max_file_size",
             method: "POST",
             content_type: &[MULTIPART],
