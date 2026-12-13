@@ -223,11 +223,11 @@ fn a_fatal_opcache_exit_removes_the_pidfile_and_spool() -> anyhow::Result<()> {
             .toml(&format!("[server]\npidfile = \"{}\"", pidfile.display()))
             .http_extra(&format!("[http.uploads]\ndir = \"{}\"", uploads.display()))
             .php_ini(&format!(
-                "{ini}\nopcache.enable = 1\nopcache.file_cache = missing\n"
+                "{ini}\nopcache.enable = 1\nopcache.file_cache_only = 1\n"
             ))
             .boot_failure();
     assert_eq!(status.code(), Some(254), "{log}");
-    assert!(log.contains("opcache.file_cache"), "{log}");
+    assert!(log.contains("opcache.file_cache_only"), "{log}");
     assert!(!pidfile.try_exists()?);
     assert!(std::fs::read_dir(uploads)?.next().is_none());
     Ok(())
