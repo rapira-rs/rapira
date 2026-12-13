@@ -15,6 +15,7 @@ arbitrary = { version = "1", features = ["derive"] }
 base64 = "0.23"
 buffa-descriptor = { version = "0.9.2", features = ["reflect", "json"] }
 bytes = "1"
+connectrpc = { version = "0.10.0", default-features = false }
 http = "1"
 httpdate = "1"
 httparse = "1"

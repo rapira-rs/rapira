@@ -1,5 +1,6 @@
 //! The accept loop, one connectrpc connection per socket, and the drain at the stop.
 
+use std::cell::RefCell;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use tokio_util::io::InspectWriter;
 use tower::Service as _;
 
 use crate::Server;
-use crate::dispatch::{PhpDispatcher, Routes};
+use crate::dispatch::{PhpDispatcher, Routes, TIMED_REPLY};
 use crate::otel::ServerEndpoint;
 
 /// Counts one call in flight until it drops, also when the client leaves first.
@@ -50,6 +51,7 @@ impl Drop for InFlight {
 /// Keep the call in the drain count until the transport drops the response body.
 struct ResponseBody {
     inner: ConnectRpcBody,
+    timed_stream: Option<http::HeaderValue>,
     _call: InFlight,
 }
 
@@ -61,7 +63,24 @@ impl Body for ResponseBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+        let body = self.get_mut();
+        let Some(content_type) = &body.timed_stream else {
+            return Pin::new(&mut body.inner).poll_frame(cx);
+        };
+        // Check only a poll that consumed a new message or end. A later poll
+        // can return the payload of an envelope whose header we already sent.
+        TIMED_REPLY.sync_scope(RefCell::new(None), || {
+            let frame = Pin::new(&mut body.inner).poll_frame(cx);
+            if let Some(reply) = TIMED_REPLY.with(RefCell::take)
+                && let Err(err) = reply.finish()
+            {
+                let mut headers = http::HeaderMap::new();
+                headers.insert(http::header::CONTENT_TYPE, content_type.clone());
+                body.inner = err.into_http_response(&headers).into_body();
+                return Pin::new(&mut body.inner).poll_frame(cx);
+            }
+            frame
+        })
     }
 
     fn is_end_stream(&self) -> bool {
@@ -107,8 +126,18 @@ impl Serving {
             let draining = draining.clone();
             let counted = InFlight::start(&inflight);
             let call = service.call(req);
-            async move {
-                let mut response = status_in_trailers(call.await?);
+            // Each HTTP/2 stream has its own reply and deadline.
+            TIMED_REPLY.scope(RefCell::new(None), async move {
+                let mut response = call.await?;
+                let mut timed_stream = None;
+                if let Some(reply) = TIMED_REPLY.with(RefCell::take) {
+                    if let Err(err) = reply.finish() {
+                        response = err.into_http_response(response.headers());
+                    } else if matches!(response.body(), ConnectRpcBody::Streaming(_)) {
+                        timed_stream = response.headers().get(http::header::CONTENT_TYPE).cloned();
+                    }
+                }
+                status_in_trailers(response.headers_mut());
                 if http1 && *draining.borrow() == Status::NotServing {
                     response.headers_mut().insert(
                         http::header::CONNECTION,
@@ -117,9 +146,10 @@ impl Serving {
                 }
                 Ok::<_, Infallible>(response.map(|inner| ResponseBody {
                     inner,
+                    timed_stream,
                     _call: counted,
                 }))
-            }
+            })
         });
         let connection = serve_connection(io, info, service, self.connection.clone(), async move {
             let _ = stop.changed().await;
@@ -183,13 +213,9 @@ impl Serve for Serving {
 }
 
 /// A gRPC error carries its whole status in the trailers. connectrpc also copies the code and the message into the head. A client that takes the status from the head, such as tonic, then drops the details and the trailers. See https://github.com/connectrpc/connect-rust/issues/286. Only that copy puts these fields in a head, because PHP cannot set a `grpc-` field.
-fn status_in_trailers(
-    mut response: http::Response<ConnectRpcBody>,
-) -> http::Response<ConnectRpcBody> {
-    let headers = response.headers_mut();
+fn status_in_trailers(headers: &mut http::HeaderMap) {
     headers.remove("grpc-status");
     headers.remove("grpc-message");
-    response
 }
 
 pub(crate) async fn serve(
