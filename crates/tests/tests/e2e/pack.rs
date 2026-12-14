@@ -44,7 +44,8 @@ fn packed_binary_serves_http_vfs_opcache_static_and_sendfile() {
     fs::create_dir_all(app.join("src")).unwrap();
     fs::create_dir_all(app.join("v1")).unwrap();
     fs::create_dir_all(app.join("v2")).unwrap();
-    fs::create_dir_all(&host_tmp).unwrap();
+    fs::create_dir_all(host_tmp.join("config")).unwrap();
+    let host_tmp = host_tmp.canonicalize().unwrap();
 
     fs::write(
         app.join("rapira.toml"),
@@ -116,12 +117,15 @@ if (is_string($out) && $out !== '') {
     std::os::unix::fs::symlink("sub/missing", app.join("public/dangling-in")).unwrap();
     fs::write(app.join("downloads/report.bin"), "0123456789abcdef").unwrap();
     std::os::unix::fs::symlink("../report.bin", app.join("downloads/sub/link.bin")).unwrap();
+    std::os::unix::fs::symlink("../../config/packages", app.join("downloads/sub/link")).unwrap();
     fs::write(app.join("config/packages/a.yaml"), "a: 1\n").unwrap();
     fs::write(app.join("config/packages/b.yml"), "b: 2\n").unwrap();
     fs::write(app.join("config/settings.ini"), "k = \"v\"\n").unwrap();
     fs::write(app.join(".env"), "APP_ENV=prod\n").unwrap();
     fs::copy(fixture_path("pack/helper.php"), app.join("src/helper.php")).unwrap();
     fs::copy(fixture_path("pack/inc.php"), app.join("src/inc.php")).unwrap();
+    fs::write(app.join("src/config"), "include path file").unwrap();
+    fs::write(app.join("src/café.php"), "").unwrap();
     fs::write(app.join("v1/cfg.php"), "<?php return 'v1';\n").unwrap();
     fs::write(app.join("v2/cfg.php"), "<?php return 'v2';\n").unwrap();
     fs::write(app.join("v2/both.txt"), "from-v2").unwrap();
@@ -130,6 +134,7 @@ if (is_string($out) && $out !== '') {
     fs::write(host_tmp.join("inc_prio.php"), "<?php return 'from-host';\n").unwrap();
     fs::write(host_tmp.join("outside-obd.txt"), "host-secret").unwrap();
     fs::write(host_tmp.join("asset.txt"), "host-shadow-secret").unwrap();
+    fs::write(host_tmp.join("config/asset.txt"), "host include").unwrap();
     fs::copy(fixture_path("pack/vfs-worker.php"), app.join("worker.php")).unwrap();
 
     let packed_bin = work.join("my-app");
@@ -262,8 +267,134 @@ if (is_string($out) && $out !== '') {
     );
     assert_eq!(
         v["glob_brace"],
-        serde_json::json!(["/app/config/packages/a.yaml", "/app/config/packages/b.yml"])
+        serde_json::json!([
+            "/app/config/packages/b.yml",
+            "/app/config/packages/*.none",
+            "/app/config/packages/a.yaml"
+        ])
     );
+    assert_eq!(v["glob_invalid"], false);
+    assert_eq!(
+        v["glob_mixed"],
+        serde_json::json!([
+            "/app/src/helper.php",
+            host_tmp.join("host-inc.txt"),
+            "/app/src/inc.php",
+            "/app/missing",
+            host_tmp.join("missing")
+        ])
+    );
+    assert_eq!(v["glob_long"], false);
+    assert_eq!(v["glob_depth"], false);
+    assert_eq!(v["glob_host_depth"], true);
+    assert_eq!(v["glob_host_braces"], 8192);
+    assert_eq!(
+        v["glob_host_contents"],
+        serde_json::json!(["embedded-static-asset"])
+    );
+    assert_eq!(v["glob_mount_name"], serde_json::json!([true, "//app"]));
+    assert_eq!(v["literal_paths"], serde_json::json!([false, false]));
+    assert_eq!(v["host_write"], true);
+    assert_eq!(v["glob_dotted"], 8192);
+    assert_eq!(v["glob_parent_limit"], false);
+    assert_eq!(v["glob_relative_parents"], false);
+    assert_eq!(v["host_dir"], serde_json::json!([true, host_tmp, host_tmp]));
+    assert_eq!(
+        v["host_parent_read"],
+        serde_json::json!(["host-shadow-secret", "host-shadow-secret"])
+    );
+    assert_eq!(
+        v["host_include"],
+        serde_json::json!(host_tmp.join("asset.txt"))
+    );
+    assert_eq!(v["host_parent_cwd"], "/");
+    assert_eq!(
+        v["host_missing"],
+        format!(
+            "SplFileInfo::getSize(): stat failed for /app/..{}/missing",
+            host_tmp.display()
+        )
+    );
+    assert_eq!(
+        v["glob_relative_limit"],
+        serde_json::json!({"accepted": true, "at_limit": [], "wildcard": [], "directory": [], "marked": []})
+    );
+    assert_eq!(
+        v["glob_root"],
+        serde_json::json!(["./app/public/asset.txt", "app/public/asset.txt"])
+    );
+    assert_eq!(
+        v["glob_root_contents"],
+        serde_json::json!(["embedded-static-asset", "embedded-static-asset"])
+    );
+    assert_eq!(
+        v["glob_bytes"],
+        serde_json::json!([
+            "/app/src/café.php",
+            "/app/src/helper.php",
+            "/app/src/café.php"
+        ])
+    );
+    assert_eq!(
+        v["glob_return"],
+        serde_json::json!([
+            "/usr/../app/public/asset.txt",
+            "/usr/../app/public/asset.txt"
+        ])
+    );
+    assert_eq!(v["glob_missing_parent"], true);
+    assert_eq!(
+        v["glob_host_parents"],
+        serde_json::json!(["/app/../usr/../app/public/asset.txt"])
+    );
+    assert_eq!(v["glob_invalid_class"], serde_json::json!([]));
+    assert_eq!(
+        v["spl_unknown_wrapper"],
+        serde_json::json!({"warnings": [], "open": "RuntimeException", "stat": "RuntimeException"})
+    );
+    assert_eq!(
+        v["glob_brace_dot"],
+        serde_json::json!(["/app/public/asset.txt/.", "/app/public/asset.txt"])
+    );
+    assert_eq!(
+        v["glob_mount"],
+        serde_json::json!(["/app/public/asset.txt", "/app/public/asset.txt"])
+    );
+    assert_eq!(
+        v["glob_parent"],
+        serde_json::json!(["/app/public/../../app/config/packages/a.yaml"])
+    );
+    assert_eq!(v["glob_stream"], serde_json::json!(["b.yml"]));
+    assert_eq!(
+        v["glob_root_parent"],
+        serde_json::json!(["/../app/public/asset.txt"])
+    );
+    assert_eq!(v["glob_dir_stream"], serde_json::json!([""]));
+    assert_eq!(
+        v["glob_dir_realpath"],
+        serde_json::json!([false, true, "/app/config/packages"])
+    );
+    assert_eq!(v["glob_mount_parent"], serde_json::json!(["/app/.."]));
+    assert_eq!(
+        v["glob_dot_parent"],
+        serde_json::json!(["/app/config/.", "/app/config/..", "/app/config/.."])
+    );
+    assert_eq!(
+        v["glob_brace_parent"],
+        serde_json::json!([
+            "/app/downloads/sub/link/../*.ini",
+            "/app/config/settings.ini"
+        ])
+    );
+    assert_eq!(
+        v["glob_absolute_parent"],
+        serde_json::json!(["/app/downloads/sub/link/../settings.ini"])
+    );
+    assert_eq!(v["glob_expansion_limit"], false);
+    assert_eq!(v["glob_mark_limit"], false);
+    if !v["spl_archive"].is_null() {
+        assert_eq!(v["spl_archive"], "archive entry");
+    }
     assert_eq!(v["glob_iter_count"], 1);
     assert_eq!(
         v["glob_iter_items"][0]["pathname"],
@@ -291,6 +422,59 @@ if (is_string($out) && $out !== '') {
     assert_eq!(v["spl_link_target"], "../report.bin");
     assert_eq!(v["empty_spl_realpath"], "/app", "{v}");
     assert_eq!(v["spl_file_line"], "k = \"v\"");
+    let paths = serde_json::json!({
+        "pathname": "./downloads/sub/link.bin",
+        "path": "./downloads/sub",
+        "filename": "link.bin",
+        "realpath": "/app/downloads/report.bin"
+    });
+    assert_eq!(v["spl_ctor"], paths);
+    assert_eq!(v["spl_open"], paths);
+    assert_eq!(
+        v["spl_after_chdir"],
+        serde_json::json!({
+            "realpath": false,
+            "included_path": "/app/src",
+            "included_realpath": "/app/src/helper.php"
+        })
+    );
+    assert_eq!(v["spl_dir_error"], "LogicException");
+    assert_eq!(v["spl_dir_before_include"], "LogicException");
+    assert_eq!(v["spl_host_dir_before_include"], "LogicException");
+    assert_eq!(v["spl_host_dir_first"], true);
+    assert_eq!(v["spl_host_after_dot"], "host include");
+    assert_eq!(
+        v["spl_parent_search"],
+        serde_json::json!(["embedded-static-asset", "embedded-static-asset"])
+    );
+    assert_eq!(
+        v["separate_paths"],
+        serde_json::json!({"helper": "/app/src/helper.php", "asset": "/app/public/asset.txt"})
+    );
+    assert_eq!(v["spl_root_entry"], "/app/src/helper.php");
+    assert_eq!(v["spl_dir_uri"], "/app/config");
+    assert_eq!(
+        v["spl_dir_read"],
+        serde_json::json!({
+            "eof_before": false,
+            "data": false,
+            "eof_after": true,
+            "notice": "SplFileObject::fread(): Read of 8192 bytes failed with errno=21 Is a directory"
+        })
+    );
+    assert_eq!(
+        v["spl_url_paths"],
+        serde_json::json!({
+            "realpath": false,
+            "included_path": "/app/src",
+            "local": false,
+            "stream": [false, false, false]
+        })
+    );
+    assert_eq!(
+        v["spl_missing_size"],
+        "SplFileInfo::getSize(): stat failed for file://localhost/app/missing"
+    );
     assert!(
         v["spl_dir_leak"].as_i64().unwrap() < 4096,
         "SPL DirectoryIterator entry checks leaked memory: {v}"
@@ -337,6 +521,7 @@ if (is_string($out) && $out !== '') {
     assert_eq!(v["seek_cur_after_neg"], true);
     assert_eq!(v["host_cwd_include_leaked"], false);
     assert_eq!(v["host_inc_read"], "host-inc-ok");
+    assert_eq!(v["host_spl_read"], "host-inc-ok");
     assert_eq!(v["precision"], "7");
     assert_eq!(
         v["opcache_validate_timestamps"], "0",
@@ -398,11 +583,17 @@ if (is_string($out) && $out !== '') {
     assert_eq!(obd["blocked_copy_src"], true, "{obd}");
     assert_eq!(obd["blocked_linkinfo"], true, "{obd}");
     assert_eq!(obd["blocked_spl_fileobj"], true, "{obd}");
-    assert_eq!(obd["inc_wrapper_called"], false, "{obd}");
+    assert_eq!(obd["blocked_url"], true, "{obd}");
+    assert_eq!(obd["rel_open_file"], "embedded-static-asset");
+    assert_eq!(obd["local_url"], "/app/public/asset.txt");
+    assert_eq!(obd["blocked_readable"], true);
+    assert_eq!(obd["host_stat"], serde_json::json!([true, true, true]));
+    assert_eq!(obd["inc_wrapper_called"], true, "{obd}");
     assert_eq!(obd["inc_wrapper_leaked"], false, "{obd}");
     assert_eq!(obd["blocked_scandir"], true, "{obd}");
     assert_eq!(obd["allowed_scandir"], true, "{obd}");
     assert_eq!(obd["blocked_glob"], true, "{obd}");
+    assert_eq!(obd["blocked_fallback"], false, "{obd}");
     assert_eq!(
         obd["allowed_glob"],
         serde_json::json!(["/app/public/asset.txt"]),
@@ -428,6 +619,7 @@ if (is_string($out) && $out !== '') {
     assert_eq!(obd["shadow_pathname"], "asset.txt", "{obd}");
     assert_eq!(obd["file_wrapper_called"], true, "{obd}");
     assert_eq!(obd["file_wrapper_leaked"], false, "{obd}");
+    assert_eq!(obd["wrapper_readable"], false);
 
     srv.stop();
     drop(srv);
