@@ -518,7 +518,7 @@ impl Spawn {
         self.start(cmd, dir, if self.http.is_some() { "http" } else { "grpc" })
     }
 
-    /// Keep the full log. A long backtrace can hide the boot error in the last 40 lines.
+    /// Spawn the server, wait for it to exit, and return its status with the full log. A long backtrace can hide the boot error in the last 40 lines.
     pub fn boot_failure(self) -> Exited {
         let mut srv = self.spawn_without_waiting();
         let status = srv.wait_exit(BOOT).expect("rapira did not exit");
@@ -978,7 +978,7 @@ pub fn fan_out<T: Send + 'static>(
     all
 }
 
-/// Only address-conflict tests require the same nonzero port for two listeners.
+/// Bind and release an ephemeral loopback port. Only address-conflict tests require the same nonzero port for two listeners.
 pub fn free_port() -> u16 {
     let l = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
     l.local_addr().expect("local_addr").port()
