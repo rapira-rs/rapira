@@ -122,9 +122,21 @@ pub(crate) fn forget_held(ptr: *const ()) {
     let _ = with_active(|w| w.forget_held(ptr));
 }
 
-/// Decrements unsettled count and refreshes worker execution progress when other units remain unsettled during script execution.
-pub(crate) fn on_unit_settled() {
-    let _ = with_active(|w| w.on_unit_settled());
+/// Result of a Dispatcher unit on the PHP worker.
+pub enum Outcome {
+    Success,
+    Failure,
+}
+
+impl Outcome {
+    /// Count the result and release one unit on the worker that received it.
+    pub fn record(self) {
+        let _ = with_active(|w| {
+            let errored = matches!(self, Self::Failure);
+            w.pool.record_worker(w.index, Event::Handled { errored });
+            w.on_unit_settled();
+        });
+    }
 }
 
 /// Per-worker state owning Cycle, Pull, quota, OPcache wait/reload, and in-flight Dispatcher Units.
@@ -1080,10 +1092,15 @@ pub unsafe extern "C" fn rapira_rs_try_receive(rv: *mut zval) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_dispatcher_counts(pending: *mut i64, active: *mut i64) {
     guard((), || unsafe {
-        let (p, a) =
-            with_active(|w| (w.pool.pending() as i64, w.active_count() as i64)).unwrap_or((0, 0));
-        *pending = p;
-        *active = a;
+        if with_active(|w| {
+            *pending = w.pool.pending() as i64;
+            *active = w.active_count() as i64;
+        })
+        .is_none()
+        {
+            *pending = 0;
+            *active = 0;
+        }
     })
 }
 
