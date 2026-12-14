@@ -52,74 +52,79 @@ const ACCEPT_BATCH_LIMIT: usize = 64;
 impl PreparedListener {
     /// Accepts nonblocking connections until `stop` is true or its sender closes.
     pub async fn run(self, mut stop: watch::Receiver<bool>, serve: &impl Serve) -> Result<()> {
-        let Self { fd, addr } = self;
-        let accept = async {
-            let socket = match addr {
-                ListenAddr::Tcp(_) => {
-                    // SAFETY: `std::net::TcpListener` owns its descriptor for the lifetime of `AsyncFd`.
-                    unsafe {
-                        AsyncFd::register_with_interest(
-                            std::net::TcpListener::from(fd),
-                            Interest::READABLE,
-                        )
+        let Self { fd, addr, lock } = self;
+        let result = {
+            let accept = async {
+                let socket = match addr {
+                    ListenAddr::Tcp(_) => {
+                        // SAFETY: `std::net::TcpListener` owns its descriptor for the lifetime of `AsyncFd`.
+                        unsafe {
+                            AsyncFd::register_with_interest(
+                                std::net::TcpListener::from(fd),
+                                Interest::READABLE,
+                            )
+                        }
+                        .map(RawSocket::Tcp)
+                        .map_err(std::io::Error::from)
                     }
-                    .map(RawSocket::Tcp)
-                    .map_err(std::io::Error::from)
-                }
-                ListenAddr::Unix(_) => {
-                    // SAFETY: `std::os::unix::net::UnixListener` owns its descriptor for the lifetime of `AsyncFd`.
-                    unsafe {
-                        AsyncFd::register_with_interest(
-                            std::os::unix::net::UnixListener::from(fd),
-                            Interest::READABLE,
-                        )
+                    ListenAddr::Unix(_) => {
+                        // SAFETY: `std::os::unix::net::UnixListener` owns its descriptor for the lifetime of `AsyncFd`.
+                        unsafe {
+                            AsyncFd::register_with_interest(
+                                std::os::unix::net::UnixListener::from(fd),
+                                Interest::READABLE,
+                            )
+                        }
+                        .map(RawSocket::Unix)
+                        .map_err(std::io::Error::from)
                     }
-                    .map(RawSocket::Unix)
-                    .map_err(std::io::Error::from)
                 }
-            }
-            .with_context(|| format!("registering listener on {addr}"))?;
+                .with_context(|| format!("registering listener on {addr}"))?;
 
-            loop {
-                let step = match &socket {
-                    RawSocket::Tcp(l) => {
-                        accept_batch(l, |raw| {
-                            let (stream, peer) = accept_tcp(raw)?;
-                            let _ = stream.set_nodelay(true);
-                            serve.spawn_tcp(stream, peer);
-                            Ok(())
-                        })
-                        .await
-                    }
-                    RawSocket::Unix(l) => {
-                        accept_batch(l, |raw| {
-                            let (stream, peer) = accept_unix(raw)?;
-                            serve.spawn_unix(stream, peer);
-                            Ok(())
-                        })
-                        .await
-                    }
-                };
-                match step {
-                    Ok(()) => {}
-                    Err(e) if is_fatal_accept(&e) => {
-                        return Err(e).with_context(|| format!("listener failed on {addr}"));
-                    }
-                    Err(e) if is_skipped_accept(&e) => {
-                        tracing::debug!(target: "net", "accept skipped on {addr}: {e}");
-                    }
-                    Err(e) => {
-                        tracing::warn!(target: "net", "accept failed on {addr}: {e}");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                loop {
+                    let step = match &socket {
+                        RawSocket::Tcp(l) => {
+                            accept_batch(l, |raw| {
+                                let (stream, peer) = accept_tcp(raw)?;
+                                let _ = stream.set_nodelay(true);
+                                serve.spawn_tcp(stream, peer);
+                                Ok(())
+                            })
+                            .await
+                        }
+                        RawSocket::Unix(l) => {
+                            accept_batch(l, |raw| {
+                                let (stream, peer) = accept_unix(raw)?;
+                                serve.spawn_unix(stream, peer);
+                                Ok(())
+                            })
+                            .await
+                        }
+                    };
+                    match step {
+                        Ok(()) => {}
+                        Err(e) if is_fatal_accept(&e) => {
+                            return Err(e).with_context(|| format!("listener failed on {addr}"));
+                        }
+                        Err(e) if is_skipped_accept(&e) => {
+                            tracing::debug!(target: "net", "accept skipped on {addr}: {e}");
+                        }
+                        Err(e) => {
+                            tracing::warn!(target: "net", "accept failed on {addr}: {e}");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                     }
                 }
+            };
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stop| *stop) => Ok(()),
+                result = accept => result,
             }
         };
-        tokio::select! {
-            biased;
-            _ = stop.wait_for(|stop| *stop) => Ok(()),
-            result = accept => result,
-        }
+        // Close the listening socket before releasing the Unix lock so a restarting server sees ECONNREFUSED.
+        drop(lock);
+        result
     }
 }
 
