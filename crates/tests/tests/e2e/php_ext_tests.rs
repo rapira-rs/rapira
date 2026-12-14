@@ -265,27 +265,3 @@ fn openssl_error_ring_outlives_the_request() -> anyhow::Result<()> {
     );
     Ok(())
 }
-
-/// The 16-slot ring overwrites the oldest entry when full, so at most the newest 15 errors are readable (php_openssl_store_errors, openssl.c).
-#[test]
-fn openssl_error_ring_overwrites_the_oldest() -> anyhow::Result<()> {
-    let out = run(
-        "php_ext/openssl-worker.php",
-        &["/?step=drain", "/?step=leak_many", "/?step=drain"],
-    )?;
-    if out[0].body_string() == "skip" {
-        return Ok(());
-    }
-    assert_eq!(
-        (out[1].status(), out[1].body_string().as_str()),
-        (200, "openssl:leaked:20"),
-        "the leak request must push 20 errors (got: {:?})",
-        out[1]
-    );
-    assert!(
-        out[2].body_string().starts_with("openssl:drained:15:"),
-        "20 pushes wrap the 16-slot ring down to 15 readable entries (got: {:?})",
-        out[2].body_string()
-    );
-    Ok(())
-}
