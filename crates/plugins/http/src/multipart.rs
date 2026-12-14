@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use http::StatusCode;
-use memchr::{memchr, memchr2, memmem};
+use memchr::{memchr, memchr2, memchr3, memmem};
 
 /// The exchange removes the upload at finalization. Drop also covers a PHP bailout.
 pub struct SpooledFile {
@@ -916,7 +916,7 @@ impl Parser {
             Sink::Field => {
                 let field = self.body.fields.last_mut().expect("open field");
                 let data = &mut self.body.arena.bytes;
-                if field.value.len() + bytes.len() <= self.uploads.limits.max_field_size {
+                if bytes.len() <= self.uploads.limits.max_field_size - field.value.len() {
                     data.extend_from_slice(bytes);
                     field.value.end = data.len();
                     return;
@@ -925,7 +925,7 @@ impl Parser {
             }
             Sink::File(out) => {
                 let file = self.body.files.last_mut().expect("open file part");
-                let status = if file.size + bytes.len() as u64 > self.uploads.limits.max_file_size {
+                let status = if bytes.len() as u64 > self.uploads.limits.max_file_size - file.size {
                     StatusCode::PAYLOAD_TOO_LARGE
                 } else if out.write_all(bytes).is_err() {
                     StatusCode::INTERNAL_SERVER_ERROR
@@ -1015,7 +1015,7 @@ fn open_part(
             }
         } else if h.name.eq_ignore_ascii_case("content-type") {
             // Validate each line, but keep the original bytes for PHP.
-            if memchr2(b';', b'(', h.value).is_some() {
+            if memchr3(b';', b'(', b')', h.value).is_some() {
                 parameters(&without_comments(h.value)?)?;
             }
             media_type.get_or_insert(h.value);
@@ -1088,12 +1088,12 @@ fn open_part(
 /// A MIME comment separates tokens. Parentheses inside a quoted value are data.
 /// https://www.rfc-editor.org/rfc/rfc2045#section-5.1
 fn without_comments(header: &[u8]) -> Result<Cow<'_, [u8]>, StatusCode> {
-    if !header.contains(&b'(') {
+    if memchr2(b'(', b')', header).is_none() {
         return Ok(Cow::Borrowed(header));
     }
     let mut out = Vec::new();
     let mut start = 0;
-    let mut depth = 0;
+    let mut depth = 0usize;
     let mut quoted = false;
     let mut bytes = header.iter().enumerate();
     while let Some((i, byte)) = bytes.next() {
@@ -1109,8 +1109,11 @@ fn without_comments(header: &[u8]) -> Result<Cow<'_, [u8]>, StatusCode> {
                 }
                 depth += 1;
             }
-            b')' if depth > 0 => {
-                depth -= 1;
+            b')' if !quoted => {
+                let Some(next_depth) = depth.checked_sub(1) else {
+                    return Err(StatusCode::BAD_REQUEST);
+                };
+                depth = next_depth;
                 if depth == 0 {
                     start = i + 1;
                 }
@@ -1118,7 +1121,7 @@ fn without_comments(header: &[u8]) -> Result<Cow<'_, [u8]>, StatusCode> {
             _ => {}
         }
     }
-    if depth != 0 {
+    if depth != 0 || quoted {
         return Err(StatusCode::BAD_REQUEST);
     }
     if start == 0 {
@@ -1126,6 +1129,92 @@ fn without_comments(header: &[u8]) -> Result<Cow<'_, [u8]>, StatusCode> {
     }
     out.extend_from_slice(&header[start..]);
     Ok(Cow::Owned(out))
+}
+
+/// Character classes for parameter names (`1`) and unquoted values (`1` or `2`).
+/// RFC 9110 section 5.6.2 `tchar` (`1`) plus `obs-text` (`2`) for non-UTF-8 boundaries.
+/// https://www.rfc-editor.org/rfc/rfc9110#section-5.6.2
+const PARAM_CHAR: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let ch = b as u8;
+        if ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+        {
+            table[b] = 1;
+        } else if ch >= 0x80 {
+            table[b] = 2;
+        }
+        b += 1;
+    }
+    table
+};
+
+/// Tracks extension parameter names on the stack for common headers before moving to a set.
+enum SeenExtensions<'a> {
+    Empty,
+    One(&'a [u8]),
+    Inline { buf: [&'a [u8]; 8], len: usize },
+    Spilled(BTreeSet<Vec<u8>>),
+}
+
+impl<'a> SeenExtensions<'a> {
+    fn insert(&mut self, key: &'a [u8]) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(key);
+                true
+            }
+            Self::One(first) => {
+                if first.eq_ignore_ascii_case(key) {
+                    return false;
+                }
+                let mut buf = [&[][..]; 8];
+                buf[0] = *first;
+                buf[1] = key;
+                *self = Self::Inline { buf, len: 2 };
+                true
+            }
+            Self::Inline { buf, len } => {
+                if buf[..*len]
+                    .iter()
+                    .any(|prev| prev.eq_ignore_ascii_case(key))
+                {
+                    return false;
+                }
+                if *len < buf.len() {
+                    buf[*len] = key;
+                    *len += 1;
+                    return true;
+                }
+                let mut set: BTreeSet<Vec<u8>> = buf[..*len]
+                    .iter()
+                    .map(|prev| prev.to_ascii_lowercase())
+                    .collect();
+                set.insert(key.to_ascii_lowercase());
+                *self = Self::Spilled(set);
+                true
+            }
+            Self::Spilled(set) => set.insert(key.to_ascii_lowercase()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1143,7 +1232,7 @@ fn parameters(header: &[u8]) -> Result<Parameters<'_>, StatusCode> {
         return Ok(params);
     };
     let mut rest = &header[start..];
-    let mut extensions = BTreeSet::new();
+    let mut extensions = SeenExtensions::Empty;
     while let Some(next) = rest.strip_prefix(b";") {
         rest = next.trim_ascii_start();
         if rest.is_empty() || rest.starts_with(b";") {
@@ -1151,7 +1240,7 @@ fn parameters(header: &[u8]) -> Result<Parameters<'_>, StatusCode> {
         }
         let eq = memchr2(b'=', b';', rest).ok_or(StatusCode::BAD_REQUEST)?;
         let key = rest[..eq].trim_ascii_end();
-        if rest[eq] != b'=' || key.is_empty() {
+        if rest[eq] != b'=' || key.is_empty() || !key.iter().all(|&b| PARAM_CHAR[b as usize] == 1) {
             return Err(StatusCode::BAD_REQUEST);
         }
         rest = rest[eq + 1..].trim_ascii_start();
@@ -1165,14 +1254,12 @@ fn parameters(header: &[u8]) -> Result<Parameters<'_>, StatusCode> {
             value
         } else {
             let end = memchr(b';', rest).unwrap_or(rest.len());
-            let mut value = &rest[..end];
+            let value = rest[..end].trim_ascii_end();
             rest = &rest[end..];
-            if key.eq_ignore_ascii_case(b"boundary")
-                && let Some(comma) = memchr(b',', value)
-            {
-                value = &value[..comma];
+            if value.is_empty() || !value.iter().all(|&b| PARAM_CHAR[b as usize] != 0) {
+                return Err(StatusCode::BAD_REQUEST);
             }
-            Cow::Borrowed(value.trim_ascii_end())
+            Cow::Borrowed(value)
         };
         let repeated = if key.eq_ignore_ascii_case(b"name") {
             params.name.replace(value).is_some()
@@ -1181,7 +1268,7 @@ fn parameters(header: &[u8]) -> Result<Parameters<'_>, StatusCode> {
         } else if key.eq_ignore_ascii_case(b"boundary") {
             params.boundary.replace(value).is_some()
         } else {
-            !extensions.insert(key.to_ascii_lowercase())
+            !extensions.insert(key)
         };
         if repeated {
             return Err(StatusCode::BAD_REQUEST);
@@ -1541,6 +1628,14 @@ pub(crate) mod tests {
                     ("content-type", &[b"text/plain (a; b); charset=\"utf-8\" (hint (a\\)b)); note=\"(a;b)\""]),
                 ],
             },
+            Case {
+                name: "part headers allow quoted parentheses, empty segments, and many extensions",
+                body: b"--B\r\ncontent-disposition: form-data; name=\"a(b)\"; ; p1=1; p2=2; p3=3; p4=4; p5=5; p6=6; p7=7; p8=8; p9=9; p10=10;\r\n\r\nv\r\n--B--",
+                want: &[(
+                    "content-disposition",
+                    &[b"form-data; name=\"a(b)\"; ; p1=1; p2=2; p3=3; p4=4; p5=5; p6=6; p7=7; p8=8; p9=9; p10=10;"],
+                )],
+            },
         ];
         for case in cases {
             let mut want = Vec::new();
@@ -1605,6 +1700,46 @@ pub(crate) mod tests {
                 body: b"--B\r\ncontent-disposition: form-data; name=x\r\ncontent-type: text/plain; charset=utf-8 (a\r\n\r\nv\r\n--B--",
             },
             Case {
+                name: "unquoted quote before commented duplicate name",
+                body: b"--B\r\ncontent-disposition: form-data; foo=a\"b; name=x; (c)NAME=y\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "unquoted quote before commented duplicate media parameter",
+                body: b"--B\r\ncontent-disposition: form-data; name=x\r\ncontent-type: text/plain; foo=a\"b; charset=utf-8; (c)CHARSET=ascii\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "unquoted quote before unclosed comment",
+                body: b"--B\r\ncontent-disposition: form-data; foo=a\"b; name=x; (unclosed=1\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "unmatched closing parenthesis in part media type",
+                body: b"--B\r\ncontent-disposition: form-data; name=x\r\ncontent-type: text/plain )\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "unmatched closing parenthesis after media parameter",
+                body: b"--B\r\ncontent-disposition: form-data; name=x\r\ncontent-type: text/plain; charset=utf-8)\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "comment splitting a parameter name",
+                body: b"--B\r\ncontent-disposition: form-data; name=x; na(c)me=y\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "unclosed quote in part disposition",
+                body: b"--B\r\ncontent-disposition: form-data; name=\"a\\\"\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "repeated extension parameter in inline buffer",
+                body: b"--B\r\ncontent-disposition: form-data; name=x; p1=1; p2=2; P2=0\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "repeated extension parameter beyond inline capacity",
+                body: b"--B\r\ncontent-disposition: form-data; name=x; p1=1; p2=2; p3=3; p4=4; p5=5; p6=6; p7=7; p8=8; p9=9; P1=0\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "repeated tenth extension parameter beyond inline capacity",
+                body: b"--B\r\ncontent-disposition: form-data; name=x; p1=1; p2=2; p3=3; p4=4; p5=5; p6=6; p7=7; p8=8; p9=9; P9=0\r\n\r\nv\r\n--B--",
+            },
+            Case {
                 name: "part without a header/body separator",
                 body: b"--B\r\nheaderwithoutseparator",
             },
@@ -1649,6 +1784,38 @@ pub(crate) mod tests {
             Case {
                 name: "repeated extension parameter around the boundary",
                 content_type: b"multipart/form-data; x=A; boundary=B; X=C",
+            },
+            Case {
+                name: "commented duplicate boundary",
+                content_type: b"multipart/form-data; boundary=B; (copy) BOUNDARY=C",
+            },
+            Case {
+                name: "comment after unquoted boundary",
+                content_type: b"multipart/form-data; boundary=B (comment)",
+            },
+            Case {
+                name: "comma-separated second boundary",
+                content_type: b"multipart/form-data; boundary=B, Boundary=C",
+            },
+            Case {
+                name: "comma-folded media type after boundary",
+                content_type: b"multipart/form-data; boundary=EVIL, text/plain",
+            },
+            Case {
+                name: "trailing bytes after quoted boundary",
+                content_type: br#"multipart/form-data; boundary="B"x"#,
+            },
+            Case {
+                name: "unclosed quoted boundary",
+                content_type: br#"multipart/form-data; boundary="B"#,
+            },
+            Case {
+                name: "missing equals sign after boundary",
+                content_type: b"multipart/form-data; boundary=B; filename",
+            },
+            Case {
+                name: "empty parameter name after boundary",
+                content_type: b"multipart/form-data; boundary=B; =x",
             },
         ];
         for case in cases {
