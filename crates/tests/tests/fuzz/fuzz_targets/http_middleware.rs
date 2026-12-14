@@ -198,6 +198,9 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 b"bytes=0001-0002" | b"bytes=, 1-2,," => {
                     assert!(matches!(&get, Selection::Partial(r) if *r == (1..3)))
                 }
+                b"bytes=1-3" => {
+                    assert!(matches!(&get, Selection::Partial(r) if *r == (1..4)))
+                }
                 b"bytes=0002-18446744073709551616" => {
                     assert!(matches!(&get, Selection::Partial(r) if *r == (2..size)))
                 }

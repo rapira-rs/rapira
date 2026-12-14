@@ -79,6 +79,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         .feed_batch(first, frames)
         .and_then(|()| batch.finish());
     rapira_fuzz::assert_same_parse("batch of frames", &whole, &parsed);
+    drop(parsed);
     // A later transport error must not replace an earlier parser error.
     let mut direct = Parser::new(&b, uploads.clone(), None);
     let mut batch = Parser::new(&b, uploads, None);
