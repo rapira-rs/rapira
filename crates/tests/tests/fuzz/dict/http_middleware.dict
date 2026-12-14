@@ -18,6 +18,8 @@
 "If-None-Match:"
 "If-Modified-Since:"
 "If-Unmodified-Since:"
+"If-Unmodified-Since:Thu, 01 Jan 1970 00:00:00 GMT"
+"If-Modified-Since:Tue, 14 Nov 2023 22:13:20 GMT"
 "Tue, 14 Nov 2023 22:13:20 GMT"
 "Range:bytes="
 "Range:BYTES="

@@ -164,6 +164,13 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             _ => {}
         }
     }
+    // Without a modification time, neither date condition can select a status.
+    if modified.is_none()
+        && !headers.contains_key(header::IF_MATCH)
+        && !headers.contains_key(header::IF_NONE_MATCH)
+    {
+        assert!(matches!(head, Selection::Full));
+    }
     if modified.is_some()
         && !headers.contains_key(header::IF_MATCH)
         && !headers.contains_key(header::IF_UNMODIFIED_SINCE)
