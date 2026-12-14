@@ -286,6 +286,7 @@ fn waiting_bodies_share_a_byte_budget() -> anyhow::Result<()> {
     let resp_c = drain_resp_deadline(&mut rx_c, Instant::now() + Duration::from_secs(10))
         .expect("a body over the budget must be refused before the intake wait ends");
     assert_eq!(resp_c.status(), 503);
+    pool_line(&srv, "http", "failed_on_full_queue=0 refused=1");
 
     std::fs::write(&release, "")?;
     assert_eq!(drain_resp(rx_a).body_string(), "done");

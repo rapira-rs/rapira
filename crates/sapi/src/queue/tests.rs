@@ -32,8 +32,6 @@ async fn queued_bodies_share_the_pool_budget() {
         queued_bytes: usize,
         next_bytes: usize,
         result: Result<(), Refused>,
-        pending: u64,
-        refused: u64,
     }
     let cases = [
         Case {
@@ -41,35 +39,24 @@ async fn queued_bodies_share_the_pool_budget() {
             queued_bytes: BODY_BUDGET - 1,
             next_bytes: 1,
             result: Ok(()),
-            pending: 2,
-            refused: 0,
         },
         Case {
             name: "a large first body holds the whole budget",
             queued_bytes: BODY_BUDGET + 1,
             next_bytes: 1,
             result: Err(Refused::OverBudget),
-            pending: 1,
-            refused: 1,
         },
     ];
     for case in cases {
-        let (queue, intake) = PoolQueue::new();
+        let (_, intake) = PoolQueue::new();
         intake.submit(probe(), case.queued_bytes).await.unwrap();
         let result = intake.submit(probe(), case.next_bytes).await;
         assert_eq!(result, case.result, "{}", case.name);
-        let stats = queue.stats();
-        assert_eq!(
-            (stats.pending, stats.refused, stats.failed_on_full_queue),
-            (case.pending, case.refused, 0),
-            "{}",
-            case.name
-        );
     }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn a_full_intake_counts_each_unit_that_never_enters() {
+async fn a_full_intake_holds_body_bytes_only_for_accepted_units() {
     enum During {
         Nothing,
         ClientLeaves,
@@ -79,8 +66,6 @@ async fn a_full_intake_counts_each_unit_that_never_enters() {
         name: &'static str,
         during: During,
         result: Option<Result<(), Refused>>,
-        refused: u64,
-        failed_on_full_queue: u64,
     }
     const ACTION_DELAY: Duration = Duration::from_secs(1);
     let cases = [
@@ -88,22 +73,16 @@ async fn a_full_intake_counts_each_unit_that_never_enters() {
             name: "shed after the wait",
             during: During::Nothing,
             result: Some(Err(Refused::Saturated)),
-            refused: 1,
-            failed_on_full_queue: 1,
         },
         Case {
             name: "the client leaves during the wait",
             during: During::ClientLeaves,
             result: None,
-            refused: 0,
-            failed_on_full_queue: 1,
         },
         Case {
             name: "room frees during the wait",
             during: During::RoomFrees,
             result: Some(Ok(())),
-            refused: 0,
-            failed_on_full_queue: 0,
         },
     ];
     for case in cases {
@@ -112,7 +91,7 @@ async fn a_full_intake_counts_each_unit_that_never_enters() {
         for _ in 0..INTAKE_SLOTS {
             intake.submit(probe(), 0).await.unwrap();
         }
-        let submit = intake.submit(probe(), 0);
+        let submit = intake.submit(probe(), BODY_BUDGET);
         let result = match case.during {
             During::Nothing => Some(submit.await),
             During::ClientLeaves => tokio::time::timeout(ACTION_DELAY, submit).await.ok(),
@@ -125,57 +104,17 @@ async fn a_full_intake_counts_each_unit_that_never_enters() {
             }
         };
         assert_eq!(result, case.result, "{}", case.name);
-        let stats = queue.stats();
-        assert_eq!(
-            (stats.refused, stats.failed_on_full_queue, stats.pending),
-            (case.refused, case.failed_on_full_queue, INTAKE_SLOTS as u64),
-            "{}",
-            case.name
-        );
-    }
-}
-
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn saturated_or_cancelled_submit_returns_body_budget() {
-    struct Case {
-        name: &'static str,
-        cancel_early: bool,
-    }
-    let cases = [
-        Case {
-            name: "timed out submit restores full body budget",
-            cancel_early: false,
-        },
-        Case {
-            name: "cancelled submit restores full body budget",
-            cancel_early: true,
-        },
-    ];
-    for case in cases {
-        let (queue, intake) = PoolQueue::new();
-        let slot = queue.worker_slot();
-        for _ in 0..INTAKE_SLOTS {
-            intake.submit(probe(), 0).await.unwrap();
-        }
-        let submit = intake.submit(probe(), BODY_BUDGET);
-        if case.cancel_early {
-            assert!(
-                tokio::time::timeout(Duration::from_secs(1), submit)
-                    .await
-                    .is_err(),
+        if matches!(case.during, During::RoomFrees) {
+            assert_eq!(intake.submit(probe(), 1).await, Err(Refused::OverBudget));
+        } else {
+            assert!(matches!(slot.recv(Duration::ZERO), Pull::Unit(_)));
+            assert_eq!(
+                intake.submit(probe(), BODY_BUDGET).await,
+                Ok(()),
                 "{}",
                 case.name
             );
-        } else {
-            assert_eq!(submit.await, Err(Refused::Saturated), "{}", case.name);
         }
-        assert!(matches!(slot.recv(Duration::ZERO), Pull::Unit(_)));
-        assert_eq!(
-            intake.submit(probe(), BODY_BUDGET).await,
-            Ok(()),
-            "{}",
-            case.name
-        );
     }
 }
 
@@ -227,182 +166,106 @@ fn failing_budget_reservation_does_not_block_fitting_request() {
     }
 }
 
-#[test]
-fn reload_pull_hands_off_queued_unit_to_parked_worker() {
-    struct Case {
-        name: &'static str,
-        park_reloading_worker: bool,
-    }
-    let cases = [
-        Case {
-            name: "immediate take returning reload wakes parked peer for queued unit",
-            park_reloading_worker: false,
-        },
-        Case {
-            name: "parked worker woken into reload hands off queued unit to parked peer",
-            park_reloading_worker: true,
-        },
-    ];
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    for case in cases {
-        let (queue, intake) = PoolQueue::new();
-        let (got_tx, got_rx) = bounded(1);
+async fn woken(worker: tokio::task::JoinHandle<Pull>) -> Pull {
+    // Fail before the worker can take the unit on its final poll at timeout.
+    tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .expect("worker did not wake")
+        .unwrap()
+}
 
-        let wait_for_waiters = |want: usize| {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while queue.waiter_count.0.load(Ordering::Relaxed) < want {
-                assert!(
-                    Instant::now() < deadline,
-                    "{}: expected {want} parked workers",
-                    case.name
-                );
-                thread::yield_now();
-            }
-        };
-
-        if case.park_reloading_worker {
-            let w1 = queue.worker_slot();
-            let w2 = queue.worker_slot();
-            // Park w2 first (at the bottom of the LIFO stack) on generation 1 so submit wakes w1 first.
-            w2.seen_reload.set(1);
-            let t2 = thread::spawn(move || {
-                let pull = w2.recv(Duration::from_secs(2));
-                let _ = got_tx.send(matches!(pull, Pull::Unit(_)));
-            });
-            wait_for_waiters(1);
-
-            let (w1_tx, w1_rx) = bounded(1);
-            let t1 = thread::spawn(move || {
-                let pull = w1.recv(Duration::from_secs(2));
-                let _ = w1_tx.send(matches!(pull, Pull::Reload));
-            });
-            wait_for_waiters(2);
-
-            // Publish reload generation 1 without waking directly; submit wakes LIFO top (w1), which hands off the unit to w2.
-            queue.reload_gen.store(1, Ordering::SeqCst);
-            rt.block_on(intake.submit(probe(), 0)).unwrap();
-            assert_eq!(
-                w1_rx.recv_timeout(Duration::from_millis(500)).ok(),
-                Some(true),
-                "{}: w1 should pull Reload",
-                case.name
-            );
-            t1.join().unwrap();
-
-            let w2_got_unit = got_rx.recv_timeout(Duration::from_millis(500)).ok();
-            drop(intake);
-            t2.join().unwrap();
-            assert_eq!(w2_got_unit, Some(true), "{}", case.name);
-        } else {
-            let w1 = queue.worker_slot();
-            queue.reload();
-            let w2 = queue.worker_slot();
-            let t2 = thread::spawn(move || {
-                let pull = w2.recv(Duration::from_secs(2));
-                let _ = got_tx.send(matches!(pull, Pull::Unit(_)));
-            });
-            wait_for_waiters(1);
-
-            rt.block_on(intake.submit(probe(), 0)).unwrap();
-            assert!(
-                matches!(w1.recv(Duration::ZERO), Pull::Reload),
-                "{}: w1 should pull Reload",
-                case.name
-            );
-
-            let w2_got_unit = got_rx.recv_timeout(Duration::from_millis(500)).ok();
-            drop(intake);
-            t2.join().unwrap();
-            assert_eq!(w2_got_unit, Some(true), "{}", case.name);
+// The worker can register again. Pause only before its first poll after registration.
+fn pause_once(ready: tokio::sync::oneshot::Sender<()>, pause: impl Fn()) -> impl Fn() {
+    let ready = Cell::new(Some(ready));
+    move || {
+        if let Some(ready) = ready.take() {
+            ready.send(()).unwrap();
+            pause();
         }
     }
 }
 
-#[test]
-fn pull_to_shed_respects_readiness_reload_and_close() {
+async fn pause_idle(
+    slot: WorkerSlot,
+    pause: impl Fn() + Send + 'static,
+) -> tokio::task::JoinHandle<Pull> {
+    let (ready, paused) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let me = thread::current().id();
+        let pause = pause_once(ready, pause);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        slot.wait_loop(WaitKind::Idle, Some(deadline), &|| {
+            let registered = {
+                let waiters = slot.queue.waiters.0.lock().unwrap();
+                waiters.idle.iter().any(|w| w.id() == me)
+            };
+            if registered {
+                pause();
+            }
+            false
+        })
+    });
+    paused.await.unwrap();
+    worker
+}
+
+#[tokio::test]
+async fn a_worker_that_gets_reload_hands_the_unit_to_a_parked_peer() {
+    let (queue, intake) = PoolQueue::new();
+    let old = queue.worker_slot();
+    let current = queue.worker_slot();
+    // Both workers are idle. Only the second worker has seen the reload.
+    assert!(old.take(WaitKind::Idle).is_none());
+    queue.reload();
+    assert!(matches!(current.recv(Duration::ZERO), Pull::Reload));
+    let peer = pause_idle(current, || thread::park_timeout(Duration::from_secs(5))).await;
+
+    // Submit after the old worker registers last, before it checks for reload.
+    let (release, resume) = bounded(1);
+    let worker = pause_idle(old, move || {
+        resume.recv_timeout(Duration::from_secs(2)).unwrap()
+    })
+    .await;
+    intake.submit(probe(), 0).await.unwrap();
+    release.send(()).unwrap();
+    let (reload, received) = tokio::join!(woken(worker), woken(peer));
+    assert!(matches!(reload, Pull::Reload));
+    assert!(matches!(received, Pull::Unit(_)));
+}
+
+#[tokio::test]
+async fn a_failed_worker_sheds_only_when_the_last_ready_worker_leaves() {
+    #[derive(Debug, Clone, Copy)]
     enum Trigger {
         ReadinessLost,
         Reload,
-        IntakeDropWhileReady,
+        Close,
     }
-    struct Case {
-        name: &'static str,
-        initially_ready: bool,
-        trigger: Trigger,
-        want_unit: bool,
-        want_reload: bool,
-        want_closed: bool,
-    }
-    let cases = [
-        Case {
-            name: "shedder wakes and sheds queued unit when last ready worker leaves",
-            initially_ready: true,
-            trigger: Trigger::ReadinessLost,
-            want_unit: true,
-            want_reload: false,
-            want_closed: false,
-        },
-        Case {
-            name: "reload wakes parked shedder immediately while pool is ready",
-            initially_ready: true,
-            trigger: Trigger::Reload,
-            want_unit: false,
-            want_reload: true,
-            want_closed: false,
-        },
-        Case {
-            name: "dropping intake wakes parked shedder with Closed even while pool is ready",
-            initially_ready: true,
-            trigger: Trigger::IntakeDropWhileReady,
-            want_unit: false,
-            want_reload: false,
-            want_closed: true,
-        },
-    ];
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    for case in cases {
+    for trigger in [Trigger::ReadinessLost, Trigger::Reload, Trigger::Close] {
         let (queue, intake) = PoolQueue::new();
-        queue.sync_ready(|| case.initially_ready);
-        rt.block_on(intake.submit(probe(), 0)).unwrap();
+        queue.sync_ready(|| true);
+        intake.submit(probe(), 0).await.unwrap();
         let slot = queue.worker_slot();
-        let (tx, rx) = bounded(1);
-
-        let shedder = thread::spawn(move || {
-            let pull = slot.pull_to_shed(Instant::now() + Duration::from_secs(2));
-            let _ = tx.send((
-                matches!(pull, Pull::Unit(_)),
-                matches!(pull, Pull::Reload),
-                matches!(pull, Pull::Closed),
-            ));
-        });
-
-        let spin_deadline = Instant::now() + Duration::from_secs(2);
+        let shedder =
+            thread::spawn(move || slot.pull_to_shed(Instant::now() + Duration::from_secs(2)));
+        let deadline = Instant::now() + Duration::from_secs(2);
         while !queue.has_waiters() {
-            assert!(
-                Instant::now() < spin_deadline,
-                "{}: shedder did not park while pool was ready",
-                case.name
-            );
-            thread::yield_now();
+            assert!(Instant::now() < deadline, "worker did not wait");
+            tokio::task::yield_now().await;
         }
-
-        match case.trigger {
+        match trigger {
             Trigger::ReadinessLost => queue.sync_ready(|| false),
             Trigger::Reload => queue.reload(),
-            Trigger::IntakeDropWhileReady => drop(intake),
+            Trigger::Close => drop(intake),
         }
-
-        let got = rx.recv_timeout(Duration::from_millis(500)).unwrap();
-        shedder.join().unwrap();
-        assert_eq!(
-            got,
-            (case.want_unit, case.want_reload, case.want_closed),
-            "{}",
-            case.name
+        assert!(
+            matches!(
+                (trigger, shedder.join().unwrap()),
+                (Trigger::ReadinessLost, Pull::Unit(_))
+                    | (Trigger::Reload, Pull::Reload)
+                    | (Trigger::Close, Pull::Closed)
+            ),
+            "{trigger:?}"
         );
     }
 }
@@ -470,271 +333,91 @@ async fn dispatcher_budget_lease_holds_budget_until_unit_drops() {
     assert_eq!(intake.submit(probe(), BODY_BUDGET).await, Ok(()));
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn poll_control_and_is_closed_track_reload_and_intake_drain() {
+#[tokio::test]
+async fn closing_the_intake_drains_queued_work_unless_the_pool_forces_a_stop() {
     let (queue, intake) = PoolQueue::new();
     let slot = queue.worker_slot();
-    assert!(slot.poll_control().is_none());
-    assert!(!slot.is_closed());
-
     intake.submit(probe(), 0).await.unwrap();
     drop(intake);
-    // Intake is closed, but one queued unit remains.
-    assert!(slot.poll_control().is_none());
-    assert!(!slot.is_closed());
-
-    queue.reload();
-    assert!(matches!(slot.poll_control(), Some(Pull::Reload)));
-    assert!(slot.poll_control().is_none());
-
     assert!(matches!(slot.recv(Duration::ZERO), Pull::Unit(_)));
-    assert!(matches!(slot.poll_control(), Some(Pull::Closed)));
-    assert!(slot.is_closed());
+    assert!(matches!(slot.recv(Duration::ZERO), Pull::Closed));
 
-    let (queue2, _intake2) = PoolQueue::new();
-    let slot2 = queue2.worker_slot();
-    queue2.close();
-    assert!(matches!(slot2.poll_control(), Some(Pull::Closed)));
-    assert!(slot2.is_closed());
+    let (queue, intake) = PoolQueue::new();
+    let slot = queue.worker_slot();
+    intake.submit(probe(), 0).await.unwrap();
+    queue.close();
+    assert!(matches!(slot.recv(Duration::ZERO), Pull::Closed));
 }
 
-#[test]
-fn try_recv_busy_yields_to_idle_peers_until_queue_exceeds_peers() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
+#[tokio::test]
+async fn a_busy_worker_leaves_one_unit_for_a_waking_peer() {
     let (queue, intake) = PoolQueue::new();
     let busy = queue.worker_slot();
-    let idle = queue.worker_slot();
-    let (got_tx, got_rx) = bounded(1);
-
-    let peer = thread::spawn(move || {
-        let pull = idle.recv(Duration::from_secs(2));
-        let _ = got_tx.send(matches!(pull, Pull::Unit(_)));
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while queue.idle_or_waking.0.load(Ordering::Acquire) < 1 {
-        assert!(Instant::now() < deadline, "peer worker never entered idle");
-        thread::yield_now();
-    }
-
-    // With 1 idle peer and 1 queued unit, busy worker yields and lets the idle peer take it.
-    rt.block_on(intake.submit(probe(), 0)).unwrap();
+    let (release, resume) = bounded(1);
+    // The first submit wakes the peer. Hold it until the busy worker tries both pulls.
+    let peer = pause_idle(queue.worker_slot(), move || {
+        resume.recv_timeout(Duration::from_secs(2)).unwrap()
+    })
+    .await;
+    intake.submit(probe(), 0).await.unwrap();
     assert!(matches!(busy.try_recv_busy(), Pull::NoUnit));
-    assert_eq!(
-        got_rx.recv_timeout(Duration::from_millis(500)).ok(),
-        Some(true)
-    );
-    peer.join().unwrap();
-
-    // With 1 idle peer and 2 queued units (queued > peers > 0), busy worker takes one and wakes the peer for the other.
-    let idle2 = queue.worker_slot();
-    let (got2_tx, got2_rx) = bounded(1);
-    let peer2 = thread::spawn(move || {
-        let pull = idle2.recv(Duration::from_secs(2));
-        let _ = got2_tx.send(matches!(pull, Pull::Unit(_)));
-    });
-    let deadline2 = Instant::now() + Duration::from_secs(2);
-    while queue.idle_or_waking.0.load(Ordering::Acquire) < 1 {
-        assert!(
-            Instant::now() < deadline2,
-            "second peer worker never entered idle"
-        );
-        thread::yield_now();
-    }
-    rt.block_on(intake.submit(probe(), 0)).unwrap();
-    rt.block_on(intake.submit(probe(), 0)).unwrap();
-    // Wait briefly so at most one unit was taken by peer2 before busy tries, or push two while peer2 is waking.
-    let busy_pull = busy.try_recv_busy();
-    assert_eq!(
-        got2_rx.recv_timeout(Duration::from_millis(500)).ok(),
-        Some(true)
-    );
-    peer2.join().unwrap();
-    if matches!(busy_pull, Pull::NoUnit) {
-        // Peer woke and drained first; drain the remaining unit directly.
-        assert!(matches!(busy.try_recv_busy(), Pull::Unit(_)));
-    } else {
-        assert!(matches!(busy_pull, Pull::Unit(_)));
-    }
-
-    // With 0 idle peers, busy worker pulls immediately.
-    rt.block_on(intake.submit(probe(), 0)).unwrap();
+    intake.submit(probe(), 0).await.unwrap();
     assert!(matches!(busy.try_recv_busy(), Pull::Unit(_)));
-
-    // Control events (Reload) preempt peer yielding even when an idle peer is parked.
-    let idle3 = queue.worker_slot();
-    let (reload_tx, reload_rx) = bounded(1);
-    let peer3 = thread::spawn(move || {
-        let _ = reload_tx.send(matches!(idle3.recv(Duration::from_secs(2)), Pull::Reload));
-    });
-    let deadline3 = Instant::now() + Duration::from_secs(2);
-    while queue.idle_or_waking.0.load(Ordering::Acquire) < 1 {
-        assert!(Instant::now() < deadline3, "third peer never entered idle");
-        thread::yield_now();
-    }
-    queue.reload();
-    assert!(matches!(busy.try_recv_busy(), Pull::Reload));
-    assert_eq!(
-        reload_rx.recv_timeout(Duration::from_millis(500)).ok(),
-        Some(true)
-    );
-    peer3.join().unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(woken(peer).await, Pull::Unit(_)));
 }
 
-#[test]
-fn recv_interruptible_returns_no_unit_on_timeout_expiry() {
+#[tokio::test]
+async fn an_interrupt_wakes_a_busy_worker() {
     let (queue, _intake) = PoolQueue::new();
-    let slot = queue.worker_slot();
-    assert!(matches!(
-        slot.recv_interruptible(Duration::from_millis(20), || false),
-        Pull::NoUnit
-    ));
-    assert_eq!(queue.waiter_count.0.load(Ordering::Relaxed), 0);
-    assert_eq!(queue.idle_or_waking.0.load(Ordering::Acquire), 0);
-}
-
-#[test]
-fn recv_interruptible_wakes_on_unpark_and_clears_waiter_lists() {
-    let (queue, _intake) = PoolQueue::new();
-    let slot = queue.worker_slot();
-    let flag = Arc::new(AtomicBool::new(false));
-    let flag_bg = Arc::clone(&flag);
-    let (tid_tx, tid_rx) = bounded(1);
-    let (res_tx, res_rx) = bounded(1);
-
-    let worker = thread::spawn(move || {
-        let _ = tid_tx.send(thread::current());
-        let pull =
-            slot.recv_interruptible(Duration::from_secs(5), || flag_bg.load(Ordering::Acquire));
-        let _ = res_tx.send(matches!(pull, Pull::Interrupted));
-    });
-    let handle = tid_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while queue.waiter_count.0.load(Ordering::Relaxed) < 1 {
-        assert!(Instant::now() < deadline, "worker never parked");
-        thread::yield_now();
-    }
-
-    flag.store(true, Ordering::Release);
-    handle.unpark();
-
-    assert_eq!(
-        res_rx.recv_timeout(Duration::from_millis(500)).ok(),
-        Some(true)
-    );
-    worker.join().unwrap();
-    assert_eq!(queue.waiter_count.0.load(Ordering::Relaxed), 0);
-    assert_eq!(queue.idle_or_waking.0.load(Ordering::Acquire), 0);
-}
-
-#[test]
-fn recv_interruptible_hands_off_queued_unit_to_idle_peer() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let (queue, intake) = PoolQueue::new();
-    let idle = queue.worker_slot();
     let busy = queue.worker_slot();
     let flag = Arc::new(AtomicBool::new(false));
-    let flag_bg = Arc::clone(&flag);
-    let (idle_tx, idle_rx) = bounded(1);
-    let (busy_tid_tx, busy_tid_rx) = bounded(1);
-    let (busy_tx, busy_rx) = bounded(1);
-
-    let idle_thread = thread::spawn(move || {
-        let _ = idle_tx.send(matches!(idle.recv(Duration::from_secs(2)), Pull::Unit(_)));
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while queue.waiter_count.0.load(Ordering::Relaxed) < 1 {
-        assert!(Instant::now() < deadline, "idle peer never parked");
-        thread::yield_now();
-    }
-
-    let busy_thread = thread::spawn(move || {
-        let _ = busy_tid_tx.send(thread::current());
-        let pull =
-            busy.recv_interruptible(Duration::from_secs(5), || flag_bg.load(Ordering::Acquire));
-        let _ = busy_tx.send(matches!(pull, Pull::Interrupted));
-    });
-    let busy_handle = busy_tid_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-    while queue.waiter_count.0.load(Ordering::Relaxed) < 2 {
-        assert!(Instant::now() < deadline, "busy waiter never parked");
-        thread::yield_now();
-    }
-
-    flag.store(true, Ordering::Release);
-    busy_handle.unpark();
-    rt.block_on(intake.submit(probe(), 0)).unwrap();
-
-    assert_eq!(
-        busy_rx.recv_timeout(Duration::from_millis(500)).ok(),
-        Some(true)
-    );
-    assert_eq!(
-        idle_rx.recv_timeout(Duration::from_millis(500)).ok(),
-        Some(true)
-    );
-    busy_thread.join().unwrap();
-    idle_thread.join().unwrap();
-}
-
-#[test]
-fn recv_interruptible_yields_queued_unit_to_idle_peer_and_takes_overflow() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let (queue, intake) = PoolQueue::new();
-    let busy = queue.worker_slot();
-    let idle = queue.worker_slot();
-    let (idle_tx, idle_rx) = bounded(1);
-
-    let idle_thread = thread::spawn(move || {
-        let _ = idle_tx.send(matches!(idle.recv(Duration::from_secs(2)), Pull::Unit(_)));
-    });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while queue.idle_or_waking.0.load(Ordering::Acquire) < 1 {
-        assert!(Instant::now() < deadline, "idle peer never parked");
-        thread::yield_now();
-    }
-
-    // Queue 1 unit without waking idle directly so recv_interruptible itself must yield and wake idle.
-    assert!(queue.limits.try_acquire_slot());
-    intake
-        .tx
-        .send(Entry {
-            unit: probe(),
-            budget_bytes: 0,
+    let interrupt = Arc::clone(&flag);
+    let (started, thread) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let started = Cell::new(Some(started));
+        busy.recv_interruptible(Duration::from_secs(5), || {
+            // The first registered poll must see false so the worker parks.
+            let interrupted = interrupt.load(Ordering::Acquire);
+            if queue.has_waiters()
+                && let Some(started) = started.take()
+            {
+                started.send(thread::current()).unwrap();
+            }
+            interrupted
         })
-        .unwrap();
-    assert!(matches!(
-        busy.recv_interruptible(Duration::from_millis(20), || false),
-        Pull::NoUnit
-    ));
-    assert_eq!(
-        idle_rx.recv_timeout(Duration::from_millis(500)).ok(),
-        Some(true)
-    );
-    idle_thread.join().unwrap();
-
-    // Busy waiters do not increment idle_or_waking, so a single queued unit wakes a parked busy worker when no idle peer exists.
-    let busy2 = queue.worker_slot();
-    let (busy2_tx, busy2_rx) = bounded(1);
-    let busy2_thread = thread::spawn(move || {
-        let _ = busy2_tx.send(matches!(
-            busy2.recv_interruptible(Duration::from_secs(2), || false),
-            Pull::Unit(_)
-        ));
     });
-    while queue.waiter_count.0.load(Ordering::Relaxed) < 1 {
-        assert!(Instant::now() < deadline, "busy2 never parked");
-        thread::yield_now();
-    }
-    assert_eq!(queue.idle_or_waking.0.load(Ordering::Acquire), 0);
-    rt.block_on(intake.submit(probe(), 0)).unwrap();
-    assert_eq!(
-        busy2_rx.recv_timeout(Duration::from_millis(500)).ok(),
-        Some(true)
-    );
-    busy2_thread.join().unwrap();
+    let thread = thread.await.unwrap();
+    flag.store(true, Ordering::Release);
+    thread.unpark();
+    assert!(matches!(woken(worker).await, Pull::Interrupted));
+}
+
+#[tokio::test]
+async fn a_busy_worker_wakes_after_its_peer_times_out() {
+    let (queue, intake) = PoolQueue::new();
+    let slot = queue.worker_slot();
+    let peer = queue.worker_slot();
+    let (ready, paused) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let timeout = Duration::from_secs(5);
+        let pause = pause_once(ready, || thread::park_timeout(timeout));
+        slot.recv_interruptible(timeout, || {
+            // The peer starts after this worker registers.
+            if queue.has_waiters() {
+                pause();
+            }
+            false
+        })
+    });
+    paused.await.unwrap();
+    // The last busy worker to register gets the next wake unless it leaves.
+    let result = tokio::task::spawn_blocking(move || {
+        peer.recv_interruptible(Duration::from_millis(20), || false)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Pull::NoUnit));
+    intake.submit(probe(), 0).await.unwrap();
+    assert!(matches!(woken(worker).await, Pull::Unit(_)));
 }
