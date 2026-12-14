@@ -153,91 +153,79 @@ fn a_failed_boot_exits_only_before_the_pool_serves() {
     }
 }
 
-fn text(boot: &OpcacheBoot) -> String {
-    match boot {
-        OpcacheBoot::Run => "run".to_owned(),
-        OpcacheBoot::LeaveAtFirstPull => "leave at the first pull".to_owned(),
-        OpcacheBoot::Wait { seen } => format!("wait until last_restart_time is not {seen}"),
-    }
-}
-
 #[test]
 fn opcache_boot_follows_the_opcache_state() {
     struct Case {
         name: &'static str,
-        state: c_int,
-        last_restart: zend_long,
+        state: Option<OpcacheState>,
         previous_end: Option<zend_long>,
         want: OpcacheBoot,
     }
+    let status = |flags, last_restart| {
+        Some(OpcacheState {
+            flags,
+            last_restart,
+        })
+    };
     let cases = [
         Case {
             name: "no OPcache",
-            state: -1,
-            last_restart: 0,
+            state: None,
             previous_end: None,
             want: OpcacheBoot::Run,
         },
         Case {
             name: "OPcache on",
-            state: 1,
-            last_restart: 7,
+            state: status(OPCACHE_ON, 7),
             previous_end: Some(7),
             want: OpcacheBoot::Run,
         },
         Case {
             name: "on, and a restart is pending",
-            state: 1 | 2,
-            last_restart: 7,
+            state: status(OPCACHE_ON | OPCACHE_PENDING, 7),
             previous_end: Some(7),
             want: OpcacheBoot::LeaveAtFirstPull,
         },
         Case {
             name: "off, and a restart is pending",
-            state: 2,
-            last_restart: 7,
+            state: status(OPCACHE_PENDING, 7),
             previous_end: Some(7),
             want: OpcacheBoot::Wait { seen: 7 },
         },
         Case {
             name: "off, a restart is pending, first app instance of a process",
-            state: 2,
-            last_restart: 7,
+            state: status(OPCACHE_PENDING, 7),
             previous_end: None,
             want: OpcacheBoot::Wait { seen: 7 },
         },
         Case {
             name: "off, and a restart runs now",
-            state: 4,
-            last_restart: 7,
+            state: status(OPCACHE_RESTARTING, 7),
             previous_end: Some(7),
             want: OpcacheBoot::Wait { seen: 7 },
         },
         Case {
             name: "off, and a restart ran after the previous app instance",
-            state: 0,
-            last_restart: 8,
+            state: status(0, 8),
             previous_end: Some(7),
             want: OpcacheBoot::Wait { seen: 7 },
         },
         Case {
             name: "off, and no restart ran after the previous app instance",
-            state: 0,
-            last_restart: 7,
+            state: status(0, 7),
             previous_end: Some(7),
             want: OpcacheBoot::Run,
         },
         Case {
             name: "off with no sign of a restart, first app instance of a process",
-            state: 0,
-            last_restart: 7,
+            state: status(0, 7),
             previous_end: None,
             want: OpcacheBoot::Run,
         },
     ];
     for case in cases {
-        let got = opcache_boot(case.state, case.last_restart, case.previous_end);
-        assert_eq!(text(&got), text(&case.want), "{}", case.name);
+        let got = opcache_boot(case.state, case.previous_end);
+        assert_eq!(got, case.want, "{}", case.name);
     }
 }
 
