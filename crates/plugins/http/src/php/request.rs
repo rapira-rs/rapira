@@ -100,17 +100,17 @@ unsafe fn emit_headers<'a>(
     }
 }
 
-/// Emits request headers grouped by lowercase field name in first-occurrence order.
+/// Keep the wire order of the values for each field.
 unsafe fn emit_request_headers(keys: &HeaderKeys, dst: *mut zval, headers: &HeaderMap) {
     unsafe {
         rapira_array_init(dst, headers.keys_len() as u32);
-        // http 1.5.0 groups values by identical HeaderName reference in first-insertion order.
-        // https://docs.rs/http/1.5.0/src/http/header/map.rs.html#2323-2356
+        // http 1.6.0 groups values by identical HeaderName reference in entry order.
+        // https://docs.rs/http/1.6.0/src/http/header/map.rs.html#2471-2503
         let mut fields = headers.iter().peekable();
         while let Some((name, first)) = fields.next() {
             let rest = std::iter::from_fn(|| {
                 fields
-                    .next_if(|&(n, _)| std::ptr::eq(n, name))
+                    .next_if(|&(key, _)| std::ptr::eq(key, name))
                     .map(|(_, v)| v)
             });
             let values = std::iter::once(first)

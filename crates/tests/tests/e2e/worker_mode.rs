@@ -376,6 +376,19 @@ fn server_keys_keep_order_and_mangling() -> anyhow::Result<()> {
             values: &[("HTTP_COOKIE", "a=1; b=2"), ("HTTP_X_REP", "1, 2")],
         },
         Case {
+            name: "filtered fields keep the other fields in wire order",
+            content_type: None,
+            headers: &[
+                ("x_1", "skip"),
+                ("x_2", "skip"),
+                ("x-a", "one"),
+                ("x-b", "two"),
+                ("x_3", "skip"),
+            ],
+            keys: &["CONTENT_LENGTH", "HTTP_HOST", "HTTP_X_A", "HTTP_X_B"],
+            values: &[("HTTP_X_A", "one"), ("HTTP_X_B", "two")],
+        },
+        Case {
             name: "every optional key in its place",
             content_type: Some("text/plain"),
             headers: &[

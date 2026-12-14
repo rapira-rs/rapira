@@ -11,7 +11,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{Extensions, HeaderMap, Method, Request as HttpRequest, StatusCode, Uri, Version};
 use http_body::Body;
 use http_body_util::BodyExt;
@@ -94,17 +94,23 @@ fn is_safe_field_name(name: &str) -> bool {
 
 /// Drops request headers whose names could alias a CGI `HTTP_*` variable.
 pub fn drop_unsafe_field_names(headers: &mut HeaderMap) {
-    if headers.keys().all(|k| is_safe_field_name(k.as_str())) {
+    if headers.keys().all(|name| is_safe_field_name(name.as_str())) {
         return;
     }
-    let bad: Vec<HeaderName> = headers
-        .keys()
-        .filter(|k| !is_safe_field_name(k.as_str()))
-        .cloned()
-        .collect();
-    for key in bad {
-        headers.remove(&key);
-    }
+
+    // Removal can move the last field into an earlier position in $_SERVER.
+    // https://docs.rs/http/1.6.0/src/http/header/map.rs.html#1760-1766
+    let fields = std::mem::take(headers);
+    headers.reserve(fields.keys_len() - 1);
+    let mut keep = false;
+    headers.extend(fields.into_iter().filter(|(name, _)| {
+        // A repeated value has no name. It belongs to the preceding field.
+        // https://docs.rs/http/1.6.0/src/http/header/map.rs.html#2151-2153
+        if let Some(name) = name {
+            keep = is_safe_field_name(name.as_str());
+        }
+        keep
+    }));
 }
 
 /// Validates Host and Content-Length before middleware or body reads, and extracts authority and declared length.
@@ -122,10 +128,7 @@ pub fn check_request(
     let uri_authority = parts.uri.authority().map(|a| a.as_str().as_bytes());
 
     let authority = match host_bytes {
-        Some(b"") if parts.version == Version::HTTP_11 => {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        None if parts.version == Version::HTTP_11 => {
+        Some(b"") | None if parts.version == Version::HTTP_11 => {
             return Err(StatusCode::BAD_REQUEST);
         }
         Some(b) if !b.is_empty() => Authority::HostHeader,
