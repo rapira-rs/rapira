@@ -1,7 +1,6 @@
 use bytes::{Buf, Bytes};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName};
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -55,6 +54,14 @@ impl ChunkParts {
             Self::Empty => &[],
             Self::Single(one) => one.as_slice(),
             Self::Many(many) => many.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [Bytes] {
+        match self {
+            Self::Empty => &mut [],
+            Self::Single(one) => one,
+            Self::Many(parts) => parts,
         }
     }
 }
@@ -158,13 +165,8 @@ impl From<Chunks> for CgiBody {
 impl CgiBody {
     fn share(&mut self) -> &Arc<BodyData> {
         self.shared.get_or_insert_with(|| {
-            let source = match std::mem::take(&mut self.source) {
-                ChunkParts::Empty => VecDeque::new(),
-                ChunkParts::Single(one) => VecDeque::from(one),
-                ChunkParts::Many(many) => VecDeque::from(many),
-            };
             Arc::new(BodyData::Input(Mutex::new(InputBuffer {
-                source,
+                parts: std::mem::take(&mut self.source),
                 ..InputBuffer::default()
             })))
         })
@@ -178,10 +180,10 @@ impl CgiBody {
                 parts: std::mem::take(&mut self.source),
                 len: self.len,
             },
-            Some(BodyData::Input(input)) => {
-                let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
-                Chunks::new(std::mem::take(input.split_unread_tail()).into())
-            }
+            Some(BodyData::Input(input)) => input
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_unread(),
             Some(BodyData::Fixed(_)) => Chunks::default(),
         };
         self.shared = Some(Arc::new(BodyData::Fixed(body)));
@@ -197,9 +199,8 @@ impl CgiBody {
             // After a size warning the handler sees only the current buffer.
             // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/main/php_variables.c#L439-L450
             (BodyStream::Form, BodyData::Input(input)) => {
-                let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
-                input.split_unread_tail();
-                Arc::new(BodyData::Fixed(Chunks::new(input.parts.clone())))
+                let input = input.lock().unwrap_or_else(|e| e.into_inner());
+                Arc::new(BodyData::Fixed(input.snapshot()))
             }
             _ => Arc::clone(data),
         };
@@ -232,21 +233,70 @@ enum BodyData {
 // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/ext/standard/php_fopen_wrapper.c#L74-L102
 #[derive(Default)]
 struct InputBuffer {
-    source: VecDeque<Bytes>,
+    parts: ChunkParts,
+    /// The first unread frame. Earlier slots hold buffered bytes or are empty
+    /// if the multipart parser consumed them.
+    next: usize,
     consumed: usize,
     buffered: usize,
-    parts: Vec<Bytes>,
-    /// Only a parser needs to split the last part at the read position.
+    /// Unread bytes in the last buffered frame.
     unbuffered_tail: usize,
+    /// A parser can consume the tail without growing the list of frames.
+    pending: Bytes,
 }
 
 impl InputBuffer {
+    // A warning leaves the transport intact. Trim only the copy for the form handler.
+    fn snapshot(&self) -> Chunks {
+        let mut parts = match &self.parts.as_slice()[..self.next] {
+            [] => return Chunks::default(),
+            [part] => ChunkParts::Single([part.clone()]),
+            parts => ChunkParts::Many(parts.to_vec()),
+        };
+        if let Some(last) = parts.as_mut_slice().last_mut() {
+            last.truncate(last.len() - self.unbuffered_tail);
+        }
+        Chunks {
+            parts,
+            len: self.buffered,
+        }
+    }
+
+    fn take_unread(&mut self) -> Chunks {
+        self.split_unread_tail();
+        if self.next == self.parts.as_slice().len() {
+            return Chunks::single(std::mem::take(&mut self.pending));
+        }
+        let buffered = self.snapshot().parts;
+        let mut source = std::mem::replace(&mut self.parts, buffered);
+        let prefix = &mut source.as_mut_slice()[..self.next];
+        prefix.fill(Bytes::new());
+        if let Some(last) = prefix.last_mut() {
+            *last = std::mem::take(&mut self.pending);
+        }
+        match source {
+            ChunkParts::Empty => Chunks::default(),
+            ChunkParts::Single([one]) => Chunks::single(one),
+            ChunkParts::Many(parts) => Chunks::new(parts),
+        }
+    }
+
     fn fill(&mut self, count: usize) {
+        if !self.pending.is_empty() {
+            let unread = std::mem::take(&mut self.pending);
+            match &mut self.parts {
+                ChunkParts::Single([first]) => {
+                    self.parts = ChunkParts::Many(vec![std::mem::take(first), unread]);
+                }
+                ChunkParts::Many(parts) => parts.insert(self.next, unread),
+                ChunkParts::Empty => unreachable!("a partial read needs a frame"),
+            }
+        }
         while self.unbuffered_tail < count
-            && let Some(bytes) = self.source.pop_front()
+            && let Some(bytes) = self.parts.as_slice().get(self.next)
         {
             self.unbuffered_tail += bytes.len();
-            self.parts.push(bytes);
+            self.next += 1;
         }
         let take = count.min(self.unbuffered_tail);
         self.unbuffered_tail -= take;
@@ -254,28 +304,29 @@ impl InputBuffer {
         self.buffered += take;
     }
 
-    fn split_unread_tail(&mut self) -> &mut VecDeque<Bytes> {
-        if self.unbuffered_tail > 0
-            && let Some(last) = self.parts.last_mut()
-        {
-            self.source
-                .push_front(last.split_off(last.len() - self.unbuffered_tail));
-            self.unbuffered_tail = 0;
+    fn split_unread_tail(&mut self) {
+        if self.unbuffered_tail == 0 {
+            return;
         }
-        &mut self.source
+        let last = &mut self.parts.as_mut_slice()[self.next - 1];
+        self.pending = last.split_off(last.len() - self.unbuffered_tail);
+        self.unbuffered_tail = 0;
     }
 
     fn read_post(&mut self, dst: &mut [u8]) -> usize {
-        let source = self.split_unread_tail();
-        let mut copied = 0;
+        self.split_unread_tail();
+        let mut copied = self.pending.len().min(dst.len());
+        self.pending.copy_to_slice(&mut dst[..copied]);
         while copied < dst.len()
-            && let Some(part) = source.front_mut()
+            && let Some(part) = self.parts.as_mut_slice().get_mut(self.next)
         {
             let take = part.len().min(dst.len() - copied);
             part.copy_to_slice(&mut dst[copied..copied + take]);
             copied += take;
             if part.is_empty() {
-                source.pop_front();
+                // A retained input must release each frame that the parser consumes.
+                *part = Bytes::new();
+                self.next += 1;
             }
         }
         self.consumed += copied;
@@ -318,7 +369,7 @@ impl BodyCursor {
                 let count = dst
                     .len()
                     .min(input.buffered.saturating_sub(self.stream_offset));
-                self.chunk.read(&input.parts, &mut dst[..count])
+                self.chunk.read(input.parts.as_slice(), &mut dst[..count])
             }
         };
         self.stream_offset += bytes;
