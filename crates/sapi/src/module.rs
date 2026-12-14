@@ -74,7 +74,7 @@ pub(crate) fn build_sapi_module(cli: bool) -> sapi_module_struct {
         pretty_name: pretty_name.as_ptr() as *mut c_char,
         startup: None,
         shutdown: None,
-        // rapira_install_request_hooks sets activate and the POST reader after MINIT.
+        // rapira_install_request_hooks (module.c) sets activate, and default_post_reader (PHP < 8.7) or pre_request_init and read_post (PHP >= 8.7), after php_module_startup.
         activate: None,
         deactivate: None,
         ub_write: Some(rapira_ub_write),

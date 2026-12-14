@@ -9,6 +9,13 @@ $handler = static function (): void {
         echo json_encode([$first, $second, count($opened) > $before, array_keys(get_resources('stream')) === $opened]);
         return;
     }
+    if ($path === '/oversized') {
+        $before = count(get_resources('stream'));
+        $parsed = @request_parse_body(['post_max_size' => 1]);
+        $after = count(get_resources('stream'));
+        echo json_encode([$parsed, $after === $before, file_get_contents('php://input')]);
+        return;
+    }
     if ($path === '/read') {
         echo 'before ', strlen(file_get_contents('php://input')), "\n";
     }

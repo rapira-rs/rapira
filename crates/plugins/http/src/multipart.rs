@@ -7,16 +7,17 @@ use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use http::StatusCode;
-use memchr::{memchr, memchr2, memmem};
+use memchr::{memchr, memchr2, memchr3, memmem};
 
 /// The exchange removes the upload at finalization. Drop also covers a PHP bailout.
 pub struct SpooledFile {
@@ -218,12 +219,19 @@ impl Uploads {
                 continue;
             };
             let spool = Arc::new(lock);
+            let lock = Arc::downgrade(&spool);
+            // Both paths remove the directory under the exit lock. A forced
+            // exit waits for removal if normal cleanup has started.
             return Ok(Arc::new(Self {
                 limits,
-                lock: Arc::downgrade(&spool),
+                lock,
                 _cleanup: rapira_sapi::exit::register(move || {
                     if let Err(e) = spool.remove() {
-                        tracing::warn!(target: "rapira", "removing spool dir {}: {e}", spool.path.display());
+                        tracing::warn!(
+                            target: "rapira",
+                            "removing spool dir {}: {e}",
+                            spool.path.display()
+                        );
                     }
                 }),
             }));
@@ -260,14 +268,38 @@ impl LockedDir {
     fn remove(self: &Arc<Self>) -> io::Result<()> {
         self.next.fetch_or(CLOSED, Ordering::Acquire);
         // Each parser with a reservation can still add one directory and one file.
-        let mut retries = 2 * (Arc::strong_count(self) - 1);
-        while self.matches()? {
-            match fs::remove_dir_all(&self.path) {
-                Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty && retries > 0 => retries -= 1,
-                result => return result,
+        let retries = 2 * (Arc::strong_count(self) - 1);
+        self.remove_with_retries(retries)
+    }
+
+    fn remove_with_retries(&self, mut retries: usize) -> io::Result<()> {
+        loop {
+            match clear_dir(&self.file) {
+                Ok(()) => {}
+                Err(e) if is_dir_not_empty(&e) && retries > 0 => {
+                    retries -= 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if !self.matches()? {
+                return Ok(());
+            }
+            match fs::remove_dir(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    if matches!(self.matches(), Ok(false)) {
+                        return Ok(());
+                    }
+                    if is_dir_not_empty(&e) && retries > 0 {
+                        retries -= 1;
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
         }
-        Ok(())
     }
 
     fn matches(&self) -> io::Result<bool> {
@@ -277,6 +309,150 @@ impl LockedDir {
         };
         Ok(entry.is_dir() && self.ino == entry.ino() && self.dev == entry.dev())
     }
+}
+
+struct DirStream {
+    raw: NonNull<libc::DIR>,
+    fd: RawFd,
+}
+
+impl DirStream {
+    fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+        let raw_fd = fd.as_raw_fd();
+        // SAFETY: raw_fd is an open directory descriptor; fdopendir takes ownership on non-null return.
+        let raw = unsafe { libc::fdopendir(raw_fd) };
+        let Some(raw) = NonNull::new(raw) else {
+            return Err(io::Error::last_os_error());
+        };
+        // Transfer descriptor ownership to libc::closedir.
+        let _ = fd.into_raw_fd();
+        Ok(Self { raw, fd: raw_fd })
+    }
+
+    fn open_dup(file: &File) -> io::Result<Self> {
+        let dup: OwnedFd = file.try_clone()?.into();
+        let stream = Self::from_fd(dup)?;
+        // Reset the shared directory offset so retries read every entry.
+        // SAFETY: stream.raw is an open DIR stream owned by stream.
+        unsafe { libc::rewinddir(stream.raw.as_ptr()) };
+        Ok(stream)
+    }
+
+    fn open_child(parent_fd: RawFd, name: &CStr) -> io::Result<Self> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        loop {
+            // SAFETY: parent_fd is open and name is a NUL-terminated entry name.
+            let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+            if fd != -1 {
+                // SAFETY: A successful openat returns a new owned descriptor.
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                return Self::from_fd(owned);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        // SAFETY: self.raw is a live DIR stream owned by this guard.
+        unsafe {
+            libc::closedir(self.raw.as_ptr());
+        }
+    }
+}
+
+fn is_dir_not_empty(err: &io::Error) -> bool {
+    // POSIX allows either ENOTEMPTY or EEXIST when removing a non-empty directory.
+    matches!(
+        err.kind(),
+        ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
+    )
+}
+
+fn clear_errno() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: __errno_location returns the calling thread's errno pointer.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: __error returns the calling thread's errno pointer.
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+fn clear_dir(file: &File) -> io::Result<()> {
+    let mut stream = DirStream::open_dup(file)?;
+    clear_dir_stream(&mut stream)
+}
+
+fn clear_dir_stream(stream: &mut DirStream) -> io::Result<()> {
+    loop {
+        clear_errno();
+        // SAFETY: stream.raw is a live DIR stream accessed exclusively through &mut self.
+        let entry = unsafe { libc::readdir(stream.raw.as_ptr()) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(0) | None => Ok(()),
+                Some(_) => Err(err),
+            };
+        }
+        // SAFETY: readdir returned a valid dirent whose d_name is NUL-terminated.
+        // Project through raw pointers because the kernel allocation can be shorter than size_of::<libc::dirent>().
+        let name = unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast()) };
+        // SAFETY: entry is a valid dirent returned by readdir.
+        let d_type = unsafe { (*entry).d_type };
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        remove_child(stream.fd, name, d_type)?;
+    }
+}
+
+fn remove_child(parent_fd: RawFd, name: &CStr, d_type: u8) -> io::Result<()> {
+    if d_type == libc::DT_DIR || d_type == libc::DT_UNKNOWN {
+        return remove_child_dir(parent_fd, name);
+    }
+    match unlinkat_entry(parent_fd, name, 0) {
+        Ok(()) => Ok(()),
+        // Linux returns EISDIR and macOS returns EPERM when unlinking a directory without AT_REMOVEDIR.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EISDIR | libc::EPERM)) => {
+            remove_child_dir(parent_fd, name)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_child_dir(parent_fd: RawFd, name: &CStr) -> io::Result<()> {
+    let mut child = match DirStream::open_child(parent_fd, name) {
+        Ok(child) => child,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotADirectory || e.raw_os_error() == Some(libc::ELOOP) => {
+            return unlinkat_entry(parent_fd, name, 0);
+        }
+        Err(e) => return Err(e),
+    };
+    clear_dir_stream(&mut child)?;
+    drop(child);
+    unlinkat_entry(parent_fd, name, libc::AT_REMOVEDIR)
+}
+
+fn unlinkat_entry(parent_fd: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: parent_fd is open and name is a NUL-terminated entry name.
+    if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), flags) } == -1 {
+        let err = io::Error::last_os_error();
+        if err.kind() != ErrorKind::NotFound {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 fn lock_directory(path: &Path) -> io::Result<Option<LockedDir>> {
@@ -343,7 +519,7 @@ fn sweep_spool_dirs(base: &Path) {
         }
         let path = entry.path();
         let result = match lock_directory(&path) {
-            Ok(Some(_lock)) => fs::remove_dir_all(&path),
+            Ok(Some(lock)) => lock.remove_with_retries(0),
             Ok(None) => continue,
             Err(e) => Err(e),
         };
@@ -754,7 +930,7 @@ impl Parser {
             Sink::Field => {
                 let field = self.body.fields.last_mut().expect("open field");
                 let data = &mut self.body.arena.bytes;
-                if field.value.len() + bytes.len() <= self.uploads.limits.max_field_size {
+                if bytes.len() <= self.uploads.limits.max_field_size - field.value.len() {
                     data.extend_from_slice(bytes);
                     field.value.end = data.len();
                     return;
@@ -763,7 +939,7 @@ impl Parser {
             }
             Sink::File(out) => {
                 let file = self.body.files.last_mut().expect("open file part");
-                let status = if file.size + bytes.len() as u64 > self.uploads.limits.max_file_size {
+                let status = if bytes.len() as u64 > self.uploads.limits.max_file_size - file.size {
                     StatusCode::PAYLOAD_TOO_LARGE
                 } else if out.write_all(bytes).is_err() {
                     StatusCode::INTERNAL_SERVER_ERROR
@@ -853,7 +1029,7 @@ fn open_part(
             }
         } else if h.name.eq_ignore_ascii_case("content-type") {
             // Validate each line, but keep the original bytes for PHP.
-            if memchr2(b';', b'(', h.value).is_some() {
+            if memchr3(b';', b'(', b')', h.value).is_some() {
                 parameters(&without_comments(h.value)?)?;
             }
             media_type.get_or_insert(h.value);
@@ -926,12 +1102,12 @@ fn open_part(
 /// A MIME comment separates tokens. Parentheses inside a quoted value are data.
 /// https://www.rfc-editor.org/rfc/rfc2045#section-5.1
 fn without_comments(header: &[u8]) -> Result<Cow<'_, [u8]>, StatusCode> {
-    if !header.contains(&b'(') {
+    if memchr2(b'(', b')', header).is_none() {
         return Ok(Cow::Borrowed(header));
     }
     let mut out = Vec::new();
     let mut start = 0;
-    let mut depth = 0;
+    let mut depth = 0usize;
     let mut quoted = false;
     let mut bytes = header.iter().enumerate();
     while let Some((i, byte)) = bytes.next() {
@@ -947,8 +1123,11 @@ fn without_comments(header: &[u8]) -> Result<Cow<'_, [u8]>, StatusCode> {
                 }
                 depth += 1;
             }
-            b')' if depth > 0 => {
-                depth -= 1;
+            b')' if !quoted => {
+                let Some(next_depth) = depth.checked_sub(1) else {
+                    return Err(StatusCode::BAD_REQUEST);
+                };
+                depth = next_depth;
                 if depth == 0 {
                     start = i + 1;
                 }
@@ -956,7 +1135,7 @@ fn without_comments(header: &[u8]) -> Result<Cow<'_, [u8]>, StatusCode> {
             _ => {}
         }
     }
-    if depth != 0 {
+    if depth != 0 || quoted {
         return Err(StatusCode::BAD_REQUEST);
     }
     if start == 0 {
@@ -964,6 +1143,92 @@ fn without_comments(header: &[u8]) -> Result<Cow<'_, [u8]>, StatusCode> {
     }
     out.extend_from_slice(&header[start..]);
     Ok(Cow::Owned(out))
+}
+
+/// Character classes for parameter names (`1`) and unquoted values (`1` or `2`).
+/// RFC 9110 section 5.6.2 `tchar` (`1`) plus `obs-text` (`2`) for non-UTF-8 boundaries.
+/// https://www.rfc-editor.org/rfc/rfc9110#section-5.6.2
+const PARAM_CHAR: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let ch = b as u8;
+        if ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+        {
+            table[b] = 1;
+        } else if ch >= 0x80 {
+            table[b] = 2;
+        }
+        b += 1;
+    }
+    table
+};
+
+/// Tracks extension parameter names on the stack for common headers before moving to a set.
+enum SeenExtensions<'a> {
+    Empty,
+    One(&'a [u8]),
+    Inline { buf: [&'a [u8]; 8], len: usize },
+    Spilled(BTreeSet<Vec<u8>>),
+}
+
+impl<'a> SeenExtensions<'a> {
+    fn insert(&mut self, key: &'a [u8]) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(key);
+                true
+            }
+            Self::One(first) => {
+                if first.eq_ignore_ascii_case(key) {
+                    return false;
+                }
+                let mut buf = [&[][..]; 8];
+                buf[0] = *first;
+                buf[1] = key;
+                *self = Self::Inline { buf, len: 2 };
+                true
+            }
+            Self::Inline { buf, len } => {
+                if buf[..*len]
+                    .iter()
+                    .any(|prev| prev.eq_ignore_ascii_case(key))
+                {
+                    return false;
+                }
+                if *len < buf.len() {
+                    buf[*len] = key;
+                    *len += 1;
+                    return true;
+                }
+                let mut set: BTreeSet<Vec<u8>> = buf[..*len]
+                    .iter()
+                    .map(|prev| prev.to_ascii_lowercase())
+                    .collect();
+                set.insert(key.to_ascii_lowercase());
+                *self = Self::Spilled(set);
+                true
+            }
+            Self::Spilled(set) => set.insert(key.to_ascii_lowercase()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -981,7 +1246,7 @@ fn parameters(header: &[u8]) -> Result<Parameters<'_>, StatusCode> {
         return Ok(params);
     };
     let mut rest = &header[start..];
-    let mut extensions = BTreeSet::new();
+    let mut extensions = SeenExtensions::Empty;
     while let Some(next) = rest.strip_prefix(b";") {
         rest = next.trim_ascii_start();
         if rest.is_empty() || rest.starts_with(b";") {
@@ -989,7 +1254,7 @@ fn parameters(header: &[u8]) -> Result<Parameters<'_>, StatusCode> {
         }
         let eq = memchr2(b'=', b';', rest).ok_or(StatusCode::BAD_REQUEST)?;
         let key = rest[..eq].trim_ascii_end();
-        if rest[eq] != b'=' || key.is_empty() {
+        if rest[eq] != b'=' || key.is_empty() || !key.iter().all(|&b| PARAM_CHAR[b as usize] == 1) {
             return Err(StatusCode::BAD_REQUEST);
         }
         rest = rest[eq + 1..].trim_ascii_start();
@@ -1003,14 +1268,12 @@ fn parameters(header: &[u8]) -> Result<Parameters<'_>, StatusCode> {
             value
         } else {
             let end = memchr(b';', rest).unwrap_or(rest.len());
-            let mut value = &rest[..end];
+            let value = rest[..end].trim_ascii_end();
             rest = &rest[end..];
-            if key.eq_ignore_ascii_case(b"boundary")
-                && let Some(comma) = memchr(b',', value)
-            {
-                value = &value[..comma];
+            if value.is_empty() || !value.iter().all(|&b| PARAM_CHAR[b as usize] != 0) {
+                return Err(StatusCode::BAD_REQUEST);
             }
-            Cow::Borrowed(value.trim_ascii_end())
+            Cow::Borrowed(value)
         };
         let repeated = if key.eq_ignore_ascii_case(b"name") {
             params.name.replace(value).is_some()
@@ -1019,7 +1282,7 @@ fn parameters(header: &[u8]) -> Result<Parameters<'_>, StatusCode> {
         } else if key.eq_ignore_ascii_case(b"boundary") {
             params.boundary.replace(value).is_some()
         } else {
-            !extensions.insert(key.to_ascii_lowercase())
+            !extensions.insert(key)
         };
         if repeated {
             return Err(StatusCode::BAD_REQUEST);
@@ -1379,6 +1642,14 @@ mod tests {
                     ("content-type", &[b"text/plain (a; b); charset=\"utf-8\" (hint (a\\)b)); note=\"(a;b)\""]),
                 ],
             },
+            Case {
+                name: "part headers allow quoted parentheses, empty segments, and many extensions",
+                body: b"--B\r\ncontent-disposition: form-data; name=\"a(b)\"; ; p1=1; p2=2; p3=3; p4=4; p5=5; p6=6; p7=7; p8=8; p9=9; p10=10;\r\n\r\nv\r\n--B--",
+                want: &[(
+                    "content-disposition",
+                    &[b"form-data; name=\"a(b)\"; ; p1=1; p2=2; p3=3; p4=4; p5=5; p6=6; p7=7; p8=8; p9=9; p10=10;"],
+                )],
+            },
         ];
         for case in cases {
             let mut want = Vec::new();
@@ -1443,6 +1714,46 @@ mod tests {
                 body: b"--B\r\ncontent-disposition: form-data; name=x\r\ncontent-type: text/plain; charset=utf-8 (a\r\n\r\nv\r\n--B--",
             },
             Case {
+                name: "unquoted quote before commented duplicate name",
+                body: b"--B\r\ncontent-disposition: form-data; foo=a\"b; name=x; (c)NAME=y\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "unquoted quote before commented duplicate media parameter",
+                body: b"--B\r\ncontent-disposition: form-data; name=x\r\ncontent-type: text/plain; foo=a\"b; charset=utf-8; (c)CHARSET=ascii\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "unquoted quote before unclosed comment",
+                body: b"--B\r\ncontent-disposition: form-data; foo=a\"b; name=x; (unclosed=1\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "unmatched closing parenthesis in part media type",
+                body: b"--B\r\ncontent-disposition: form-data; name=x\r\ncontent-type: text/plain )\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "unmatched closing parenthesis after media parameter",
+                body: b"--B\r\ncontent-disposition: form-data; name=x\r\ncontent-type: text/plain; charset=utf-8)\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "comment splitting a parameter name",
+                body: b"--B\r\ncontent-disposition: form-data; name=x; na(c)me=y\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "unclosed quote in part disposition",
+                body: b"--B\r\ncontent-disposition: form-data; name=\"a\\\"\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "repeated extension parameter in inline buffer",
+                body: b"--B\r\ncontent-disposition: form-data; name=x; p1=1; p2=2; P2=0\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "repeated extension parameter beyond inline capacity",
+                body: b"--B\r\ncontent-disposition: form-data; name=x; p1=1; p2=2; p3=3; p4=4; p5=5; p6=6; p7=7; p8=8; p9=9; P1=0\r\n\r\nv\r\n--B--",
+            },
+            Case {
+                name: "repeated tenth extension parameter beyond inline capacity",
+                body: b"--B\r\ncontent-disposition: form-data; name=x; p1=1; p2=2; p3=3; p4=4; p5=5; p6=6; p7=7; p8=8; p9=9; P9=0\r\n\r\nv\r\n--B--",
+            },
+            Case {
                 name: "part without a header/body separator",
                 body: b"--B\r\nheaderwithoutseparator",
             },
@@ -1487,6 +1798,38 @@ mod tests {
             Case {
                 name: "repeated extension parameter around the boundary",
                 content_type: b"multipart/form-data; x=A; boundary=B; X=C",
+            },
+            Case {
+                name: "commented duplicate boundary",
+                content_type: b"multipart/form-data; boundary=B; (copy) BOUNDARY=C",
+            },
+            Case {
+                name: "comment after unquoted boundary",
+                content_type: b"multipart/form-data; boundary=B (comment)",
+            },
+            Case {
+                name: "comma-separated second boundary",
+                content_type: b"multipart/form-data; boundary=B, Boundary=C",
+            },
+            Case {
+                name: "comma-folded media type after boundary",
+                content_type: b"multipart/form-data; boundary=EVIL, text/plain",
+            },
+            Case {
+                name: "trailing bytes after quoted boundary",
+                content_type: br#"multipart/form-data; boundary="B"x"#,
+            },
+            Case {
+                name: "unclosed quoted boundary",
+                content_type: br#"multipart/form-data; boundary="B"#,
+            },
+            Case {
+                name: "missing equals sign after boundary",
+                content_type: b"multipart/form-data; boundary=B; filename",
+            },
+            Case {
+                name: "empty parameter name after boundary",
+                content_type: b"multipart/form-data; boundary=B; =x",
             },
         ];
         for case in cases {

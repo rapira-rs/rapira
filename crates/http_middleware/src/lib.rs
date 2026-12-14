@@ -218,7 +218,7 @@ impl MiddlewareChain {
         None
     }
 
-    /// Run response hooks from the inside out. Only compression can supply an encoder.
+    /// Run response hooks from inner to outer. Only one middleware can supply an encoder.
     pub fn run_response_head(
         &self,
         outer_depth: Option<usize>,

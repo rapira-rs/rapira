@@ -670,3 +670,15 @@ fn head_builder_handles_content_length_and_connection_fields() {
     );
     assert_eq!(write_head_core(&mut a.state, 200, empty_hdrs()), Verb::Ok);
 }
+
+#[test]
+fn complete_write_to_closed_receiver_discards_exchange() {
+    let mut a = state();
+    a.slot.close_receiver();
+    assert_eq!(
+        unsafe { write_body_core(&mut a.state, b"hi", true) },
+        Verb::Discarded
+    );
+    assert!(a.state.settled());
+    assert!(a.state.cancelled());
+}

@@ -573,6 +573,19 @@ fn shedding_a_call_returns_unavailable() {
 }
 
 #[test]
+fn end_on_closed_head_discards_stream_call() {
+    let (head, head_rx) = oneshot::channel();
+    let (parts, _parts_rx) = mpsc::channel(1);
+    let mut call = CallState::new(base_call(), Reply::Stream(StreamReply::new(head, parts)));
+    assert_eq!(call.begin(), Verb::Ok);
+    drop(head_rx);
+    // SAFETY: `commit` returns false on the closed head channel before `stream::send` runs.
+    unsafe { call.end() };
+    assert!(call.settled());
+    assert!(call.cancelled());
+}
+
+#[test]
 fn release_message_clears_request_bytes() {
     let (tx, _rx) = oneshot::channel();
     let mut call = base_call();

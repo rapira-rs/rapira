@@ -402,6 +402,12 @@ fn cancelled_multipart_unit_keeps_spool_until_drop_and_counts_once() -> anyhow::
 
     cancel_upload()?;
     signal(srv.pid(), libc::SIGQUIT);
+    assert!(
+        wait_log_contains(&srv, "drained cleanly; accept loop stopped", WAIT),
+        "http drain log missing\n{}",
+        diagnostics(&srv)
+    );
+    std::fs::write(srv.dir.join("http/read"), "")?;
     let log = srv.log_file();
     server_log::wait_app_record(&log, "after drain");
     slot_line(&srv, "handled=3 errors=2 recycles=0 ");

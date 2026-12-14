@@ -66,6 +66,8 @@ async fn a_full_intake_holds_body_bytes_only_for_accepted_units() {
         name: &'static str,
         during: During,
         result: Option<Result<(), Refused>>,
+        refused: u64,
+        failed_on_full_queue: u64,
     }
     const ACTION_DELAY: Duration = Duration::from_secs(1);
     let cases = [
@@ -73,16 +75,22 @@ async fn a_full_intake_holds_body_bytes_only_for_accepted_units() {
             name: "shed after the wait",
             during: During::Nothing,
             result: Some(Err(Refused::Saturated)),
+            refused: 1,
+            failed_on_full_queue: 1,
         },
         Case {
             name: "the client leaves during the wait",
             during: During::ClientLeaves,
             result: None,
+            refused: 0,
+            failed_on_full_queue: 1,
         },
         Case {
             name: "room frees during the wait",
             during: During::RoomFrees,
             result: Some(Ok(())),
+            refused: 0,
+            failed_on_full_queue: 0,
         },
     ];
     for case in cases {
@@ -104,6 +112,14 @@ async fn a_full_intake_holds_body_bytes_only_for_accepted_units() {
             }
         };
         assert_eq!(result, case.result, "{}", case.name);
+        let stats = queue.stats();
+        assert_eq!(stats.pending, INTAKE_SLOTS as u64, "{}: pending", case.name);
+        assert_eq!(stats.refused, case.refused, "{}: refused", case.name);
+        assert_eq!(
+            stats.failed_on_full_queue, case.failed_on_full_queue,
+            "{}: failed_on_full_queue",
+            case.name
+        );
         if matches!(case.during, During::RoomFrees) {
             assert_eq!(intake.submit(probe(), 1).await, Err(Refused::OverBudget));
         } else {
@@ -412,12 +428,41 @@ async fn a_busy_worker_wakes_after_its_peer_times_out() {
     });
     paused.await.unwrap();
     // The last busy worker to register gets the next wake unless it leaves.
-    let result = tokio::task::spawn_blocking(move || {
-        peer.recv_interruptible(Duration::from_millis(20), || false)
+    struct PeerWait {
+        pull: Pull,
+        waited: bool,
+        elapsed: Duration,
+    }
+    let peer_wait = Duration::from_millis(20);
+    let peer_out = tokio::task::spawn_blocking(move || {
+        let me = thread::current().id();
+        let registered = Cell::new(false);
+        let started = Instant::now();
+        let pull = peer.recv_interruptible(peer_wait, || {
+            if !registered.get() {
+                let waiters = peer.queue.waiters.0.lock().unwrap();
+                registered.set(waiters.busy.iter().any(|w| w.id() == me));
+            }
+            false
+        });
+        PeerWait {
+            pull,
+            waited: registered.get(),
+            elapsed: started.elapsed(),
+        }
     })
     .await
     .unwrap();
-    assert!(matches!(result, Pull::NoUnit));
+    assert!(matches!(peer_out.pull, Pull::NoUnit));
+    assert!(
+        peer_out.waited,
+        "peer must register as a busy waiter before timing out"
+    );
+    assert!(
+        peer_out.elapsed >= peer_wait,
+        "peer returned early: {:?}",
+        peer_out.elapsed
+    );
     intake.submit(probe(), 0).await.unwrap();
     assert!(matches!(woken(worker).await, Pull::Unit(_)));
 }

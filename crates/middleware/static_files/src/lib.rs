@@ -266,9 +266,9 @@ pub fn select(
         return Selection::Full;
     };
     // https://www.rfc-editor.org/rfc/rfc9110#section-13.1.5
-    if headers
-        .get(header::IF_RANGE)
-        .is_some_and(|v| Some(v) != strong_tag())
+    let mut if_range = headers.get_all(header::IF_RANGE).iter();
+    if let Some(value) = if_range.next()
+        && (if_range.next().is_some() || Some(value) != strong_tag())
     {
         return Selection::Full;
     }
@@ -280,27 +280,27 @@ pub fn select(
     if !unit.eq_ignore_ascii_case("bytes") {
         return Selection::Full;
     }
-    // Ignore empty list elements. https://www.rfc-editor.org/rfc/rfc9110#section-5.6.1.2
-    let mut specs = rest
+    // Ignore empty list elements and send only single ranges.
+    // https://www.rfc-editor.org/rfc/rfc9110#section-5.6.1.2
+    let mut count = 0usize;
+    let mut selected = None;
+    for spec in rest
         .split(',')
         .map(|s| s.trim_matches([' ', '\t']))
         .filter(|s| !s.is_empty())
-        .peekable();
-    let Some(range) = specs.next().and_then(|s| byte_range(s, full.len)) else {
-        return Selection::Unsatisfiable;
-    };
-    // Ignore a valid list. This server sends only single ranges.
-    if specs.peek().is_some() {
-        return if specs.all(|s| byte_range(s, full.len).is_some()) {
-            Selection::Full
-        } else {
-            Selection::Unsatisfiable
+    {
+        let Some(range) = byte_range(spec, full.len) else {
+            return Selection::Unsatisfiable;
         };
+        count += 1;
+        if selected.is_none() && !range.is_empty() {
+            selected = Some(range);
+        }
     }
-    if range.is_empty() {
-        Selection::Unsatisfiable
-    } else {
-        Selection::Partial(range)
+    match (count, selected) {
+        (1, Some(range)) => Selection::Partial(range),
+        (2.., Some(_)) => Selection::Full,
+        _ => Selection::Unsatisfiable,
     }
 }
 
@@ -318,13 +318,19 @@ fn byte_range(spec: &str, size: u64) -> Option<Range<u64>> {
     let (first, last) = spec.split_once('-')?;
     if first.is_empty() {
         let suffix = decimal(last)?;
-        return (suffix != 0).then(|| size.saturating_sub(suffix)..size);
+        return Some(size.saturating_sub(suffix)..size);
     }
     let start = decimal(first)?;
     let end = if last.is_empty() {
         size
     } else {
-        decimal(last)?.saturating_add(1).min(size)
+        let end = decimal(last)?;
+        let first_norm = first.trim_start_matches('0');
+        let last_norm = last.trim_start_matches('0');
+        if (first_norm.len(), first_norm) > (last_norm.len(), last_norm) {
+            return None;
+        }
+        end.saturating_add(1).min(size)
     };
     Some(start..end)
 }
@@ -685,27 +691,179 @@ mod tests {
                 headers: &[("range", "bytes=-0")],
                 want: Selection::Unsatisfiable,
             },
+            Case {
+                name: "inverted byte range returns 416",
+                method: Method::GET,
+                headers: &[("range", "bytes=5-2")],
+                want: Selection::Unsatisfiable,
+            },
+            Case {
+                name: "valid multi-range list falls back to full response",
+                method: Method::GET,
+                headers: &[("range", "bytes=0-1, 3-4")],
+                want: Selection::Full,
+            },
+            Case {
+                name: "multi-range list with invalid trailing spec returns 416",
+                method: Method::GET,
+                headers: &[("range", "bytes=0-1, bad")],
+                want: Selection::Unsatisfiable,
+            },
+            Case {
+                name: "multi-range list with inverted spec returns 416",
+                method: Method::GET,
+                headers: &[("range", "bytes=0-1, 5-2")],
+                want: Selection::Unsatisfiable,
+            },
+            Case {
+                name: "multi-range list with overflowing inverted spec returns 416",
+                method: Method::GET,
+                headers: &[(
+                    "range",
+                    "bytes=0-1, 18446744073709551616-18446744073709551615",
+                )],
+                want: Selection::Unsatisfiable,
+            },
+            Case {
+                name: "multi-range list with zero suffix and satisfiable range returns full",
+                method: Method::GET,
+                headers: &[("range", "bytes=0-1, -0")],
+                want: Selection::Full,
+            },
+            Case {
+                name: "multi-range list with all out-of-bounds ranges returns 416",
+                method: Method::GET,
+                headers: &[("range", "bytes=100-200, 300-400")],
+                want: Selection::Unsatisfiable,
+            },
+            Case {
+                name: "repeated Range headers are ignored",
+                method: Method::GET,
+                headers: &[("range", "bytes=0-3"), ("range", "bytes=4-5")],
+                want: Selection::Full,
+            },
+            Case {
+                name: "repeated If-Range headers fall back to full response",
+                method: Method::GET,
+                headers: &[
+                    ("if-range", "\"v1\""),
+                    ("if-range", "\"stale\""),
+                    ("range", "bytes=0-3"),
+                ],
+                want: Selection::Full,
+            },
         ];
         for case in cases {
-            let mut headers = HeaderMap::new();
-            for &(name, value) in case.headers {
-                headers.append(
-                    http::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-                    HeaderValue::from_str(value).unwrap(),
-                );
-            }
+            let headers = header_map(case.headers);
             let got = select(&case.method, &headers, Some(&tag), modified, &full, None);
-            match (got, case.want) {
-                (Selection::Partial(got), Selection::Partial(want)) => {
-                    assert_eq!(got, want, "{}", case.name)
-                }
-                (got, want) => assert_eq!(
-                    std::mem::discriminant(&got),
-                    std::mem::discriminant(&want),
-                    "{}",
-                    case.name
-                ),
-            }
+            assert_selection(got, case.want, case.name);
+        }
+    }
+
+    fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for &(name, value) in pairs {
+            headers.append(
+                http::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn assert_selection(got: Selection, want: Selection, name: &str) {
+        match (got, want) {
+            (Selection::Partial(got), Selection::Partial(want)) => assert_eq!(got, want, "{name}"),
+            (got, want) => assert_eq!(
+                std::mem::discriminant(&got),
+                std::mem::discriminant(&want),
+                "{name}"
+            ),
+        }
+    }
+
+    #[test]
+    fn select_checks_representation_length_and_coding() {
+        use rapira_http_middleware::coding::Encoding;
+
+        struct Case {
+            name: &'static str,
+            content_type: &'static str,
+            len: u64,
+            negotiated: Option<NegotiatedEncoding>,
+            headers: &'static [(&'static str, &'static str)],
+            want: Selection,
+        }
+        let gzip = Some(NegotiatedEncoding {
+            encoding: Encoding::Gzip,
+            min_size: 64,
+        });
+        let tag = HeaderValue::from_static("\"v1\"");
+        let cases = [
+            Case {
+                name: "multi-range on empty file returns 416",
+                content_type: "text/plain",
+                len: 0,
+                negotiated: None,
+                headers: &[("range", "bytes=0-1, 2-3")],
+                want: Selection::Unsatisfiable,
+            },
+            Case {
+                name: "compressible file rejects identity If-Match when coding is negotiated",
+                content_type: "text/plain",
+                len: 100,
+                negotiated: gzip,
+                headers: &[("if-match", "\"v1\"")],
+                want: Selection::PreconditionFailed,
+            },
+            Case {
+                name: "compressible file falls back to full on identity If-Range when coding is negotiated",
+                content_type: "text/plain",
+                len: 100,
+                negotiated: gzip,
+                headers: &[("if-range", "\"v1\""), ("range", "bytes=0-3")],
+                want: Selection::Full,
+            },
+            Case {
+                name: "incompressible file keeps strong tag with negotiated coding",
+                content_type: "image/png",
+                len: 100,
+                negotiated: gzip,
+                headers: &[
+                    ("if-match", "\"v1\""),
+                    ("if-range", "\"v1\""),
+                    ("range", "bytes=0-3"),
+                ],
+                want: Selection::Partial(0..4),
+            },
+            Case {
+                name: "file below min_size keeps strong tag with negotiated coding",
+                content_type: "text/plain",
+                len: 32,
+                negotiated: gzip,
+                headers: &[
+                    ("if-match", "\"v1\""),
+                    ("if-range", "\"v1\""),
+                    ("range", "bytes=0-3"),
+                ],
+                want: Selection::Partial(0..4),
+            },
+        ];
+        for case in cases {
+            let full = RepresentationMeta {
+                content_type: HeaderValue::from_static(case.content_type),
+                len: case.len,
+            };
+            let headers = header_map(case.headers);
+            let got = select(
+                &Method::GET,
+                &headers,
+                Some(&tag),
+                None,
+                &full,
+                case.negotiated.as_ref(),
+            );
+            assert_selection(got, case.want, case.name);
         }
     }
 }

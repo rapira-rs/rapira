@@ -83,7 +83,29 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     }
     match get {
         Selection::PreconditionFailed => assert!(matches!(head, Selection::PreconditionFailed)),
-        Selection::NotModified => assert!(matches!(head, Selection::NotModified)),
+        Selection::NotModified => {
+            assert!(matches!(head, Selection::NotModified));
+            let mut not_modified = ResponseHead::new(304);
+            not_modified.headers.insert(header::ETAG, tag.clone());
+            let mut ext = req.extensions.clone();
+            ext.insert(full.clone());
+            assert!(
+                compress
+                    .on_response_head(false, &ext, &mut not_modified)
+                    .is_none()
+            );
+            assert!(!not_modified.headers.contains_key(header::CONTENT_ENCODING));
+            assert_eq!(
+                not_modified.headers.contains_key(header::VARY),
+                size >= 1024
+            );
+            let want_tag = if coded {
+                HeaderValue::from_static("W/\"asset\"")
+            } else {
+                tag.clone()
+            };
+            assert_eq!(not_modified.headers.get(header::ETAG), Some(&want_tag));
+        }
         _ => assert!(matches!(head, Selection::Full)),
     }
     if let Selection::Partial(range) = &get {
@@ -112,9 +134,12 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         assert!(!partial.headers.contains_key(header::CONTENT_ENCODING));
         assert_eq!(partial.headers.contains_key(header::VARY), size >= 1024);
     }
-    let can_resume = headers
-        .get(header::IF_RANGE)
-        .is_none_or(|v| !coded && v == tag);
+    let mut if_range = headers.get_all(header::IF_RANGE).iter();
+    let can_resume = match (if_range.next(), if_range.next()) {
+        (None, _) => true,
+        (Some(v), None) => !coded && v == tag,
+        (Some(_), Some(_)) => false,
+    };
     if !can_resume {
         assert!(!matches!(
             get,
@@ -145,23 +170,47 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         assert!(matches!(get, Selection::Full));
     }
     if !matches!(get, Selection::PreconditionFailed | Selection::NotModified)
-        && size > 0
         && can_resume
         && headers.get_all(header::RANGE).iter().count() == 1
         && let Some(spec) = headers.get(header::RANGE)
+        && let Ok(spec_str) = spec.to_str()
+        && let Some((unit, rest)) = spec_str.split_once('=')
+        && unit.eq_ignore_ascii_case("bytes")
     {
-        match spec.as_bytes() {
-            b"bytes=-99999" | b"bytes=-00099999" => {
-                assert!(matches!(&get, Selection::Partial(r) if *r == (0..size)))
+        let items = rest
+            .split(',')
+            .map(|s| s.trim_matches([' ', '\t']))
+            .filter(|s| !s.is_empty())
+            .count();
+        if size == 0 {
+            assert!(matches!(get, Selection::Unsatisfiable));
+        } else {
+            match &get {
+                Selection::Partial(_) => assert_eq!(items, 1),
+                Selection::Full => assert!(items >= 2),
+                Selection::Unsatisfiable => {}
+                _ => unreachable!(),
             }
-            b"bytes=0001-0002" | b"bytes=, 1-2,," => {
-                assert!(matches!(&get, Selection::Partial(r) if *r == (1..3)))
+            match spec.as_bytes() {
+                b"bytes=-99999" | b"bytes=-00099999" => {
+                    assert!(matches!(&get, Selection::Partial(r) if *r == (0..size)))
+                }
+                b"bytes=0001-0002" | b"bytes=, 1-2,," => {
+                    assert!(matches!(&get, Selection::Partial(r) if *r == (1..3)))
+                }
+                b"bytes=0002-18446744073709551616" => {
+                    assert!(matches!(&get, Selection::Partial(r) if *r == (2..size)))
+                }
+                b"bytes=0-1,-0" | b"bytes=0-1,4-6" => assert!(matches!(get, Selection::Full)),
+                b"bytes=+1-3"
+                | b"bytes=-0000"
+                | b"bytes=0-1,5-2"
+                | b"bytes=0-1,18446744073709551616-18446744073709551615"
+                | b"bytes=10000-20000,30000-40000" => {
+                    assert!(matches!(get, Selection::Unsatisfiable))
+                }
+                _ => {}
             }
-            b"bytes=0002-18446744073709551616" => {
-                assert!(matches!(&get, Selection::Partial(r) if *r == (2..size)))
-            }
-            b"bytes=+1-3" | b"bytes=-0000" => assert!(matches!(get, Selection::Unsatisfiable)),
-            _ => {}
         }
     }
     // Without a modification time, neither date condition can select a status.

@@ -53,6 +53,18 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     };
     // A boundary has 1 or more characters, as in php-src.
     assert!(!b.is_empty(), "empty boundary");
+    for suffix in [
+        b"; (copy) BOUNDARY=x".as_slice(),
+        b", Boundary=x".as_slice(),
+    ] {
+        let invalid = [content_type, suffix].concat();
+        assert_eq!(
+            boundary(&invalid),
+            Err(StatusCode::BAD_REQUEST),
+            "invalid boundary accepted: {}",
+            invalid.escape_ascii()
+        );
+    }
     if body.is_empty() {
         return;
     }
