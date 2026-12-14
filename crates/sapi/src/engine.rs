@@ -347,7 +347,7 @@ impl Engine {
         crate::reload::check_opcache(cfg.opcache_workers)?;
         // SAFETY: MINIT is complete and no worker can read the hooks yet.
         unsafe {
-            rapira_register_post_reader();
+            rapira_install_request_hooks();
             zend_accel_schedule_restart_hook = Some(crate::worker::opcache_restart_scheduled);
         }
         crate::env::install();

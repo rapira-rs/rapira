@@ -50,8 +50,7 @@ unsafe extern "C" {
     // Holds the shutdown functions of the boot until the cycle ends (module.c).
     pub(crate) fn rapira_stash_boot_shutdown_functions();
     pub(crate) fn rapira_request_activate() -> c_int;
-    // Registers the default post reader and the activate hook that give PHP the buffered body. It runs after MINIT (module.c).
-    pub(crate) fn rapira_register_post_reader();
+    pub(crate) fn rapira_install_request_hooks();
     pub(crate) fn rapira_request_shutdown() -> c_int;
     // rapira_receive_untimed disarms the execution timer while the app waits in receive(). rapira_receive_timed arms it again with the captured per-cycle budget when the host hands out a unit, and rapira_extend_timeout refreshes the live budget on multi-unit progress (module.c).
     pub(crate) fn rapira_receive_untimed();
