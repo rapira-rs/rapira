@@ -251,7 +251,7 @@ impl<'a> GlobWalker<'a> {
         }
     }
 
-    fn visit_child(&mut self, child: &'a DirEntry, rest: &[&str], hops: usize) {
+    fn visit_child(&mut self, child: &'a DirEntry, rest: &[&str], mut hops: usize) {
         if !self.consume_visit() {
             return;
         }
@@ -266,8 +266,7 @@ impl<'a> GlobWalker<'a> {
                     self.canon_buf.push_str(&child.name);
                     let lookup = self
                         .vfs
-                        .lookup_with_hops(&self.canon_buf, None, true, hops)
-                        .0;
+                        .lookup_with_hops(&self.canon_buf, None, true, &mut hops);
                     self.canon_buf.truncate(saved_canon);
                     matches!(
                         lookup,
@@ -310,21 +309,20 @@ impl<'a> GlobWalker<'a> {
             let saved_canon = self.canon_buf.len();
             self.canon_buf.push('/');
             self.canon_buf.push_str(&child.name);
-            let lookup = self.vfs.lookup_with_hops(&self.canon_buf, None, true, hops);
+            let lookup = self
+                .vfs
+                .lookup_with_hops(&self.canon_buf, None, true, &mut hops);
             self.canon_buf.truncate(saved_canon);
             match lookup {
-                (
-                    VfsLookup::Found {
-                        canonical: target_canon,
-                        node: VfsNode::Dir { .. },
-                    },
-                    next_hops,
-                ) => {
+                VfsLookup::Found {
+                    canonical: target_canon,
+                    node: VfsNode::Dir { .. },
+                } => {
                     let prev_canon =
                         std::mem::replace(&mut self.canon_buf, target_canon.to_string());
                     let saved_display = self.display_buf.len();
                     push_display(&mut self.display_buf, &child.name);
-                    self.walk(rest, next_hops);
+                    self.walk(rest, hops);
                     self.display_buf.truncate(saved_display);
                     self.canon_buf = prev_canon;
                 }
