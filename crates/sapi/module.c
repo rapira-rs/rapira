@@ -896,6 +896,8 @@ void rapira_process_shutdown(void) {
     }
     php_module_shutdown();
     rapira_orig_error_cb = NULL;
+    worker_modules[0] = NULL;
+    worker_modules[1] = NULL;
     sapi_shutdown();
     tsrm_shutdown();
 }
