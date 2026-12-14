@@ -88,6 +88,18 @@ fn post_temp_streams_do_not_accumulate() -> anyhow::Result<()> {
         first, fourth,
         "stream resources must not accumulate across POST requests"
     );
+
+    let mut teardown_req = post(b"x=1".to_vec());
+    *teardown_req.uri_mut() = "/teardown".parse()?;
+    for _ in 0..3 {
+        let StatusBody { status, .. } = drain(submit(srv.addr, teardown_req.clone())?);
+        assert_eq!(status, 500);
+    }
+    let after_teardown = send(&srv)?;
+    assert_eq!(
+        first, after_teardown,
+        "teardown destructors must not leak or corrupt request body streams"
+    );
     Ok(())
 }
 

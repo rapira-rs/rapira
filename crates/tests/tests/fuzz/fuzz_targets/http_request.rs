@@ -18,10 +18,14 @@ use rapira_otel::opentelemetry::trace::{
     SpanBuilder, SpanKind, TraceContextExt as _, Tracer as _, TracerProvider as _,
 };
 use rapira_otel::opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
-use rapira_sapi::types::{BodyStream, CgiBody, Chunks, Request};
+use rapira_sapi::types::{BodyView, CgiBody, Chunks, Request};
 
 const MAX_BODY: usize = 1024;
 const SERVER: &str = "127.0.0.1:8000";
+// POSIX whence constants for BodyCursor::seek.
+const SEEK_SET: i32 = 0;
+const SEEK_CUR: i32 = 1;
+const SEEK_END: i32 = 2;
 
 static TRACER_ON: OnceLock<SdkTracer> = OnceLock::new();
 static TRACER_OFF: OnceLock<SdkTracer> = OnceLock::new();
@@ -138,20 +142,31 @@ fn check_input(request: Request, bytes: &[u8], flags: u8) {
     let mut body = CgiBody::from(request.body);
     let mut buf = [0; MAX_BODY];
     if !request.headers.contains_key(http::header::CONTENT_TYPE) {
-        let mut first = body.cursor(BodyStream::Raw);
-        let mut second = body.cursor(BodyStream::Raw);
+        let mut first = body.cursor(BodyView::Raw);
+        let mut second = body.cursor(BodyView::Raw);
         let head = bytes.len().min(usize::from(flags >> 6));
         assert_eq!(first.read(&mut buf[..head]), head);
         assert_eq!(&buf[..head], &bytes[..head]);
         drop(body);
+        assert_eq!(second.seek(-1, SEEK_SET), None);
+        let mid = bytes.len() / 2;
+        assert_eq!(second.seek(mid as i64, SEEK_SET), Some(mid as i64));
+        let read = second.read(&mut buf);
+        assert_eq!(&buf[..read], &bytes[mid..]);
+        assert_eq!(second.seek(-(bytes.len() as i64), SEEK_END), Some(0));
         let read = second.read(&mut buf);
         assert_eq!(&buf[..read], bytes);
+        if !bytes.is_empty() {
+            assert_eq!(second.seek(-1, SEEK_CUR), Some((bytes.len() - 1) as i64));
+            assert_eq!(second.read(&mut buf[..1]), 1);
+            assert_eq!(buf[0], *bytes.last().unwrap());
+        }
         let read = first.read(&mut buf);
         assert_eq!(&buf[..read], &bytes[head..]);
         return;
     }
 
-    let mut first = (flags & 16 != 0).then(|| body.cursor(BodyStream::Input));
+    let mut first = (flags & 16 != 0).then(|| body.cursor(BodyView::Input));
     let form = flags & 32 != 0;
     let head = if let Some(first) = &mut first {
         let head = bytes.len().min(1 + usize::from(flags >> 6));
@@ -159,6 +174,14 @@ fn check_input(request: Request, bytes: &[u8], flags: u8) {
             assert_eq!(first.read(std::slice::from_mut(dst)), 1);
         }
         assert_eq!(&buf[..head], &bytes[..head]);
+        // Seeking inside the buffered prefix moves the cursor without consuming more transport bytes.
+        assert_eq!(first.seek(-1, SEEK_SET), None);
+        let back = head / 2;
+        assert_eq!(first.seek(back as i64, SEEK_SET), Some(back as i64));
+        let reread = first.read(&mut buf[..head - back]);
+        assert_eq!(reread, head - back);
+        assert_eq!(&buf[..reread], &bytes[back..head]);
+        assert_eq!(first.seek(0, SEEK_END), Some(head as i64));
         head
     } else {
         0
@@ -167,12 +190,12 @@ fn check_input(request: Request, bytes: &[u8], flags: u8) {
     if form {
         if first.is_some() && flags & 64 != 0 {
             // A size warning leaves the current buffer for the POST handler.
-            let read = body.cursor(BodyStream::Form).read(&mut buf);
+            let read = body.cursor(BodyView::Form).read(&mut buf);
             assert_eq!(read, head);
             assert_eq!(&buf[..head], &bytes[..head]);
         }
         body.buffer_form();
-        let mut reader = body.cursor(BodyStream::Form);
+        let mut reader = body.cursor(BodyView::Form);
         assert_eq!(reader.read(&mut buf), parsed.len());
     } else {
         // The multipart parser can stop before it consumes the last part.
@@ -182,10 +205,10 @@ fn check_input(request: Request, bytes: &[u8], flags: u8) {
         assert_eq!(body.read_post(&mut buf[..parsed.len()]), parsed.len());
     }
     assert_eq!(&buf[..parsed.len()], parsed);
-    let mut second = body.cursor(BodyStream::Input);
+    let mut second = body.cursor(BodyView::Input);
     if form {
         body.buffer_form();
-        assert_eq!(body.cursor(BodyStream::Input).read(&mut buf), 0);
+        assert_eq!(body.cursor(BodyView::Input).read(&mut buf), 0);
     }
     drop(body);
 
@@ -200,6 +223,11 @@ fn check_input(request: Request, bytes: &[u8], flags: u8) {
         assert_eq!(read, head + tail.len());
         assert_eq!(&buf[..head], &bytes[..head]);
         assert_eq!(&buf[head..read], tail);
+        assert_eq!(second.seek(0, SEEK_SET), Some(0));
+        let reread = second.read(&mut buf);
+        assert_eq!(reread, head + tail.len());
+        assert_eq!(&buf[..head], &bytes[..head]);
+        assert_eq!(&buf[head..reread], tail);
         if let Some(mut first) = first {
             let read = first.read(&mut buf);
             assert_eq!(&buf[..read], tail);

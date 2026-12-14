@@ -162,15 +162,17 @@ fn php_child_processes_inherit_no_socket() {
     );
 }
 
-/// A listener must preserve an existing file or symlink at its configured path.
+/// A listener must preserve an existing file, symlink, or directory at its configured path without creating a lock file.
 #[test]
 fn unix_listener_refuses_non_socket_paths() -> anyhow::Result<()> {
     let dir = scratch_dir();
     let file = dir.join("data");
     let link = dir.join("link");
+    let subdir = dir.join("subdir");
     std::fs::write(&file, "keep")?;
     std::os::unix::fs::symlink(&file, &link)?;
-    for path in [&file, &link] {
+    std::fs::create_dir(&subdir)?;
+    for path in [&file, &link, &subdir] {
         let Exited { status, log } = Spawn::http(Mode::Dispatcher, fixture_path(ECHO))
             .http_listen(ListenAddr::Unix(path.clone()))
             .boot_failure();
@@ -178,6 +180,14 @@ fn unix_listener_refuses_non_socket_paths() -> anyhow::Result<()> {
         assert!(log.contains("not a socket"), "{log}");
         assert_eq!(std::fs::read_to_string(&file)?, "keep");
         assert_eq!(std::fs::read_link(&link)?, file);
+        assert!(subdir.is_dir());
+        let mut lock = path.as_os_str().to_owned();
+        lock.push(".rapira-lock");
+        assert!(
+            !Path::new(&lock).exists(),
+            "must not create lock file next to non-socket {}",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -209,6 +219,22 @@ fn unix_socket_file_mode_live_refusal_and_stale_reclaim() {
     wait_serving(&live, "http", 1);
     assert_eq!(mode(&sock), 0o666);
 
+    // The live listener keeps the lock held so a later starter fails without probing the socket.
+    let lock = dir.join("http.sock.rapira-lock");
+    let peer = std::fs::File::open(&lock).expect("open Unix startup lock");
+    assert!(
+        matches!(
+            peer.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ),
+        "live Unix listener must hold its lock"
+    );
+    drop(peer);
+
+    let Exited { status, log } = spawn().boot_failure();
+    assert!(!status.success(), "{status:?}\n{log}");
+    assert!(log.contains("already listening"), "{log}");
+
     assert_eq!(
         unix_get(&sock, "/").expect("GET / over the socket").status,
         200,
@@ -220,7 +246,6 @@ fn unix_socket_file_mode_live_refusal_and_stale_reclaim() {
     assert!(sock.exists(), "a stopped server leaves its socket file");
 
     // A replacement service account can read the lock but cannot write it.
-    let lock = dir.join("http.sock.rapira-lock");
     std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
     let next = spawn().spawn();
     assert_eq!(mode(&lock), 0o444);

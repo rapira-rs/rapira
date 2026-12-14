@@ -1152,7 +1152,7 @@ fn request_parse_body_worker() -> anyhow::Result<()> {
         method: Method,
         content_type: &'static str,
         body: Vec<u8>,
-        /// A line per field of $post, then a line per part of $files.
+        /// Expected response body for this case.
         expected: &'static str,
     }
     const MULTIPART: &str = "multipart/form-data; boundary=RAPIRA";
@@ -1258,6 +1258,14 @@ fn request_parse_body_worker() -> anyhow::Result<()> {
             expected: "before a\nfirst a\nafter 8195\nsecond a,b\n",
         },
         Case {
+            name: "a size warning before opening input installs no SAPI body",
+            path: "/oversized",
+            method: Method::PUT,
+            content_type: "application/x-www-form-urlencoded",
+            body: b"a=1".to_vec(),
+            expected: r#"[[[],[]],true,"a=1"]"#,
+        },
+        Case {
             name: "a rejected multipart body reports EOF on the read after the last byte",
             path: "/reject",
             method: Method::PUT,
@@ -1296,6 +1304,72 @@ fn request_parse_body_worker() -> anyhow::Result<()> {
             .headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static(case.content_type));
         *request.body_mut() = case.body;
+        let resp = drain_resp(submit(srv.addr, request)?);
+        let got = (resp.status(), resp.body_string());
+        if got != (200, case.expected.to_owned()) {
+            mismatches.push(format!("{}: got {got:?}", case.name));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+    Ok(())
+}
+
+/// With automatic POST reading enabled, an empty POST installs a SAPI body (needed by
+/// mbstring.encoding_translation and SoapServer), while an oversized POST leaves it null.
+#[test]
+fn post_empty_and_oversized_sapi_body_worker() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        method: Method,
+        content_type: &'static str,
+        body: &'static [u8],
+        expected: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "empty urlencoded POST installs the SAPI body before script start",
+            method: Method::POST,
+            content_type: "application/x-www-form-urlencoded",
+            body: b"",
+            expected: r#"["","",false,true]"#,
+        },
+        Case {
+            name: "empty text/xml POST installs the SAPI body before script start",
+            method: Method::POST,
+            content_type: "text/xml",
+            body: b"",
+            expected: r#"["","",false,true]"#,
+        },
+        Case {
+            name: "empty text/xml PUT installs the SAPI body on the first input open",
+            method: Method::PUT,
+            content_type: "text/xml",
+            body: b"",
+            expected: r#"["","",true,true]"#,
+        },
+        Case {
+            name: "oversized text/xml POST leaves the SAPI body unset until input opens",
+            method: Method::POST,
+            content_type: "text/xml",
+            body: b"0123456789x",
+            expected: r#"["0123456789x","0123456789x",true,true]"#,
+        },
+    ];
+
+    let shared = std::fs::read_to_string(fixture("ini/shared/php.ini"))?;
+    let srv = Spawn::http(Mode::Worker, fixture("ported_tests/parse-body-worker.php"))
+        .php_ini(&format!(
+            "{shared}\ndisplay_errors = 0\npost_max_size = 10\nmbstring.encoding_translation = 1\n"
+        ))
+        .spawn();
+    let mut mismatches = Vec::new();
+    for case in cases {
+        let mut request = req("/empty");
+        *request.method_mut() = case.method;
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(case.content_type));
+        *request.body_mut() = case.body.to_vec();
         let resp = drain_resp(submit(srv.addr, request)?);
         let got = (resp.status(), resp.body_string());
         if got != (200, case.expected.to_owned()) {
