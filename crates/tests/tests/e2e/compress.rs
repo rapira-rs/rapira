@@ -593,7 +593,7 @@ fn compress_middleware_handles_head_without_uncompressed_content_length() {
     }
 }
 
-/// Conditional 304 responses for compressed static assets keep Vary: Accept-Encoding and match the 200 ETag weakness.
+/// Static preconditions and byte ranges use the selected representation and keep Vary aligned with full responses.
 #[test]
 fn static_preconditions_and_ranges_use_the_selected_representation() {
     let root = scratch_dir();
@@ -629,20 +629,26 @@ fn static_preconditions_and_ranges_use_the_selected_representation() {
         identity.header("etag").as_deref(),
         Some(css_strong_etag.as_str())
     );
-    let range = send(
-        srv.addr,
-        Method::GET,
-        "/app.css",
-        &[("Accept-Encoding", "gzip"), ("Range", "bytes=0-3")],
-    );
-    assert_eq!(range.status(), 206);
-    assert_eq!(range.body, b"body");
-    assert_eq!(
-        range.header("etag").as_deref(),
-        Some(css_strong_etag.as_str())
-    );
-    assert_eq!(range.header("content-encoding"), None);
-    assert_eq!(range.header("vary").as_deref(), Some("Accept-Encoding"));
+    for accept in [Some("gzip"), None] {
+        let mut req_headers = vec![("Range", "bytes=0-3")];
+        if let Some(enc) = accept {
+            req_headers.push(("Accept-Encoding", enc));
+        }
+        let range = send(srv.addr, Method::GET, "/app.css", &req_headers);
+        assert_eq!(range.status(), 206, "accept={accept:?}");
+        assert_eq!(range.body, b"body", "accept={accept:?}");
+        assert_eq!(
+            range.header("etag").as_deref(),
+            Some(css_strong_etag.as_str()),
+            "accept={accept:?}"
+        );
+        assert_eq!(range.header("content-encoding"), None, "accept={accept:?}");
+        assert_eq!(
+            range.header("vary").as_deref(),
+            Some("Accept-Encoding"),
+            "accept={accept:?}"
+        );
+    }
 
     let resume = send(
         srv.addr,
@@ -708,6 +714,25 @@ fn static_preconditions_and_ranges_use_the_selected_representation() {
         png_strong_etag.starts_with('"'),
         "png 200 etag={png_strong_etag}"
     );
+    let png_range = send(
+        srv.addr,
+        Method::GET,
+        "/logo.png",
+        &[
+            ("Accept-Encoding", "gzip"),
+            ("If-Match", &png_strong_etag),
+            ("If-Range", &png_strong_etag),
+            ("Range", "bytes=0-3"),
+        ],
+    );
+    assert_eq!(png_range.status(), 206);
+    assert_eq!(png_range.body, &png[..4]);
+    assert_eq!(
+        png_range.header("etag").as_deref(),
+        Some(png_strong_etag.as_str())
+    );
+    assert_eq!(png_range.header("content-encoding"), None);
+    assert_eq!(png_range.header("vary"), None);
 
     struct Case {
         name: &'static str,
