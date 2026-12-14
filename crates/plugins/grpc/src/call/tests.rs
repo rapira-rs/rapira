@@ -786,6 +786,7 @@ fn stream_call_lifecycle() {
         PreHeadFailSendsHeadersAndTrailers,
         PostHeadFailIncludesLateTrailers,
         SendFailureDiscardsCall,
+        EndFailureDiscardsCall,
     }
     struct Case {
         name: &'static str,
@@ -815,6 +816,10 @@ fn stream_call_lifecycle() {
         Case {
             name: "send failure discards stream call and reports errored once",
             scenario: Scenario::SendFailureDiscardsCall,
+        },
+        Case {
+            name: "end send failure discards stream call via settle(false)",
+            scenario: Scenario::EndFailureDiscardsCall,
         },
     ];
 
@@ -938,6 +943,13 @@ fn stream_call_lifecycle() {
                 assert!(st.cancelled(), "{}", c.name);
                 st.discard();
                 assert!(st.settled(), "{}", c.name);
+            }
+            Scenario::EndFailureDiscardsCall => {
+                let (mut st, _head_rx, _parts_rx) = stream_state(None);
+                assert_eq!(st.begin(), Verb::Ok, "{}", c.name);
+                st.end(|_, _, _| false);
+                assert!(st.settled(), "{}", c.name);
+                assert!(st.cancelled(), "{}", c.name);
             }
         }
     }

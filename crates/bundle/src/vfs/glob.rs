@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 
 use super::{
-    DirEntry, MOUNT_ROOT, MOUNT_SEG, Vfs, VfsLookup, VfsNode, split_scheme, strip_mount_prefix,
+    DirEntry, MOUNT_ROOT, MOUNT_SEG, Vfs, VfsLookup, VfsNode, split_scheme_bytes,
+    strip_mount_prefix,
 };
 
 const MAX_GLOB_SEGMENTS: usize = 256;
@@ -82,10 +83,7 @@ impl Vfs {
             &pattern[7..]
         } else if !pattern.starts_with(b"/")
             && pattern.contains(&b':')
-            && str::from_utf8(pattern)
-                .ok()
-                .and_then(split_scheme)
-                .is_some()
+            && split_scheme_bytes(pattern).is_some()
         {
             return GlobLookup::Outside;
         } else {
@@ -167,11 +165,11 @@ impl Vfs {
                 walker.canon_buf.push_str(canonical);
                 pattern
             } else {
-                let mount = mount_segment(pattern, noescape, &mut walker.display_buf);
-                if !pat.starts_with('/') || unescape(mount.name, noescape) != MOUNT_SEG {
+                let mount_name = peek_mount_segment(pattern, noescape);
+                if !pat.starts_with('/') || unescape(mount_name, noescape) != MOUNT_SEG {
                     // A host component such as ".?" can match the parent directory.
                     let at_root = pat.starts_with('/') || cwd.is_none_or(|dir| dir == "/");
-                    in_mount |= (at_root && match_segment(mount.name, MOUNT_SEG, flags))
+                    in_mount |= (at_root && match_segment(mount_name, MOUNT_SEG, flags))
                         || (pattern.contains('.') && !host_only(bytes, flags));
                     if !in_mount && expanded.is_empty() {
                         return GlobLookup::Outside;
@@ -179,6 +177,7 @@ impl Vfs {
                     walker.out.push(GlobItem::NativePattern(bytes.to_vec()));
                     continue;
                 }
+                let mount = mount_segment(pattern, noescape, &mut walker.display_buf);
                 walker.display_buf.push_str(MOUNT_SEG);
                 walker.canon_buf.push_str(MOUNT_ROOT);
                 mount.rest
@@ -530,6 +529,18 @@ fn too_deep(pattern: &[u8]) -> bool {
             > MAX_GLOB_SEGMENTS + usize::from(pattern.starts_with(b"/"))
 }
 
+fn peek_mount_segment(pattern: &str, noescape: bool) -> &str {
+    let mut rest = pattern;
+    loop {
+        let path = rest.trim_start_matches('/');
+        let (name, tail) = path.split_at(path.find('/').unwrap_or(path.len()));
+        if !matches!(unescape(name, noescape).as_ref(), "." | "..") {
+            return name;
+        }
+        rest = tail;
+    }
+}
+
 fn mount_segment<'a>(pattern: &'a str, noescape: bool, display: &mut String) -> Segment<'a> {
     let mut rest = pattern;
     loop {
@@ -647,22 +658,28 @@ fn expand_braces(pattern: &[u8], noescape: bool) -> Option<Vec<Vec<u8>>> {
         let mut part_start = 0usize;
         let mut close = None;
 
+        let mut unclosed_bracket = false;
         let mut bytes = cur.iter().copied().enumerate();
         while let Some((i, b)) = bytes.next() {
             match b {
                 b'\\' if !noescape => {
                     bytes.next();
                 }
-                b'[' if depth > 0 => {
+                b'[' if depth > 0 && !unclosed_bracket => {
                     let mut class = bytes.clone();
+                    let mut closed = false;
                     while let Some((_, c)) = class.next() {
                         if c == b']' {
                             bytes = class;
+                            closed = true;
                             break;
                         }
                         if c == b'\\' && !noescape {
                             class.next();
                         }
+                    }
+                    if !closed {
+                        unclosed_bracket = true;
                     }
                 }
                 b'{' => {
@@ -1438,6 +1455,202 @@ mod tests {
                     GLOB_BRACE | GLOB_NOSORT,
                     b"",
                     &mut GlobLimits::new(4096)
+                ),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn vfs_glob_brace_unclosed_bracket_and_raw_scheme_edge_cases() {
+        let vfs = mem_vfs(&[
+            Spec::File("rapira.toml", b""),
+            Spec::Dir("sub"),
+            Spec::File("sub/a.php", b""),
+            Spec::File("sub/0.txt", b""),
+            Spec::File("sub/A.txt", b""),
+            Spec::File("sub/ .txt", b""),
+            Spec::File("sub/\t.txt", b""),
+            Spec::File("sub/!.txt", b""),
+            Spec::File("sub/\x01.txt", b""),
+            Spec::Link("sub/dir_link", "."),
+            Spec::Link("sub/dangling", "missing"),
+        ]);
+
+        // Scan each unclosed bracket expression once per brace step.
+        let mut dos = b"/app/".to_vec();
+        let repeat = if cfg!(miri) { 4 } else { 10 };
+        let len = if cfg!(miri) { 64 } else { 3000 };
+        for _ in 0..repeat {
+            dos.extend_from_slice(b"{a,b}");
+        }
+        dos.push(b'{');
+        dos.resize(len, b'[');
+        let start = std::time::Instant::now();
+        let res = vfs.glob(&dos, None, GLOB_BRACE, b"", &mut GlobLimits::new(4096));
+        assert_eq!(res, matches(Vec::new()));
+        if !cfg!(miri) {
+            assert!(
+                start.elapsed() < std::time::Duration::from_millis(500),
+                "unclosed bracket brace expansion took {:?}",
+                start.elapsed()
+            );
+        }
+
+        // Non-UTF-8 stream wrapper schemes must delegate outside VFS.
+        assert_eq!(
+            vfs.glob(b"php://\xff", None, 0, b"", &mut GlobLimits::new(4096)),
+            GlobLookup::Outside
+        );
+
+        // Exercise remaining POSIX classes, literal GLOB_MARK, and host_only paths.
+        struct Case {
+            name: &'static str,
+            pattern: &'static [u8],
+            cwd: Option<&'static str>,
+            flags: u32,
+            path_max: usize,
+            want: GlobLookup,
+        }
+        let cases = [
+            Case {
+                name: "POSIX digit class",
+                pattern: b"/app/sub/[[:digit:]].txt",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/0.txt".into()]),
+            },
+            Case {
+                name: "POSIX upper class",
+                pattern: b"/app/sub/[[:upper:]].txt",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/A.txt".into()]),
+            },
+            Case {
+                name: "POSIX lower class",
+                pattern: b"/app/sub/[[:lower:]].php",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/a.php".into()]),
+            },
+            Case {
+                name: "POSIX xdigit class",
+                pattern: b"/app/sub/[[:xdigit:]].txt",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/0.txt".into(), "/app/sub/A.txt".into()]),
+            },
+            Case {
+                name: "POSIX blank class",
+                pattern: b"/app/sub/[[:blank:]].txt",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/\t.txt".into(), "/app/sub/ .txt".into()]),
+            },
+            Case {
+                name: "POSIX space class",
+                pattern: b"/app/sub/[[:space:]].txt",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/\t.txt".into(), "/app/sub/ .txt".into()]),
+            },
+            Case {
+                name: "POSIX punct class",
+                pattern: b"/app/sub/[[:punct:]].txt",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/!.txt".into()]),
+            },
+            Case {
+                name: "POSIX cntrl class",
+                pattern: b"/app/sub/[[:cntrl:]].txt",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/\x01.txt".into(), "/app/sub/\t.txt".into()]),
+            },
+            Case {
+                name: "POSIX graph and print classes",
+                pattern: b"/app/sub/[[:graph:]][[:print:]]*",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec![
+                    "/app/sub/!.txt".into(),
+                    "/app/sub/0.txt".into(),
+                    "/app/sub/A.txt".into(),
+                    "/app/sub/a.php".into(),
+                    "/app/sub/dangling".into(),
+                    "/app/sub/dir_link".into(),
+                ]),
+            },
+            Case {
+                name: "literal GLOB_MARK appends slash to dir and dir symlink only",
+                pattern: b"/app/sub/dir_link",
+                cwd: None,
+                flags: GLOB_MARK,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/dir_link/".into()]),
+            },
+            Case {
+                name: "literal GLOB_MARK leaves regular file unmarked",
+                pattern: b"/app/sub/a.php",
+                cwd: None,
+                flags: GLOB_MARK,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/a.php".into()]),
+            },
+            Case {
+                name: "literal GLOB_MARK returns TooComplex at path_max",
+                pattern: b"/app/sub",
+                cwd: None,
+                flags: GLOB_MARK,
+                path_max: 9,
+                want: GlobLookup::TooComplex,
+            },
+            Case {
+                name: "host-only final brace skips VFS",
+                pattern: b"/tmp/{a,b}",
+                cwd: None,
+                flags: GLOB_BRACE,
+                path_max: 4096,
+                want: GlobLookup::Outside,
+            },
+            Case {
+                name: "dangling link in non-final segment yields no matches",
+                pattern: b"/app/sub/dangling/*.php",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec![]),
+            },
+            Case {
+                name: "empty brace alternative with GLOB_NOCHECK under VFS cwd",
+                pattern: b"{,sub/a.php}",
+                cwd: Some("/app"),
+                flags: GLOB_BRACE | GLOB_NOCHECK,
+                path_max: 4096,
+                want: matches(vec!["".into(), "sub/a.php".into()]),
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                vfs.glob(
+                    case.pattern,
+                    case.cwd,
+                    case.flags,
+                    b"",
+                    &mut GlobLimits::new(case.path_max),
                 ),
                 case.want,
                 "{}",
