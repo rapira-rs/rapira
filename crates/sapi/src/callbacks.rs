@@ -1,6 +1,6 @@
 use crate::context::{Permanent, ctx, with_ctx};
 use crate::diagnostics::syslog_to_level;
-use crate::types::{BodyCursor, BodyStream, CgiBody, Chunks, RequestHeaders, ResponseHeaders};
+use crate::types::{BodyCursor, BodyView, CgiBody, Chunks, RequestHeaders, ResponseHeaders};
 use crate::*;
 use ::http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue};
 use core::slice;
@@ -340,23 +340,15 @@ pub extern "C" fn rapira_rs_buffer_form() {
 /// # Safety
 /// `no_buffer` points to a writable flag in the PHP stream opener.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_body_open(
-    form: bool,
-    raw: bool,
-    no_buffer: *mut bool,
-) -> *mut c_void {
+pub unsafe extern "C" fn rapira_rs_body_open(view: u8, no_buffer: *mut bool) -> *mut c_void {
     guard(null_mut(), || {
-        let stream = if form {
-            BodyStream::Form
-        } else if raw {
-            BodyStream::Raw
-        } else {
-            BodyStream::Input
+        let Some(view) = BodyView::from_ffi(view) else {
+            return null_mut();
         };
         // SAFETY: the PHP thread opens one cursor without a nested SAPI call.
         let cursor = match unsafe { ctx() } {
-            Some(ctx) => ctx.req_mut().body.cursor(stream),
-            None => CgiBody::from(Chunks::default()).cursor(BodyStream::Raw),
+            Some(ctx) => ctx.req_mut().body.cursor(view),
+            None => CgiBody::from(Chunks::default()).cursor(BodyView::Raw),
         };
         // SAFETY: the C opener owns the flag until this call returns.
         unsafe { *no_buffer = cursor.fixed_len().is_some() };
