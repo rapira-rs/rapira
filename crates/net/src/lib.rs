@@ -11,6 +11,13 @@ use tokio::sync::watch;
 mod listen;
 pub use listen::{ListenAddr, PreparedListener, bind};
 
+/// Address of either end of a connection. A Unix peer can be unnamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerAddr {
+    Inet(SocketAddr),
+    Unix(Option<PathBuf>),
+}
+
 /// The accepted connections of one listener. Dropping the owner cuts open connections.
 #[derive(Default)]
 pub struct Connections(watch::Sender<()>);

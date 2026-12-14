@@ -3,7 +3,6 @@
 #[cfg(test)]
 mod tests;
 
-use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,12 +11,12 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
-use http::{Extensions, HeaderMap, Method, Request as HttpRequest, StatusCode, Uri, Version};
+use http::{Extensions, HeaderMap, Request as HttpRequest, StatusCode, Version};
 use http_body::Body;
 use http_body_util::BodyExt;
-use rapira_http_middleware::{MiddlewareChain, Peer, PeerAddr, RequestCtx, ShortResponse};
+use rapira_http_middleware::{MiddlewareChain, Peer, RequestCtx, ShortCircuit};
+use rapira_sapi::Request;
 use rapira_sapi::types::{Authority, Chunks, RequestUri};
-use rapira_sapi::{Addr, Request};
 
 use crate::multipart::{self, MultipartBody};
 
@@ -31,7 +30,7 @@ pub struct AdmittedHead {
     pub content_length: Option<u64>,
 }
 
-/// Limits applied by `prepare` during head admission and body reading.
+/// Limits for head admission and body reads.
 pub(crate) struct IntakeLimits<'a> {
     pub superglobals: bool,
     pub max_body_size: usize,
@@ -41,34 +40,31 @@ pub(crate) struct IntakeLimits<'a> {
 
 /// Result of synchronous head admission: either ready immediately on the empty-body fast path, or pending async work.
 pub(crate) enum Admit<B> {
-    Ready(Request),
+    Ready(Dispatch),
     Pending(PendingIntake<B>),
 }
 
 /// Request waiting on Phase-1 middleware or non-empty body reads.
 pub(crate) struct PendingIntake<B> {
-    parts: http::request::Parts,
+    ctx: RequestCtx,
     body: B,
     admitted: AdmittedHead,
-    peer: Peer,
 }
 
 /// Result of completing asynchronous intake before SAPI submission.
 // Returned by value and immediately consumed; boxing `Request` adds a per-POST allocation.
 #[expect(clippy::large_enum_variant)]
 pub(crate) enum Prepared {
-    Short {
-        outer_depth: usize,
-        short: ShortResponse,
-        extensions: Extensions,
-    },
-    Dispatch {
-        request: Request,
-        multipart: Option<Box<MultipartBody>>,
-        /// Bytes counted toward the SAPI pool body budget (excludes spooled upload files).
-        budget_bytes: usize,
-        extensions: Extensions,
-    },
+    Short(ShortCircuit),
+    Dispatch(Dispatch),
+}
+
+pub struct Dispatch {
+    pub request: Request,
+    pub(crate) multipart: Option<Box<MultipartBody>>,
+    /// The pool counts only bytes that stay in memory.
+    pub(crate) budget_bytes: usize,
+    pub(crate) extensions: Extensions,
 }
 
 /// Parses a non-empty ASCII decimal `Content-Length` without signs or overflow.
@@ -158,42 +154,13 @@ pub fn check_request(
     })
 }
 
-fn peer_addr(addr: PeerAddr) -> Addr {
-    match addr {
-        PeerAddr::Inet(sa) => Addr::Inet(sa),
-        PeerAddr::Unix(p) => Addr::Unix(p),
-    }
-}
-
-fn method_cow(m: &Method) -> Cow<'static, str> {
-    match *m {
-        Method::GET => Cow::Borrowed("GET"),
-        Method::POST => Cow::Borrowed("POST"),
-        Method::PUT => Cow::Borrowed("PUT"),
-        Method::DELETE => Cow::Borrowed("DELETE"),
-        Method::HEAD => Cow::Borrowed("HEAD"),
-        Method::OPTIONS => Cow::Borrowed("OPTIONS"),
-        Method::PATCH => Cow::Borrowed("PATCH"),
-        Method::CONNECT => Cow::Borrowed("CONNECT"),
-        Method::TRACE => Cow::Borrowed("TRACE"),
-        _ => Cow::Owned(m.as_str().to_owned()),
-    }
-}
-
-/// Builds the SAPI `Request` from the parsed HTTP head, raw body chunks, and peer metadata.
-pub fn build_request(
-    method: Method,
-    uri: Uri,
-    version: Version,
-    headers: HeaderMap,
-    authority: Authority,
-    body: Chunks,
-    peer: Peer,
-) -> Request {
-    let protocol = match version {
+/// Prepare the request for PHP and keep the extensions for the response hooks.
+pub fn build_request(ctx: RequestCtx, authority: Authority, body: ReadBody) -> Dispatch {
+    let protocol = match ctx.version {
         Version::HTTP_10 => "HTTP/1.0",
         _ => "HTTP/1.1",
     };
+    let uri = ctx.uri;
     let target = uri.authority().map(|_| uri.to_string().into_bytes());
     let req_uri = match uri.path_and_query() {
         None => RequestUri::Static("/"),
@@ -205,19 +172,25 @@ pub fn build_request(
             _ => RequestUri::Owned(pq.to_string()),
         },
     };
-    Request {
-        method: method_cow(&method),
+    let request = Request {
+        method: ctx.method,
         uri: req_uri,
         // For the origin and asterisk forms the target equals uri, which PHP uses when this is None.
         target,
         authority,
-        https: peer.https,
+        https: ctx.peer.https,
         protocol,
-        remote: peer_addr(peer.remote),
-        server: peer_addr(peer.server),
-        received_at: peer.received_at,
-        body,
-        headers,
+        remote: ctx.peer.remote,
+        server: ctx.peer.server,
+        received_at: ctx.peer.received_at,
+        body: body.chunks,
+        headers: ctx.headers,
+    };
+    Dispatch {
+        request,
+        multipart: body.multipart,
+        budget_bytes: body.budget_bytes,
+        extensions: ctx.extensions,
     }
 }
 
@@ -317,10 +290,21 @@ fn multipart_content_type(headers: &HeaderMap, enabled: bool) -> Result<Option<&
     }
 }
 
-struct ReadBody {
+#[derive(Default)]
+pub struct ReadBody {
     chunks: Chunks,
     multipart: Option<Box<MultipartBody>>,
     budget_bytes: usize,
+}
+
+impl ReadBody {
+    pub fn raw(chunks: Chunks) -> Self {
+        Self {
+            budget_bytes: chunks.len(),
+            chunks,
+            multipart: None,
+        }
+    }
 }
 
 fn finish_multipart(mp: Box<MultipartBody>, total: usize) -> ReadBody {
@@ -441,14 +425,7 @@ where
     match mode {
         BodyMode::Raw {
             first: Some(one), ..
-        } => {
-            let budget_bytes = one.len();
-            Ok(ReadBody {
-                chunks: Chunks::single(one),
-                multipart: None,
-                budget_bytes,
-            })
-        }
+        } => Ok(ReadBody::raw(Chunks::single(one))),
         BodyMode::Raw {
             first: None,
             mut parts,
@@ -457,21 +434,11 @@ where
             if !small.is_empty() {
                 parts.push(small.split().freeze());
             }
-            let chunks = Chunks::new(parts);
-            let budget_bytes = chunks.len();
-            Ok(ReadBody {
-                chunks,
-                multipart: None,
-                budget_bytes,
-            })
+            Ok(ReadBody::raw(Chunks::new(parts)))
         }
         BodyMode::Multipart { mut parser, .. } => {
             let Some(parser) = parser.0.take() else {
-                return Ok(ReadBody {
-                    chunks: Chunks::default(),
-                    multipart: None,
-                    budget_bytes: 0,
-                });
+                return Ok(ReadBody::default());
             };
             let mp = tokio::task::spawn_blocking(move || parser.finish().map(Box::new))
                 .await
@@ -490,26 +457,21 @@ pub(crate) fn admit<B: Body>(
 ) -> Result<Admit<B>, StatusCode> {
     let (mut parts, body) = req.into_parts();
     let admitted = check_request(&mut parts, limits.superglobals, limits.max_body_size)?;
+    let ctx = RequestCtx::new(parts, peer);
 
     if !chain.has_request() && body.is_end_stream() {
-        multipart_content_type(&parts.headers, limits.uploads.is_some())?;
-        let request = build_request(
-            parts.method,
-            parts.uri,
-            parts.version,
-            parts.headers,
+        multipart_content_type(&ctx.headers, limits.uploads.is_some())?;
+        return Ok(Admit::Ready(build_request(
+            ctx,
             admitted.authority,
-            Chunks::default(),
-            peer,
-        );
-        return Ok(Admit::Ready(request));
+            ReadBody::default(),
+        )));
     }
 
     Ok(Admit::Pending(PendingIntake {
-        parts,
+        ctx,
         body,
         admitted,
-        peer,
     }))
 }
 
@@ -524,54 +486,20 @@ where
         limits: &IntakeLimits<'_>,
     ) -> Result<Prepared, StatusCode> {
         let Self {
-            parts,
+            mut ctx,
             body,
             admitted,
-            peer,
         } = self;
 
-        let (method, uri, version, headers, peer, extensions) = if chain.has_request() {
-            let mut ctx = RequestCtx {
-                method: parts.method,
-                uri: parts.uri,
-                version: parts.version,
-                headers: parts.headers,
-                peer,
-                extensions: Extensions::new(),
-            };
-            if let Some((outer_depth, short)) = chain.run_request(&mut ctx).await {
-                return Ok(Prepared::Short {
-                    outer_depth,
-                    short,
-                    extensions: ctx.extensions,
-                });
-            }
-            (
-                ctx.method,
-                ctx.uri,
-                ctx.version,
-                ctx.headers,
-                ctx.peer,
-                ctx.extensions,
-            )
-        } else {
-            (
-                parts.method,
-                parts.uri,
-                parts.version,
-                parts.headers,
-                peer,
-                Extensions::new(),
-            )
-        };
+        if chain.has_request()
+            && let Some(reply) = chain.run_request(&mut ctx).await
+        {
+            return Ok(Prepared::Short(reply));
+        }
 
-        let content_type = multipart_content_type(&headers, limits.uploads.is_some())?;
+        let content_type = multipart_content_type(&ctx.headers, limits.uploads.is_some())?;
         let read = if body.is_end_stream() {
-            ReadBody {
-                chunks: Chunks::default(),
-                multipart: None,
-                budget_bytes: 0,
-            }
+            ReadBody::default()
         } else {
             let mode = match (content_type, limits.uploads) {
                 (Some(content_type), Some(uploads)) => BodyMode::Multipart {
@@ -591,20 +519,10 @@ where
             read_request_body(body, mode, limits.max_body_size, limits.body_timeout).await?
         };
 
-        let request = build_request(
-            method,
-            uri,
-            version,
-            headers,
+        Ok(Prepared::Dispatch(build_request(
+            ctx,
             admitted.authority,
-            read.chunks,
-            peer,
-        );
-        Ok(Prepared::Dispatch {
-            request,
-            multipart: read.multipart,
-            budget_bytes: read.budget_bytes,
-            extensions,
-        })
+            read,
+        )))
     }
 }

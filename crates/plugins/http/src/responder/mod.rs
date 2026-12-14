@@ -12,7 +12,7 @@ use http::header::{
 };
 use http::{Extensions, HeaderMap, Response, StatusCode};
 use rapira_http_middleware::{
-    BodyEncoder, BodyStream, MiddlewareChain, ResponseHead, ShortResponse,
+    BodyEncoder, BodyStream, MiddlewareChain, ResponseHead, ShortCircuit,
 };
 use tokio::sync::mpsc;
 
@@ -241,12 +241,11 @@ async fn build_response(
 /// Converts a Phase-1 middleware `ShortResponse` into a `hyper` response, running outer Phase-2 hooks.
 pub(crate) async fn build_short_response(
     chain: &MiddlewareChain,
-    outer_depth: usize,
     is_head: bool,
     closing: bool,
-    extensions: &Extensions,
-    short: ShortResponse,
+    reply: ShortCircuit,
 ) -> Result<Response<ResponseBody>, StatusCode> {
+    let short = reply.response;
     let source = match short.rest {
         Some(rest) => ResponseSource::MiddlewareStream {
             first: short.body,
@@ -261,10 +260,10 @@ pub(crate) async fn build_short_response(
         chain,
         is_head,
         closing,
-        extensions,
+        &reply.extensions,
         ResponseSpec {
             head: short.head,
-            outer_depth: Some(outer_depth),
+            outer_depth: Some(reply.outer_depth),
             source,
             needs_hop_strip: true,
         },

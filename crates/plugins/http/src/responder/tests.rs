@@ -570,33 +570,32 @@ async fn unified_normalizer_and_stream_invariants() {
         };
         let ext = Extensions::new();
 
+        let mut head = ResponseHead::new(case.status);
+        head.known_len = case.declared_len;
         let res = match case.kind {
-            SourceKind::ShortFull => {
-                let mut head = ResponseHead::new(case.status);
-                head.known_len = case.declared_len;
+            SourceKind::ShortFull | SourceKind::ShortStreamUnderRun => {
+                let response = if matches!(case.kind, SourceKind::ShortFull) {
+                    ShortResponse::full(head, Bytes::from_static(b"hello"))
+                } else {
+                    ShortResponse {
+                        head,
+                        body: Bytes::from_static(b"hel"),
+                        rest: Some(Box::new(VecStream(vec![Ok(Bytes::from_static(b"lo"))]))),
+                    }
+                };
                 build_short_response(
                     &chain,
-                    0,
                     case.is_head,
                     false,
-                    &ext,
-                    ShortResponse::full(head, Bytes::from_static(b"hello")),
+                    ShortCircuit {
+                        outer_depth: 0,
+                        response,
+                        extensions: ext,
+                    },
                 )
                 .await
             }
-            SourceKind::ShortStreamUnderRun => {
-                let mut head = ResponseHead::new(case.status);
-                head.known_len = case.declared_len;
-                let short = ShortResponse {
-                    head,
-                    body: Bytes::from_static(b"hel"),
-                    rest: Some(Box::new(VecStream(vec![Ok(Bytes::from_static(b"lo"))]))),
-                };
-                build_short_response(&chain, 0, case.is_head, false, &ext, short).await
-            }
             SourceKind::PhpComplete | SourceKind::PhpTruncated => {
-                let mut head = ResponseHead::new(case.status);
-                head.known_len = case.declared_len;
                 build_php_response(
                     &chain,
                     case.is_head,
@@ -616,8 +615,6 @@ async fn unified_normalizer_and_stream_invariants() {
                 tx.try_send(Chunk::Data(Bytes::from_static(b"hello")))
                     .unwrap();
                 tx.try_send(Chunk::End).unwrap();
-                let mut head = ResponseHead::new(case.status);
-                head.known_len = case.declared_len;
                 build_php_response(
                     &chain,
                     case.is_head,

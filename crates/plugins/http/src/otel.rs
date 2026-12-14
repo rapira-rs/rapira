@@ -268,28 +268,18 @@ pub(crate) fn start_request(
 }
 
 fn known_method(method: &Method) -> Option<&'static str> {
-    if *method == Method::GET {
-        Some("GET")
-    } else if *method == Method::HEAD {
-        Some("HEAD")
-    } else if *method == Method::POST {
-        Some("POST")
-    } else if *method == Method::PUT {
-        Some("PUT")
-    } else if *method == Method::DELETE {
-        Some("DELETE")
-    } else if *method == Method::CONNECT {
-        Some("CONNECT")
-    } else if *method == Method::OPTIONS {
-        Some("OPTIONS")
-    } else if *method == Method::TRACE {
-        Some("TRACE")
-    } else if *method == Method::PATCH {
-        Some("PATCH")
-    } else if method.as_str() == "QUERY" {
-        Some("QUERY")
-    } else {
-        None
+    match *method {
+        Method::GET => Some("GET"),
+        Method::HEAD => Some("HEAD"),
+        Method::POST => Some("POST"),
+        Method::PUT => Some("PUT"),
+        Method::DELETE => Some("DELETE"),
+        Method::CONNECT => Some("CONNECT"),
+        Method::OPTIONS => Some("OPTIONS"),
+        Method::TRACE => Some("TRACE"),
+        Method::PATCH => Some("PATCH"),
+        Method::QUERY => Some("QUERY"),
+        _ => None,
     }
 }
 

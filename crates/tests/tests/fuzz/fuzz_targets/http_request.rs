@@ -9,16 +9,16 @@ use http::header::{HeaderName, HeaderValue};
 use http::uri::Authority as UriAuthority;
 use http::{HeaderMap, Method, Uri, Version};
 use rapira_fuzz::{safe_name, split};
-use rapira_http::intake::{build_request, check_request};
+use rapira_http::intake::{ReadBody, build_request, check_request};
 use rapira_http::otel::{ConnCache, ServerInfo};
 use rapira_http::php::uri_abs;
-use rapira_http_middleware::{Peer, PeerAddr};
+use rapira_http_middleware::{Peer, PeerAddr, RequestCtx};
 use rapira_otel::opentelemetry::InstrumentationScope;
 use rapira_otel::opentelemetry::trace::{
     SpanBuilder, SpanKind, TraceContextExt as _, Tracer as _, TracerProvider as _,
 };
 use rapira_otel::opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
-use rapira_sapi::types::{BodyStream, CgiBody, Chunks, Request};
+use rapira_sapi::types::{BodyStream, CgiBody, Chunks, Request, cgi_method};
 
 const MAX_BODY: usize = 1024;
 const SERVER: &str = "127.0.0.1:8000";
@@ -293,13 +293,16 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     };
     let bytes = &wire[end..wire.len().min(end + MAX_BODY)];
     let built = build_request(
-        parts.method,
-        parts.uri,
-        parts.version,
-        parts.headers,
+        RequestCtx::new(parts, peer),
         authority,
-        Chunks::new(split(bytes)),
-        peer,
+        ReadBody::raw(Chunks::new(split(bytes))),
+    )
+    .request;
+    assert_eq!(built.method.as_str(), method_str, "wire method");
+    assert_eq!(
+        cgi_method(&built.method).to_bytes(),
+        method_str.as_bytes(),
+        "CGI method"
     );
 
     let uri_abs_str = uri_abs(&built);

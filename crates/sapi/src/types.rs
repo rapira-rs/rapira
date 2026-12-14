@@ -1,8 +1,8 @@
 use bytes::{Buf, Bytes};
+use http::Method;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName};
 use std::borrow::Cow;
 use std::ffi::{CStr, CString};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 pub type RequestHeaders = http::HeaderMap;
@@ -24,12 +24,7 @@ impl ResponseHead {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Addr {
-    Inet(std::net::SocketAddr),
-    /// None is an unnamed endpoint, the usual case for a unix peer.
-    Unix(Option<PathBuf>),
-}
+pub use rapira_net::PeerAddr as Addr;
 
 /// Direct response sink for classic and worker CGI modes.
 pub trait CgiResponder: Send + 'static {
@@ -424,7 +419,7 @@ pub enum Authority {
 }
 
 pub struct Request {
-    pub method: Cow<'static, str>,
+    pub method: Method,
     pub uri: RequestUri,
     /// The request-target bytes. A plugin can rebuild them from its parsed URI. None uses the bytes of `uri`.
     pub target: Option<Vec<u8>>,
@@ -487,21 +482,19 @@ pub(crate) fn cgi_cstring(field: &str, bytes: impl Into<Vec<u8>>) -> CString {
     })
 }
 
-fn cgi_method(method: Cow<'static, str>) -> Cow<'static, CStr> {
-    match method.as_ref() {
-        "GET" => Cow::Borrowed(c"GET"),
-        "POST" => Cow::Borrowed(c"POST"),
-        "PUT" => Cow::Borrowed(c"PUT"),
-        "DELETE" => Cow::Borrowed(c"DELETE"),
-        "HEAD" => Cow::Borrowed(c"HEAD"),
-        "OPTIONS" => Cow::Borrowed(c"OPTIONS"),
-        "PATCH" => Cow::Borrowed(c"PATCH"),
-        "CONNECT" => Cow::Borrowed(c"CONNECT"),
-        "TRACE" => Cow::Borrowed(c"TRACE"),
-        _ => Cow::Owned(cgi_cstring(
-            "REQUEST_METHOD",
-            method.into_owned().into_bytes(),
-        )),
+pub fn cgi_method(method: &Method) -> Cow<'static, CStr> {
+    match *method {
+        Method::GET => Cow::Borrowed(c"GET"),
+        Method::POST => Cow::Borrowed(c"POST"),
+        Method::PUT => Cow::Borrowed(c"PUT"),
+        Method::DELETE => Cow::Borrowed(c"DELETE"),
+        Method::HEAD => Cow::Borrowed(c"HEAD"),
+        Method::OPTIONS => Cow::Borrowed(c"OPTIONS"),
+        Method::PATCH => Cow::Borrowed(c"PATCH"),
+        Method::CONNECT => Cow::Borrowed(c"CONNECT"),
+        Method::TRACE => Cow::Borrowed(c"TRACE"),
+        Method::QUERY => Cow::Borrowed(c"QUERY"),
+        _ => Cow::Owned(cgi_cstring("REQUEST_METHOD", method.as_str().as_bytes())),
     }
 }
 
@@ -529,7 +522,7 @@ impl From<Request> for CgiRequest {
             .get(CONTENT_TYPE)
             .map(|v| cgi_cstring("CONTENT_TYPE", v.as_bytes()));
         Self {
-            method: cgi_method(r.method),
+            method: cgi_method(&r.method),
             query,
             path_len: path_len.min(uri.to_bytes().len()),
             uri,
@@ -757,7 +750,7 @@ pub(crate) mod tests {
 
     pub(crate) fn empty_request() -> Request {
         Request {
-            method: Cow::Borrowed(""),
+            method: Method::GET,
             uri: RequestUri::Static(""),
             target: None,
             authority: Authority::None,

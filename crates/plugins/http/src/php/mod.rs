@@ -161,7 +161,7 @@ impl ExchangeState {
         multipart: Option<Box<MultipartBody>>,
         responder: HttpResponder,
     ) -> Self {
-        let bodiless = req.method == "HEAD";
+        let bodiless = req.method == http::Method::HEAD;
 
         Self {
             multipart: multipart.map_or(Multipart::None, Multipart::Parsed),

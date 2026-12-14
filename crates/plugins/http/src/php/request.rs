@@ -296,7 +296,7 @@ unsafe fn build_request_impl(held: *const HeldPtr, memo: *mut zval) -> bool {
         let mut reqz: zval = std::mem::zeroed();
         let _ = object_init_ex(&mut reqz, ce);
         let o = reqz.value.obj;
-        zend::slot_stringl(o, method_slot, req.method.as_bytes());
+        zend::slot_stringl(o, method_slot, req.method.as_str().as_bytes());
         zend::slot_stringl(o, uri_slot, uri_bytes);
         let target = req.target.as_deref().unwrap_or(req.uri.as_str().as_bytes());
         zend::slot_stringl(o, target_slot, target);
