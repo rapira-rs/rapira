@@ -11,3 +11,6 @@
 "\x5c"
 ";"
 " \x09"
+"--split\x0a"
+"filename=\x22batch.bin\x22"
+"--B\x0a--B--\x0a"
