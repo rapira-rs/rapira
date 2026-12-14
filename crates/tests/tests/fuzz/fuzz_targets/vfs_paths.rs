@@ -116,23 +116,55 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         blocked: false,
     };
     let Ok(raw) = std::str::from_utf8(body) else {
-        if body.starts_with(b"/app/public/") && body.len() < 4096 && !body.contains(&0) {
-            let result = vfs.glob(body, None, glob_flags, b"", &mut GlobLimits::new(4096));
-            if !body.contains(&b'{') && !body.contains(&b'\\') && !body[12..].contains(&b'/') {
-                assert_eq!(
-                    result,
-                    matches(vec![GlobItem::NativePattern(body.to_vec())])
-                );
-            } else if body == b"/app/public/{caf\xc3?.php,index.php,caf?\xa9.php}"
-                && glob_flags == GLOB_BRACE
+        if body.len() < 4096 && !body.contains(&0) {
+            if !body.starts_with(b"/")
+                && !body
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"glob://"))
+                && let Some(pos) = body.windows(3).position(|w| w == b"://")
+                && pos > 1
+                && &body[..pos] != b".."
+                && body[..pos]
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
             {
                 assert_eq!(
-                    result,
-                    matches(vec![
-                        GlobItem::NativePattern(b"/app/public/caf\xc3?.php".to_vec()),
-                        "/app/public/index.php".into(),
-                        GlobItem::NativePattern(b"/app/public/caf?\xa9.php".to_vec()),
-                    ])
+                    vfs.glob(
+                        body,
+                        Some("/app"),
+                        glob_flags,
+                        b"",
+                        &mut GlobLimits::new(4096)
+                    ),
+                    GlobLookup::Outside,
+                    "non-UTF-8 stream scheme must stay outside VFS"
+                );
+            } else if body.starts_with(b"/app/public/") {
+                let result = vfs.glob(body, None, glob_flags, b"", &mut GlobLimits::new(4096));
+                if !body.contains(&b'{') && !body.contains(&b'\\') && !body[12..].contains(&b'/') {
+                    assert_eq!(
+                        result,
+                        matches(vec![GlobItem::NativePattern(body.to_vec())])
+                    );
+                } else if body == b"/app/public/{caf\xc3?.php,index.php,caf?\xa9.php}"
+                    && glob_flags == GLOB_BRACE
+                {
+                    assert_eq!(
+                        result,
+                        matches(vec![
+                            GlobItem::NativePattern(b"/app/public/caf\xc3?.php".to_vec()),
+                            "/app/public/index.php".into(),
+                            GlobItem::NativePattern(b"/app/public/caf?\xa9.php".to_vec()),
+                        ])
+                    );
+                }
+            } else {
+                let _ = vfs.glob(
+                    body,
+                    Some("/app"),
+                    glob_flags,
+                    b"",
+                    &mut GlobLimits::new(4096),
                 );
             }
         }
@@ -498,6 +530,37 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             matches(Vec::new())
         };
         assert_eq!(result, expected, "quoted separator in {raw:?}");
+    }
+    if glob_flags & GLOB_ONLYDIR == 0
+        && let GlobLookup::Matches { paths, .. } = &result
+    {
+        let blocked = paths.iter().any(|entry| {
+            matches!(entry, GlobItem::Path(path) if !vfs.check_open_basedir(path, "/app/public", cwd))
+        });
+        let restricted: Vec<GlobItem> = paths
+            .iter()
+            .filter_map(|entry| match entry {
+                GlobItem::Path(path) if vfs.check_open_basedir(path, "/app/public", cwd) => {
+                    Some(GlobItem::Path(path.clone()))
+                }
+                GlobItem::Path(_) => None,
+                GlobItem::NativePattern(pat) => Some(GlobItem::NativePattern(pat.clone())),
+            })
+            .collect();
+        assert_eq!(
+            vfs.glob(
+                body,
+                cwd,
+                glob_flags,
+                b"/app/public",
+                &mut GlobLimits::new(4096)
+            ),
+            GlobLookup::Matches {
+                paths: restricted,
+                blocked,
+            },
+            "open_basedir filter without GLOB_ONLYDIR for {raw:?}"
+        );
     }
     if glob_flags & GLOB_ONLYDIR != 0
         && let GlobLookup::Matches { mut paths, .. } = glob(raw, glob_flags & !GLOB_ONLYDIR)
