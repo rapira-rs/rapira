@@ -530,6 +530,53 @@ while (true) {
     $dir = '..' . $tmpDir . '/probe';
     $hostWrite = mkdir($dir) && file_put_contents($dir . '/a', 'x') === 1
         && rename($dir . '/a', $dir . '/b') && unlink($dir . '/b') && rmdir($dir);
+
+    // Escaping relative paths with virtual cwd active must resolve against /app, not host cwd.
+    $escBase = $tmpDir . '/esc-hooks';
+    mkdir($escBase);
+    file_put_contents($escBase . '/src.txt', 'esc-payload');
+    $escRel = '..' . $escBase;
+    $escSymOk = symlink($escBase . '/src.txt', $escRel . '/sym');
+    $escReadlink = readlink($escRel . '/sym');
+    $escLinkinfo = linkinfo($escRel . '/sym') !== -1 && linkinfo($escRel . '/sym') !== false;
+    $escSplTarget = (new SplFileInfo($escRel . '/sym'))->getLinkTarget();
+    $escLinkOk = link($escRel . '/src.txt', $escRel . '/hard');
+    $escCopyOk = copy($escRel . '/src.txt', $escRel . '/copied')
+        && file_get_contents($escBase . '/copied') === 'esc-payload';
+    $escChmodOk = chmod($escRel . '/copied', 0640);
+    $escTouchOk = touch($escRel . '/touched') && is_file($escBase . '/touched');
+    $escFileUrlUnlink = unlink('file:///app/..' . $escBase . '/touched')
+        && !file_exists($escBase . '/touched');
+    $escHooksOk = $escSymOk && $escReadlink === $escBase . '/src.txt' && $escLinkinfo
+        && $escSplTarget === $escBase . '/src.txt' && $escLinkOk && $escCopyOk
+        && $escChmodOk && $escTouchOk && $escFileUrlUnlink;
+
+    // SPL with use_include_path=true and ../ must not leak stale host cwd ($tmpDir/config -> $tmpDir/asset.txt).
+    $splParentNoHostLeak = false;
+    try {
+        new SplFileObject('../asset.txt', 'r', true);
+    } catch (RuntimeException) {
+        $splParentNoHostLeak = true;
+    }
+
+    // GLOB_ONLYDIR post-filtering must not consume the shared glob visit budget and fail a completed glob.
+    $onlyDirBase = $tmpDir . '/onlydir-budget';
+    mkdir($onlyDirBase);
+    for ($i = 0; $i < 50; $i++) {
+        mkdir(sprintf('%s/d%02d', $onlyDirBase, $i));
+    }
+    // 2043 alternatives of 32 visits each = 65376 visits; leaves 160 visits for native glob
+    // (~117 visits for 50 dirs), leaving ~43 visits (< 50 * 2 post-filter stats if counted).
+    $burnSeg = '/app/' . str_repeat('./', 31);
+    $burnAlts = [];
+    foreach ([10, 9, 8, 7, 6, 5, 4, 3, 1, 0] as $bits) {
+        $burnAlts[] = $burnSeg . str_repeat('{,}', $bits);
+    }
+    $onlyDirPat = '{' . implode(',', $burnAlts) . ',..' . $onlyDirBase . '/d*}';
+    $onlyDirBudgetRes = glob($onlyDirPat, GLOB_BRACE | GLOB_ONLYDIR);
+    $onlyDirBudgetOk = is_array($onlyDirBudgetRes)
+        && count(array_filter($onlyDirBudgetRes, static fn (string $p): bool => str_contains($p, '/onlydir-budget/d'))) === 50;
+
     $parentCwd = chdir('..') ? getcwd() : false;
     chdir('/app');
     $trailing = new GlobIterator('/app/config/packages/');
@@ -648,6 +695,9 @@ while (true) {
         'glob_mount_name' => $mountName,
         'literal_paths' => $literalPaths,
         'host_write' => $hostWrite,
+        'esc_hooks_ok' => $escHooksOk,
+        'spl_parent_no_host_leak' => $splParentNoHostLeak,
+        'only_dir_budget_ok' => $onlyDirBudgetOk,
         'glob_depth' => $deepGlob,
         'glob_bytes' => glob("/app/src/{caf\xc3?.php,helper.php,caf?\xa9.php}", GLOB_BRACE),
         'glob_return' => glob('/usr/{.?,.?}/app/public/asset.txt', GLOB_BRACE),

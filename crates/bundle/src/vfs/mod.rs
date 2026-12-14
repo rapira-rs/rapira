@@ -111,8 +111,14 @@ impl Vfs {
             .as_ref()
             .map(|p| format!("{MOUNT_ROOT}/{p}"));
 
+        #[derive(Clone, Copy)]
+        struct ChildKind {
+            is_dir: bool,
+            is_symlink: bool,
+        }
+
         let mut nodes = HashMap::with_capacity(manifest.entries.len() + 1);
-        let mut child_maps: HashMap<String, BTreeMap<String, (bool, bool)>> = HashMap::new();
+        let mut child_maps: HashMap<String, BTreeMap<String, ChildKind>> = HashMap::new();
         let mut has_symlinks = false;
 
         let root_mtime = manifest.created_at.max(1);
@@ -172,12 +178,12 @@ impl Vfs {
             let full_path = format!("{MOUNT_ROOT}/{}", entry.path);
             // Register the entry and create any missing parent directories.
             let mut cur = full_path.as_str();
-            let mut flags = (is_dir, is_symlink);
+            let mut kind = ChildKind { is_dir, is_symlink };
             while let Some((parent, name)) = cur.rsplit_once('/') {
                 child_maps
                     .entry(parent.to_string())
                     .or_default()
-                    .insert(name.to_string(), flags);
+                    .insert(name.to_string(), kind);
                 if parent == MOUNT_ROOT {
                     break;
                 }
@@ -185,7 +191,10 @@ impl Vfs {
                     .entry(parent.to_string())
                     .or_insert_with(|| dir_node(0o755, root_mtime, alloc_ino()));
                 cur = parent;
-                flags = (true, false);
+                kind = ChildKind {
+                    is_dir: true,
+                    is_symlink: false,
+                };
             }
 
             if is_dir {
@@ -199,10 +208,10 @@ impl Vfs {
             .map(|(dir, map)| {
                 let list = map
                     .into_iter()
-                    .map(|(name, (is_dir, is_symlink))| DirEntry {
+                    .map(|(name, kind)| DirEntry {
                         name,
-                        is_dir,
-                        is_symlink,
+                        is_dir: kind.is_dir,
+                        is_symlink: kind.is_symlink,
                     })
                     .collect();
                 (dir, list)
@@ -640,21 +649,24 @@ fn strip_file_scheme(raw: &str) -> Option<&str> {
     (slash == 0 || rest[..slash].eq_ignore_ascii_case("localhost")).then_some(&rest[slash..])
 }
 
-/// Splits a PHP stream wrapper prefix (`scheme://rest`) matching `php_stream_locate_url_wrapper`.
+/// Extracts a PHP stream wrapper scheme (`scheme://...`) matching `php_stream_locate_url_wrapper`.
 /// Scheme must have at least 2 characters in `[A-Za-z0-9+.-]` and must not be `..`.
-pub(super) fn split_scheme(raw: &str) -> Option<(&str, &str)> {
-    let bytes = raw.as_bytes();
+pub(super) fn split_scheme_bytes(raw: &[u8]) -> Option<&[u8]> {
     let mut i = 0;
-    while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'+' | b'-' | b'.'))
+    while i < raw.len() && (raw[i].is_ascii_alphanumeric() || matches!(raw[i], b'+' | b'-' | b'.'))
     {
         i += 1;
     }
-    if i > 1 && raw[i..].starts_with("://") && &raw[..i] != ".." {
-        Some((&raw[..i], &raw[i + 3..]))
+    if i > 1 && raw[i..].starts_with(b"://") && &raw[..i] != b".." {
+        Some(&raw[..i])
     } else {
         None
     }
+}
+
+pub(super) fn split_scheme(raw: &str) -> Option<(&str, &str)> {
+    let len = split_scheme_bytes(raw.as_bytes())?.len();
+    Some((&raw[..len], &raw[len + 3..]))
 }
 
 #[cfg(test)]
@@ -1083,6 +1095,50 @@ pub(super) mod tests {
         ];
         for case in cases {
             assert_eq!(has_non_file_scheme(case.raw), case.want, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn long_relative_path_and_file_as_dir_walk_cases() {
+        let vfs = mem_vfs(&[
+            Spec::File("rapira.toml", b""),
+            Spec::File("worker.php", b"<?php"),
+        ]);
+        let long_rel = format!("{}worker.php", "./".repeat(300));
+        struct Case<'a> {
+            name: &'static str,
+            raw: &'a str,
+            cwd: Option<&'static str>,
+            want: Result<&'static str, &'static str>,
+        }
+        let cases = [
+            Case {
+                name: "long relative path resolves through heap fallback",
+                raw: &long_rel,
+                cwd: Some("/app"),
+                want: Ok("/app/worker.php"),
+            },
+            Case {
+                name: "trailing slash on normalized file path returns not found",
+                raw: "/./app/worker.php/",
+                cwd: None,
+                want: Err("not_found"),
+            },
+            Case {
+                name: "relative path without virtual cwd stays outside",
+                raw: "worker.php",
+                cwd: None,
+                want: Err("outside"),
+            },
+        ];
+        for case in cases {
+            let got = match vfs.lookup(case.raw, case.cwd, true) {
+                VfsLookup::Found { canonical, .. } => Ok(canonical),
+                VfsLookup::NotFound => Err("not_found"),
+                VfsLookup::Loop => Err("loop"),
+                VfsLookup::Outside => Err("outside"),
+            };
+            assert_eq!(got, case.want, "{}", case.name);
         }
     }
 }
