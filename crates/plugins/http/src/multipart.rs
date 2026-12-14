@@ -6,10 +6,11 @@ use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -238,12 +239,19 @@ impl Uploads {
                 continue;
             };
             let spool = Arc::new(lock);
+            let lock = Arc::downgrade(&spool);
+            // Both paths remove the directory under the exit lock. A forced
+            // exit waits for removal if normal cleanup has started.
             return Ok(Arc::new(Self {
                 limits,
-                lock: Arc::downgrade(&spool),
+                lock,
                 _cleanup: rapira_sapi::exit::register(move || {
                     if let Err(e) = spool.remove() {
-                        tracing::warn!(target: "rapira", "removing spool dir {}: {e}", spool.path.display());
+                        tracing::warn!(
+                            target: "rapira",
+                            "removing spool dir {}: {e}",
+                            spool.path.display()
+                        );
                     }
                 }),
             }));
@@ -280,14 +288,38 @@ impl LockedDir {
     fn remove(self: &Arc<Self>) -> io::Result<()> {
         self.next.fetch_or(CLOSED, Ordering::Acquire);
         // Each parser with a reservation can still add one directory and one file.
-        let mut retries = 2 * (Arc::strong_count(self) - 1);
-        while self.matches()? {
-            match fs::remove_dir_all(&self.path) {
-                Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty && retries > 0 => retries -= 1,
-                result => return result,
+        let retries = 2 * (Arc::strong_count(self) - 1);
+        self.remove_with_retries(retries)
+    }
+
+    fn remove_with_retries(&self, mut retries: usize) -> io::Result<()> {
+        loop {
+            match clear_dir(&self.file) {
+                Ok(()) => {}
+                Err(e) if is_dir_not_empty(&e) && retries > 0 => {
+                    retries -= 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if !self.matches()? {
+                return Ok(());
+            }
+            match fs::remove_dir(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    if matches!(self.matches(), Ok(false)) {
+                        return Ok(());
+                    }
+                    if is_dir_not_empty(&e) && retries > 0 {
+                        retries -= 1;
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
         }
-        Ok(())
     }
 
     fn matches(&self) -> io::Result<bool> {
@@ -297,6 +329,150 @@ impl LockedDir {
         };
         Ok(entry.is_dir() && self.ino == entry.ino() && self.dev == entry.dev())
     }
+}
+
+struct DirStream {
+    raw: NonNull<libc::DIR>,
+    fd: RawFd,
+}
+
+impl DirStream {
+    fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+        let raw_fd = fd.as_raw_fd();
+        // SAFETY: raw_fd is an open directory descriptor; fdopendir takes ownership on non-null return.
+        let raw = unsafe { libc::fdopendir(raw_fd) };
+        let Some(raw) = NonNull::new(raw) else {
+            return Err(io::Error::last_os_error());
+        };
+        // Transfer descriptor ownership to libc::closedir.
+        let _ = fd.into_raw_fd();
+        Ok(Self { raw, fd: raw_fd })
+    }
+
+    fn open_dup(file: &File) -> io::Result<Self> {
+        let dup: OwnedFd = file.try_clone()?.into();
+        let stream = Self::from_fd(dup)?;
+        // Reset the shared directory offset so retries read every entry.
+        // SAFETY: stream.raw is an open DIR stream owned by stream.
+        unsafe { libc::rewinddir(stream.raw.as_ptr()) };
+        Ok(stream)
+    }
+
+    fn open_child(parent_fd: RawFd, name: &CStr) -> io::Result<Self> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        loop {
+            // SAFETY: parent_fd is open and name is a NUL-terminated entry name.
+            let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+            if fd != -1 {
+                // SAFETY: A successful openat returns a new owned descriptor.
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                return Self::from_fd(owned);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        // SAFETY: self.raw is a live DIR stream owned by this guard.
+        unsafe {
+            libc::closedir(self.raw.as_ptr());
+        }
+    }
+}
+
+fn is_dir_not_empty(err: &io::Error) -> bool {
+    // POSIX allows either ENOTEMPTY or EEXIST when removing a non-empty directory.
+    matches!(
+        err.kind(),
+        ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
+    )
+}
+
+fn clear_errno() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: __errno_location returns the calling thread's errno pointer.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: __error returns the calling thread's errno pointer.
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+fn clear_dir(file: &File) -> io::Result<()> {
+    let mut stream = DirStream::open_dup(file)?;
+    clear_dir_stream(&mut stream)
+}
+
+fn clear_dir_stream(stream: &mut DirStream) -> io::Result<()> {
+    loop {
+        clear_errno();
+        // SAFETY: stream.raw is a live DIR stream accessed exclusively through &mut self.
+        let entry = unsafe { libc::readdir(stream.raw.as_ptr()) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(0) | None => Ok(()),
+                Some(_) => Err(err),
+            };
+        }
+        // SAFETY: readdir returned a valid dirent whose d_name is NUL-terminated.
+        // Project through raw pointers because the kernel allocation can be shorter than size_of::<libc::dirent>().
+        let name = unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast()) };
+        // SAFETY: entry is a valid dirent returned by readdir.
+        let d_type = unsafe { (*entry).d_type };
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        remove_child(stream.fd, name, d_type)?;
+    }
+}
+
+fn remove_child(parent_fd: RawFd, name: &CStr, d_type: u8) -> io::Result<()> {
+    if d_type == libc::DT_DIR || d_type == libc::DT_UNKNOWN {
+        return remove_child_dir(parent_fd, name);
+    }
+    match unlinkat_entry(parent_fd, name, 0) {
+        Ok(()) => Ok(()),
+        // Linux returns EISDIR and macOS returns EPERM when unlinking a directory without AT_REMOVEDIR.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EISDIR | libc::EPERM)) => {
+            remove_child_dir(parent_fd, name)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_child_dir(parent_fd: RawFd, name: &CStr) -> io::Result<()> {
+    let mut child = match DirStream::open_child(parent_fd, name) {
+        Ok(child) => child,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotADirectory || e.raw_os_error() == Some(libc::ELOOP) => {
+            return unlinkat_entry(parent_fd, name, 0);
+        }
+        Err(e) => return Err(e),
+    };
+    clear_dir_stream(&mut child)?;
+    drop(child);
+    unlinkat_entry(parent_fd, name, libc::AT_REMOVEDIR)
+}
+
+fn unlinkat_entry(parent_fd: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: parent_fd is open and name is a NUL-terminated entry name.
+    if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), flags) } == -1 {
+        let err = io::Error::last_os_error();
+        if err.kind() != ErrorKind::NotFound {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 fn lock_directory(path: &Path) -> io::Result<Option<LockedDir>> {
@@ -363,7 +539,7 @@ fn sweep_spool_dirs(base: &Path) {
         }
         let path = entry.path();
         let result = match lock_directory(&path) {
-            Ok(Some(_lock)) => fs::remove_dir_all(&path),
+            Ok(Some(lock)) => lock.remove_with_retries(0),
             Ok(None) => continue,
             Err(e) => Err(e),
         };
