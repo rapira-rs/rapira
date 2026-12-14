@@ -17,7 +17,7 @@ try {
             continue;
         }
         $length = match ($path) {
-            '/body' => 5,
+            '/body', '/retain' => 5,
             '/empty' => 0,
             '/file' => filesize(__DIR__ . '/payload.bin'),
             default => throw new RuntimeException("unexpected target {$path}"),
@@ -30,15 +30,27 @@ try {
         } else {
             $ex->flush();
         }
-        // The wait has a limit, so a stuck test fails on the state assertion and not on a read timeout.
-        $deadline = microtime(true) + 20;
-        while (!file_exists($acknowledgement) && microtime(true) < $deadline) {
-            usleep(1_000);
-            clearstatcache(true, $acknowledgement);
+        if ($path === '/retain') {
+            $next = $d->receive(10_000_000);
+            ++$sequence;
+            $next->writeBody('started', eos: false);
+            $deadline = microtime(true) + 5;
+            while (!$next->isCancelled() && microtime(true) < $deadline) {
+                usleep(1_000);
+            }
+            $ready = $next->isCancelled();
+            unset($next);
+        } else {
+            $deadline = microtime(true) + 20;
+            while (!file_exists($acknowledgement) && microtime(true) < $deadline) {
+                usleep(1_000);
+                clearstatcache(true, $acknowledgement);
+            }
+            $ready = file_exists($acknowledgement);
         }
         try {
             $ex->writeBody('', eos: true);
-            $result = file_exists($acknowledgement) ? 'finalized' : 'timeout';
+            $result = $ready ? 'finalized' : 'timeout';
         } catch (WorkDiscardedException) {
             $result = 'discarded';
         }

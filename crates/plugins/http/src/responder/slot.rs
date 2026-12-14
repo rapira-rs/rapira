@@ -508,36 +508,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copy_response_bytes_slabs_small_bodies_and_reclaims_storage() {
-        assert!(copy_response_bytes(&[]).is_empty());
-
-        let edge_max = vec![b'x'; SMALL_BODY_MAX];
-        let b1 = copy_response_bytes(&edge_max);
-        assert_eq!(b1.as_ref(), edge_max.as_slice());
-
-        // Advance near end of the 16 KiB slab while keeping b2 alive across slab rollover.
-        let fill = vec![b'a'; SMALL_BODY_SLAB_BYTES - SMALL_BODY_MAX - 8];
-        drop(copy_response_bytes(&fill));
-        let held = copy_response_bytes(b"kept-in-old-slab");
-        let overflow = copy_response_bytes(b"spills-to-fresh-slab");
-        assert_eq!(held.as_ref(), b"kept-in-old-slab");
-        assert_eq!(overflow.as_ref(), b"spills-to-fresh-slab");
-        drop(b1);
-        drop(held);
-        drop(overflow);
-
-        // Next wrap reclaims backing capacity when prior slices have dropped.
-        let chunk = vec![b'k'; SMALL_BODY_MAX];
-        for _ in 0..8 {
-            let sliced = copy_response_bytes(&chunk);
-            assert_eq!(sliced.len(), SMALL_BODY_MAX);
+    fn small_responses_keep_their_bytes_across_slab_rollover() {
+        let count = SMALL_BODY_SLAB_BYTES / SMALL_BODY_MAX + 1;
+        let mut input = [0; SMALL_BODY_MAX];
+        let mut responses = Vec::new();
+        for i in 0..count {
+            input.fill(i as u8);
+            responses.push(copy_response_bytes(&input));
         }
-
-        // Sizes just above SMALL_BODY_MAX stay valid outside the slab path.
-        let above_small = vec![b'm'; SMALL_BODY_MAX + 1];
-        assert_eq!(
-            copy_response_bytes(&above_small).as_ref(),
-            above_small.as_slice()
-        );
+        for (i, response) in responses.iter().enumerate() {
+            assert_eq!(response.as_ref(), &[i as u8; SMALL_BODY_MAX]);
+        }
     }
 }

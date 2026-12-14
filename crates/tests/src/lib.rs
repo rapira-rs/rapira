@@ -195,7 +195,6 @@ mod tests {
     #[test]
     fn drain_resp_deadline_bounds_the_whole_response() {
         const WITHIN: Duration = Duration::from_millis(100);
-        const OPEN: Duration = Duration::from_secs(1);
         struct Case {
             name: &'static str,
             /// The frames in the channel when the read starts.
@@ -257,20 +256,8 @@ mod tests {
             for frame in case.sent {
                 assert!(tx.try_send(frame).is_ok(), "{}", case.name);
             }
-            // An open producer stops 1 s after the read starts, later than the deadline.
-            let producer = if case.open {
-                Some(std::thread::spawn(move || {
-                    std::thread::sleep(OPEN);
-                    drop(tx);
-                }))
-            } else {
-                drop(tx);
-                None
-            };
+            let _sender = case.open.then_some(tx);
             let resp = drain_resp_deadline(&mut rx, Instant::now() + WITHIN);
-            if let Some(producer) = producer {
-                producer.join().expect("the producer thread ends");
-            }
             let got = resp.map(|r| Got {
                 status: r.status(),
                 body: r.body_string(),

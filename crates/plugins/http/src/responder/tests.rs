@@ -35,23 +35,31 @@ fn count_waker() -> (Arc<CountWaker>, Waker) {
     (counter, waker)
 }
 
-fn drain_body(mut body: ResponseBody) -> (Vec<Bytes>, bool, usize) {
-    let (_cnt, waker) = count_waker();
-    let mut cx = Context::from_waker(&waker);
-    let mut chunks = Vec::new();
-    let mut pendings = 0usize;
+#[derive(Default)]
+struct DrainedBody {
+    bytes: Vec<u8>,
+    aborted: bool,
+    pending_polls: usize,
+}
+
+fn drain_body(mut body: ResponseBody) -> DrainedBody {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut result = DrainedBody::default();
     loop {
         match Pin::new(&mut body).poll_frame(&mut cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
-                    chunks.push(data);
+                    result.bytes.extend_from_slice(&data);
                 }
             }
-            Poll::Ready(Some(Err(_))) => return (chunks, true, pendings),
-            Poll::Ready(None) => return (chunks, false, pendings),
+            Poll::Ready(Some(Err(_))) => {
+                result.aborted = true;
+                return result;
+            }
+            Poll::Ready(None) => return result,
             Poll::Pending => {
-                pendings += 1;
-                assert!(pendings <= 4, "body stalled in drain_body");
+                result.pending_polls += 1;
+                assert!(result.pending_polls <= 4, "body stalled in drain_body");
             }
         }
     }
@@ -362,8 +370,8 @@ async fn compressed_declared_under_run_aborts() {
             "{}",
             case.name
         );
-        let (_chunks, aborted, _pendings) = drain_body(resp.into_body());
-        assert_eq!(aborted, case.want_abort, "{}", case.name);
+        let body = drain_body(resp.into_body());
+        assert_eq!(body.aborted, case.want_abort, "{}", case.name);
     }
 }
 
@@ -645,13 +653,12 @@ async fn unified_normalizer_and_stream_invariants() {
             case.name
         );
 
-        let (chunks, aborted, pendings) = drain_body(resp.into_body());
-        let body: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
-        assert_eq!(body, case.want_body, "{}", case.name);
-        assert_eq!(aborted, case.want_abort, "{}", case.name);
+        let body = drain_body(resp.into_body());
+        assert_eq!(body.bytes, case.want_body, "{}", case.name);
+        assert_eq!(body.aborted, case.want_abort, "{}", case.name);
         if case.want_pending_before_abort {
             assert!(
-                pendings >= 1,
+                body.pending_polls >= 1,
                 "{}: expected flush yield before abort",
                 case.name
             );
@@ -740,10 +747,9 @@ async fn complete_response_encoding_offloads_large_bodies() {
         )
         .await
         .expect(case.name);
-        let (chunks, aborted, _) = drain_body(resp.into_body());
-        assert!(!aborted, "{}", case.name);
-        let got: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
-        assert_eq!(got, payload, "{}", case.name);
+        let body = drain_body(resp.into_body());
+        assert!(!body.aborted, "{}", case.name);
+        assert_eq!(body.bytes, payload, "{}", case.name);
         let ran_on = seen.lock().unwrap().expect("encoder ran");
         assert_eq!(ran_on != current_tid, case.want_offloaded, "{}", case.name);
     }
