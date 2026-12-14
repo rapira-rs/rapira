@@ -250,7 +250,7 @@ tokio::task_local! {
 
 impl TimedReply {
     // ConnectRPC still has to build the head, compress the message or encode the trailers.
-    fn stage(
+    pub(crate) fn stage(
         until: Option<Instant>,
         mut span: Option<Box<GrpcSpan>>,
         failure: Option<&ConnectError>,
@@ -524,6 +524,160 @@ mod tests {
             let state = CallState::new(req, Reply::Unary(tx));
             assert_eq!(state.cancelled(), case.cancelled, "{}", case.name);
             assert_eq!(state.is_finalized(), case.cancelled, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn missing_reply_reports_deadline_exceeded_when_expired() {
+        use connectrpc::ErrorCode;
+
+        struct Case {
+            name: &'static str,
+            until: Option<Instant>,
+            want: ErrorCode,
+        }
+        let now = Instant::now();
+        for case in [
+            Case {
+                name: "no deadline",
+                until: None,
+                want: ErrorCode::Internal,
+            },
+            Case {
+                name: "live deadline",
+                until: Some(now + Duration::from_secs(60)),
+                want: ErrorCode::Internal,
+            },
+            Case {
+                name: "expired deadline",
+                until: Some(now - Duration::from_millis(1)),
+                want: ErrorCode::DeadlineExceeded,
+            },
+        ] {
+            assert_eq!(
+                missing_reply("Echo/Say", case.until).code,
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn timed_reply_finishes_or_overrides_span_status_at_deadline() {
+        use std::sync::Mutex;
+
+        use connectrpc::ErrorCode;
+        use rapira_otel::opentelemetry::trace::TracerProvider as _;
+        use rapira_otel::opentelemetry::{InstrumentationScope, Value};
+        use rapira_otel::opentelemetry_sdk::error::OTelSdkResult;
+        use rapira_otel::opentelemetry_sdk::trace::{
+            Sampler, SdkTracerProvider, SpanData, SpanExporter,
+        };
+        use rapira_otel::opentelemetry_semantic_conventions::trace::{
+            ERROR_TYPE, RPC_RESPONSE_STATUS_CODE,
+        };
+
+        #[derive(Clone, Debug)]
+        struct RecordingExporter {
+            exported: Arc<Mutex<Vec<SpanData>>>,
+        }
+
+        impl SpanExporter for RecordingExporter {
+            async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+                self.exported.lock().unwrap().extend(batch);
+                Ok(())
+            }
+        }
+
+        struct Case {
+            name: &'static str,
+            expired: bool,
+            failure: Option<ErrorCode>,
+            want_finish_err: Option<ErrorCode>,
+            want_span_status: &'static str,
+            want_error_type: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "live deadline records OK on finish",
+                expired: false,
+                failure: None,
+                want_finish_err: None,
+                want_span_status: "OK",
+                want_error_type: None,
+            },
+            Case {
+                name: "live deadline records staged application failure",
+                expired: false,
+                failure: Some(ErrorCode::NotFound),
+                want_finish_err: None,
+                want_span_status: "NOT_FOUND",
+                want_error_type: None,
+            },
+            Case {
+                name: "expired deadline overrides staged failure with DEADLINE_EXCEEDED",
+                expired: true,
+                failure: Some(ErrorCode::NotFound),
+                want_finish_err: Some(ErrorCode::DeadlineExceeded),
+                want_span_status: "DEADLINE_EXCEEDED",
+                want_error_type: Some("DEADLINE_EXCEEDED"),
+            },
+        ];
+
+        for case in cases {
+            let exported = Arc::new(Mutex::new(Vec::new()));
+            let provider = SdkTracerProvider::builder()
+                .with_sampler(Sampler::AlwaysOn)
+                .with_simple_exporter(RecordingExporter {
+                    exported: Arc::clone(&exported),
+                })
+                .build();
+            let tracer =
+                provider.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
+            let now = Instant::now();
+            let deadline = if case.expired {
+                now - Duration::from_millis(1)
+            } else {
+                now + Duration::from_secs(60)
+            };
+            let mut ctx = RequestContext::new(http::HeaderMap::new())
+                .with_protocol(Some(Protocol::Grpc))
+                .with_deadline(Some(deadline));
+            let span = GrpcSpan::start(Some(&tracer), "/Echo/Say", &mut ctx, None).map(Box::new);
+            let failure = case.failure.map(|code| ConnectError::new(code, "boom"));
+
+            let finish_err = TIMED_REPLY.sync_scope(RefCell::new(None), || {
+                TimedReply::stage(Some(deadline), span, failure.as_ref());
+                TIMED_REPLY
+                    .with(RefCell::take)
+                    .expect("staged reply")
+                    .finish()
+                    .err()
+                    .map(|e| e.code)
+            });
+            let _ = provider.shutdown();
+
+            assert_eq!(finish_err, case.want_finish_err, "{}", case.name);
+            let spans = exported.lock().unwrap();
+            assert_eq!(spans.len(), 1, "{}", case.name);
+            let attr = |key: &str| {
+                spans[0]
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key.as_str() == key)
+                    .and_then(|kv| match &kv.value {
+                        Value::String(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+            };
+            assert_eq!(
+                attr(RPC_RESPONSE_STATUS_CODE),
+                Some(case.want_span_status),
+                "{}",
+                case.name
+            );
+            assert_eq!(attr(ERROR_TYPE), case.want_error_type, "{}", case.name);
         }
     }
 }
