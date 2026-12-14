@@ -1,0 +1,6 @@
+host:example.test
+x_1:skip1
+x-a:one
+x_1:skip2
+x-b:two
+x-a:three

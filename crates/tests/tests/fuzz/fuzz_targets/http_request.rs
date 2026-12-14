@@ -320,12 +320,14 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         received_at: 0.0,
     };
     let bytes = &wire[end..wire.len().min(end + MAX_BODY)];
+    let expected_headers = parts.headers.clone();
     let built = build_request(
         RequestCtx::new(parts, peer),
         authority,
         ReadBody::raw(Chunks::new(split(bytes))),
     )
     .request;
+    assert_eq!(built.headers, expected_headers, "built request headers");
     assert_eq!(built.method.as_str(), method_str, "wire method");
     assert_eq!(
         cgi_method(&built.method).to_bytes(),

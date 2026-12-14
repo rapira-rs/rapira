@@ -749,42 +749,88 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cgi_header_vars_register_each_name_once() {
+        let headers = hdrs(&[
+            ("x-forwarded-for", "1.2.3.4"),
+            ("cookie", "a=1"),
+            ("referer", "https://first.example"),
+            ("x-forwarded-for", "5.6.7.8"),
+            ("cookie", "b=2"),
+            ("referer", "https://second.example"),
+        ]);
+        let mut got = Vec::new();
+        CgiHeaders::new(headers).visit_unique(|field, value, long| {
+            let mut stack = [0; 128];
+            let name = cgi_header_name(field, &mut stack, long);
+            got.push((
+                std::str::from_utf8(name).unwrap().to_owned(),
+                String::from_utf8(value.to_vec()).unwrap(),
+            ));
+        });
+        let want = [
+            ("HTTP_X_FORWARDED_FOR", "1.2.3.4, 5.6.7.8"),
+            ("HTTP_COOKIE", "a=1; b=2"),
+            ("HTTP_REFERER", "https://first.example"),
+        ]
+        .map(|(n, v)| (n.to_owned(), v.to_owned()));
+        assert_eq!(got, want);
+    }
+
     /// The http plugin screens field names against `[A-Za-z0-9-]`; that screen is complete only while this mapper rewrites no byte of that set but `-`.
     #[test]
     fn cgi_header_name_rewrites_only_dash_and_dot() {
         struct Case {
             name: &'static str,
-            raw: &'static [u8],
-            want: &'static [u8],
+            raw: Vec<u8>,
+            want: Vec<u8>,
         }
+        let max_stack = vec![b'a'; 123];
+        let min_heap = vec![b'b'; 124];
+        let longer_heap = vec![b'c'; 130];
         let cases = [
             Case {
                 name: "dash becomes underscore",
-                raw: b"x-foo",
-                want: b"HTTP_X_FOO",
+                raw: b"x-foo".to_vec(),
+                want: b"HTTP_X_FOO".to_vec(),
             },
             Case {
                 name: "underscore stays underscore",
-                raw: b"x_foo",
-                want: b"HTTP_X_FOO",
+                raw: b"x_foo".to_vec(),
+                want: b"HTTP_X_FOO".to_vec(),
             },
             Case {
                 name: "dot becomes underscore",
-                raw: b"x.foo",
-                want: b"HTTP_X_FOO",
+                raw: b"x.foo".to_vec(),
+                want: b"HTTP_X_FOO".to_vec(),
             },
             Case {
                 name: "tilde stays unchanged",
-                raw: b"x~foo",
-                want: b"HTTP_X~FOO",
+                raw: b"x~foo".to_vec(),
+                want: b"HTTP_X~FOO".to_vec(),
+            },
+            Case {
+                name: "123-byte field fits in the 128-byte stack buffer",
+                raw: max_stack,
+                want: [b"HTTP_".as_slice(), &[b'A'; 123]].concat(),
+            },
+            Case {
+                name: "130-byte field allocates in the long buffer",
+                raw: longer_heap,
+                want: [b"HTTP_".as_slice(), &[b'C'; 130]].concat(),
+            },
+            Case {
+                name: "124-byte field shrinks the long buffer without stale tail bytes",
+                raw: min_heap,
+                want: [b"HTTP_".as_slice(), &[b'B'; 124]].concat(),
             },
         ];
         let mut long = Vec::new();
         for case in cases {
             let mut stack = [0; 128];
             assert_eq!(
-                cgi_header_name(case.raw, &mut stack, &mut long),
-                case.want,
+                cgi_header_name(&case.raw, &mut stack, &mut long),
+                case.want.as_slice(),
                 "{}",
                 case.name
             );
