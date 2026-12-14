@@ -16,7 +16,7 @@ use rapira_http_middleware::{
 };
 use tokio::sync::mpsc;
 
-use body::{StreamBody, run_encoders};
+use body::{StreamBody, encode};
 
 /// The blocking pool encodes complete bodies above this size.
 const INLINE_ENCODE_MAX: usize = 128 << 10;
@@ -110,21 +110,23 @@ struct ResponseSpec {
 }
 
 async fn encode_complete(
-    mut encoders: Vec<Box<dyn BodyEncoder>>,
+    encoder: Option<Box<dyn BodyEncoder>>,
     body: Bytes,
     finish: bool,
 ) -> Result<Bytes, StatusCode> {
-    if encoders.is_empty() {
+    let Some(mut encoder) = encoder else {
         return Ok(body);
+    };
+    let inline = body.len() <= INLINE_ENCODE_MAX;
+    let mut run = move || encode(encoder.as_mut(), &body, finish);
+    if inline {
+        run()
+    } else {
+        tokio::task::spawn_blocking(run)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     }
-    if body.len() <= INLINE_ENCODE_MAX {
-        return run_encoders(&mut encoders, &body, finish)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    tokio::task::spawn_blocking(move || run_encoders(&mut encoders, &body, finish))
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 /// Single HTTP response normalizer shared by Middleware short-circuits, CGI, and Dispatcher responses.
@@ -179,7 +181,7 @@ async fn build_response(
     if needs_hop_strip {
         strip_hop_by_hop(&mut head.headers);
     }
-    let encoders = chain.run_response_head(outer_depth, is_head, extensions, &mut head);
+    let encoder = chain.run_response_head(outer_depth, is_head, extensions, &mut head);
     let bodiless = bodiless || is_bodiless_status(head.status);
     let status = StatusCode::from_u16(head.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut headers = head.headers;
@@ -190,7 +192,7 @@ async fn build_response(
     let resp_body = if bodiless {
         if is_head
             && !matches!(head.status, 204 | 304)
-            && encoders.is_empty()
+            && encoder.is_none()
             && let Some(cl) = head.known_len
         {
             headers.insert(CONTENT_LENGTH, HeaderValue::from(cl));
@@ -202,16 +204,16 @@ async fn build_response(
                 let under_run =
                     !truncated && declared_len.is_some_and(|cl| (body.len() as u64) < cl);
                 if truncated || under_run {
-                    let hint_len = (under_run && encoders.is_empty())
+                    let hint_len = (under_run && encoder.is_none())
                         .then_some(declared_len)
                         .flatten();
-                    let wire = encode_complete(encoders, body, false).await?;
+                    let wire = encode_complete(encoder, body, false).await?;
                     ResponseBody::Stream(Box::new(StreamBody::truncated(
                         (!wire.is_empty()).then_some(wire),
                         hint_len,
                     )))
                 } else {
-                    let wire = encode_complete(encoders, body, true).await?;
+                    let wire = encode_complete(encoder, body, true).await?;
                     if wire.is_empty() {
                         ResponseBody::Empty
                     } else {
@@ -220,14 +222,14 @@ async fn build_response(
                 }
             }
             ResponseSource::PhpStream { rx } => {
-                if encoders.is_empty() && head.known_len == Some(0) {
+                if encoder.is_none() && head.known_len == Some(0) {
                     ResponseBody::Empty
                 } else {
-                    ResponseBody::Stream(Box::new(StreamBody::php(rx, encoders, declared_len)))
+                    ResponseBody::Stream(Box::new(StreamBody::php(rx, encoder, declared_len)))
                 }
             }
             ResponseSource::MiddlewareStream { first, rest } => ResponseBody::Stream(Box::new(
-                StreamBody::middleware(first, rest, encoders, declared_len),
+                StreamBody::middleware(first, rest, encoder, declared_len),
             )),
         }
     };

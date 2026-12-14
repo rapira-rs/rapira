@@ -218,28 +218,28 @@ impl MiddlewareChain {
         None
     }
 
-    /// Runs Phase-2 hooks inner -> outer for all middlewares (or strictly below `outer_depth` on short-circuit).
-    /// Returns any active `BodyEncoder`s in inner -> outer order.
+    /// Run response hooks from the inside out. Only compression can supply an encoder.
     pub fn run_response_head(
         &self,
         outer_depth: Option<usize>,
         is_head: bool,
         extensions: &Extensions,
         head: &mut ResponseHead,
-    ) -> Vec<Box<dyn BodyEncoder>> {
+    ) -> Option<Box<dyn BodyEncoder>> {
         if !self.active.contains(Phases::RESPONSE_HEAD) {
-            return Vec::new();
+            return None;
         }
-        let mut encoders = Vec::new();
+        let mut encoder = None;
         let limit = outer_depth.map_or(self.all.len(), |d| d.min(self.all.len()));
         for mw in self.all[..limit].iter().rev() {
             if mw.phases().contains(Phases::RESPONSE_HEAD)
                 && let Some(enc) = mw.on_response_head(is_head, extensions, head)
             {
-                encoders.push(enc);
+                debug_assert!(encoder.is_none());
+                encoder = Some(enc);
             }
         }
-        encoders
+        encoder
     }
 }
 
