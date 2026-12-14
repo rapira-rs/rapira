@@ -27,7 +27,6 @@ enum {
     RAPIRA_VFS_NOT_FOUND = -1,
     RAPIRA_VFS_LOOP = -2,
     RAPIRA_VFS_NOT_DIR = -3,
-    RAPIRA_VFS_IS_DIR = -4,
     RAPIRA_VFS_NOT_LINK = -5,
     RAPIRA_VFS_TOO_LONG = -6,
 };
@@ -55,6 +54,8 @@ typedef struct {
     const char *data;
     size_t len;
     rapira_vfs_stat_t stat;
+    const char *canonical;
+    size_t canonical_len;
 } rapira_vfs_file_t;
 
 typedef struct {
@@ -82,8 +83,7 @@ extern int rapira_rs_vfs_readlink(const char *path, size_t len, const char *cwd,
                                   size_t *out_len);
 extern int rapira_rs_vfs_open(const char *path, size_t len, const char *cwd,
                               size_t cwd_len, rapira_vfs_file_t *out_file,
-                              char *canon_buf, size_t canon_cap,
-                              size_t *canon_len);
+                              size_t path_max);
 extern int rapira_rs_vfs_opendir(const char *path, size_t len, const char *cwd,
                                  size_t cwd_len, const void **out_entries,
                                  size_t *out_count, char *canon_buf,
@@ -163,8 +163,6 @@ static int rapira_vfs_errno(int rc) {
         return ELOOP;
     case RAPIRA_VFS_NOT_DIR:
         return ENOTDIR;
-    case RAPIRA_VFS_IS_DIR:
-        return EISDIR;
     case RAPIRA_VFS_NOT_LINK:
         return EINVAL;
     case RAPIRA_VFS_TOO_LONG:
@@ -277,6 +275,22 @@ static ssize_t rapira_vfs_file_write(php_stream *stream, const char *buf,
 static ssize_t rapira_vfs_file_read(php_stream *stream, char *buf,
                                     size_t count) {
     rapira_vfs_file_handle_t *h = (rapira_vfs_file_handle_t *)stream->abstract;
+    if (h->stat.is_dir) {
+        errno = EISDIR;
+        if (!(stream->flags & (uint32_t)PHP_STREAM_FLAG_SUPPRESS_ERRORS)) {
+#if PHP_VERSION_ID >= 80600
+            php_stream_notice(stream, ReadFailed,
+                              "Read of %zu bytes failed with errno=%d %s",
+                              count, EISDIR, rapira_vfs_strerror(EISDIR));
+#else
+            php_error_docref(NULL, E_NOTICE,
+                             "Read of %zu bytes failed with errno=%d %s", count,
+                             EISDIR, rapira_vfs_strerror(EISDIR));
+#endif
+        }
+        stream->eof = 1;
+        return -1;
+    }
     size_t avail = h->pos < h->len ? h->len - h->pos : 0;
     size_t to_copy = avail < count ? avail : count;
     if (to_copy > 0 && buf != NULL) {
@@ -988,121 +1002,89 @@ static const php_stream_wrapper rapira_vfs_glob_wrapper = {
 // include_path resolution helper for VFS
 // ============================================================================
 
-static int rapira_vfs_try_join_stat(const char *dir, size_t dir_len,
-                                    const char *filename, size_t flen,
-                                    const char *cwd, size_t cwd_len,
-                                    char *canon, size_t canon_cap,
-                                    size_t *canon_len) {
+static bool rapira_vfs_try_include(const char *dir, size_t dir_len,
+                                   const char *filename, size_t flen,
+                                   bool check_wrapper, char canon[MAXPATHLEN],
+                                   size_t *canon_len) {
     char trypath[MAXPATHLEN];
-    if (dir_len + 1 + flen >= sizeof(trypath)) {
-        return RAPIRA_VFS_OUTSIDE;
+    if (flen >= MAXPATHLEN - 2 || dir_len >= MAXPATHLEN - 2 - flen) {
+        return false;
     }
     memcpy(trypath, dir, dir_len);
     trypath[dir_len] = '/';
     memcpy(trypath + dir_len + 1, filename, flen);
     trypath[dir_len + 1 + flen] = '\0';
-    return rapira_rs_vfs_stat(trypath, dir_len + 1 + flen, cwd, cwd_len, true,
-                              NULL, canon, canon_cap, canon_len);
-}
-
-static bool rapira_vfs_host_file_exists(const char *dir, size_t dir_len,
-                                        const char *filename, size_t flen) {
-    char trypath[MAXPATHLEN];
-    if (dir == NULL || dir_len == 0) {
-        if (flen >= sizeof(trypath)) {
-            return false;
+    const char *local = trypath;
+    if (php_is_stream_path(trypath)) {
+        php_stream_wrapper *wrapper = php_stream_locate_url_wrapper(
+            trypath, &local, STREAM_OPEN_FOR_INCLUDE);
+        if (wrapper != &php_plain_files_wrapper) {
+            php_stream_statbuf stat;
+            return check_wrapper && wrapper && wrapper->wops->url_stat &&
+                   wrapper->wops->url_stat(wrapper, trypath,
+                                           PHP_STREAM_URL_STAT_QUIET, &stat,
+                                           NULL) == SUCCESS &&
+                   rapira_copy_path(trypath, dir_len + 1 + flen, canon,
+                                    MAXPATHLEN, canon_len);
         }
-        memcpy(trypath, filename, flen);
-        trypath[flen] = '\0';
-    } else {
-        if (dir_len + 1 + flen >= sizeof(trypath)) {
-            return false;
-        }
-        memcpy(trypath, dir, dir_len);
-        trypath[dir_len] = '/';
-        memcpy(trypath + dir_len + 1, filename, flen);
-        trypath[dir_len + 1 + flen] = '\0';
     }
-    zend_stat_t sb = {0};
-    return VCWD_STAT(trypath, &sb) == 0 && !S_ISDIR(sb.st_mode);
-}
-
-static int rapira_vfs_resolve_in_include_path(const char *filename, size_t flen,
-                                              char *canon, size_t canon_cap,
-                                              size_t *canon_len,
-                                              bool *saw_host_dir,
-                                              bool *host_matched) {
     size_t cwd_len;
     const char *cwd = rapira_vfs_get_cwd(&cwd_len);
+    int rc = rapira_rs_vfs_stat(local, strlen(local), cwd, cwd_len, true, NULL,
+                                canon, MAXPATHLEN, canon_len);
+    if (rc != RAPIRA_VFS_OUTSIDE) {
+        return rc == RAPIRA_VFS_FOUND;
+    }
+    // Keep the first match. A second search would use the host cwd for ".".
+    if (tsrm_realpath(rapira_vfs_mount_exit(local, false), canon) == NULL) {
+        return false;
+    }
+    *canon_len = strlen(canon);
+    return true;
+}
 
-    const char *inc = PG(include_path);
-    if (inc != NULL && *inc != '\0') {
-        const char *ptr = inc;
-        while (*ptr != '\0') {
-            const char *sep = strchr(ptr, DEFAULT_DIR_SEPARATOR);
-            size_t entry_len = sep ? (size_t)(sep - ptr) : strlen(ptr);
-            if (entry_len == 1 && ptr[0] == '.') {
-                if (rapira_vfs_cwd_len) {
-                    if (rapira_rs_vfs_stat(filename, flen, cwd, cwd_len, true,
-                                           NULL, canon, canon_cap,
-                                           canon_len) == RAPIRA_VFS_FOUND) {
-                        return RAPIRA_VFS_FOUND;
-                    }
-                } else {
-                    if (saw_host_dir != NULL) {
-                        *saw_host_dir = true;
-                    }
-                    if (rapira_vfs_host_file_exists(NULL, 0, filename, flen)) {
-                        if (host_matched != NULL) {
-                            *host_matched = true;
-                        }
-                        return RAPIRA_VFS_OUTSIDE;
-                    }
-                }
-            } else if (entry_len > 0) {
-                int rc = rapira_vfs_try_join_stat(ptr, entry_len, filename,
-                                                  flen, cwd, cwd_len, canon,
-                                                  canon_cap, canon_len);
-                if (rc == RAPIRA_VFS_FOUND) {
-                    return RAPIRA_VFS_FOUND;
-                }
-                if (rc == RAPIRA_VFS_OUTSIDE) {
-                    if (saw_host_dir != NULL) {
-                        *saw_host_dir = true;
-                    }
-                    if (rapira_vfs_host_file_exists(ptr, entry_len, filename,
-                                                    flen)) {
-                        if (host_matched != NULL) {
-                            *host_matched = true;
-                        }
-                        return RAPIRA_VFS_OUTSIDE;
-                    }
-                }
-            }
-            if (!sep) {
-                break;
-            }
-            ptr = sep + 1;
+static bool rapira_vfs_resolve_in_include_path(const char *filename,
+                                               size_t flen, bool check_wrapper,
+                                               char canon[MAXPATHLEN],
+                                               size_t *canon_len) {
+    // A wrapper can change the include path during url_stat.
+    const char *path = PG(include_path);
+    char *saved = strstr(path, "://") ? estrdup(path) : NULL;
+    bool found = false;
+    for (const char *ptr = saved ? saved : path; ptr && *ptr;) {
+        const char *sep = strchr(ptr, DEFAULT_DIR_SEPARATOR);
+        if (sep && sep - ptr > 1 && php_is_stream_path(ptr) &&
+            !(sep - ptr == 2 && ptr[0] == '.' && ptr[1] == '.')) {
+            sep = strchr(sep + 3, DEFAULT_DIR_SEPARATOR);
         }
+        size_t entry_len = sep ? (size_t)(sep - ptr) : strlen(ptr);
+        found = rapira_vfs_try_include(ptr, entry_len, filename, flen,
+                                       check_wrapper, canon, canon_len);
+        if (found || EG(exception)) {
+            break;
+        }
+        ptr = sep ? sep + 1 : NULL;
+    }
+    if (saved) {
+        efree(saved);
+    }
+    if (found || EG(exception)) {
+        return found;
     }
 
     // Fallback: directory of the executing script.
     if (zend_is_executing()) {
         zend_string *exec_filename = zend_get_executed_filename_ex();
-        if (exec_filename != NULL &&
-            rapira_rs_vfs_is_under_root(ZSTR_VAL(exec_filename),
-                                        ZSTR_LEN(exec_filename), NULL, 0)) {
+        if (exec_filename != NULL) {
             const char *slash = strrchr(ZSTR_VAL(exec_filename), '/');
-            if (slash != NULL &&
-                rapira_vfs_try_join_stat(
-                    ZSTR_VAL(exec_filename),
-                    (size_t)(slash - ZSTR_VAL(exec_filename)), filename, flen,
-                    NULL, 0, canon, canon_cap, canon_len) == RAPIRA_VFS_FOUND) {
-                return RAPIRA_VFS_FOUND;
-            }
+            return slash != NULL && slash != ZSTR_VAL(exec_filename) &&
+                   rapira_vfs_try_include(
+                       ZSTR_VAL(exec_filename),
+                       (size_t)(slash - ZSTR_VAL(exec_filename)), filename,
+                       flen, check_wrapper, canon, canon_len);
         }
     }
-    return RAPIRA_VFS_OUTSIDE;
+    return false;
 }
 
 // ============================================================================
@@ -1112,6 +1094,18 @@ static int rapira_vfs_resolve_in_include_path(const char *filename, size_t flen,
 static const php_stream_wrapper_ops *rapira_orig_plain_wops = NULL;
 static php_stream_wrapper_ops rapira_vfs_plain_wops;
 static zend_string *(*rapira_orig_resolve_path)(zend_string *filename) = NULL;
+
+// SPL checks the original name before it opens the selected include path.
+typedef struct {
+    zend_execute_data *frame;
+    char *open_basedir;
+    bool search;
+    char *selected;
+    size_t length;
+    php_stream_wrapper *wrapper;
+} rapira_spl_open_t;
+
+ZEND_TLS rapira_spl_open_t *rapira_spl_pending = NULL;
 
 static void rapira_vfs_wrapper_error(php_stream_wrapper *wrapper,
                                      php_stream_context *context, int options,
@@ -1155,7 +1149,8 @@ static bool rapira_vfs_file_url(const char *path, size_t len) {
 }
 
 static bool rapira_vfs_can_use_include_path(const char *path, size_t len) {
-    if (len == 0 || path[0] == '/') {
+    if (len == 0 || path[0] == '/' || rapira_vfs_file_url(path, len) ||
+        !PG(include_path) || !*PG(include_path)) {
         return false;
     }
     bool explicit_dot =
@@ -1169,68 +1164,78 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
                          const char *mode, int options,
                          zend_string **opened_path,
                          php_stream_context *context STREAMS_DC) {
+    char included[MAXPATHLEN];
+    rapira_spl_open_t *spl = rapira_spl_pending;
+    if (spl && spl->frame != EG(current_execute_data)) {
+        spl = NULL;
+    }
+    if (spl) {
+        PG(open_basedir) = spl->open_basedir;
+        rapira_spl_pending = NULL;
+        // SPL has checked the original path. Wrapper callbacks can now run.
+        if (spl->search &&
+            !rapira_vfs_resolve_in_include_path(path, strlen(path), true,
+                                                spl->selected, &spl->length)) {
+            if (EG(exception)) {
+                return NULL;
+            }
+            spl->length = 0;
+        }
+        if (spl->length) {
+            path = spl->selected;
+            if (php_is_stream_path(path)) {
+                php_stream *stream = php_stream_open_wrapper_ex_rel(
+                    path, mode,
+                    options | REPORT_ERRORS | STREAM_ASSUME_REALPATH,
+                    opened_path, context);
+                if (stream) {
+                    spl->wrapper = stream->wrapper;
+                }
+                return stream;
+            }
+        }
+    }
     size_t path_len = strlen(path);
+    unsigned int flags = (unsigned int)options;
+    if ((flags & (unsigned int)USE_PATH) &&
+        rapira_vfs_can_use_include_path(path, path_len) &&
+        rapira_vfs_resolve_in_include_path(path, path_len, false, included,
+                                           &path_len)) {
+        path = included;
+        options = (int)(flags & ~(unsigned int)USE_PATH);
+    }
     size_t cwd_len;
     const char *cwd = rapira_vfs_get_cwd(&cwd_len);
 
-    if (rapira_mode_is_write(mode)) {
-        if (rapira_rs_vfs_is_under_root(path, path_len, cwd, cwd_len)) {
-            if (!(options & STREAM_DISABLE_OPEN_BASEDIR) &&
-                rapira_vfs_check_open_basedir(path, path_len, cwd, cwd_len,
-                                              true)) {
-                return NULL;
-            }
-            errno = EROFS;
-            rapira_vfs_wrapper_error(wrapper, context, options, EROFS);
-            return NULL;
-        }
-        return rapira_orig_plain_wops->stream_opener(
-            wrapper, path, mode, options, opened_path, context STREAMS_REL_CC);
-    }
-
-    rapira_vfs_file_t file = {0};
-    char canon[MAXPATHLEN];
-    size_t canon_len = 0;
-
-    bool use_inc =
-        (options & USE_PATH) && rapira_vfs_can_use_include_path(path, path_len);
-
-    int rc = RAPIRA_VFS_OUTSIDE;
-    bool host_matched = false;
-    if (use_inc) {
-        char inc_canon[MAXPATHLEN];
-        size_t inc_len = 0;
-        if (rapira_vfs_resolve_in_include_path(
-                path, path_len, inc_canon, sizeof(inc_canon), &inc_len, NULL,
-                &host_matched) == RAPIRA_VFS_FOUND) {
-            rc = rapira_rs_vfs_open(inc_canon, inc_len, NULL, 0, &file, canon,
-                                    sizeof(canon), &canon_len);
-        }
-    }
-    if (rc != RAPIRA_VFS_FOUND && !host_matched) {
-        rc = rapira_rs_vfs_open(path, path_len, cwd, cwd_len, &file, canon,
-                                sizeof(canon), &canon_len);
-    }
-
+    rapira_vfs_file_t file;
+    int rc =
+        rapira_rs_vfs_open(path, path_len, cwd, cwd_len, &file, MAXPATHLEN);
     if (rc == RAPIRA_VFS_OUTSIDE) {
+        path = rapira_vfs_mount_exit(path, false);
         return rapira_orig_plain_wops->stream_opener(
             wrapper, path, mode, options, opened_path, context STREAMS_REL_CC);
     }
-    if (!(options & STREAM_DISABLE_OPEN_BASEDIR) &&
-        rapira_vfs_check_open_basedir(rc == RAPIRA_VFS_FOUND ? canon : path,
-                                      rc == RAPIRA_VFS_FOUND ? canon_len
-                                                             : path_len,
-                                      cwd, cwd_len, true)) {
+    if (!(flags & (unsigned int)STREAM_DISABLE_OPEN_BASEDIR) &&
+        rapira_vfs_check_open_basedir(
+            rc == RAPIRA_VFS_FOUND ? file.canonical : path,
+            rc == RAPIRA_VFS_FOUND ? file.canonical_len : path_len, cwd,
+            cwd_len, true)) {
         return NULL;
     }
-    if (rc != RAPIRA_VFS_FOUND) {
-        int err = rapira_vfs_errno(rc);
+    // SPL can select a directory after its check of the original path.
+    int err = 0;
+    if (rapira_mode_is_write(mode)) {
+        err = EROFS;
+    } else if (rc != RAPIRA_VFS_FOUND || (file.stat.is_dir && !spl)) {
+        err = rc == RAPIRA_VFS_FOUND ? EISDIR : rapira_vfs_errno(rc);
+    }
+    if (err) {
         errno = err;
         rapira_vfs_wrapper_error(wrapper, context, options, err);
         return NULL;
     }
 
-    bool persistent = (options & STREAM_OPEN_PERSISTENT) != 0;
+    bool persistent = (flags & (unsigned int)STREAM_OPEN_PERSISTENT) != 0;
     rapira_vfs_file_handle_t *h = pemalloc(sizeof(*h), persistent);
     h->data = file.data;
     h->len = file.len;
@@ -1250,9 +1255,12 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
         pefree(h, persistent);
         return NULL;
     }
-    stream->flags |= PHP_STREAM_FLAG_NO_BUFFER;
+    if (!file.stat.is_dir) {
+        stream->flags |= (uint32_t)PHP_STREAM_FLAG_NO_BUFFER;
+    }
     if (opened_path != NULL) {
-        *opened_path = zend_string_init(canon, canon_len, false);
+        *opened_path =
+            zend_string_init(file.canonical, file.canonical_len, false);
     }
     return stream;
 }
@@ -1397,40 +1405,30 @@ static zend_string *rapira_vfs_resolve_path(zend_string *filename) {
     }
     const char *fn = ZSTR_VAL(filename);
     size_t flen = ZSTR_LEN(filename);
-    if (rapira_rs_vfs_has_non_file_scheme(fn, flen)) {
-        return rapira_orig_resolve_path(filename);
-    }
 
     size_t cwd_len;
     const char *cwd = rapira_vfs_get_cwd(&cwd_len);
 
-    bool direct =
-        fn[0] == '/' || (flen >= 7 && strncasecmp(fn, "file://", 7) == 0) ||
-        (fn[0] == '.' && (fn[1] == '/' || (fn[1] == '.' && fn[2] == '/'))) ||
-        PG(include_path) == NULL || PG(include_path)[0] == '\0';
-
     char canon[MAXPATHLEN];
     size_t canon_len = 0;
-    if (direct) {
+    if (!rapira_vfs_can_use_include_path(fn, flen)) {
         int rc = rapira_rs_vfs_stat(fn, flen, cwd, cwd_len, true, NULL, canon,
                                     sizeof(canon), &canon_len);
         if (rc == RAPIRA_VFS_FOUND) {
             return zend_string_init(canon, canon_len, false);
         }
-        return rc == RAPIRA_VFS_OUTSIDE ? rapira_orig_resolve_path(filename)
-                                        : NULL;
+        if (rc != RAPIRA_VFS_OUTSIDE) {
+            return NULL;
+        }
+        const char *host = rapira_vfs_mount_exit(fn, false);
+        return host == fn ? rapira_orig_resolve_path(filename)
+                          : php_resolve_path(host, strlen(host), NULL);
     }
 
-    bool saw_host_dir = false;
-    bool host_matched = false;
-    if (rapira_vfs_resolve_in_include_path(fn, flen, canon, sizeof(canon),
-                                           &canon_len, &saw_host_dir,
-                                           &host_matched) == RAPIRA_VFS_FOUND) {
+    if (rapira_vfs_resolve_in_include_path(fn, flen, true, canon, &canon_len)) {
         return zend_string_init(canon, canon_len, false);
     }
-    return (host_matched || saw_host_dir || !rapira_vfs_cwd_len)
-               ? rapira_orig_resolve_path(filename)
-               : NULL;
+    return NULL;
 }
 
 // ============================================================================
@@ -2125,6 +2123,7 @@ static zif_handler orig_spl_get_type = NULL;
 static zif_handler orig_spl_get_realpath = NULL;
 static zif_handler orig_spl_get_link_target = NULL;
 static zif_handler orig_spl_file_object_ctor = NULL;
+static zif_handler orig_spl_open_file = NULL;
 
 static zif_handler orig_glob_ctor = NULL;
 static zif_handler orig_glob_count = NULL;
@@ -2285,153 +2284,165 @@ static ZEND_NAMED_FUNCTION(rapira_spl_get_type) {
                            FS_TYPE);
 }
 
-static ZEND_NAMED_FUNCTION(rapira_spl_file_object_ctor) {
-    zend_string *filename = NULL;
-    zend_string *mode_str = NULL;
+// Keep the saved argument and the pending path outside the setjmp frame.
+static bool rapira_spl_try_open(INTERNAL_FUNCTION_PARAMETERS,
+                                zif_handler orig) {
+    zend_try { orig(INTERNAL_FUNCTION_PARAM_PASSTHRU); }
+    zend_catch { return false; }
+    zend_end_try();
+    return true;
+}
+
+// openFile uses the source pathname when the class inherits the SPL
+// constructor.
+static void rapira_spl_open(INTERNAL_FUNCTION_PARAMETERS, zif_handler orig) {
+    bool from_info = orig == orig_spl_open_file;
+    spl_filesystem_object *self = rapira_spl_from_this(ZEND_THIS);
+    zend_string *mode_str = ZSTR_CHAR('r');
     bool use_include_path = false;
     zval *zcontext = NULL;
+    char path[MAXPATHLEN];
+    const char *fn;
+    size_t fn_len;
 
-    ZEND_PARSE_PARAMETERS_START(1, 4)
-    Z_PARAM_PATH_STR(filename)
-    Z_PARAM_OPTIONAL
-    Z_PARAM_STR(mode_str)
-    Z_PARAM_BOOL(use_include_path)
-    Z_PARAM_RESOURCE_OR_NULL(zcontext)
-    ZEND_PARSE_PARAMETERS_END();
-    (void)zcontext;
-
-    const char *fn = ZSTR_VAL(filename);
-    size_t fn_len = ZSTR_LEN(filename);
-    const char *mode = mode_str != NULL ? ZSTR_VAL(mode_str) : "r";
+    if (from_info) {
+        if (zend_parse_parameters(ZEND_NUM_ARGS(), "|Sbr!", &mode_str,
+                                  &use_include_path, &zcontext) == FAILURE) {
+            RETURN_THROWS();
+        }
+        if (!self->file_class->constructor ||
+            self->file_class->constructor->common.scope !=
+                spl_ce_SplFileObject ||
+            !rapira_spl_pathname(self, false, path, sizeof(path), &fn_len) ||
+            fn_len == 0) {
+            orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+            return;
+        }
+        fn = path;
+    } else {
+        zend_string *filename;
+        if (zend_parse_parameters(ZEND_NUM_ARGS(), "P|Sbr!", &filename,
+                                  &mode_str, &use_include_path,
+                                  &zcontext) == FAILURE) {
+            RETURN_THROWS();
+        }
+        fn = ZSTR_VAL(filename);
+        fn_len = ZSTR_LEN(filename);
+        if (fn_len == 0 || self->u.file.stream) {
+            orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+            return;
+        }
+    }
+    // Let SPL install its exception handler before PHP looks up a URL wrapper.
+    const char *local;
+    if ((!use_include_path && !PG(open_basedir)) ||
+        (fn[0] != '/' && rapira_rs_vfs_has_non_file_scheme(fn, fn_len)) ||
+        php_stream_locate_url_wrapper(fn, &local, 0) !=
+            &php_plain_files_wrapper) {
+        orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+        return;
+    }
 
     size_t cwd_len;
     const char *cwd = rapira_vfs_get_cwd(&cwd_len);
 
-    rapira_vfs_stat_t st = {0};
     char canon[MAXPATHLEN];
     size_t canon_len = 0;
-    int rc = RAPIRA_VFS_OUTSIDE;
-    bool host_matched = false;
-    if (use_include_path && !rapira_mode_is_write(mode) &&
-        rapira_vfs_can_use_include_path(fn, fn_len)) {
-        char inc_canon[MAXPATHLEN];
-        size_t inc_len = 0;
-        if (rapira_vfs_resolve_in_include_path(
-                fn, fn_len, inc_canon, sizeof(inc_canon), &inc_len, NULL,
-                &host_matched) == RAPIRA_VFS_FOUND) {
-            rc = rapira_rs_vfs_stat(inc_canon, inc_len, NULL, 0, true, &st,
-                                    canon, sizeof(canon), &canon_len);
+    size_t local_len = fn_len - (size_t)(local - fn);
+    int rc = rapira_rs_vfs_stat(local, local_len, cwd, cwd_len, true, NULL,
+                                canon, sizeof(canon), &canon_len);
+    if (rc != RAPIRA_VFS_OUTSIDE && PG(open_basedir)) {
+        zend_error_handling handling;
+        zend_replace_error_handling(EH_THROW, spl_ce_RuntimeException,
+                                    &handling);
+        bool blocked = rapira_vfs_check_open_basedir(local, local_len, cwd,
+                                                     cwd_len, true) != 0;
+        zend_restore_error_handling(&handling);
+        if (blocked) {
+            RETURN_THROWS();
         }
     }
-    if (rc != RAPIRA_VFS_FOUND && !host_matched) {
-        rc = rapira_rs_vfs_stat(fn, fn_len, cwd, cwd_len, true, &st, canon,
-                                sizeof(canon), &canon_len);
-    }
-    if (rc == RAPIRA_VFS_OUTSIDE) {
-        orig_spl_file_object_ctor(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    bool search =
+        use_include_path && rapira_vfs_can_use_include_path(fn, fn_len);
+    if (!search && rc == RAPIRA_VFS_OUTSIDE) {
+        orig(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
 
-    zend_error_handling err_handling;
-    zend_replace_error_handling(EH_THROW, spl_ce_RuntimeException,
-                                &err_handling);
-    bool obd_blocked = rapira_vfs_check_open_basedir(
-                           rc == RAPIRA_VFS_FOUND ? canon : fn,
-                           rc == RAPIRA_VFS_FOUND ? canon_len : fn_len, cwd,
-                           cwd_len, true) != 0;
-    zend_restore_error_handling(&err_handling);
-    if (obd_blocked) {
-        RETURN_THROWS();
-    }
-    if (rapira_mode_is_write(mode)) {
-        zend_throw_exception_ex(
-            spl_ce_RuntimeException, 0,
-            "SplFileObject::__construct(%.*s): Failed to open stream: %s",
-            (int)fn_len, fn, rapira_vfs_strerror(EROFS));
-        RETURN_THROWS();
-    }
-    if (rc != RAPIRA_VFS_FOUND) {
-        zend_throw_exception_ex(
-            spl_ce_RuntimeException, 0,
-            "SplFileObject::__construct(%.*s): Failed to open stream: %s",
-            (int)fn_len, fn, rapira_vfs_strerror(rapira_vfs_errno(rc)));
-        RETURN_THROWS();
-    }
-    if (st.is_dir) {
-        zend_throw_exception(spl_ce_LogicException,
-                             "Cannot use SplFileObject with directories", 0);
-        RETURN_THROWS();
+    zval *include_arg = use_include_path
+                            ? ZEND_CALL_ARG(execute_data, from_info ? 2 : 3)
+                            : NULL;
+    zval saved_include;
+    if (include_arg) {
+        saved_include = *include_arg;
+        ZVAL_FALSE(include_arg);
     }
 
-    // Keep PG(open_basedir) active unless the path resolves to the plain-files
-    // wrapper. Bind the native constructor to the validated canonical VFS path
-    // with use_include_path disabled so PHP cannot re-resolve to a host file or
-    // invoke a custom include_path wrapper while open_basedir is suspended.
-    if (php_stream_locate_url_wrapper(fn, NULL, 0) !=
-        &php_plain_files_wrapper) {
-        orig_spl_file_object_ctor(INTERNAL_FUNCTION_PARAM_PASSTHRU);
-        return;
+    // php_stat uses the host cwd. The plain opener restores open_basedir
+    // before it checks the actual target.
+    rapira_spl_open_t pending = {
+        .frame = execute_data,
+        .search = search,
+        .selected = canon,
+        .length = use_include_path && !search && rc == RAPIRA_VFS_FOUND
+                      ? canon_len
+                      : 0,
+        .open_basedir = PG(open_basedir),
+    };
+    rapira_spl_open_t *previous = rapira_spl_pending;
+    rapira_spl_pending = &pending;
+    if (rc != RAPIRA_VFS_OUTSIDE) {
+        PG(open_basedir) = NULL;
     }
-
-    zval *arg1 = ZEND_CALL_ARG(execute_data, 1);
-    zval saved1 = *arg1;
-    zend_string *canon_str = zend_string_init(canon, canon_len, false);
-    ZVAL_STR(arg1, canon_str);
-
-    zval *arg2 = ZEND_NUM_ARGS() >= 2 ? ZEND_CALL_ARG(execute_data, 2) : NULL;
-    zval saved2;
-    ZVAL_UNDEF(&saved2);
-    bool swapped2 =
-        arg2 != NULL && mode_str != NULL && Z_TYPE_P(arg2) != IS_STRING;
-    if (swapped2) {
-        saved2 = *arg2;
-        ZVAL_STR_COPY(arg2, mode_str);
+    bool completed =
+        rapira_spl_try_open(INTERNAL_FUNCTION_PARAM_PASSTHRU, orig);
+    if (rapira_spl_pending == &pending) {
+        PG(open_basedir) = pending.open_basedir;
     }
-
-    zval *arg3 = ZEND_NUM_ARGS() >= 3 ? ZEND_CALL_ARG(execute_data, 3) : NULL;
-    zval saved3;
-    ZVAL_UNDEF(&saved3);
-    bool swapped3 = arg3 != NULL && use_include_path;
-    if (swapped3) {
-        saved3 = *arg3;
-        ZVAL_FALSE(arg3);
+    rapira_spl_pending = previous;
+    if (include_arg) {
+        *include_arg = saved_include;
     }
-
-    char *saved_obd = PG(open_basedir);
-    PG(open_basedir) = NULL;
-    zend_try { orig_spl_file_object_ctor(INTERNAL_FUNCTION_PARAM_PASSTHRU); }
-    zend_catch {
-        PG(open_basedir) = saved_obd;
-        zval_ptr_dtor(arg1);
-        *arg1 = saved1;
-        if (swapped2) {
-            zval_ptr_dtor(arg2);
-            *arg2 = saved2;
-        }
-        if (swapped3) {
-            *arg3 = saved3;
-        }
+    if (!completed) {
         zend_bailout();
     }
-    zend_end_try();
-    PG(open_basedir) = saved_obd;
-    zval_ptr_dtor(arg1);
-    *arg1 = saved1;
-    if (swapped2) {
-        zval_ptr_dtor(arg2);
-        *arg2 = saved2;
+    if (EG(exception) || !pending.length) {
+        return;
     }
-    if (swapped3) {
-        *arg3 = saved3;
-    }
+    canon_len = pending.length;
 
-    if (!EG(exception)) {
-        spl_filesystem_object *intern = rapira_spl_from_this(ZEND_THIS);
-        if (intern->file_name != NULL) {
-            zend_string_release(intern->file_name);
-        }
-        intern->file_name = zend_string_copy(filename);
+    // PHP sets the stream URI from the original argument after the opener
+    // returns.
+    spl_filesystem_object *intern =
+        from_info ? rapira_spl_from_this(return_value) : self;
+    php_stream *stream = intern->u.file.stream;
+    ZEND_ASSERT(stream != NULL);
+    if (pending.wrapper) {
+        stream->wrapper = pending.wrapper;
     }
+    char *uri = stream->orig_path;
+    stream->orig_path = pestrndup(canon, canon_len, stream->is_persistent);
+    pefree(uri, stream->is_persistent);
+    zend_string *previous_path = intern->orig_path;
+    intern->orig_path = zend_string_init(canon, canon_len, false);
+    zend_string_release(previous_path);
+    // openFile keeps the path of its source object.
+    if (!from_info) {
+        const char *slash = strrchr(canon, '/');
+        previous_path = intern->path;
+        intern->path =
+            zend_string_init(canon, slash ? (size_t)(slash - canon) : 0, false);
+        zend_string_release(previous_path);
+    }
+}
+
+static ZEND_NAMED_FUNCTION(rapira_spl_file_object_ctor) {
+    rapira_spl_open(INTERNAL_FUNCTION_PARAM_PASSTHRU,
+                    orig_spl_file_object_ctor);
+}
+
+static ZEND_NAMED_FUNCTION(rapira_spl_open_file) {
+    rapira_spl_open(INTERNAL_FUNCTION_PARAM_PASSTHRU, orig_spl_open_file);
 }
 
 static ZEND_NAMED_FUNCTION(rapira_spl_get_realpath) {
@@ -2732,6 +2743,7 @@ static void rapira_vfs_install_post_startup_hooks(void) {
 
     if (spl_ce_SplFileInfo != NULL) {
         static const rapira_fn_hook_t spl_hooks[] = {
+            {ZEND_STRL("openfile"), rapira_spl_open_file, &orig_spl_open_file},
             {
                 ZEND_STRL("isreadable"),
                 rapira_spl_is_readable,

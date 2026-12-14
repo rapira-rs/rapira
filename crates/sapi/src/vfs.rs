@@ -13,7 +13,6 @@ const RAPIRA_GLOB_NATIVE: c_int = 2;
 pub const RAPIRA_VFS_NOT_FOUND: c_int = -1;
 pub const RAPIRA_VFS_LOOP: c_int = -2;
 pub const RAPIRA_VFS_NOT_DIR: c_int = -3;
-pub const RAPIRA_VFS_IS_DIR: c_int = -4;
 pub const RAPIRA_VFS_NOT_LINK: c_int = -5;
 pub const RAPIRA_VFS_TOO_LONG: c_int = -6;
 
@@ -32,6 +31,8 @@ pub struct RapiraVfsFile {
     pub data: *const c_char,
     pub len: usize,
     pub stat: RapiraVfsStat,
+    pub canonical: *const c_char,
+    pub canonical_len: usize,
 }
 
 #[repr(C)]
@@ -233,7 +234,8 @@ pub unsafe extern "C" fn rapira_rs_vfs_readlink(
 }
 
 /// # Safety
-/// Pointer arguments must follow C FFI contracts. The returned `data` pointer borrows from the `'static` VFS.
+/// `path` and non-null `cwd` must contain the specified bytes. `out_file` must
+/// be writable. Both byte slices borrow from the process VFS and have no NUL terminator.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_vfs_open(
     path: *const c_char,
@@ -241,9 +243,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_open(
     cwd: *const c_char,
     cwd_len: usize,
     out_file: *mut RapiraVfsFile,
-    canon_buf: *mut c_char,
-    canon_cap: usize,
-    canon_len: *mut usize,
+    path_max: usize,
 ) -> c_int {
     let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
         return RAPIRA_VFS_OUTSIDE;
@@ -252,29 +252,27 @@ pub unsafe extern "C" fn rapira_rs_vfs_open(
         VfsLookup::Outside => RAPIRA_VFS_OUTSIDE,
         VfsLookup::NotFound => RAPIRA_VFS_NOT_FOUND,
         VfsLookup::Loop => RAPIRA_VFS_LOOP,
-        VfsLookup::Found {
-            node: VfsNode::Dir { .. },
-            ..
-        } => RAPIRA_VFS_IS_DIR,
-        VfsLookup::Found {
-            canonical,
-            node: VfsNode::File { data, meta },
-        } => {
-            if !unsafe { write_c_str(canonical, canon_buf, canon_cap, canon_len) } {
+        VfsLookup::Found { canonical, node } => {
+            let data: &[u8] = match node {
+                VfsNode::File { data, .. } => data,
+                VfsNode::Dir { .. } => &[],
+                VfsNode::Symlink { .. } => return RAPIRA_VFS_NOT_FOUND,
+            };
+            if canonical.len() >= path_max {
                 return RAPIRA_VFS_TOO_LONG;
             }
-            if !out_file.is_null() {
-                unsafe {
-                    *out_file = RapiraVfsFile {
-                        data: data.as_ptr().cast::<c_char>(),
-                        len: data.len(),
-                        stat: make_stat(*meta),
-                    };
-                }
+            // SAFETY: The plain opener supplies a writable file record.
+            unsafe {
+                *out_file = RapiraVfsFile {
+                    data: data.as_ptr().cast(),
+                    len: data.len(),
+                    stat: make_stat(node.meta()),
+                    canonical: canonical.as_ptr().cast(),
+                    canonical_len: canonical.len(),
+                };
             }
             RAPIRA_VFS_FOUND
         }
-        VfsLookup::Found { .. } => RAPIRA_VFS_NOT_FOUND,
     }
 }
 
