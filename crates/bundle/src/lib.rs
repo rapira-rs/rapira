@@ -18,7 +18,8 @@ pub use embed::{
 };
 pub use vfs::{
     DirEntry, GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT, GLOB_ONLYDIR,
-    GlobLookup, Vfs, VfsDirError, VfsLookup, VfsMeta, VfsNode, has_non_file_scheme,
+    GlobItem, GlobLimits, GlobLookup, Vfs, VfsDirError, VfsLookup, VfsMeta, VfsNode,
+    has_non_file_scheme,
 };
 
 static ACTIVE_VFS: OnceLock<Vfs> = OnceLock::new();

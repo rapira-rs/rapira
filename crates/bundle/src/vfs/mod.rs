@@ -10,7 +10,8 @@ use bytes::Bytes;
 use crate::archive::{Bundle, EntryKind};
 
 pub use glob::{
-    GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT, GLOB_ONLYDIR, GlobLookup,
+    GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT, GLOB_ONLYDIR, GlobItem,
+    GlobLimits, GlobLookup,
 };
 
 pub(super) const MOUNT_ROOT: &str = "/app";

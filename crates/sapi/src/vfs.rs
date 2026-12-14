@@ -1,12 +1,15 @@
 //! C FFI bridge exposing the active read-only `rapira_bundle::Vfs` to `rapira_vfs.c`.
 
 use std::ffi::{c_char, c_int};
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 
-use rapira_bundle::vfs::{DirEntry, GlobLookup, Vfs, VfsDirError, VfsLookup, VfsMeta, VfsNode};
+use rapira_bundle::vfs::{
+    DirEntry, GlobItem, GlobLimits, GlobLookup, Vfs, VfsDirError, VfsLookup, VfsMeta, VfsNode,
+};
 
 pub const RAPIRA_VFS_OUTSIDE: c_int = 0;
 pub const RAPIRA_VFS_FOUND: c_int = 1;
+const RAPIRA_GLOB_NATIVE: c_int = 2;
 pub const RAPIRA_VFS_NOT_FOUND: c_int = -1;
 pub const RAPIRA_VFS_LOOP: c_int = -2;
 pub const RAPIRA_VFS_NOT_DIR: c_int = -3;
@@ -31,8 +34,12 @@ pub struct RapiraVfsFile {
     pub stat: RapiraVfsStat,
 }
 
-pub struct VfsGlobList {
-    paths: Vec<String>,
+#[repr(C)]
+pub struct RapiraVfsGlob {
+    list: *mut Vec<GlobItem>,
+    count: usize,
+    remaining_visits: usize,
+    blocked: bool,
 }
 
 fn make_stat(meta: VfsMeta) -> RapiraVfsStat {
@@ -346,7 +353,8 @@ pub unsafe extern "C" fn rapira_rs_vfs_dir_entry(
 }
 
 /// # Safety
-/// Pointer arguments must follow C FFI contracts.
+/// The input strings must stay readable for their given lengths.
+/// `out` must be writable. On success, the caller must free the list once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_vfs_glob(
     pattern: *const c_char,
@@ -356,79 +364,69 @@ pub unsafe extern "C" fn rapira_rs_vfs_glob(
     flags: u32,
     open_basedir: *const c_char,
     obd_len: usize,
-    out_list: *mut *mut VfsGlobList,
-    out_blocked: *mut usize,
+    path_max: usize,
+    out: *mut RapiraVfsGlob,
 ) -> c_int {
-    if !out_list.is_null() {
-        unsafe { *out_list = null_mut() };
-    }
-    if !out_blocked.is_null() {
-        unsafe { *out_blocked = 0 };
-    }
-    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(pattern, len, cwd, cwd_len) }) else {
+    let Some(vfs) = rapira_bundle::vfs() else {
         return RAPIRA_VFS_OUTSIDE;
     };
-    match vfs.glob(raw, cwd_str, flags) {
+    // SAFETY: PHP keeps the pattern and the optional working directory alive.
+    let raw = unsafe { std::slice::from_raw_parts(pattern.cast::<u8>(), len) };
+    let cwd_str = unsafe { slice_str(cwd, cwd_len) };
+    let dirs = if open_basedir.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: PHP keeps this string alive for the duration of the call.
+        unsafe { std::slice::from_raw_parts(open_basedir.cast::<u8>(), obd_len) }
+    };
+    let mut limits = GlobLimits::new(path_max);
+    match vfs.glob(raw, cwd_str, flags, dirs, &mut limits) {
         GlobLookup::Outside => RAPIRA_VFS_OUTSIDE,
         GlobLookup::TooComplex => RAPIRA_VFS_TOO_LONG,
-        GlobLookup::Matches(mut paths) => {
-            if !open_basedir.is_null() && obd_len > 0 {
-                let before = paths.len();
-                match unsafe { slice_str(open_basedir, obd_len) } {
-                    Some(obd) => paths.retain(|item| vfs.check_open_basedir(item, obd, cwd_str)),
-                    None => paths.clear(),
-                }
-                if !out_blocked.is_null() {
-                    unsafe { *out_blocked = before - paths.len() };
-                }
-            }
-            if !out_list.is_null() {
-                unsafe { *out_list = Box::into_raw(Box::new(VfsGlobList { paths })) };
-            }
+        GlobLookup::Matches { paths, blocked } => {
+            let result = RapiraVfsGlob {
+                count: paths.len(),
+                list: Box::into_raw(Box::new(paths)),
+                remaining_visits: limits.remaining_visits,
+                blocked,
+            };
+            // SAFETY: The caller provides one writable result.
+            unsafe { out.write(result) };
             RAPIRA_VFS_FOUND
         }
     }
 }
 
 /// # Safety
-/// `list` must come from `rapira_rs_vfs_glob`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_vfs_glob_count(list: *const VfsGlobList) -> usize {
-    if list.is_null() {
-        0
-    } else {
-        unsafe { (*list).paths.len() }
-    }
-}
-
-/// # Safety
-/// `list` must come from `rapira_rs_vfs_glob`. The returned pointer borrows from `list`.
+/// `list` must come from `rapira_rs_vfs_glob`. The output pointers must be writable.
+/// The returned bytes borrow from `list` until `rapira_rs_vfs_glob_free`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_vfs_glob_get(
-    list: *const VfsGlobList,
+    list: *const Vec<GlobItem>,
     index: usize,
     out_ptr: *mut *const c_char,
     out_len: *mut usize,
-) -> bool {
-    if list.is_null() {
-        return false;
-    }
-    let Some(item) = (unsafe { &*list }).paths.get(index) else {
-        return false;
+) -> c_int {
+    // SAFETY: The caller holds the list until it finishes with the path.
+    let Some(item) = (unsafe { list.as_ref() }).and_then(|list| list.get(index)) else {
+        return RAPIRA_VFS_NOT_FOUND;
     };
-    if !out_ptr.is_null() {
-        unsafe { *out_ptr = item.as_ptr().cast::<c_char>() };
+    let (path, status) = match item {
+        GlobItem::Path(path) => (path.as_bytes(), RAPIRA_VFS_FOUND),
+        GlobItem::NativePattern(pattern) => (pattern.as_slice(), RAPIRA_GLOB_NATIVE),
+    };
+    // SAFETY: Both outputs point to live variables in the C caller.
+    unsafe {
+        *out_ptr = path.as_ptr().cast();
+        *out_len = path.len();
     }
-    if !out_len.is_null() {
-        unsafe { *out_len = item.len() };
-    }
-    true
+    status
 }
 
 /// # Safety
 /// `list` must be null or a live pointer from `rapira_rs_vfs_glob`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_vfs_glob_free(list: *mut VfsGlobList) {
+pub unsafe extern "C" fn rapira_rs_vfs_glob_free(list: *mut Vec<GlobItem>) {
     if !list.is_null() {
         drop(unsafe { Box::from_raw(list) });
     }

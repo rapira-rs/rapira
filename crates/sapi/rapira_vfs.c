@@ -14,6 +14,7 @@
 #include <ext/spl/spl_exceptions.h>
 #include <ext/standard/file.h>
 #include <ext/standard/php_filestat.h>
+#include <main/fopen_wrappers.h>
 #include <main/php_glob.h>
 #include <main/php_streams.h>
 
@@ -21,6 +22,7 @@
 enum {
     RAPIRA_VFS_OUTSIDE = 0,
     RAPIRA_VFS_FOUND = 1,
+    RAPIRA_GLOB_NATIVE = 2,
     RAPIRA_VFS_NOT_FOUND = -1,
     RAPIRA_VFS_LOOP = -2,
     RAPIRA_VFS_NOT_DIR = -3,
@@ -54,6 +56,13 @@ typedef struct {
     rapira_vfs_stat_t stat;
 } rapira_vfs_file_t;
 
+typedef struct {
+    void *list;
+    size_t count;
+    size_t remaining_visits;
+    bool blocked;
+} rapira_vfs_glob_t;
+
 extern bool rapira_rs_vfs_active(void);
 extern bool rapira_rs_vfs_bundle_id(const char **out_ptr, size_t *out_len);
 extern bool rapira_rs_vfs_has_non_file_scheme(const char *path, size_t len);
@@ -85,10 +94,9 @@ extern bool rapira_rs_vfs_dir_entry(const void *entries, size_t count,
 extern int rapira_rs_vfs_glob(const char *pattern, size_t len, const char *cwd,
                               size_t cwd_len, uint32_t flags,
                               const char *open_basedir, size_t obd_len,
-                              void **out_list, size_t *out_blocked);
-extern size_t rapira_rs_vfs_glob_count(const void *list);
-extern bool rapira_rs_vfs_glob_get(const void *list, size_t index,
-                                   const char **out_ptr, size_t *out_len);
+                              size_t path_max, rapira_vfs_glob_t *out);
+extern int rapira_rs_vfs_glob_get(const void *list, size_t index,
+                                  const char **out_ptr, size_t *out_len);
 extern void rapira_rs_vfs_glob_free(void *list);
 
 // Process uid and gid cached once in rapira_vfs_minit().
@@ -449,12 +457,10 @@ static const php_stream_ops rapira_vfs_dir_stream_ops = {
 // ============================================================================
 
 typedef struct {
-    void *list;
+    zval paths;
     size_t pos;
-    char cur_full[MAXPATHLEN];
-    size_t cur_full_len;
-    char cur_dir[MAXPATHLEN];
-    size_t cur_dir_len;
+    zend_string *current; // Borrows from paths until the stream closes.
+    size_t dir_len;
 } rapira_vfs_glob_ctx;
 
 static int rapira_vfs_check_open_basedir(const char *path, size_t path_len,
@@ -477,6 +483,405 @@ static int rapira_vfs_check_open_basedir(const char *path, size_t path_len,
     return -1;
 }
 
+// PHP gets the directory entries and stat data from the same namespace as SPL.
+typedef struct {
+    DIR *host;
+    rapira_vfs_dir_handle_t dir;
+    bool root;
+    struct dirent entry;
+} rapira_glob_dir;
+
+// PHP passes no caller context to its directory callbacks.
+ZEND_TLS zend_long rapira_glob_visits;
+
+static bool rapira_glob_visit(void) { return --rapira_glob_visits >= 0; }
+
+static const char *rapira_vfs_skip_root_dots(const char *path) {
+    while (path[0] == '/' && (path[1] == '/' || strncmp(path, "/./", 3) == 0 ||
+                              strncmp(path, "/../", 4) == 0)) {
+        path = strchr(path + 1, '/');
+    }
+    return path;
+}
+
+// A virtual symlink can lead to /app. Its parent is the host root, even
+// when PHP still has a different host working directory.
+static const char *rapira_vfs_mount_exit(const char *path, bool glob) {
+    if (*path == '/') {
+        if (strncmp(rapira_vfs_skip_root_dots(path), "/app/", 5) != 0) {
+            return path;
+        }
+    } else if (!rapira_vfs_cwd_len || php_is_stream_path(path)) {
+        return path;
+    }
+    size_t cwd_len;
+    const char *cwd = rapira_vfs_get_cwd(&cwd_len);
+    for (const char *p = path; (p = strstr(p, "..")) != NULL; p += 2) {
+        if ((p != path && p[-1] != '/') || (p[2] && p[2] != '/')) {
+            continue;
+        }
+        if (glob && !rapira_glob_visit()) {
+            return NULL;
+        }
+        if (!rapira_rs_vfs_is_under_root(path, (size_t)(p - path) + 2, cwd,
+                                         cwd_len)) {
+            return p[2] ? p + 2 : "/";
+        }
+    }
+    return path;
+}
+
+// Resolve each parent in the file system that owns its directory.
+// Keep the original path for the result.
+static const char *rapira_glob_lookup_path(const char *path,
+                                           char expanded[MAXPATHLEN]) {
+    if (*path != '/' && !rapira_vfs_cwd_len) {
+        if (!VCWD_GETCWD(expanded, MAXPATHLEN)) {
+            return NULL;
+        }
+        size_t base = strlen(expanded);
+        size_t len = strlen(path);
+        if (base + 1 + len >= MAXPATHLEN - 1) {
+            return NULL;
+        }
+        // PHP opens "." for a leading wildcard. Keep "/" as the root path.
+        if (len == 1 && path[0] == '.') {
+            return expanded;
+        }
+        expanded[base] = '/';
+        memcpy(expanded + base + 1, path, len + 1);
+        path = expanded;
+    }
+    for (;;) {
+        path = rapira_vfs_skip_root_dots(path);
+        if (*path != '/' || strncmp(path, "/app/", 5) == 0) {
+            const char *next = rapira_vfs_mount_exit(path, true);
+            if (!next || next == path) {
+                return next;
+            }
+            path = next;
+            continue;
+        }
+        const char *parent = strstr(path, "/../");
+        if (!parent) {
+            return path;
+        }
+        char prefix[MAXPATHLEN];
+        char resolved[MAXPATHLEN];
+        size_t len;
+        if (!rapira_glob_visit() ||
+            !rapira_copy_path(path, (size_t)(parent - path) + 3, prefix,
+                              sizeof(prefix), &len) ||
+            !VCWD_REALPATH(prefix, resolved)) {
+            return NULL;
+        }
+        const char *rest = parent + 3;
+        if (strcmp(resolved, "/") == 0) {
+            path = rest;
+            continue;
+        }
+        // The suffix can already be in expanded. Join it in the other buffer.
+        len = strlcat(resolved, rest, sizeof(resolved));
+        if (len >= sizeof(resolved)) {
+            return NULL;
+        }
+        memcpy(expanded, resolved, len + 1);
+        path = expanded;
+    }
+}
+
+static void *rapira_glob_opendir(const char *path) {
+    if (!rapira_glob_visit()) {
+        return NULL;
+    }
+    char expanded[MAXPATHLEN];
+    path = rapira_glob_lookup_path(path, expanded);
+    if (!path) {
+        return NULL;
+    }
+    size_t cwd_len;
+    const char *cwd = rapira_vfs_get_cwd(&cwd_len);
+    rapira_glob_dir *dir = calloc(1, sizeof(*dir));
+    if (!dir) {
+        rapira_glob_visits = -1;
+        return NULL;
+    }
+    int rc = rapira_rs_vfs_opendir(path, strlen(path), cwd, cwd_len,
+                                   &dir->dir.entries, &dir->dir.count, NULL, 0,
+                                   NULL);
+    if (rc == RAPIRA_VFS_FOUND) {
+        return dir;
+    }
+    if (rc == RAPIRA_VFS_OUTSIDE) {
+        dir->host = *path == '/' ? opendir(path) : VCWD_OPENDIR(path);
+        dir->root = strcmp(path, "/") == 0;
+        if (dir->host) {
+            return dir;
+        }
+    }
+    free(dir);
+    return NULL;
+}
+
+static void rapira_glob_closedir(void *opaque) {
+    rapira_glob_dir *dir = opaque;
+    if (dir->host) {
+        closedir(dir->host);
+    }
+    free(dir);
+}
+
+static struct dirent *rapira_glob_readdir(void *opaque) {
+    rapira_glob_dir *dir = opaque;
+    if (!rapira_glob_visit()) {
+        return NULL;
+    }
+    const char *name;
+    size_t len;
+    if (dir->host) {
+        // Each glob call owns its directory streams.
+        struct dirent *ent = readdir(dir->host);
+        if (!dir->root) {
+            return ent;
+        }
+        if (ent) {
+            if (strcmp(ent->d_name, "app") == 0) {
+                dir->root = false;
+            }
+            return ent;
+        }
+        dir->root = false;
+        name = "app";
+        len = 3;
+        dir->entry.d_type = DT_DIR;
+    } else if (!rapira_vfs_dir_next(&dir->dir, &name, &len,
+                                    &dir->entry.d_type)) {
+        return NULL;
+    }
+    if (len >= sizeof(dir->entry.d_name)) {
+        rapira_glob_visits = -1;
+        return NULL;
+    }
+    memcpy(dir->entry.d_name, name, len);
+    dir->entry.d_name[len] = '\0';
+    return &dir->entry;
+}
+
+static int rapira_glob_stat_path(const char *path, zend_stat_t *sb,
+                                 bool follow) {
+    if (!rapira_glob_visit()) {
+        return -1;
+    }
+    char expanded[MAXPATHLEN];
+    path = rapira_glob_lookup_path(path, expanded);
+    if (!path) {
+        return -1;
+    }
+    size_t cwd_len;
+    const char *cwd = rapira_vfs_get_cwd(&cwd_len);
+    rapira_vfs_stat_t st;
+    int rc = rapira_rs_vfs_stat(path, strlen(path), cwd, cwd_len, follow, &st,
+                                NULL, 0, NULL);
+    if (rc == RAPIRA_VFS_OUTSIDE) {
+        if (*path == '/') {
+            return follow ? stat(path, sb) : lstat(path, sb);
+        }
+        return follow ? VCWD_STAT(path, sb) : VCWD_LSTAT(path, sb);
+    }
+    if (rc != RAPIRA_VFS_FOUND) {
+        return -1;
+    }
+    rapira_vfs_fill_stat(&st, sb);
+    return 0;
+}
+
+static int rapira_glob_stat(const char *path, zend_stat_t *sb) {
+    return rapira_glob_stat_path(path, sb, true);
+}
+
+static int rapira_glob_lstat(const char *path, zend_stat_t *sb) {
+    return rapira_glob_stat_path(path, sb, false);
+}
+
+static int rapira_glob_vcwd_lstat(const char *path, zend_stat_t *sb) {
+    size_t cwd_len;
+    const char *cwd = rapira_vfs_get_cwd(&cwd_len);
+    char expanded[MAXPATHLEN];
+    path = expand_filepath_with_mode(path, expanded, cwd, cwd_len, CWD_EXPAND);
+    return path ? rapira_glob_lstat(path, sb) : -1;
+}
+
+// virtual_file_ex checks the length before it removes repeated separators.
+// https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/Zend/zend_virtual_cwd.c#L1079-L1086
+static bool rapira_glob_vcwd_fits(const char *path) {
+    size_t base =
+        *path != '/' && rapira_vfs_cwd_len ? rapira_vfs_cwd_len + 1 : 0;
+    return base + strlen(path) < MAXPATHLEN - 1;
+}
+
+static void *rapira_glob_vcwd_opendir(const char *path) {
+    return rapira_glob_vcwd_fits(path) ? rapira_glob_opendir(path) : NULL;
+}
+
+static int rapira_glob_vcwd_stat(const char *path, zend_stat_t *sb) {
+    return rapira_glob_vcwd_fits(path) ? rapira_glob_stat(path, sb) : -1;
+}
+
+// PHP sorts host and virtual matches together for each alternative.
+static bool rapira_glob_native(const char *pattern, unsigned flags, bool vcwd,
+                               bool restrict_paths, zval *out, bool *blocked) {
+    php_glob_t matches = {
+        .gl_opendir = vcwd ? rapira_glob_vcwd_opendir : rapira_glob_opendir,
+        .gl_readdir = rapira_glob_readdir,
+        .gl_closedir = rapira_glob_closedir,
+        .gl_lstat = vcwd ? rapira_glob_vcwd_lstat : rapira_glob_lstat,
+        .gl_stat = vcwd ? rapira_glob_vcwd_stat : rapira_glob_stat,
+    };
+    // Rust expands braces. Apply the directory filter after the access check.
+    unsigned native_flags =
+        flags & ~((unsigned)PHP_GLOB_BRACE | (unsigned)PHP_GLOB_ONLYDIR);
+    int rc = php_glob(pattern, (int)(native_flags | PHP_GLOB_ALTDIRFUNC), NULL,
+                      &matches);
+    if ((rc && rc != PHP_GLOB_NOMATCH) || rapira_glob_visits < 0) {
+        php_globfree(&matches);
+        return false;
+    }
+    zend_try {
+        for (size_t i = 0; i < matches.gl_pathc; ++i) {
+            const char *path = matches.gl_pathv[i];
+            size_t len = strlen(path);
+            if (restrict_paths) {
+                size_t cwd_len;
+                const char *cwd = rapira_vfs_get_cwd(&cwd_len);
+                char expanded[MAXPATHLEN];
+                const char *target = rapira_glob_lookup_path(path, expanded);
+                if (!target) {
+                    // GLOB_NOCHECK can return a path with a missing directory.
+                    target = path;
+                }
+                size_t target_len = strlen(target);
+                bool under = rapira_rs_vfs_is_under_root(target, target_len,
+                                                         cwd, cwd_len);
+                if (under ? rapira_vfs_check_open_basedir(target, target_len,
+                                                          cwd, cwd_len, false)
+                          : php_check_open_basedir_ex(target, 0)) {
+                    *blocked = true;
+                    continue;
+                }
+            }
+            zend_stat_t sb;
+            if ((flags & (unsigned)PHP_GLOB_ONLYDIR) &&
+                (rapira_glob_vcwd_stat(path, &sb) || !S_ISDIR(sb.st_mode))) {
+                continue;
+            }
+            add_next_index_stringl(out, path, len);
+        }
+    }
+    zend_catch {
+        php_globfree(&matches);
+        zend_bailout();
+    }
+    zend_end_try();
+    php_globfree(&matches);
+    return rapira_glob_visits >= 0;
+}
+
+static uint32_t rapira_translate_glob_flags(unsigned php_flags) {
+    uint32_t out = 0;
+    if (php_flags & PHP_GLOB_MARK) {
+        out |= RAPIRA_GLOB_MARK;
+    }
+    if (php_flags & PHP_GLOB_NOSORT) {
+        out |= RAPIRA_GLOB_NOSORT;
+    }
+    if (php_flags & PHP_GLOB_NOCHECK) {
+        out |= RAPIRA_GLOB_NOCHECK;
+    }
+    if (php_flags & PHP_GLOB_NOESCAPE) {
+        out |= RAPIRA_GLOB_NOESCAPE;
+    }
+    if (php_flags & PHP_GLOB_BRACE) {
+        out |= RAPIRA_GLOB_BRACE;
+    }
+    if (php_flags & (unsigned)PHP_GLOB_ONLYDIR) {
+        out |= RAPIRA_GLOB_ONLYDIR;
+    }
+    return out;
+}
+
+static bool rapira_vfs_plain_host(const char *path, size_t len) {
+    return path[0] == '/' && (len < 4 || memcmp(path, "/app", 4) != 0) &&
+           path[1] != '/' && !strstr(path, "/.");
+}
+
+static int rapira_glob_paths(const char *pattern, size_t pattern_len,
+                             unsigned flags, unsigned options,
+                             zval *return_value) {
+    if (rapira_vfs_plain_host(pattern, pattern_len) &&
+        !strpbrk(pattern, "\\*?[{")) {
+        return RAPIRA_VFS_OUTSIDE;
+    }
+    size_t cwd_len;
+    const char *cwd = rapira_vfs_get_cwd(&cwd_len);
+
+    const char *obd = (!(options & STREAM_DISABLE_OPEN_BASEDIR) &&
+                       PG(open_basedir) != NULL && *PG(open_basedir) != '\0')
+                          ? PG(open_basedir)
+                          : NULL;
+    size_t obd_len = obd != NULL ? strlen(obd) : 0;
+
+    rapira_vfs_glob_t glob;
+    int rc = rapira_rs_vfs_glob(pattern, pattern_len, cwd, cwd_len,
+                                rapira_translate_glob_flags(flags), obd,
+                                obd_len, MAXPATHLEN, &glob);
+    if (rc != RAPIRA_VFS_FOUND) {
+        return rc;
+    }
+    bool stream = (options & STREAM_USE_GLOB_DIR_OPEN) != 0;
+    // ZTS glob() selects the callbacks before it expands braces.
+    // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/ext/standard/dir.c#L459-L474
+    bool vcwd = !stream && !IS_ABSOLUTE_PATH(pattern, pattern_len);
+    bool blocked = glob.blocked;
+    rapira_glob_visits = (zend_long)glob.remaining_visits;
+    zend_try {
+        array_init_size(return_value, (uint32_t)glob.count);
+        for (size_t i = 0; i < glob.count; i++) {
+            const char *item = NULL;
+            size_t item_len = 0;
+            int kind = rapira_rs_vfs_glob_get(glob.list, i, &item, &item_len);
+            if (kind == RAPIRA_VFS_FOUND) {
+                add_next_index_stringl(return_value, item, item_len);
+            } else if (kind == RAPIRA_GLOB_NATIVE) {
+                char path[MAXPATHLEN];
+                if (item_len >= sizeof(path)) {
+                    rc = RAPIRA_VFS_TOO_LONG;
+                    break;
+                }
+                memcpy(path, item, item_len);
+                path[item_len] = '\0';
+                if (!rapira_glob_native(path, flags, vcwd, obd != NULL,
+                                        return_value, &blocked)) {
+                    rc = RAPIRA_VFS_TOO_LONG;
+                    break;
+                }
+            }
+        }
+    }
+    zend_catch {
+        rapira_rs_vfs_glob_free(glob.list);
+        zend_bailout();
+    }
+    zend_end_try();
+    rapira_rs_vfs_glob_free(glob.list);
+    if (rc != RAPIRA_VFS_FOUND ||
+        (!stream && blocked &&
+         !zend_hash_num_elements(Z_ARRVAL_P(return_value)))) {
+        zval_ptr_dtor(return_value);
+        return RAPIRA_VFS_NOT_FOUND;
+    }
+    return RAPIRA_VFS_FOUND;
+}
+
 static ssize_t rapira_vfs_glob_read(php_stream *stream, char *buf,
                                     size_t count) {
     if (count != sizeof(php_stream_dirent)) {
@@ -484,57 +889,22 @@ static ssize_t rapira_vfs_glob_read(php_stream *stream, char *buf,
     }
     rapira_vfs_glob_ctx *ctx = (rapira_vfs_glob_ctx *)stream->abstract;
     php_stream_dirent *ent = (php_stream_dirent *)buf;
-    memset(ent, 0, sizeof(*ent));
-
-    const char *item = NULL;
-    size_t item_len = 0;
-    if (!rapira_rs_vfs_glob_get(ctx->list, ctx->pos, &item, &item_len) ||
-        !rapira_copy_path(item, item_len, ctx->cur_full, sizeof(ctx->cur_full),
-                          &ctx->cur_full_len)) {
-        ctx->cur_full[0] = '\0';
-        ctx->cur_full_len = 0;
-        ctx->cur_dir[0] = '\0';
-        ctx->cur_dir_len = 0;
+    zval *item = zend_hash_index_find(Z_ARRVAL(ctx->paths), ctx->pos);
+    if (!item) {
+        ctx->current = NULL;
+        ctx->dir_len = 0;
         stream->eof = 1;
         return 0;
     }
     ctx->pos++;
-
-    size_t end = ctx->cur_full_len;
-    while (end > 1 && ctx->cur_full[end - 1] == '/') {
-        end--;
-    }
-    const char *slash = NULL;
-    for (size_t i = end; i > 0; i--) {
-        if (ctx->cur_full[i - 1] == '/') {
-            slash = ctx->cur_full + (i - 1);
-            break;
-        }
-    }
-    const char *base = ctx->cur_full;
-    size_t base_len = end;
-    if (slash != NULL) {
-        size_t dir_len = (size_t)(slash - ctx->cur_full);
-        if (dir_len == 0) {
-            ctx->cur_dir[0] = '/';
-            ctx->cur_dir[1] = '\0';
-            ctx->cur_dir_len = 1;
-        } else {
-            memcpy(ctx->cur_dir, ctx->cur_full, dir_len);
-            ctx->cur_dir[dir_len] = '\0';
-            ctx->cur_dir_len = dir_len;
-        }
-        base = slash + 1;
-        base_len = end - (size_t)(base - ctx->cur_full);
-    } else {
-        ctx->cur_dir[0] = '\0';
-        ctx->cur_dir_len = 0;
-    }
-    if (base_len >= sizeof(ent->d_name)) {
-        base_len = sizeof(ent->d_name) - 1;
-    }
-    memcpy(ent->d_name, base, base_len);
-    ent->d_name[base_len] = '\0';
+    ctx->current = Z_STR_P(item);
+    const char *path = ZSTR_VAL(ctx->current);
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    size_t offset = (size_t)(base - path);
+    ctx->dir_len = offset > 1 ? offset - 1 : offset;
+    PHP_STRLCPY(ent->d_name, base, sizeof(ent->d_name),
+                ZSTR_LEN(ctx->current) - offset);
     ent->d_type = DT_UNKNOWN;
     return (ssize_t)sizeof(php_stream_dirent);
 }
@@ -543,7 +913,7 @@ static int rapira_vfs_glob_close(php_stream *stream, int close_handle) {
     (void)close_handle;
     rapira_vfs_glob_ctx *ctx = (rapira_vfs_glob_ctx *)stream->abstract;
     if (ctx != NULL) {
-        rapira_rs_vfs_glob_free(ctx->list);
+        zval_ptr_dtor(&ctx->paths);
         efree(ctx);
         stream->abstract = NULL;
     }
@@ -555,10 +925,8 @@ static int rapira_vfs_glob_seek(php_stream *stream, zend_off_t offset,
     if (offset == 0 && whence == SEEK_SET) {
         rapira_vfs_glob_ctx *ctx = (rapira_vfs_glob_ctx *)stream->abstract;
         ctx->pos = 0;
-        ctx->cur_full[0] = '\0';
-        ctx->cur_full_len = 0;
-        ctx->cur_dir[0] = '\0';
-        ctx->cur_dir_len = 0;
+        ctx->current = NULL;
+        ctx->dir_len = 0;
         stream->eof = 0;
         if (newoffs != NULL) {
             *newoffs = 0;
@@ -587,18 +955,9 @@ rapira_vfs_glob_dir_opener(php_stream_wrapper *wrapper, const char *path,
                            const char *mode, int options,
                            zend_string **opened_path,
                            php_stream_context *context STREAMS_DC) {
-    size_t cwd_len;
-    const char *cwd = rapira_vfs_get_cwd(&cwd_len);
-
-    const char *obd = (!(options & STREAM_DISABLE_OPEN_BASEDIR) &&
-                       PG(open_basedir) != NULL && *PG(open_basedir) != '\0')
-                          ? PG(open_basedir)
-                          : NULL;
-    size_t obd_len = obd != NULL ? strlen(obd) : 0;
-
-    void *list = NULL;
-    int rc = rapira_rs_vfs_glob(path, strlen(path), cwd, cwd_len, 0, obd,
-                                obd_len, &list, NULL);
+    zval paths;
+    int rc = rapira_glob_paths(path, strlen(path), 0,
+                               options | STREAM_USE_GLOB_DIR_OPEN, &paths);
     if (rc == RAPIRA_VFS_OUTSIDE) {
         return rapira_orig_glob_wrapper->wops->dir_opener(
             wrapper, path, mode, options, opened_path, context STREAMS_REL_CC);
@@ -607,8 +966,10 @@ rapira_vfs_glob_dir_opener(php_stream_wrapper *wrapper, const char *path,
         return NULL;
     }
     rapira_vfs_glob_ctx *ctx = ecalloc(1, sizeof(*ctx));
-    ctx->list = list;
-    return php_stream_alloc_rel(&rapira_vfs_glob_stream_ops, ctx, NULL, mode);
+    ZVAL_COPY_VALUE(&ctx->paths, &paths);
+    php_stream *stream =
+        php_stream_alloc_rel(&rapira_vfs_glob_stream_ops, ctx, NULL, mode);
+    return stream;
 }
 
 static const php_stream_wrapper_ops rapira_vfs_glob_wops = {
@@ -1521,29 +1882,6 @@ static ZEND_NAMED_FUNCTION(rapira_vfs_readlink) {
     RETURN_STRINGL(target, target_len);
 }
 
-static uint32_t rapira_translate_glob_flags(zend_long php_flags) {
-    uint32_t out = 0;
-    if (php_flags & PHP_GLOB_MARK) {
-        out |= RAPIRA_GLOB_MARK;
-    }
-    if (php_flags & PHP_GLOB_NOSORT) {
-        out |= RAPIRA_GLOB_NOSORT;
-    }
-    if (php_flags & PHP_GLOB_NOCHECK) {
-        out |= RAPIRA_GLOB_NOCHECK;
-    }
-    if (php_flags & PHP_GLOB_NOESCAPE) {
-        out |= RAPIRA_GLOB_NOESCAPE;
-    }
-    if (php_flags & PHP_GLOB_BRACE) {
-        out |= RAPIRA_GLOB_BRACE;
-    }
-    if (php_flags & PHP_GLOB_ONLYDIR) {
-        out |= RAPIRA_GLOB_ONLYDIR;
-    }
-    return out;
-}
-
 static ZEND_NAMED_FUNCTION(rapira_vfs_glob) {
     char *pattern = NULL;
     size_t pattern_len = 0;
@@ -1555,40 +1893,18 @@ static ZEND_NAMED_FUNCTION(rapira_vfs_glob) {
     Z_PARAM_LONG(flags)
     ZEND_PARSE_PARAMETERS_END();
 
-    size_t cwd_len;
-    const char *cwd = rapira_vfs_get_cwd(&cwd_len);
-
-    const char *obd = (PG(open_basedir) != NULL && *PG(open_basedir) != '\0')
-                          ? PG(open_basedir)
-                          : NULL;
-    size_t obd_len = obd != NULL ? strlen(obd) : 0;
-
-    void *list = NULL;
-    size_t blocked = 0;
-    int rc = rapira_rs_vfs_glob(pattern, pattern_len, cwd, cwd_len,
-                                rapira_translate_glob_flags(flags), obd,
-                                obd_len, &list, &blocked);
-    if (rc == RAPIRA_VFS_OUTSIDE) {
+    if (pattern_len >= MAXPATHLEN ||
+        (PHP_GLOB_AVAILABLE_FLAGS & flags) != flags) {
         orig_glob(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
-    if (rc != RAPIRA_VFS_FOUND) {
+
+    int rc = rapira_glob_paths(pattern, pattern_len, flags, 0, return_value);
+    if (rc == RAPIRA_VFS_OUTSIDE) {
+        orig_glob(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+    } else if (rc != RAPIRA_VFS_FOUND) {
         RETURN_FALSE;
     }
-    size_t count = rapira_rs_vfs_glob_count(list);
-    if (blocked > 0 && count == 0) {
-        rapira_rs_vfs_glob_free(list);
-        RETURN_FALSE;
-    }
-    array_init_size(return_value, (uint32_t)count);
-    for (size_t i = 0; i < count; i++) {
-        const char *item = NULL;
-        size_t item_len = 0;
-        if (rapira_rs_vfs_glob_get(list, i, &item, &item_len)) {
-            add_next_index_stringl(return_value, item, item_len);
-        }
-    }
-    rapira_rs_vfs_glob_free(list);
 }
 
 static ZEND_NAMED_FUNCTION(rapira_vfs_chdir) {
@@ -1804,8 +2120,13 @@ static bool rapira_spl_pathname(const spl_filesystem_object *intern,
                                 size_t *out_len) {
     rapira_vfs_glob_ctx *gctx = rapira_spl_glob_ctx(intern);
     if (gctx != NULL) {
-        return rapira_copy_path(gctx->cur_full, gctx->cur_full_len, out_buf,
-                                out_cap, out_len);
+        if (prefer_orig && !intern->file_name &&
+            !intern->u.dir.entry.d_name[0]) {
+            return false;
+        }
+        return gctx->current && rapira_copy_path(ZSTR_VAL(gctx->current),
+                                                 ZSTR_LEN(gctx->current),
+                                                 out_buf, out_cap, out_len);
     }
 
     if (intern->type == SPL_FS_DIR) {
@@ -2166,9 +2487,9 @@ static void rapira_vfs_glob_sync_path(spl_filesystem_object *intern) {
         zend_string_release(intern->file_name);
         intern->file_name = NULL;
     }
-    if (gctx->cur_dir_len > 0) {
+    if (gctx->dir_len > 0) {
         intern->path =
-            zend_string_init(gctx->cur_dir, gctx->cur_dir_len, false);
+            zend_string_init(ZSTR_VAL(gctx->current), gctx->dir_len, false);
     }
 }
 
@@ -2199,7 +2520,7 @@ static ZEND_NAMED_FUNCTION(rapira_glob_count) {
         orig_glob_count(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
-    RETURN_LONG((zend_long)rapira_rs_vfs_glob_count(gctx->list));
+    RETURN_LONG((zend_long)zend_hash_num_elements(Z_ARRVAL(gctx->paths)));
 }
 
 static void rapira_glob_it_move_forward(zend_object_iterator *iter) {
