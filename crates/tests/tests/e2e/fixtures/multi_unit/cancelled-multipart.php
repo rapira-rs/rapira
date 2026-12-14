@@ -4,7 +4,11 @@ use Rapira\Exception\ClosedException;
 
 function uploadBytes(string $path): string
 {
-    return file_exists($path) ? file_get_contents($path) : 'MISSING';
+    if (!file_exists($path)) {
+        return 'MISSING';
+    }
+    $bytes = file_get_contents($path);
+    return $bytes === false ? 'MISSING' : $bytes;
 }
 
 $d = \Rapira\get_dispatcher();
@@ -41,6 +45,10 @@ try {
     }
 } catch (ClosedException) {
     if (isset($ex1)) {
+        // Wait until the HTTP listener drops its shared upload reference.
+        while (!file_exists(__DIR__ . '/read')) {
+            usleep(1_000);
+        }
         $bytes = uploadBytes($spool);
         unset($ex1);
         \Rapira\log('after drain', context: ['bytes' => $bytes, 'removed' => !file_exists($spool)]);

@@ -1,11 +1,11 @@
-/// The request hook records the coding only when the client accepts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
     Gzip,
     Zstd,
 }
 
-#[derive(Clone, Copy)]
+/// The request hook records the coding only when the client accepts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NegotiatedEncoding {
     pub encoding: Encoding,
     pub min_size: u64,
