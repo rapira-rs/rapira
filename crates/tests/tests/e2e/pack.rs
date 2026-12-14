@@ -295,6 +295,9 @@ if (is_string($out) && $out !== '') {
     assert_eq!(v["glob_mount_name"], serde_json::json!([true, "//app"]));
     assert_eq!(v["literal_paths"], serde_json::json!([false, false]));
     assert_eq!(v["host_write"], true);
+    assert_eq!(v["esc_hooks_ok"], true, "{v}");
+    assert_eq!(v["spl_parent_no_host_leak"], true, "{v}");
+    assert_eq!(v["only_dir_budget_ok"], true, "{v}");
     assert_eq!(v["glob_dotted"], 8192);
     assert_eq!(v["glob_parent_limit"], false);
     assert_eq!(v["glob_relative_parents"], false);

@@ -249,7 +249,9 @@ fn a_replacement_pidfile_survives_the_previous_server() -> anyhow::Result<()> {
     wait_serving(&first, "http", 1);
     let peer = server().boot_failure();
     assert!(
-        !peer.status.success() && peer.log.contains("claiming pidfile"),
+        !peer.status.success()
+            && peer.log.contains("claiming pidfile")
+            && peer.log.contains("locked by another process"),
         "{}",
         peer.log
     );
@@ -258,14 +260,46 @@ fn a_replacement_pidfile_survives_the_previous_server() -> anyhow::Result<()> {
         format!("{}\n", first.pid())
     );
     std::fs::rename(&path, dir.join("old.pid"))?;
-    let mut second = server().spawn();
+    let mut second = Spawn::http(Mode::Worker, tests::fixture("worker/held-worker.php"))
+        .toml(&config)
+        .json_log()
+        .spawn();
     wait_serving(&second, "http", 1);
     first.stop();
     assert_eq!(
         std::fs::read_to_string(&path)?.trim(),
         second.pid().to_string()
     );
-    second.stop();
+
+    // Forced exit (second SIGTERM during drain) must also keep a replacement pidfile intact.
+    let release = dir.join("release");
+    let _held = submit(
+        second.addr,
+        req(&format!("/?release={}", release.display())),
+    )?;
+    server_log::wait_app_record(&second.log_file(), "held");
+    std::fs::rename(&path, dir.join("old-forced.pid"))?;
+    let mut third = server().spawn();
+    wait_serving(&third, "http", 1);
+    signal(second.pid(), libc::SIGTERM);
+    assert!(
+        wait_log_contains(&second, "stopping server", BOOT),
+        "second server did not enter drain\n{}",
+        diagnostics(&second)
+    );
+    signal(second.pid(), libc::SIGTERM);
+    let forced = second.wait_exit(BOOT);
+    assert_eq!(
+        forced.and_then(|s| s.code()),
+        Some(130),
+        "{}",
+        diagnostics(&second)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path)?.trim(),
+        third.pid().to_string()
+    );
+    third.stop();
     assert!(!path.exists());
     Ok(())
 }

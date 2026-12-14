@@ -194,6 +194,30 @@ fn headers_keep_the_per_name_wire_order() {
     assert_eq!(built.protocol, "HTTP/1.1");
     assert_eq!(built.authority_bytes(), Some(&b"e2e"[..]));
     assert_eq!(built.received_at, 1.5);
+
+    let mut mixed = HeaderMap::new();
+    for (name, val) in [
+        ("x-zero", "0"),
+        ("x_bad", "drop1"),
+        ("x-first", "a"),
+        ("x_bad", "drop2"),
+        ("x-second", "b"),
+        ("x-first", "c"),
+    ] {
+        mixed.append(
+            HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            HeaderValue::from_str(val).unwrap(),
+        );
+    }
+    drop_unsafe_field_names(&mut mixed);
+    let keys: Vec<&str> = mixed.keys().map(HeaderName::as_str).collect();
+    assert_eq!(keys, ["x-zero", "x-first", "x-second"]);
+    let first_vals: Vec<&[u8]> = mixed
+        .get_all("x-first")
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    assert_eq!(first_vals, [&b"a"[..], &b"c"[..]]);
 }
 
 /// PHP gets the origin-form view in `uri`; `target` keeps the absolute form and is None for the other forms. https://www.rfc-editor.org/rfc/rfc9112#section-3.2.2

@@ -30,7 +30,7 @@ impl fmt::Display for StreamAbort {
 
 impl std::error::Error for StreamAbort {}
 
-/// Flush each intermediate chunk so the client can read it before the stream ends.
+/// Encode a body chunk, flushing intermediate chunks and finalizing the last chunk.
 pub(super) fn encode(
     encoder: &mut dyn BodyEncoder,
     input: &[u8],

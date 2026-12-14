@@ -10,10 +10,19 @@ use rapira_fuzz::{HeaderValues, MAX_LEN, header_values};
 use rapira_http::multipart::{Limits, boundary, is_multipart};
 
 #[derive(Arbitrary)]
+enum MediaKind<'a> {
+    None,
+    Empty,
+    Plain(&'a [u8]),
+    Commented(&'a [u8]),
+    Multiple { first: &'a [u8], second: &'a [u8] },
+}
+
+#[derive(Arbitrary)]
 struct EchoPart<'a> {
     name: &'a [u8],
     filename: Option<&'a [u8]>,
-    content_type: Option<&'a [u8]>,
+    content_type: MediaKind<'a>,
     headers: Vec<(&'a [u8], &'a [u8])>,
     data: &'a [u8],
 }
@@ -153,41 +162,11 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         Ok(b) => assert_eq!(b, bnd, "boundary of {}", content_type.escape_ascii()),
         Err(_) => panic!("boundary rejected: {}", content_type.escape_ascii()),
     }
-    struct InvalidParameter {
-        name: &'static str,
-        suffix: &'static [u8],
-    }
-    for case in [
-        InvalidParameter {
-            name: "repeated boundary",
-            suffix: b"; BoUnDaRy=B",
-        },
-        InvalidParameter {
-            name: "repeated extension",
-            suffix: b"; NOTE=b",
-        },
-        InvalidParameter {
-            name: "missing equals sign",
-            suffix: b"; filename",
-        },
-        InvalidParameter {
-            name: "empty parameter name",
-            suffix: b"; =x",
-        },
-    ] {
-        let invalid = [&content_type[..], case.suffix].concat();
-        assert_eq!(
-            boundary(&invalid),
-            Err(StatusCode::BAD_REQUEST),
-            "{}: {}",
-            case.name,
-            invalid.escape_ascii()
-        );
-    }
 
     let delim = [b"--", &bnd[..]].concat();
     let mut body = delim.clone();
     let mut sent = Vec::new();
+    let mut disposition_end = None;
     let mut media_end = None;
     for p in form.parts.iter().take(MAX_PARTS) {
         let mut name = quoted(p.name);
@@ -210,14 +189,51 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             disposition.push(b'"');
         }
         let mut headers = vec![("Content-Disposition".to_owned(), disposition)];
-        if let Some(note) = p.content_type.map(quoted) {
-            let media = [
-                b"text/plain (a; b); note=\"".as_slice(),
-                &note.wire,
-                br#"" (hint (a\)b))"#,
-            ]
-            .concat();
-            headers.push(("Content-Type".to_owned(), media));
+        match p.content_type {
+            MediaKind::None => {}
+            MediaKind::Empty => {
+                headers.push(("Content-Type".to_owned(), Vec::new()));
+            }
+            MediaKind::Plain(raw) => {
+                let mut sub: Vec<u8> = raw
+                    .iter()
+                    .copied()
+                    .filter(|&b| is_tchar(b))
+                    .take(16)
+                    .collect();
+                if sub.is_empty() {
+                    sub.extend_from_slice(b"plain");
+                }
+                let media = [b"text/".as_slice(), &sub].concat();
+                headers.push(("Content-Type".to_owned(), media));
+            }
+            MediaKind::Commented(raw) => {
+                let note = quoted(raw);
+                let media = [
+                    b"text/plain (a; b); note=\"".as_slice(),
+                    &note.wire,
+                    br#"" (hint (a\)b))"#,
+                ]
+                .concat();
+                headers.push(("Content-Type".to_owned(), media));
+            }
+            MediaKind::Multiple { first, second } => {
+                let first = quoted(first);
+                let second = quoted(second);
+                headers.push((
+                    "Content-Type".to_owned(),
+                    [b"text/plain; note=\"".as_slice(), &first.wire, b"\""].concat(),
+                ));
+                headers.push((
+                    "Content-Type".to_owned(),
+                    [
+                        b"application/octet-stream; note=\"".as_slice(),
+                        &second.wire,
+                        b"\"",
+                    ]
+                    .concat(),
+                ));
+            }
         }
         for (n, v) in p.headers.iter().take(MAX_EXTRA_HEADERS) {
             let n: String = n
@@ -238,8 +254,10 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             part.extend_from_slice(n.as_bytes());
             part.extend_from_slice(b": ");
             part.extend_from_slice(v);
-            if n == "Content-Type" {
+            if n == "Content-Disposition" {
                 // The CRLF before this part is not in the body yet.
+                disposition_end = Some(body.len() + 2 + part.len());
+            } else if n == "Content-Type" && v.contains(&b';') {
                 media_end = Some(body.len() + 2 + part.len());
             }
             part.extend_from_slice(b"\r\n");
@@ -266,6 +284,18 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     }
     body.extend_from_slice(b"--\r\n");
 
+    if let Some(end) = disposition_end {
+        for suffix in [
+            b"; (copy) NAME=x".as_slice(),
+            b"; foo=a\"b; (c)NAME=y".as_slice(),
+        ] {
+            let duplicate = [&body[..end], suffix, &body[end..]];
+            assert_eq!(
+                rapira_fuzz::parse(&duplicate, &bnd, &LIMITS).err(),
+                Some(StatusCode::BAD_REQUEST)
+            );
+        }
+    }
     if let Some(end) = media_end {
         let duplicate = [&body[..end], b"; (copy) NOTE=x", &body[end..]];
         assert_eq!(

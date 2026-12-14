@@ -368,6 +368,9 @@ pub unsafe extern "C" fn rapira_rs_vfs_glob(
     let Some(vfs) = rapira_bundle::vfs() else {
         return RAPIRA_VFS_OUTSIDE;
     };
+    if pattern.is_null() {
+        return RAPIRA_VFS_OUTSIDE;
+    }
     // SAFETY: PHP keeps the pattern and the optional working directory alive.
     let raw = unsafe { std::slice::from_raw_parts(pattern.cast::<u8>(), len) };
     let cwd_str = unsafe { slice_str(cwd, cwd_len) };

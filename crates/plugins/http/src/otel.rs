@@ -373,6 +373,48 @@ mod tests {
                 want_original: None,
             },
             Case {
+                name: "HEAD is known",
+                raw: "HEAD",
+                want_method: "HEAD",
+                want_original: None,
+            },
+            Case {
+                name: "POST is known",
+                raw: "POST",
+                want_method: "POST",
+                want_original: None,
+            },
+            Case {
+                name: "PUT is known",
+                raw: "PUT",
+                want_method: "PUT",
+                want_original: None,
+            },
+            Case {
+                name: "DELETE is known",
+                raw: "DELETE",
+                want_method: "DELETE",
+                want_original: None,
+            },
+            Case {
+                name: "CONNECT is known",
+                raw: "CONNECT",
+                want_method: "CONNECT",
+                want_original: None,
+            },
+            Case {
+                name: "OPTIONS is known",
+                raw: "OPTIONS",
+                want_method: "OPTIONS",
+                want_original: None,
+            },
+            Case {
+                name: "TRACE is known",
+                raw: "TRACE",
+                want_method: "TRACE",
+                want_original: None,
+            },
+            Case {
                 name: "PATCH is known",
                 raw: "PATCH",
                 want_method: "PATCH",
