@@ -109,7 +109,19 @@ pub fn pack_dir(root_dir: &Path, opts: PackOptions) -> anyhow::Result<Vec<u8>> {
         .map(|d| d.as_secs().max(1))
         .unwrap_or(1);
 
+    let expected = raw_entries
+        .iter()
+        .try_fold(0, |total, raw| match raw.kind {
+            RawKind::File { size, .. } => check_payload_limit(total, size, MAX_PAYLOAD_BYTES),
+            _ => Ok(total),
+        })?;
+    // Keep room for one byte past the expected end, even at the payload limit.
     let mut payload = Vec::new();
+    payload
+        .try_reserve_exact(expected as usize + 1)
+        .context("reserving space for the bundle payload")?;
+    let mut scanned = 0;
+    let mut growth = 8192;
     let mut entries = Vec::with_capacity(raw_entries.len());
     for raw in raw_entries {
         let kind = match raw.kind {
@@ -118,17 +130,14 @@ pub fn pack_dir(root_dir: &Path, opts: PackOptions) -> anyhow::Result<Vec<u8>> {
                 validate_symlink_target(&raw.rel, &target)?;
                 EntryKind::Symlink { target }
             }
-            RawKind::File {
-                path: fs_path,
-                size,
-            } => {
-                check_payload_limit(payload.len() as u64, size, MAX_PAYLOAD_BYTES)?;
-                let bytes = fs::read(&fs_path)
-                    .with_context(|| format!("reading file {}", fs_path.display()))?;
-                check_payload_limit(payload.len() as u64, bytes.len() as u64, MAX_PAYLOAD_BYTES)?;
+            RawKind::File { path, size } => {
                 let offset = payload.len() as u64;
-                let size = bytes.len() as u64;
-                payload.extend_from_slice(&bytes);
+                append_file(&path, &mut payload, &mut growth)
+                    .with_context(|| format!("reading file {}", path.display()))?;
+                // Include space that this file used from the reserve for later files.
+                scanned += size as usize;
+                growth = growth.max(payload.len().saturating_sub(scanned));
+                let size = payload.len() as u64 - offset;
                 EntryKind::File { offset, size }
             }
         };
@@ -152,6 +161,20 @@ pub fn pack_dir(root_dir: &Path, opts: PackOptions) -> anyhow::Result<Vec<u8>> {
     encode(&manifest, &payload, opts.compression_level)
 }
 
+fn append_file(path: &Path, payload: &mut Vec<u8>, growth: &mut usize) -> anyhow::Result<()> {
+    let file = fs::File::open(path)?;
+    loop {
+        let spare = payload.capacity() - payload.len();
+        if (&file).take(spare as u64).read_to_end(payload)? < spare {
+            return Ok(());
+        }
+        check_payload_limit(payload.len() as u64, 0, MAX_PAYLOAD_BYTES)?;
+        let remaining = MAX_PAYLOAD_BYTES as usize + 1 - payload.len();
+        payload.try_reserve_exact(remaining.min(*growth))?;
+        *growth *= 2;
+    }
+}
+
 fn encode(manifest: &Manifest, payload: &[u8], compression_level: i32) -> anyhow::Result<Vec<u8>> {
     validate_manifest(manifest)?;
     ensure!(
@@ -161,27 +184,30 @@ fn encode(manifest: &Manifest, payload: &[u8], compression_level: i32) -> anyhow
         manifest.payload_size
     );
 
-    let manifest_json = serde_json::to_vec(manifest).context("serializing bundle manifest")?;
-    ensure!(
-        manifest_json.len() <= MAX_MANIFEST_BYTES,
-        "bundle manifest exceeds {MAX_MANIFEST_BYTES} bytes"
-    );
-
-    let compressed = zstd::stream::encode_all(payload, compression_level)
-        .context("compressing bundle payload")?;
-
-    let manifest_len = u32::try_from(manifest_json.len()).context("manifest length overflow")?;
-    let payload_len =
-        u64::try_from(compressed.len()).context("compressed payload length overflow")?;
-
-    let mut out = Vec::with_capacity(MAGIC.len() + 12 + manifest_json.len() + 8 + compressed.len());
+    let mut out = Vec::with_capacity(128);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&manifest_len.to_le_bytes());
-    out.extend_from_slice(&manifest_json);
-    out.extend_from_slice(&payload_len.to_le_bytes());
-    out.extend_from_slice(&compressed);
+
+    // Write each length after the encoder finishes its section.
+    let manifest_at = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let start = out.len();
+    serde_json::to_writer(&mut out, manifest).context("serializing bundle manifest")?;
+    let manifest_len = out.len() - start;
+    ensure!(
+        manifest_len <= MAX_MANIFEST_BYTES,
+        "bundle manifest exceeds {MAX_MANIFEST_BYTES} bytes"
+    );
+    out[manifest_at..start].copy_from_slice(&(manifest_len as u32).to_le_bytes());
+
+    let payload_at = out.len();
+    out.extend_from_slice(&0u64.to_le_bytes());
+    let start = out.len();
+    zstd::stream::copy_encode(payload, &mut out, compression_level)
+        .context("compressing bundle payload")?;
+    let compressed_len = (out.len() - start) as u64;
+    out[payload_at..start].copy_from_slice(&compressed_len.to_le_bytes());
     Ok(out)
 }
 
