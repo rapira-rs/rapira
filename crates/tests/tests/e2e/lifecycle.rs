@@ -694,8 +694,11 @@ fn chunked_body_under_the_cap_keeps_data_and_ignores_trailers() {
     .expect("chunked request");
     assert_eq!(response.status, 200, "{}", diagnostics(&srv));
     let body = std::str::from_utf8(&response.body).unwrap();
-    assert!(body.lines().any(|line| line == "body=hello"), "{body}");
-    assert!(body.lines().any(|line| line == "x-probe=first"), "{body}");
+    assert!(body.split('\n').any(|line| line == "body=hello"), "{body}");
+    assert!(
+        body.split('\n').any(|line| line == "x-probe=first"),
+        "{body}"
+    );
 }
 
 /// A chunked body that does not decode answers 400 before dispatch. The fixture answers 200 to each request it gets, so a 400 shows that PHP did not get the request.

@@ -209,7 +209,7 @@ fn reclaim_skips_the_released_unit_and_drops_each_remaining_unit_once() {
     }
     worker.unsettled.set(MAX_CONCURRENT_UNITS - 1);
     // SAFETY: No plugin borrows these units.
-    unsafe { worker.compact_live() };
+    assert_eq!(unsafe { worker.compact_live() }, MAX_CONCURRENT_UNITS - 2);
     worker.forget_held(settled.cast());
     // SAFETY: `hold` used `Box::into_raw`. The worker no longer owns this unit.
     drop(unsafe { Box::from_raw(settled) });
