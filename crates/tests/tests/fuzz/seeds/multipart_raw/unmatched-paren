@@ -1,0 +1,7 @@
+multipart/form-data; boundary=B
+--B
+Content-Disposition: form-data; name="x"
+Content-Type: text/plain )
+
+v
+--B--
