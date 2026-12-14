@@ -679,11 +679,16 @@ fn normalize_lexical(raw: &str, cwd: Option<&str>) -> Option<String> {
 }
 
 fn strip_file_scheme(raw: &str) -> Option<&str> {
-    match split_scheme(raw) {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => Some(rest),
-        Some(_) => None,
-        None => Some(raw),
+    let Some((scheme, rest)) = split_scheme(raw) else {
+        return Some(raw);
+    };
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
     }
+    // PHP accepts an empty authority or localhost for a local file.
+    // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/main/streams/streams.c#L1982-L2010
+    let slash = rest.find('/')?;
+    (slash == 0 || rest[..slash].eq_ignore_ascii_case("localhost")).then_some(&rest[slash..])
 }
 
 /// Splits a PHP stream wrapper prefix (`scheme://rest`) matching `php_stream_locate_url_wrapper`.
@@ -796,6 +801,13 @@ pub(super) mod tests {
                 name: "file scheme strips prefix and resolves inside mount",
                 raw: "file:///app/worker.php",
                 cwd: None,
+                follow: true,
+                want: Ok("/app/worker.php"),
+            },
+            Case {
+                name: "the local file authority does not depend on the working directory",
+                raw: "file://LOCALHOST/app/worker.php",
+                cwd: Some("/app/sub"),
                 follow: true,
                 want: Ok("/app/worker.php"),
             },
