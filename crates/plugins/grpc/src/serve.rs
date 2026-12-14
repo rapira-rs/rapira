@@ -64,18 +64,19 @@ impl Body for ResponseBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         let body = self.get_mut();
-        let Some(content_type) = &body.timed_stream else {
+        if body.timed_stream.is_none() {
             return Pin::new(&mut body.inner).poll_frame(cx);
-        };
-        // Check only a poll that consumed a new message or end. A later poll
-        // can return the payload of an envelope whose header we already sent.
+        }
+        // Check only a poll that consumed a new message or end; a later poll can return the payload of an envelope whose header is already sent.
         TIMED_REPLY.sync_scope(RefCell::new(None), || {
             let frame = Pin::new(&mut body.inner).poll_frame(cx);
             if let Some(reply) = TIMED_REPLY.with(RefCell::take)
                 && let Err(err) = reply.finish()
             {
                 let mut headers = http::HeaderMap::new();
-                headers.insert(http::header::CONTENT_TYPE, content_type.clone());
+                if let Some(content_type) = body.timed_stream.take() {
+                    headers.insert(http::header::CONTENT_TYPE, content_type);
+                }
                 body.inner = err.into_http_response(&headers).into_body();
                 return Pin::new(&mut body.inner).poll_frame(cx);
             }
@@ -126,7 +127,7 @@ impl Serving {
             let draining = draining.clone();
             let counted = InFlight::start(&inflight);
             let call = service.call(req);
-            // Each HTTP/2 stream has its own reply and deadline.
+            // Each RPC call has its own reply and deadline.
             TIMED_REPLY.scope(RefCell::new(None), async move {
                 let mut response = call.await?;
                 let mut timed_stream = None;

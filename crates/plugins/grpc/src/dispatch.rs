@@ -16,7 +16,7 @@ use rapira_sapi::Addr;
 use rapira_sapi::work::{Intake, Unit, now_unix_f64};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::call::{Call, CallState, Deadline, Head, Part, Reply, StreamReply, UnaryReply, expired};
+use crate::call::{Call, CallState, Deadline, Head, Part, Reply, StreamReply, expired};
 use crate::otel::{GrpcSpan, ServerEndpoint};
 use crate::schema::{Method, Schema};
 
@@ -81,7 +81,40 @@ impl Dispatcher for PhpDispatcher {
         let (tx, reply) = oneshot::channel();
         let state = Box::new(CallState::new(call, Reply::Unary(tx)));
         Box::pin(async move {
-            let result = routes.unary(method, state, reply, format, plain).await;
+            let result: Result<EncodedResponse, ConnectError> = async {
+                let call = state.request();
+                let path = Arc::clone(&call.method);
+                let protocol = call.protocol;
+                routes.submit(state).await?;
+                // A closed channel means that PHP lost the call. The drop of this future closes the call for PHP.
+                let Ok(reply) = reply.await else {
+                    return Err(missing_reply(&path, deadline));
+                };
+                let message = match reply.outcome {
+                    Ok(message) => message,
+                    Err(err) => {
+                        return Err(err
+                            .with_headers(reply.headers)
+                            .with_trailers(reply.trailers));
+                    }
+                };
+                let body = encode(&routes.schema, method, &path, format, message, deadline)?;
+                let mut response = EncodedResponse::new(EncodedBody::from(body));
+                response.headers = reply.headers;
+                response.trailers = reply.trailers;
+                if plain {
+                    response.compress = Some(false);
+                }
+                // A Connect reply is compressed when the client accepts it, so a cache keys a Connect GET reply on Accept-Encoding. See https://www.rfc-editor.org/rfc/rfc9110#section-12.5.5
+                if protocol == Protocol::Connect {
+                    response.headers.append(
+                        http::header::VARY,
+                        http::HeaderValue::from_static("accept-encoding"),
+                    );
+                }
+                Ok(response)
+            }
+            .await;
             TimedReply::stage(deadline, span, result.as_ref().err());
             result
         })
@@ -142,7 +175,8 @@ fn call(
     format: CodecFormat,
 ) -> Result<Call, ConnectError> {
     let received_at = now_unix_f64();
-    let deadline = ctx.deadline().map(|at| Deadline {
+    let until = ctx.deadline();
+    let deadline = until.map(|at| Deadline {
         at,
         unix: received_at + at.saturating_duration_since(Instant::now()).as_secs_f64(),
     });
@@ -158,7 +192,7 @@ fn call(
             )));
         }
     };
-    check_deadline(ctx.deadline())?;
+    check_deadline(until)?;
     Ok(Call {
         method: path,
         protocol: ctx.protocol().unwrap_or(Protocol::Connect),
@@ -234,7 +268,7 @@ impl TimedReply {
     }
 
     pub(crate) fn finish(self) -> Result<(), ConnectError> {
-        // On expiry, GrpcSpan::drop records the deadline instead of the pending status.
+        // On expiry, GrpcSpan::drop records DEADLINE_EXCEEDED and replaces the pending status.
         check_deadline(Some(self.deadline))?;
         if let Some(span) = self.span {
             span.finish();
@@ -261,48 +295,6 @@ impl Routes {
             .map_err(|e| ConnectError::unavailable(e.to_string()))
     }
 
-    async fn unary(
-        &self,
-        method: Method,
-        state: Box<CallState>,
-        reply: oneshot::Receiver<UnaryReply>,
-        format: CodecFormat,
-        plain_reply: bool,
-    ) -> Result<EncodedResponse, ConnectError> {
-        let call = state.request();
-        let path = Arc::clone(&call.method);
-        let protocol = call.protocol;
-        let until = call.until();
-        self.submit(state).await?;
-        // A closed channel means that PHP lost the call. The drop of this future closes the call for PHP.
-        let Ok(reply) = reply.await else {
-            return Err(missing_reply(&path, until));
-        };
-        let message = match reply.outcome {
-            Ok(message) => message,
-            Err(err) => {
-                return Err(err
-                    .with_headers(reply.headers)
-                    .with_trailers(reply.trailers));
-            }
-        };
-        let body = encode(&self.schema, method, &path, format, message, until)?;
-        let mut response = EncodedResponse::new(EncodedBody::from(body));
-        response.headers = reply.headers;
-        response.trailers = reply.trailers;
-        if plain_reply {
-            response.compress = Some(false);
-        }
-        // A Connect reply is compressed when the client accepts it, so a cache keys a Connect GET reply on Accept-Encoding. See https://www.rfc-editor.org/rfc/rfc9110#section-12.5.5
-        if protocol == Protocol::Connect {
-            response.headers.append(
-                http::header::VARY,
-                http::HeaderValue::from_static("accept-encoding"),
-            );
-        }
-        Ok(response)
-    }
-
     async fn server_streaming(
         self: Arc<Self>,
         method: Method,
@@ -316,7 +308,8 @@ impl Routes {
             &path,
             &mut ctx,
             self.server_addr.as_ref(),
-        );
+        )
+        .map(Box::new);
         let plain_reply = plain_reply(&ctx);
         match self
             .prepare_stream(method, &path, &mut ctx, request, format)
@@ -331,7 +324,7 @@ impl Routes {
                     method,
                     path,
                     format,
-                    span: span.map(Box::new),
+                    span,
                 };
                 let mut response = Response::stream(stream::try_unfold(body, Body::next));
                 response.headers = head.headers;
@@ -342,7 +335,7 @@ impl Routes {
                 Ok(response)
             }
             Err(err) => {
-                TimedReply::stage(ctx.deadline(), span.map(Box::new), Some(&err));
+                TimedReply::stage(ctx.deadline(), span, Some(&err));
                 Err(err)
             }
         }
