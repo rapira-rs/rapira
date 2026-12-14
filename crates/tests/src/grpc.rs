@@ -21,6 +21,12 @@ pub const ERROR_INFO: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 /// `EchoRequest { text: "hi" }`.
 pub const HI: &[u8] = &[0x0a, 0x02, 0x68, 0x69];
 
+/// `EchoRequest` and `EchoResponse` both store the text in field 1.
+pub fn echo(text: &str) -> Vec<u8> {
+    assert!(text.len() < 128, "the length must fit one varint byte");
+    [&[0x0a, text.len() as u8], text.as_bytes()].concat()
+}
+
 /// [`HI`] in an uncompressed gRPC envelope.
 pub const HI_FRAME: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x04, 0x0a, 0x02, 0x68, 0x69];
 

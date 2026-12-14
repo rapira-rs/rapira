@@ -3,20 +3,13 @@ use std::net::SocketAddr;
 use http::Method;
 use rapira_net::ListenAddr;
 use serde_json::Value;
-use tests::grpc::{Conn, ECHO_PATH as ECHO, Fields, Wire, envelope, fields};
+use tests::grpc::{Conn, ECHO_PATH as ECHO, Fields, Wire, echo, envelope, fields};
 use tests::{StatusBody, server_log};
 
 use crate::harness::{
     BOOT, EXIT_OK, STOP_BUDGET, Spawn, assert_exit_code, diagnostics, fixture_path, signal,
     wait_log_contains, wait_serving,
 };
-
-/// Encodes `EchoRequest { text }` as field 1, length-delimited, for a text shorter than 128 bytes.
-fn echo_request(text: &str) -> Vec<u8> {
-    let mut message = vec![0x0a, text.len() as u8];
-    message.extend_from_slice(text.as_bytes());
-    message
-}
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -79,7 +72,7 @@ fn php_outcomes_reach_the_client() -> anyhow::Result<()> {
     for case in cases {
         let got = rt.block_on(async {
             let mut conn = Conn::open(&listen, Wire::H2).await?;
-            conn.grpc(ECHO, case.metadata, &envelope(&echo_request(case.text)))
+            conn.grpc(ECHO, case.metadata, &envelope(&echo(case.text)))
                 .await
         })?;
         assert_eq!(

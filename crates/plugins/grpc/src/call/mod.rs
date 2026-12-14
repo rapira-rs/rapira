@@ -1,4 +1,4 @@
-//! Pure Rust gRPC call state machine, metadata codec, and `ErrorDetail` normalization.
+//! gRPC call state, response writes, metadata and `ErrorDetail` normalization.
 
 #[cfg(test)]
 mod tests;
@@ -14,6 +14,7 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STAN
 use bytes::Bytes;
 use connectrpc::http::header::{HeaderMap, HeaderName, HeaderValue};
 use connectrpc::{ConnectError, ErrorDetail, Protocol};
+use rapira_sapi::stream;
 use rapira_sapi::types::Addr;
 use rapira_sapi::work::{BudgetLease, Held, Outcome};
 use tokio::sync::{mpsc, oneshot};
@@ -258,7 +259,7 @@ impl StreamReply {
     }
 }
 
-/// Outcome returned by pure `CallState` operations. The PHP FFI adapter throws the corresponding exception after dropping owned state.
+/// The PHP adapter throws the corresponding exception after it drops the owned state.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verb {
     Ok,
@@ -437,11 +438,9 @@ impl CallState {
     }
 
     /// Sends the one outcome of the call, with both metadata halves in wire form. On a streaming response the outcome is a status: before the head it goes out with both halves; after the head it ends the stream with every trailer.
-    pub(crate) fn finish(
-        &mut self,
-        result: Result<&[u8], ConnectError>,
-        send_part: impl FnOnce(&mpsc::Sender<Part>, Part, Option<Instant>) -> bool,
-    ) -> Verb {
+    /// # Safety
+    /// For a stream, the calling thread must run an active PHP request.
+    pub(crate) unsafe fn finish(&mut self, result: Result<&[u8], ConnectError>) -> Verb {
         if self.cancelled() {
             self.discard();
             return Verb::Discarded;
@@ -466,11 +465,14 @@ impl CallState {
                         .with_headers(wire(&self.headers))
                         .with_trailers(trailers)))
                     .is_ok(),
-                None => send_part(
-                    &out.parts,
-                    Part::Fail(err.with_trailers(trailers)),
-                    self.req.until(),
-                ),
+                // SAFETY: The caller runs the streaming PHP request.
+                None => unsafe {
+                    stream::send(
+                        &out.parts,
+                        Part::Fail(err.with_trailers(trailers)),
+                        self.req.until(),
+                    )
+                },
             },
             (Reply::Stream(_), Ok(_)) => unreachable!("only UnaryCall has respond(string)"),
         };
@@ -496,11 +498,9 @@ impl CallState {
     }
 
     /// Sends one message of a streaming response. The first message commits the head before it. Returns false when the message has no destination and discards the call.
-    pub(crate) fn send(
-        &mut self,
-        message: &[u8],
-        send_part: impl FnOnce(&mpsc::Sender<Part>, Part, Option<Instant>) -> bool,
-    ) -> bool {
+    /// # Safety
+    /// The calling thread must run an active PHP request.
+    pub(crate) unsafe fn send(&mut self, message: &[u8]) -> bool {
         if self.cancelled() {
             self.discard();
             return false;
@@ -509,12 +509,15 @@ impl CallState {
         let Some(Reply::Stream(out)) = self.reply.as_mut() else {
             return false;
         };
+        // SAFETY: The caller runs the streaming PHP request.
         let sent = commit(out, &self.headers, &self.trailers)
-            && send_part(
-                &out.parts,
-                Part::Message(Bytes::copy_from_slice(message)),
-                self.req.until(),
-            );
+            && unsafe {
+                stream::send(
+                    &out.parts,
+                    Part::Message(Bytes::copy_from_slice(message)),
+                    self.req.until(),
+                )
+            };
         if !sent {
             self.discard();
             return false;
@@ -523,10 +526,9 @@ impl CallState {
     }
 
     /// After the generator ends, sends the head of a stream with no message, then the end of the stream.
-    pub(crate) fn end(
-        &mut self,
-        send_part: impl FnOnce(&mpsc::Sender<Part>, Part, Option<Instant>) -> bool,
-    ) {
+    /// # Safety
+    /// The calling thread must run an active PHP request.
+    pub(crate) unsafe fn end(&mut self) {
         self.streaming = false;
         if self.cancelled() {
             self.discard();
@@ -536,8 +538,9 @@ impl CallState {
         let Some(Reply::Stream(mut out)) = self.reply.take() else {
             return;
         };
+        // SAFETY: The caller runs the streaming PHP request.
         let sent = commit(&mut out, &self.headers, &self.trailers)
-            && send_part(&out.parts, Part::End, self.req.until());
+            && unsafe { stream::send(&out.parts, Part::End, self.req.until()) };
         if out.late_trailer {
             tracing::debug!(
                 target: "grpc",

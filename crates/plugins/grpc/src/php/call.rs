@@ -7,7 +7,6 @@ use buffa_descriptor::{DescriptorPool, MethodDescriptor};
 use connectrpc::{ConnectError, ErrorCode, ErrorDetail, Protocol};
 use rapira_sapi::callbacks::guard;
 use rapira_sapi::exchange::{add_list, build_address};
-use rapira_sapi::stream;
 use rapira_sapi::work::{BudgetLease, Held, HeldPtr};
 use rapira_sapi::{
     HashTable, IS_OBJECT, IS_STRING, add_next_index_object, object_init_ex, rapira_array_init,
@@ -299,7 +298,7 @@ pub unsafe extern "C" fn rapira_rs_grpc_context(held: *const HeldPtr, memo: *mut
 }
 
 /// # Safety
-/// `held` is the slot of a live call. `message` points at `len` readable bytes. The engine is active.
+/// `held` refers to a live unary call. `message` points at `len` readable bytes. The PHP request is active on this thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_grpc_respond(
     held: *const HeldPtr,
@@ -308,9 +307,7 @@ pub unsafe extern "C" fn rapira_rs_grpc_respond(
 ) -> bool {
     guard(false, || unsafe {
         let message = std::slice::from_raw_parts(message.cast::<u8>(), len);
-        let verb = (*(*held).state::<CallState>()).finish(Ok(message), |_, _, _| {
-            unreachable!("unary calls never send stream parts")
-        });
+        let verb = (*(*held).state::<CallState>()).finish(Ok(message));
         thrown(verb)
     })
 }
@@ -328,7 +325,7 @@ pub unsafe extern "C" fn rapira_rs_grpc_stream_begin(held: *const HeldPtr) -> bo
 
 /// Sends one message that the generator of `respond(\Generator)` yielded. Throws nothing. Returns false when the host closed the call.
 /// # Safety
-/// `held` is the slot of a live call. `message` points at `len` readable bytes. The caller runs on a PHP thread.
+/// `held` refers to a live stream. `message` points at `len` readable bytes. The PHP request is active on this thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_grpc_stream_send(
     held: *const HeldPtr,
@@ -337,18 +334,17 @@ pub unsafe extern "C" fn rapira_rs_grpc_stream_send(
 ) -> bool {
     guard(false, || unsafe {
         let message = std::slice::from_raw_parts(message.cast::<u8>(), len);
-        (*(*held).state::<CallState>())
-            .send(message, |tx, part, until| stream::send(tx, part, until))
+        (*(*held).state::<CallState>()).send(message)
     })
 }
 
 /// Runs when the generator of `respond(\Generator)` ends with the call open. Throws nothing.
 /// # Safety
-/// `held` is the slot of a live call. The caller runs on a PHP thread.
+/// `held` refers to a live stream. The PHP request is active on this thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_grpc_stream_end(held: *const HeldPtr) {
     guard((), || unsafe {
-        (*(*held).state::<CallState>()).end(|tx, part, until| stream::send(tx, part, until));
+        (*(*held).state::<CallState>()).end();
     });
 }
 
@@ -364,7 +360,7 @@ pub unsafe extern "C" fn rapira_rs_grpc_stream_leave(held: *const HeldPtr) {
 
 /// Takes the three properties of a `Rapira\Grpc\Status`. `code` is the value of its StatusCode case. A detail that is not an ErrorDetail gives a TypeError before any state change.
 /// # Safety
-/// `held` is the slot of a live call. `message` and `details` are live. The engine is active.
+/// `held` refers to a live call. `message` and `details` are live. The PHP request is active on this thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_grpc_fail(
     held: *const HeldPtr,
@@ -388,7 +384,7 @@ pub unsafe extern "C" fn rapira_rs_grpc_fail(
         let code = ErrorCode::from_grpc_code(code as u32).unwrap_or(ErrorCode::Unknown);
         let mut err = ConnectError::new(code, String::from_utf8_lossy(zend::zstr_bytes(message)));
         err.details = details;
-        let verb = st.finish(Err(err), |tx, part, until| stream::send(tx, part, until));
+        let verb = st.finish(Err(err));
         thrown(verb)
     })
 }

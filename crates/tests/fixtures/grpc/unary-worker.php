@@ -110,7 +110,8 @@ function serve(GrpcDispatcher $d, UnaryCall $call): void
             return;
         case 'meta':
             $md = $call->getResponseMetadata();
-            $md->addHeader('x-h', 'v');
+            $md->addHeader('x-h', 'first');
+            $md->addHeader('x-h', 'second');
             $md->addBinaryHeader('x-b-bin', "\x01\x02");
             $md->addTrailer('x-t', 'w');
             $call->respond('meta');
