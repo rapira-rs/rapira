@@ -10,7 +10,9 @@ use std::time::Instant;
 use http::Method;
 use rapira_config::Mode;
 use serde_json::Value;
-use tests::grpc::{Conn as GrpcConn, ECHO_PATH, Fields, WATCH_PATH, Wire, envelope, envelopes};
+use tests::grpc::{
+    Conn as GrpcConn, ECHO_PATH, Fields, WATCH_PATH, Wire, echo, envelope, envelopes,
+};
 use tests::wire::submit;
 use tests::{StatusBody, drain, req, server_log};
 #[cfg(not(target_os = "macos"))]
@@ -18,7 +20,7 @@ use tests::{drain_resp_deadline, fixture};
 
 use crate::harness::{
     Conn, EXIT_OK, Head, Spawn, assert_exit_code, diagnostics, fixture_path, http_get, listen,
-    signal, slot_line, spooled_files, stop, wait_log_contains, wait_serving,
+    pool_line, signal, slot_line, spooled_files, stop, wait_log_contains, wait_serving,
 };
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -28,12 +30,6 @@ const GRPC: Fields = &[("content-type", "application/grpc"), ("te", "trailers")]
 fn timeout_ini() -> String {
     std::fs::read_to_string(fixture("ini/timeout_tests/timeout.php.ini"))
         .expect("read timeout.php.ini")
-}
-
-/// Encodes `EchoRequest { text }` / `EchoResponse { text }` (field 1, length-delimited).
-fn echo_proto(text: &str) -> Vec<u8> {
-    assert!(text.len() < 128);
-    [&[0x0a, text.len() as u8], text.as_bytes()].concat()
 }
 
 /// Counts Linux anonymous Fiber C-stack VMA pairs: a 4 KiB `---p` guard immediately before a >= 2 MiB `rw-p` anonymous mapping.
@@ -188,7 +184,7 @@ async fn concurrent_grpc_fibers_and_running_generator_guard() -> anyhow::Result<
         let cmd = case.cmd;
         let first = tokio::spawn(async move {
             let mut conn = GrpcConn::open(&a1, Wire::H2).await?;
-            conn.send(Method::POST, WATCH_PATH, GRPC, &envelope(&echo_proto(cmd)))
+            conn.send(Method::POST, WATCH_PATH, GRPC, &envelope(&echo(cmd)))
                 .await
         });
         // Wait until the first streaming Fiber suspended inside its generator before sending the second call.
@@ -198,13 +194,8 @@ async fn concurrent_grpc_fibers_and_running_generator_guard() -> anyhow::Result<
             .await?;
         let second = tokio::spawn(async move {
             let mut conn = GrpcConn::open(&a2, Wire::H2).await?;
-            conn.send(
-                Method::POST,
-                WATCH_PATH,
-                GRPC,
-                &envelope(&echo_proto("second")),
-            )
-            .await
+            conn.send(Method::POST, WATCH_PATH, GRPC, &envelope(&echo("second")))
+                .await
         });
 
         let (r1, r2) = tokio::time::timeout(WAIT, async {
@@ -219,7 +210,7 @@ async fn concurrent_grpc_fibers_and_running_generator_guard() -> anyhow::Result<
             .into_iter()
             .map(|e| e.message.to_vec())
             .collect();
-        let want1: Vec<Vec<u8>> = case.want_msgs.iter().map(|s| echo_proto(s)).collect();
+        let want1: Vec<Vec<u8>> = case.want_msgs.iter().map(|s| echo(s)).collect();
         assert_eq!(msgs1, want1, "{}", case.name);
 
         // Client 2 must fail with FailedPrecondition (code 9) and zero body messages (no stale message leak).
@@ -243,28 +234,32 @@ async fn concurrent_grpc_fibers_and_running_generator_guard() -> anyhow::Result<
     Ok(())
 }
 
-/// Capacity cap of 128 unsettled units: `tryReceive()` returns null, `receive(0)` throws `TimeoutException`, waiting `receive()` throws `\Error`, finalizing one frees a slot, and `SIGTERM` still delivers `ClosedException` at 128.
+/// A cancelled exchange holds a slot until PHP releases it. A completed exchange frees its slot at once.
 #[test]
 fn capacity_cap_128_enforces_backpressure_and_control_plane() -> anyhow::Result<()> {
     let mut srv = Spawn::http(Mode::Dispatcher, fixture_path("multi_unit/cap128.php"))
         .json_log()
         .spawn();
 
-    // Phase 1: submit 129 concurrent requests; worker holds 128, probes cap, frees 1, pulls #129.
-    let rxs: Vec<_> = (0..129)
+    // Keep the first exchange in PHP after the client leaves.
+    let mut first = Conn::open(srv.addr, WAIT)?;
+    first.send(b"GET /?phase=fill HTTP/1.1\r\nHost: e2e\r\n\r\n")?;
+    assert_eq!(first.read_head(WAIT)?.status, 200);
+    first.read_body_until(b"started", WAIT)?;
+    let rxs: Vec<_> = (1..130)
         .map(|i| submit(srv.addr, req(&format!("/?phase=fill&i={i}"))))
         .collect::<Result<_, _>>()?;
+    server_log::wait_app_record(&srv.log_file(), "cancel-first");
+    pool_line(&srv, "http", "pending=2 ");
+    first.leave();
 
     let mut probe: Option<Value> = None;
-    let mut extra: Option<String> = None;
     let mut ok_count = 0usize;
     for rx in rxs {
         let StatusBody { status, body } = drain(rx);
         assert_eq!(status, 200, "unexpected body: {body:?}");
         if body.starts_with('{') {
             probe = Some(serde_json::from_str(&body)?);
-        } else if body.starts_with("extra:") {
-            extra = Some(body);
         } else if body == "ok" {
             ok_count += 1;
         } else {
@@ -273,6 +268,7 @@ fn capacity_cap_128_enforces_backpressure_and_control_plane() -> anyhow::Result<
     }
     let probe = probe.expect("probe response");
     assert_eq!(probe["activeAtCap"], 128);
+    assert_eq!(probe["activeAfterCancel"], 127);
     assert_eq!(probe["tryAtCap"], "null");
     assert_eq!(probe["zeroAtCap"], "timeout");
     assert!(
@@ -287,10 +283,12 @@ fn capacity_cap_128_enforces_backpressure_and_control_plane() -> anyhow::Result<
             .is_some_and(|s| s.starts_with("error:") && s.contains("128")),
         "foreverAtCap={probe:?}"
     );
-    assert_eq!(extra.as_deref(), Some("extra:after1=127:now=128"));
-    assert_eq!(ok_count, 127);
+    assert_eq!(probe["activeWithExtra"], 128);
+    assert_eq!(probe["activeAfterFinish"], 127);
+    assert_eq!(probe["activeWithLast"], 128);
+    assert_eq!(ok_count, 128);
 
-    // Phase 2: hold 128 units, then send SIGUSR2; poll_control() must deliver ClosedException at cap 128.
+    // Reload must deliver ClosedException even when the worker holds all 128 slots.
     let close_rxs: Vec<_> = (0..128)
         .map(|i| submit(srv.addr, req(&format!("/?phase=close-at-128&i={i}"))))
         .collect::<Result<_, _>>()?;
