@@ -237,12 +237,20 @@ jobs:
 
             - name: Resolve PGO profile (linux-x86_64)
               id: pgo
-              if: runner.os == 'Linux' && runner.arch == 'X64'
+              if: runner.os == 'Linux' && runner.arch == 'X64' && inputs.pgo != 'off'
               shell: bash
               env:
                   PGO_MODE: ${{ inputs.pgo }}
               run: |
                   set -euo pipefail
+                  if [ ! -f .github/fetch-pgo.py ]; then
+                    if [ "$PGO_MODE" = "required" ]; then
+                      echo "::error::.github/fetch-pgo.py is missing from ref"
+                      exit 1
+                    fi
+                    echo "::warning::.github/fetch-pgo.py is missing from ref; falling back to non-PGO build"
+                    exit 0
+                  fi
                   python3 .github/fetch-pgo.py \
                     --mode "$PGO_MODE" \
                     --target x86_64-unknown-linux-gnu \
@@ -456,12 +464,20 @@ jobs:
 
             - name: Resolve PGO profile (linux-x86_64)
               id: pgo
-              if: runner.os == 'Linux' && runner.arch == 'X64'
+              if: runner.os == 'Linux' && runner.arch == 'X64' && inputs.pgo != 'off'
               shell: bash
               env:
                   PGO_MODE: ${{ inputs.pgo }}
               run: |
                   set -euo pipefail
+                  if [ ! -f .github/fetch-pgo.py ]; then
+                    if [ "$PGO_MODE" = "required" ]; then
+                      echo "::error::.github/fetch-pgo.py is missing from ref"
+                      exit 1
+                    fi
+                    echo "::warning::.github/fetch-pgo.py is missing from ref; falling back to non-PGO build"
+                    exit 0
+                  fi
                   python3 .github/fetch-pgo.py \
                     --mode "$PGO_MODE" \
                     --target x86_64-unknown-linux-gnu \

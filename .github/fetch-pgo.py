@@ -23,7 +23,7 @@ INDEX_SCHEMA = "rapira-pgo-index/1"
 DEFAULT_RELEASE_BASE = "https://github.com/rapira-rs/benchmarks/releases/download/pgo"
 DEFAULT_INDEX_URL = f"{DEFAULT_RELEASE_BASE}/pgo-index.json"
 LINUX_TARGETS = frozenset({"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"})
-ASSET_RE = re.compile(r"^pgo-[0-9a-f]{7}-linux-(?:x86_64|aarch64)\.tar\.gz$")
+ASSET_RE = re.compile(r"^pgo-[0-9a-f]{7}-[0-9a-f]{8}-linux-(?:x86_64|aarch64)\.tar\.gz$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 ARCHIVE_MEMBERS = frozenset({"merged.profdata", "pgo.json"})
@@ -131,7 +131,7 @@ def select_profile(index: dict, *, target: str, rustc_release: str, llvm_version
 
     if not matches:
         return None
-    matches.sort(key=lambda row: (row["created_at"], row["sha"]), reverse=True)
+    matches.sort(key=lambda row: (row["created_at"], row["sha"], row["asset"]), reverse=True)
     return matches[0]
 
 
