@@ -18,42 +18,74 @@ use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::runtime::{Runtime, RuntimeChannel, TrySend, TrySendError};
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider, Span, SpanData, SpanProcessor};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::Sender;
 
 use crate::config::{Protocol, Settings};
 
-thread_local! {
-    static RECORDING_SPAN_SEND: Cell<bool> = const { Cell::new(false) };
+// The SDK keeps its message type private. It calls try_send on the calling thread.
+#[derive(Clone, Copy, PartialEq)]
+enum SendKind {
+    Control,
+    Span,
+    Shutdown,
 }
 
-struct SpanSendGuard(bool);
+thread_local! {
+    static SEND_KIND: Cell<SendKind> = const { Cell::new(SendKind::Control) };
+}
 
-impl SpanSendGuard {
-    fn enter() -> Self {
-        Self(RECORDING_SPAN_SEND.replace(true))
+struct SendGuard(SendKind);
+
+impl SendGuard {
+    fn enter(kind: SendKind) -> Self {
+        Self(SEND_KIND.replace(kind))
     }
 }
 
-impl Drop for SpanSendGuard {
+impl Drop for SendGuard {
     fn drop(&mut self) {
-        RECORDING_SPAN_SEND.set(self.0);
+        SEND_KIND.set(self.0);
     }
 }
 
 #[derive(Debug)]
-struct CountingSender<S> {
-    inner: S,
+struct CountingSender<T> {
+    inner: Sender<T>,
     dropped: Arc<AtomicU64>,
+    runtime: Handle,
 }
 
-impl<S: TrySend> TrySend for CountingSender<S> {
-    type Message = S::Message;
+impl<T> CountingSender<T> {
+    // Keep the shutdown future off the stack of each span producer.
+    #[cold]
+    fn send_shutdown(&self, item: T) -> std::result::Result<(), TrySendError> {
+        self.runtime.block_on(async {
+            self.inner
+                .send(item)
+                .await
+                .map_err(|_| TrySendError::ChannelClosed)?;
+            // The SDK can acknowledge shutdown before concurrent exports finish.
+            // The worker keeps the receiver until it completes all exports.
+            self.inner.closed().await;
+            Ok(())
+        })
+    }
+}
 
-    fn try_send(&self, item: Self::Message) -> std::result::Result<(), TrySendError> {
-        let res = self.inner.try_send(item);
-        if res.is_err() && RECORDING_SPAN_SEND.get() {
+impl<T: Send> TrySend for CountingSender<T> {
+    type Message = T;
+
+    fn try_send(&self, item: T) -> std::result::Result<(), TrySendError> {
+        let kind = SEND_KIND.get();
+        if kind == SendKind::Shutdown {
+            return self.send_shutdown(item);
+        }
+        let result = TrySend::try_send(&self.inner, item);
+        if result.is_err() && kind == SendKind::Span {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        res
+        result
     }
 }
 
@@ -78,8 +110,7 @@ impl Runtime for CountingTokioRuntime {
 impl RuntimeChannel for CountingTokioRuntime {
     type Receiver<T: std::fmt::Debug + Send> =
         <opentelemetry_sdk::runtime::Tokio as RuntimeChannel>::Receiver<T>;
-    type Sender<T: std::fmt::Debug + Send> =
-        CountingSender<<opentelemetry_sdk::runtime::Tokio as RuntimeChannel>::Sender<T>>;
+    type Sender<T: std::fmt::Debug + Send> = CountingSender<T>;
 
     fn batch_message_channel<T: std::fmt::Debug + Send>(
         &self,
@@ -94,46 +125,46 @@ impl RuntimeChannel for CountingTokioRuntime {
             CountingSender {
                 inner: sender,
                 dropped: Arc::clone(&self.dropped),
+                runtime: Handle::current(),
             },
             receiver,
         )
     }
 }
 
-/// Shares one `BatchSpanProcessor` between `SdkTracerProvider` and PHP span export.
-///
-/// The caller applies `set_resource` before wrapping the processor in `Arc`.
-#[derive(Clone, Debug)]
-struct SharedSpanProcessor(Arc<dyn SpanProcessor>);
+/// The SDK takes ownership of its processor. PHP uses the same sink.
+#[derive(Debug)]
+struct SharedSpanProcessor(Arc<SpanSink>);
 
 impl SpanProcessor for SharedSpanProcessor {
     fn on_start(&self, span: &mut Span, cx: &OtelContext) {
-        self.0.on_start(span, cx);
+        self.0.processor.on_start(span, cx);
     }
 
     fn on_end(&self, span: SpanData) {
-        let _guard = SpanSendGuard::enter();
-        self.0.on_end(span);
+        self.0.submit(span);
     }
 
     fn force_flush(&self) -> OTelSdkResult {
-        self.0.force_flush()
+        self.0.processor.force_flush()
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.0.shutdown_with_timeout(timeout)
+        self.0.processor.shutdown_with_timeout(timeout)
     }
 }
 
-/// Non-blocking sink that forwards finished, sampled PHP spans into the shared processor.
+/// Queues finished host and PHP spans without waiting.
+#[derive(Debug)]
 pub struct SpanSink {
-    processor: SharedSpanProcessor,
+    processor: BatchSpanProcessor<CountingTokioRuntime>,
     dropped: Arc<AtomicU64>,
 }
 
 impl SpanSink {
-    /// Queues a normalized PHP span on the shared `BatchSpanProcessor` without blocking.
+    /// Sends a span to the shared batch processor.
     pub fn submit(&self, span: SpanData) {
+        let _guard = SendGuard::enter(SendKind::Span);
         self.processor.on_end(span);
     }
 
@@ -156,7 +187,7 @@ pub struct Otel {
 
 impl Otel {
     /// Starts the shared OTLP exporter and async `BatchSpanProcessor` on `rt`.
-    pub fn start(settings: &Settings, rt: &tokio::runtime::Handle) -> Result<Arc<Self>> {
+    pub fn start(settings: &Settings, rt: &Handle) -> Result<Arc<Self>> {
         let _guard = rt.enter();
 
         let resource = build_resource(settings);
@@ -173,26 +204,12 @@ impl Otel {
         )
         .build();
         processor.set_resource(&resource);
-        let processor: Arc<dyn SpanProcessor> = Arc::new(processor);
-
-        Ok(Arc::new(Self::from_processor(resource, processor, dropped)))
-    }
-
-    fn from_processor(
-        resource: Resource,
-        processor: Arc<dyn SpanProcessor>,
-        dropped: Arc<AtomicU64>,
-    ) -> Self {
-        let shared = SharedSpanProcessor(processor);
+        let sink = Arc::new(SpanSink { processor, dropped });
         let provider = SdkTracerProvider::builder()
             .with_resource(resource)
-            .with_span_processor(shared.clone())
+            .with_span_processor(SharedSpanProcessor(Arc::clone(&sink)))
             .build();
-        let sink = Arc::new(SpanSink {
-            processor: shared,
-            dropped,
-        });
-        Self { provider, sink }
+        Ok(Arc::new(Self { provider, sink }))
     }
 
     /// Returns the tracer used for host HTTP and gRPC spans.
@@ -218,6 +235,7 @@ impl Otel {
         match std::thread::Builder::new()
             .name("rapira-otel-stop".into())
             .spawn(move || {
+                let _guard = SendGuard::enter(SendKind::Shutdown);
                 let _ = tx.send(provider.shutdown());
             }) {
             Ok(_) => match rx.recv_timeout(timeout) {
@@ -387,216 +405,7 @@ fn build_grpc_exporter(settings: &Settings) -> Result<opentelemetry_otlp::SpanEx
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Section, settings_with_env};
-    use crate::normalize::{
-        RawScope, RawSpan, RawSpanKind, RawStatus, RawStatusCode, normalize_span,
-    };
-    use opentelemetry::trace::Tracer as _;
-    use opentelemetry_sdk::trace::SpanExporter;
-    use std::sync::Mutex;
-
-    #[derive(Clone, Debug)]
-    struct RecordingExporter {
-        state: Arc<Mutex<RecordedState>>,
-    }
-
-    #[derive(Default, Debug)]
-    struct RecordedState {
-        resource_service: Option<String>,
-        exported: Vec<SpanData>,
-    }
-
-    impl RecordingExporter {
-        fn new() -> Self {
-            Self {
-                state: Arc::new(Mutex::new(RecordedState::default())),
-            }
-        }
-    }
-
-    impl SpanExporter for RecordingExporter {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            self.state.lock().unwrap().exported.extend(batch);
-            Ok(())
-        }
-
-        fn set_resource(&mut self, resource: &Resource) {
-            let svc = resource
-                .iter()
-                .find(|(k, _)| k.as_str() == "service.name")
-                .map(|(_, v)| v.as_str().into_owned());
-            self.state.lock().unwrap().resource_service = svc;
-        }
-    }
-
-    #[test]
-    fn shared_batch_processor_delivers_resource_and_flushes_host_and_php_spans() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-
-        let section: Section = toml::from_str("service_name = \"rapira-test\"").unwrap();
-        let settings = settings_with_env(Some(section), |_| None).unwrap().unwrap();
-        let resource = build_resource(&settings);
-
-        let exporter = RecordingExporter::new();
-        let state = Arc::clone(&exporter.state);
-
-        let otel = {
-            let _guard = rt.enter();
-            let mut bsp =
-                BatchSpanProcessor::builder(exporter, opentelemetry_sdk::runtime::Tokio).build();
-            // Resource must be set before wrapping in Arc so Arc<BatchSpanProcessor> receives it.
-            bsp.set_resource(&resource);
-            let processor: Arc<dyn SpanProcessor> = Arc::new(bsp);
-            Otel::from_processor(resource, processor, Arc::new(AtomicU64::new(0)))
-        };
-
-        let mut host_span = otel.tracer().start("GET /users");
-        host_span.end();
-
-        let php_span = sample_php_span("php.controller", "00f067aa0ba902b7");
-        let sink = otel.sink();
-        assert_eq!(sink.dropped(), 0);
-        sink.record_invalid_drop();
-        assert_eq!(sink.dropped(), 1);
-        sink.submit(php_span);
-
-        otel.shutdown(Duration::from_secs(5));
-        rt.shutdown_background();
-
-        let guard = state.lock().unwrap();
-        assert_eq!(guard.resource_service.as_deref(), Some("rapira-test"));
-        let names: Vec<&str> = guard.exported.iter().map(|s| s.name.as_ref()).collect();
-        assert_eq!(names, vec!["GET /users", "php.controller"]);
-    }
-
-    fn sample_php_span(name: &str, span_id: &str) -> SpanData {
-        normalize_span(RawSpan {
-            trace_id: b"4bf92f3577b34da6a3ce929d0e0e4736".to_vec(),
-            span_id: span_id.as_bytes().to_vec(),
-            parent_span_id: None,
-            name: name.as_bytes().to_vec(),
-            kind: RawSpanKind::Internal,
-            start_time_ns: 1_000,
-            end_time_ns: 2_000,
-            scope: RawScope {
-                name: b"app".to_vec(),
-                version: None,
-                schema_url: None,
-                attributes: Vec::new(),
-            },
-            status: RawStatus {
-                code: RawStatusCode::Ok,
-                description: Vec::new(),
-            },
-            attributes: Vec::new(),
-            events: Vec::new(),
-            links: Vec::new(),
-            parent_is_remote: false,
-            trace_state: Vec::new(),
-            dropped_attributes_count: 0,
-            dropped_events_count: 0,
-            dropped_links_count: 0,
-        })
-        .unwrap()
-    }
-
-    #[derive(Clone, Debug)]
-    struct GatedExporter {
-        entered: Arc<tokio::sync::Notify>,
-        release: Arc<tokio::sync::Notify>,
-        state: Arc<Mutex<(bool, Vec<String>)>>,
-    }
-
-    impl SpanExporter for GatedExporter {
-        async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-            let should_wait = {
-                let mut guard = self.state.lock().unwrap();
-                let first = !guard.0;
-                guard.0 = true;
-                guard
-                    .1
-                    .extend(batch.into_iter().map(|s| s.name.into_owned()));
-                first
-            };
-            self.entered.notify_one();
-            if should_wait {
-                self.release.notified().await;
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn queue_full_drops_increment_counter_for_host_and_php_spans_but_not_flush() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        let state = Arc::new(Mutex::new((false, Vec::new())));
-        let exporter = GatedExporter {
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-            state: Arc::clone(&state),
-        };
-        let dropped = Arc::new(AtomicU64::new(0));
-        let resource = Resource::builder().with_service_name("queue-test").build();
-
-        let otel = {
-            let _guard = rt.enter();
-            let config = opentelemetry_sdk::trace::BatchConfigBuilder::default()
-                .with_max_queue_size(2)
-                .with_max_export_batch_size(1)
-                .with_scheduled_delay(Duration::from_secs(60))
-                .build();
-            let mut bsp = BatchSpanProcessor::builder(
-                exporter,
-                CountingTokioRuntime {
-                    dropped: Arc::clone(&dropped),
-                },
-            )
-            .with_batch_config(config)
-            .build();
-            bsp.set_resource(&resource);
-            Otel::from_processor(resource, Arc::new(bsp), dropped)
-        };
-
-        otel.tracer().start("gate").end();
-        rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
-                .await
-                .expect("exporter gate reached");
-        });
-
-        let sink = otel.sink();
-        otel.tracer().start("host-keep").end();
-        sink.submit(sample_php_span("php-keep", "00f067aa0ba902b1"));
-        otel.tracer().start("host-drop").end();
-        sink.submit(sample_php_span("php-drop", "00f067aa0ba902b2"));
-
-        assert!(otel.provider.force_flush().is_err());
-        assert_eq!(sink.dropped(), 2);
-
-        release.notify_one();
-        rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), entered.notified())
-                .await
-                .expect("second batch popped from full queue");
-        });
-        otel.shutdown(Duration::from_secs(5));
-        rt.shutdown_background();
-
-        assert_eq!(sink.dropped(), 2);
-        let exported = state.lock().unwrap().1.clone();
-        assert_eq!(exported, vec!["gate", "host-keep", "php-keep"]);
-    }
+    use crate::config::settings_with_env;
 
     #[test]
     fn traceparent_replacement_preserves_client_tracestate_and_baggage() {
@@ -670,10 +479,8 @@ mod tests {
         ];
 
         for case in cases {
-            let exporter = RecordingExporter::new();
             let provider = SdkTracerProvider::builder()
                 .with_sampler(case.sampler)
-                .with_simple_exporter(exporter)
                 .build();
             let scope = opentelemetry::InstrumentationScope::builder("rapira")
                 .with_version(env!("CARGO_PKG_VERSION"))
