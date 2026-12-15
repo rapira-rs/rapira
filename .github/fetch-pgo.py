@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
+import io
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 
 INDEX_SCHEMA = "rapira-pgo-index/1"
@@ -25,10 +27,11 @@ ASSET_RE = re.compile(r"^pgo-[0-9a-f]{7}-linux-(?:x86_64|aarch64)\.tar\.gz$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 ARCHIVE_MEMBERS = frozenset({"merged.profdata", "pgo.json"})
+FETCH_ERRORS = (http.client.HTTPException, OSError)
 
 
 class ProfileUnavailableError(RuntimeError):
-    """Raised when no compatible profile can be retrieved from the index."""
+    """Raised when no compatible profile can be retrieved from the release."""
 
 
 class ProfileIntegrityError(RuntimeError):
@@ -79,10 +82,10 @@ def fetch_bytes(url: str, *, retries: int = 3, timeout: float = 30.0) -> bytes:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
         except urllib.error.HTTPError as exc:
-            if exc.code == 404 or (400 <= exc.code < 500 and exc.code != 429):
+            if 400 <= exc.code < 500 and exc.code != 429:
                 raise
             last_exc = exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except FETCH_ERRORS as exc:
             last_exc = exc
         if attempt + 1 < retries:
             time.sleep(2**attempt)
@@ -92,7 +95,8 @@ def fetch_bytes(url: str, *, retries: int = 3, timeout: float = 30.0) -> bytes:
 
 def select_profile(index: dict, *, target: str, rustc_release: str, llvm_version: str) -> dict | None:
     if not isinstance(index, dict) or index.get("schema") != INDEX_SCHEMA:
-        raise ProfileUnavailableError(f"unsupported PGO index schema {index.get('schema') if isinstance(index, dict) else type(index).__name__!r}")
+        schema = index.get("schema") if isinstance(index, dict) else type(index).__name__
+        raise ProfileUnavailableError(f"unsupported PGO index schema {schema!r}")
     profiles = index.get("profiles")
     if not isinstance(profiles, list):
         raise ProfileUnavailableError("PGO index profiles field is not a list")
@@ -132,21 +136,18 @@ def select_profile(index: dict, *, target: str, rustc_release: str, llvm_version
 
 
 def format_available(index: dict) -> str:
-    profiles = index.get("profiles") if isinstance(index, dict) else None
-    if not isinstance(profiles, list) or not profiles:
-        return "none"
-    seen: list[str] = []
-    for row in profiles:
-        if not isinstance(row, dict):
-            continue
-        label = f"{row.get('target', '?')} rustc {row.get('rustc_release', '?')} / LLVM {row.get('llvm_version', '?')}"
-        if label not in seen:
-            seen.append(label)
-    return ", ".join(seen) if seen else "none"
+    labels = list(
+        dict.fromkeys(
+            f"{row.get('target', '?')} rustc {row.get('rustc_release', '?')} / LLVM {row.get('llvm_version', '?')}"
+            for row in index["profiles"]
+            if isinstance(row, dict)
+        )
+    )
+    return ", ".join(labels) if labels else "none"
 
 
 def extract_and_verify(
-    archive_path: Path,
+    raw_archive: bytes,
     dest_dir: Path,
     entry: dict,
     *,
@@ -154,21 +155,22 @@ def extract_and_verify(
     rustc_release: str,
     llvm_version: str,
 ) -> tuple[Path, Path]:
-    actual_archive_sha = sha256_file(archive_path)
+    actual_archive_sha = hashlib.sha256(raw_archive).hexdigest()
     if actual_archive_sha != entry["asset_sha256"]:
         raise ProfileIntegrityError(
             f"SHA-256 mismatch for {entry['asset']}: expected {entry['asset_sha256']}, got {actual_archive_sha}"
         )
 
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix="pgo-extract-", dir=str(dest_dir.parent)))
     try:
         try:
-            with tarfile.open(archive_path, "r:gz") as tar:
+            with tarfile.open(fileobj=io.BytesIO(raw_archive), mode="r:gz") as tar:
                 members = tar.getmembers()
                 names = {m.name for m in members}
-                if names != ARCHIVE_MEMBERS:
+                if len(members) != len(ARCHIVE_MEMBERS) or names != ARCHIVE_MEMBERS:
                     raise ProfileIntegrityError(
-                        f"unexpected archive members in {entry['asset']}: {sorted(names)}"
+                        f"unexpected archive members in {entry['asset']}: {[m.name for m in members]}"
                     )
                 for member in members:
                     if not member.isfile():
@@ -178,7 +180,7 @@ def extract_and_verify(
                         raise ProfileIntegrityError(f"failed to read {member.name!r} from {entry['asset']}")
                     with extracted, (staging / member.name).open("wb") as out:
                         shutil.copyfileobj(extracted, out)
-        except (tarfile.TarError, OSError) as exc:
+        except (tarfile.TarError, zlib.error, EOFError, OSError) as exc:
             raise ProfileIntegrityError(f"failed to extract {entry['asset']}: {exc}") from None
 
         profdata_path = staging / "merged.profdata"
@@ -190,8 +192,10 @@ def extract_and_verify(
 
         try:
             meta = json.loads((staging / "pgo.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ProfileIntegrityError(f"invalid pgo.json in {entry['asset']}: {exc}") from None
+        if not isinstance(meta, dict):
+            raise ProfileIntegrityError(f"pgo.json in {entry['asset']} must be a JSON object")
 
         expected_meta = {
             "sha": entry["sha"],
@@ -254,7 +258,6 @@ def resolve_pgo(
         "profdata": "",
         "provenance": "",
         "profile_sha": "",
-        "profile_asset": "",
     }
     if mode not in ("required", "auto", "off"):
         raise ValueError(f"invalid PGO mode {mode!r}; expected required, auto, or off")
@@ -269,7 +272,7 @@ def resolve_pgo(
     try:
         try:
             raw_index = fetcher(index_url)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except FETCH_ERRORS as exc:
             raise ProfileUnavailableError(f"failed to fetch PGO index from {index_url}: {exc}") from None
         try:
             index = json.loads(raw_index.decode("utf-8"))
@@ -282,43 +285,27 @@ def resolve_pgo(
                 f"no PGO profile matches {target} rustc {rustc_release} / LLVM {llvm_version} "
                 f"(available: {format_available(index)})"
             )
+
+        asset_url = f"{release_base_url.rstrip('/')}/{entry['asset']}"
+        try:
+            raw_archive = fetcher(asset_url)
+        except FETCH_ERRORS as exc:
+            raise ProfileUnavailableError(f"failed to download {asset_url}: {exc}") from None
     except ProfileUnavailableError as exc:
         if mode == "required":
-            print(f"::error::{exc}", file=sys.stderr)
             raise
         print(f"::warning::{exc}; falling back to non-PGO build", file=sys.stderr)
         return disabled
 
-    out_root.mkdir(parents=True, exist_ok=True)
-    asset_url = f"{release_base_url.rstrip('/')}/{entry['asset']}"
-    try:
-        raw_archive = fetcher(asset_url)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        if mode == "required":
-            print(f"::error::failed to download {asset_url}: {exc}", file=sys.stderr)
-            raise ProfileUnavailableError(f"failed to download {asset_url}: {exc}") from None
-        print(f"::warning::failed to download {asset_url}: {exc}; falling back to non-PGO build", file=sys.stderr)
-        return disabled
-
-    fd, tmp_name = tempfile.mkstemp(prefix="pgo-dl-", suffix=".tar.gz", dir=str(out_root))
-    tmp_archive = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(raw_archive)
-        dest_dir = out_root / entry["profdata_sha256"][:16]
-        profdata_path, provenance_path = extract_and_verify(
-            tmp_archive,
-            dest_dir,
-            entry,
-            rustc_banner=rustc_banner,
-            rustc_release=rustc_release,
-            llvm_version=llvm_version,
-        )
-    except ProfileIntegrityError as exc:
-        print(f"::error::{exc}", file=sys.stderr)
-        raise
-    finally:
-        tmp_archive.unlink(missing_ok=True)
+    dest_dir = out_root / entry["profdata_sha256"][:16]
+    profdata_path, provenance_path = extract_and_verify(
+        raw_archive,
+        dest_dir,
+        entry,
+        rustc_banner=rustc_banner,
+        rustc_release=rustc_release,
+        llvm_version=llvm_version,
+    )
 
     print(
         f"Using PGO profile {entry['asset']} (commit {entry['sha'][:7]}, "
@@ -329,7 +316,6 @@ def resolve_pgo(
         "profdata": str(profdata_path),
         "provenance": str(provenance_path),
         "profile_sha": entry["sha"],
-        "profile_asset": entry["asset"],
     }
 
 
@@ -353,8 +339,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         write_outputs(Path(args.github_output) if args.github_output else None, outputs)
     except (ValueError, RuntimeError) as exc:
-        if not isinstance(exc, (ProfileUnavailableError, ProfileIntegrityError)):
-            print(f"::error::{exc}", file=sys.stderr)
+        print(f"::error::{exc}", file=sys.stderr)
         return 1
     return 0
 
