@@ -139,8 +139,8 @@ jobs:
                   set -euo pipefail
                   TARGETS=$(jq -cn --arg rocky "$ROCKY_IMAGE" --arg macos "$INCLUDE_MACOS" '
                     [
-                      {target: "linux-x86_64", runner: "ubuntu-26.04", container: $rocky, target_os: "linux", arch: "x86_64", nfpm_arch: "amd64"},
-                      {target: "linux-aarch64", runner: "ubuntu-26.04-arm", container: $rocky, target_os: "linux", arch: "aarch64", nfpm_arch: "arm64"}
+                      {target: "linux-x86_64", runner: "ubuntu-26.04", container: $rocky, target_os: "linux", arch: "x86_64", nfpm_arch: "amd64", rust_target: "x86_64-unknown-linux-gnu"},
+                      {target: "linux-aarch64", runner: "ubuntu-26.04-arm", container: $rocky, target_os: "linux", arch: "aarch64", nfpm_arch: "arm64", rust_target: "aarch64-unknown-linux-gnu"}
                     ]
                     + (if $macos == "true" then [{target: "macos-aarch64", runner: "macos-latest", target_os: "macos", arch: "aarch64"}] else [] end)
                   ')
@@ -233,17 +233,14 @@ jobs:
                   echo "RUSTFLAGS=--cfg tokio_unstable -C link-arg=-Wl,-rpath,@loader_path/../lib/rapira -L native=$PHP_PREFIX/lib" >> "$GITHUB_ENV"
 
             - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-              with:
-                  prefix-key: rel-gcc16
-                  cache-on-failure: true
 
-            - name: Resolve PGO profile (linux-x86_64)
+            - name: Resolve PGO profile (${{ matrix.target.target }})
               id: pgo
-              if: runner.os == 'Linux' && runner.arch == 'X64' && inputs.pgo != 'off'
+              if: runner.os == 'Linux' && inputs.pgo != 'off'
               shell: bash
               env:
                   PGO_MODE: ${{ inputs.pgo }}
+                  PGO_TARGET: ${{ matrix.target.rust_target }}
               run: |
                   set -euo pipefail
                   if [ ! -f .github/fetch-pgo.py ]; then
@@ -256,22 +253,29 @@ jobs:
                   fi
                   python3 .github/fetch-pgo.py \
                     --mode "$PGO_MODE" \
-                    --target x86_64-unknown-linux-gnu \
+                    --target "$PGO_TARGET" \
                     --out-root "$RUNNER_TEMP/pgo" \
                     --github-output "$GITHUB_OUTPUT"
+
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with:
+                  prefix-key: rel-gcc16
+                  key: ${{ steps.pgo.outputs.enabled == 'true' && 'pgo' || 'nopgo' }}
+                  cache-on-failure: true
 
             - name: Build rapira
               shell: bash
               env:
                   PGO_ENABLED: ${{ steps.pgo.outputs.enabled }}
                   PGO_PROFDATA: ${{ steps.pgo.outputs.profdata }}
+                  PGO_TARGET: ${{ matrix.target.rust_target }}
               run: |
                   set -euo pipefail
                   if [ "$PGO_ENABLED" = "true" ]; then
                     export RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_PROFDATA -Cllvm-args=-disable-vp"
-                    cargo build --release --locked --bin rapira --target x86_64-unknown-linux-gnu
+                    cargo build --release --locked --bin rapira --target "$PGO_TARGET"
                     mkdir -p target/release
-                    cp target/x86_64-unknown-linux-gnu/release/rapira target/release/rapira
+                    cp "target/$PGO_TARGET/release/rapira" target/release/rapira
                   else
                     cargo build --release --locked --bin rapira
                   fi
@@ -379,11 +383,13 @@ jobs:
                           target: linux-x86_64,
                           runner: ubuntu-26.04,
                           arch: x86_64,
+                          rust_target: x86_64-unknown-linux-gnu,
                       }
                     - {
                           target: linux-aarch64,
                           runner: ubuntu-26.04-arm,
                           arch: aarch64,
+                          rust_target: aarch64-unknown-linux-gnu,
                       }
         env:
             STATIC_PREFIX: ${{ github.workspace }}/.static-deps
@@ -460,17 +466,14 @@ jobs:
                   esac
 
             - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-              with:
-                  prefix-key: static-gcc16-${{ matrix.php_branch }}
-                  cache-on-failure: true
 
-            - name: Resolve PGO profile (linux-x86_64)
+            - name: Resolve PGO profile (${{ matrix.target }})
               id: pgo
-              if: runner.os == 'Linux' && runner.arch == 'X64' && inputs.pgo != 'off'
+              if: inputs.pgo != 'off'
               shell: bash
               env:
                   PGO_MODE: ${{ inputs.pgo }}
+                  PGO_TARGET: ${{ matrix.rust_target }}
               run: |
                   set -euo pipefail
                   if [ ! -f .github/fetch-pgo.py ]; then
@@ -483,22 +486,29 @@ jobs:
                   fi
                   python3 .github/fetch-pgo.py \
                     --mode "$PGO_MODE" \
-                    --target x86_64-unknown-linux-gnu \
+                    --target "$PGO_TARGET" \
                     --out-root "$RUNNER_TEMP/pgo" \
                     --github-output "$GITHUB_OUTPUT"
+
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with:
+                  prefix-key: static-gcc16-${{ matrix.php_branch }}
+                  key: ${{ steps.pgo.outputs.enabled == 'true' && 'pgo' || 'nopgo' }}
+                  cache-on-failure: true
 
             - name: Build static rapira
               shell: bash
               env:
                   PGO_ENABLED: ${{ steps.pgo.outputs.enabled }}
                   PGO_PROFDATA: ${{ steps.pgo.outputs.profdata }}
+                  PGO_TARGET: ${{ matrix.rust_target }}
               run: |
                   set -euo pipefail
                   if [ "$PGO_ENABLED" = "true" ]; then
                     export RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_PROFDATA -Cllvm-args=-disable-vp"
-                    cargo build --release --locked --bin rapira --target x86_64-unknown-linux-gnu
+                    cargo build --release --locked --bin rapira --target "$PGO_TARGET"
                     mkdir -p target/release
-                    cp target/x86_64-unknown-linux-gnu/release/rapira target/release/rapira
+                    cp "target/$PGO_TARGET/release/rapira" target/release/rapira
                   else
                     cargo build --release --locked --bin rapira
                   fi
