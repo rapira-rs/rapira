@@ -67,6 +67,12 @@ def parse_rustc_vv(text: str) -> tuple[str, str, str]:
     return lines[0], release, llvm_version
 
 
+def load_rustc_vv(rustc_vv_file: str) -> tuple[str, str, str]:
+    if rustc_vv_file == "-":
+        return parse_rustc_vv(sys.stdin.read())
+    return parse_rustc_vv(Path(rustc_vv_file).read_text(encoding="utf-8"))
+
+
 def detect_rustc() -> tuple[str, str, str]:
     proc = subprocess.run(["rustc", "-vV"], text=True, capture_output=True, check=False)
     if proc.returncode != 0:
@@ -255,6 +261,7 @@ def resolve_pgo(
 ) -> dict[str, str]:
     disabled = {
         "enabled": "false",
+        "dir": "",
         "profdata": "",
         "provenance": "",
         "profile_sha": "",
@@ -313,6 +320,7 @@ def resolve_pgo(
     )
     return {
         "enabled": "true",
+        "dir": str(dest_dir.resolve()),
         "profdata": str(profdata_path),
         "provenance": str(provenance_path),
         "profile_sha": entry["sha"],
@@ -326,19 +334,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-root", required=True)
     parser.add_argument("--index-url", default=DEFAULT_INDEX_URL)
     parser.add_argument("--release-base-url", default=DEFAULT_RELEASE_BASE)
+    parser.add_argument("--rustc-vv-file", default="")
     parser.add_argument("--github-output", default="")
     args = parser.parse_args(argv)
 
     try:
+        rustc_info = load_rustc_vv(args.rustc_vv_file) if args.rustc_vv_file and args.mode != "off" else None
         outputs = resolve_pgo(
             mode=args.mode,
             target=args.target,
             out_root=Path(args.out_root),
             index_url=args.index_url,
             release_base_url=args.release_base_url,
+            rustc_info=rustc_info,
         )
         write_outputs(Path(args.github_output) if args.github_output else None, outputs)
-    except (ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
     return 0

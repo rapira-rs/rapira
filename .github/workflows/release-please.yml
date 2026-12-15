@@ -49,6 +49,7 @@ jobs:
         with:
             ref: ${{ needs.release-please.outputs.tag_name }}
             version: ${{ needs.release-please.outputs.version }}
+            pgo: required
 
     macos-test:
         needs: release-please
