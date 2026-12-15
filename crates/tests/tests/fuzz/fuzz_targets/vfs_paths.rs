@@ -1,5 +1,5 @@
 //! Checks `Vfs::lookup`, `Vfs::check_open_basedir`, `Vfs::glob`, and `has_non_file_scheme` on arbitrary paths and patterns.
-//! Byte 0 selects `cwd` and `follow_last`. Byte 1 selects the `GLOB_*` flags. The rest is UTF-8 path or pattern text.
+//! Byte 0 selects `cwd` and `follow_last`. Byte 1 selects the `GLOB_*` flags. The rest is a path or a byte pattern.
 
 #![no_main]
 
@@ -9,8 +9,9 @@ use std::sync::OnceLock;
 
 use bytes::Bytes;
 use rapira_bundle::{
-    Bundle, Entry, EntryKind, GLOB_MARK, GLOB_NOCHECK, GLOB_NOSORT, GLOB_ONLYDIR, GlobLookup,
-    Manifest, Vfs, VfsLookup, VfsNode, has_non_file_scheme,
+    Bundle, Entry, EntryKind, GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT,
+    GLOB_ONLYDIR, GlobItem, GlobLimits, GlobLookup, Manifest, Vfs, VfsLookup, VfsNode,
+    has_non_file_scheme,
 };
 
 fn build_vfs() -> Vfs {
@@ -52,6 +53,7 @@ fn build_vfs() -> Vfs {
     add_file(&mut entries, &mut payload, "rapira.toml", b"[http]\n");
     add_file(&mut entries, &mut payload, "public/index.php", b"<?php\n");
     add_file(&mut entries, &mut payload, "public/asset.txt", b"hello");
+    add_file(&mut entries, &mut payload, "public/7", b"digit");
     add_file(&mut entries, &mut payload, "public/.hidden", b"dot");
     add_file(
         &mut entries,
@@ -64,6 +66,9 @@ fn build_vfs() -> Vfs {
     add_file(&mut entries, &mut payload, "public/-.txt", b"dash");
     add_file(&mut entries, &mut payload, "public/\\.txt", b"bs");
     add_dir(&mut entries, "public/[a]");
+    add_dir(&mut entries, "public/[7]");
+    add_file(&mut entries, &mut payload, "public/[b]", b"");
+    add_file(&mut entries, &mut payload, "public/b]", b"");
     add_file(&mut entries, &mut payload, "public/sub/a.php", b"a");
     add_link(&mut entries, "public/sub/link", "../asset.txt");
     add_link(&mut entries, "public/dirlink", "sub");
@@ -104,7 +109,65 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let Some((&gbyte, body)) = rest.split_first() else {
         return;
     };
+    let vfs = fixture_vfs();
+    let glob_flags = u32::from(gbyte & 0x3f);
+    let matches = |paths| GlobLookup::Matches {
+        paths,
+        blocked: false,
+    };
     let Ok(raw) = std::str::from_utf8(body) else {
+        if body.len() < 4096 && !body.contains(&0) {
+            if !body.starts_with(b"/")
+                && !body
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"glob://"))
+                && let Some(pos) = body.windows(3).position(|w| w == b"://")
+                && pos > 1
+                && &body[..pos] != b".."
+                && body[..pos]
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            {
+                assert_eq!(
+                    vfs.glob(
+                        body,
+                        Some("/app"),
+                        glob_flags,
+                        b"",
+                        &mut GlobLimits::new(4096)
+                    ),
+                    GlobLookup::Outside,
+                    "non-UTF-8 stream scheme must stay outside VFS"
+                );
+            } else if body.starts_with(b"/app/public/") {
+                let result = vfs.glob(body, None, glob_flags, b"", &mut GlobLimits::new(4096));
+                if !body.contains(&b'{') && !body.contains(&b'\\') && !body[12..].contains(&b'/') {
+                    assert_eq!(
+                        result,
+                        matches(vec![GlobItem::NativePattern(body.to_vec())])
+                    );
+                } else if body == b"/app/public/{caf\xc3?.php,index.php,caf?\xa9.php}"
+                    && glob_flags == GLOB_BRACE
+                {
+                    assert_eq!(
+                        result,
+                        matches(vec![
+                            GlobItem::NativePattern(b"/app/public/caf\xc3?.php".to_vec()),
+                            "/app/public/index.php".into(),
+                            GlobItem::NativePattern(b"/app/public/caf?\xa9.php".to_vec()),
+                        ])
+                    );
+                }
+            } else {
+                let _ = vfs.glob(
+                    body,
+                    Some("/app"),
+                    glob_flags,
+                    b"",
+                    &mut GlobLimits::new(4096),
+                );
+            }
+        }
         return;
     };
 
@@ -117,7 +180,6 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         portable.then_some(raw)
     );
 
-    let vfs = fixture_vfs();
     let cwd = match ctrl & 3 {
         0 => None,
         1 => Some("/app"),
@@ -125,9 +187,36 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         _ => Some("/tmp"),
     };
     let follow = ctrl & 4 != 0;
-    let glob_flags = u32::from(gbyte & 0x3f);
 
     let lookup = vfs.lookup(raw, cwd, follow);
+    if raw.trim_end_matches('/') == "/app/public" {
+        assert!(matches!(
+            lookup,
+            VfsLookup::Found {
+                canonical: "/app/public",
+                node: VfsNode::Dir { .. }
+            }
+        ));
+    }
+    if let Some(local) = raw.strip_prefix("/app/") {
+        let relative = format!("./app/{local}");
+        if let VfsLookup::Found { canonical, .. } = lookup {
+            assert!(matches!(vfs.lookup(&relative, Some("/"), follow),
+                VfsLookup::Found { canonical: path, .. } if path == canonical));
+            let parent = format!("../app/{local}");
+            assert!(matches!(vfs.lookup(&parent, Some("/usr"), follow),
+                VfsLookup::Found { canonical: path, .. } if path == canonical));
+        }
+    }
+    if let Some(local) = raw.strip_prefix("file://localhost")
+        && local.starts_with('/')
+        && let VfsLookup::Found { canonical, .. } = vfs.lookup(local, None, follow)
+    {
+        assert!(
+            matches!(lookup, VfsLookup::Found { canonical: path, .. } if path == canonical),
+            "local file URL {raw:?} must select {canonical}"
+        );
+    }
     let under_mount = vfs.is_under_mount(raw, cwd);
     assert_eq!(
         under_mount,
@@ -223,14 +312,364 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         "dangling symlink staying inside open_basedir must be allowed"
     );
 
-    if let GlobLookup::Matches(paths) = vfs.glob(raw, cwd, glob_flags) {
-        if glob_flags & GLOB_NOSORT == 0 {
+    if raw.len() >= 4096 || raw.contains('\0') {
+        return;
+    }
+    let glob = |pattern: &str, flags| {
+        vfs.glob(
+            pattern.as_bytes(),
+            cwd,
+            flags,
+            b"",
+            &mut GlobLimits::new(4096),
+        )
+    };
+    let result = glob(raw, glob_flags);
+    // Nine parents and their directories require more than 16 visits per alternative.
+    if cwd == Some("/app")
+        && let Some(prefix) = raw.strip_suffix("public/7{,}{,}{,}{,}{,}{,}{,}{,}{,}{,}{,}{,}")
+        && prefix.len() >= 9 * "public/../".len()
+        && prefix.trim_start_matches("public/../").is_empty()
+    {
+        assert_eq!(glob(raw, GLOB_BRACE), GlobLookup::TooComplex);
+    }
+    if let Some(alternative) = raw
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix(",/app/public/7}"))
+        && (alternative == "/app/public/7/."
+            || alternative
+                .strip_prefix("/app/public/dirlink/../")
+                .is_some_and(|name| !name.contains(['{', '}', ',', '/', '\\', '['])))
+    {
+        // ZTS PHP selects its working directory callbacks before brace expansion.
+        assert_eq!(
+            glob(raw, GLOB_BRACE),
+            matches(vec![
+                GlobItem::NativePattern(alternative.into()),
+                "/app/public/7".into()
+            ]),
+            "parent in a brace alternative: {raw:?}"
+        );
+    }
+    if let Some(path) = match raw {
+        "{/usr/../app/public/7,/usr/../app/public/7}" => Some("/usr/../app/public/7"),
+        "/tmp/{.?,.?}/app/public/7" => Some("/tmp/.?/app/public/7"),
+        _ => None,
+    } {
+        assert_eq!(
+            glob(raw, GLOB_BRACE),
+            matches(vec![
+                GlobItem::NativePattern(path.into()),
+                GlobItem::NativePattern(path.into())
+            ])
+        );
+    }
+    if cwd.is_none()
+        && let Some(host) = raw
+            .strip_prefix("{/app/public/7,")
+            .and_then(|p| p.strip_suffix('}'))
+        && !host.contains(['{', '}', '[', '\\', ','])
+        && host.starts_with(&"./".repeat(257))
+    {
+        assert_eq!(glob(raw, GLOB_BRACE), GlobLookup::TooComplex);
+    }
+    if raw
+        .strip_prefix("/usr/{bin,sbin}/")
+        .is_some_and(|rest| rest.trim_start_matches("{,}") == "/./")
+        || raw
+            .strip_prefix("/tmp/{foo.bar,bar.baz}/v1.0/")
+            .is_some_and(|rest| rest.trim_start_matches("{,}") == "example")
+        || raw
+            .strip_prefix("/tmp/{.cache,logs}/")
+            .is_some_and(|rest| rest.trim_start_matches("{,}") == "x")
+        || raw
+            .strip_prefix("/tmp/")
+            .is_some_and(|tail| tail.split('/').all(|s| s == "."))
+        || raw
+            .strip_suffix("{,}{,}{,}{,}{,}{,}{,}{,}{,}{,}{,}{,}{,}")
+            .is_some_and(|prefix| {
+                matches!(
+                    prefix,
+                    "/tmp/" | "/.//us[r]/" | "/usr/share/x.y/" | "/usr/bin/../"
+                )
+            })
+    {
+        assert_eq!(glob(raw, GLOB_BRACE), GlobLookup::Outside);
+    }
+    if matches!(
+        raw,
+        "/app/public/index.ph[[:alnum:]][[:bogus:]]" | "/[a]pp/[[:alnum:]][[:bogus:]]"
+    ) {
+        assert_eq!(glob(raw, 0), matches(Vec::new()));
+    }
+    if raw == "/ap[[:alnum:]]z/{x,x}" {
+        let pattern = b"/ap[[:alnum:]]z/x";
+        assert_eq!(
+            glob(raw, GLOB_BRACE),
+            matches(vec![
+                GlobItem::NativePattern(pattern.into()),
+                GlobItem::NativePattern(pattern.into())
+            ])
+        );
+    }
+    if raw == "/app/.?" {
+        assert_eq!(
+            result,
+            matches(vec![GlobItem::NativePattern(raw.into())]),
+            "PHP must include the host parent of the mount"
+        );
+    }
+    if let Some(tail) = raw.strip_prefix("/app/p*/")
+        && tail.len() >= 10
+        && !tail.contains(['/', '{', '\\', '[', '?', '*', '\0'])
+    {
+        // "public" is longer than "p*". PHP checks the expanded length
+        // before it checks whether the last component exists.
+        let mut limit = GlobLimits::new(raw.len() + 1);
+        assert_eq!(
+            vfs.glob(body, cwd, GLOB_NOCHECK, b"", &mut limit),
+            matches(vec![GlobItem::NativePattern(raw.into())]),
+            "PHP must check the expanded suffix: {raw:?}"
+        );
+    }
+    if let Some(suffix) = raw.strip_prefix("/app/public/*")
+        && !suffix.contains(['/', '{', '\\', '[', '?', '*', '\0'])
+        && raw.len() < 4096
+    {
+        let (_, entries) = vfs
+            .list_dir_with_canonical("/app/public", None)
+            .unwrap()
+            .unwrap();
+        let expected = entries
+            .iter()
+            .filter(|entry| !entry.name.starts_with('.') && entry.name.ends_with(suffix))
+            .map(|entry| GlobItem::Path(format!("/app/public/{}", entry.name)))
+            .collect();
+        assert_eq!(
+            glob(raw, 0),
+            matches(expected),
+            "a leading star matches visible names by suffix: {raw:?}"
+        );
+    }
+    if let Some(path) = raw.strip_prefix("/app/")
+        && !raw.contains(['*', '?', '[', '\\', '{', '\0'])
+        && !raw.contains("..")
+    {
+        let expected = if path.split('/').filter(|s| !s.is_empty()).count() > 256 {
+            GlobLookup::TooComplex
+        } else if matches!(vfs.lookup(raw, None, false), VfsLookup::Found { .. }) {
+            matches(vec![raw.into()])
+        } else {
+            matches(Vec::new())
+        };
+        assert_eq!(glob(raw, 0), expected, "literal path: {raw:?}");
+    }
+    if let Some(name) = raw.strip_prefix("/[a]pp/")
+        && !name.contains(['{', '[', '\\', '\0'])
+        && name.split('/').count() <= 256
+    {
+        assert_eq!(
+            result,
+            matches(vec![GlobItem::NativePattern(raw.into())]),
+            "a root wildcard must search both the mount and its siblings: {raw:?}"
+        );
+    }
+    if raw.starts_with('/') && raw.trim_start_matches('/') == "app" {
+        // The extra slash from GLOB_MARK must fit before the NUL.
+        let mut limit = GlobLimits::new(raw.len() + 1);
+        assert_eq!(
+            vfs.glob(body, cwd, GLOB_MARK, b"", &mut limit),
+            GlobLookup::TooComplex,
+            "a marked directory exceeds the path limit: {raw:?}"
+        );
+        let mut limit = GlobLimits::new(raw.len() + 2);
+        assert_eq!(
+            vfs.glob(body, cwd, GLOB_MARK, b"", &mut limit),
+            matches(vec![GlobItem::Path(format!("{raw}/"))]),
+            "a marked directory fits exactly: {raw:?}"
+        );
+    }
+    if glob_flags & GLOB_NOESCAPE == 0
+        && let Some(rest) = raw.strip_prefix(r"/a\pp/")
+        // Brace expansion can exhaust the visit limit for only one spelling.
+        && (glob_flags & GLOB_BRACE == 0 || !rest.contains('{'))
+    {
+        let mut expected = glob(&format!("/app/{rest}"), glob_flags);
+        // PHP receives the original spelling of each host alternative.
+        if let GlobLookup::Matches { paths, .. } = &mut expected {
+            for item in paths {
+                if let GlobItem::NativePattern(pattern) = item {
+                    assert!(pattern.starts_with(b"/app/"));
+                    pattern.insert(2, b'\\');
+                }
+            }
+        }
+        assert_eq!(result, expected, "quoted mount in {raw:?}");
+    }
+    if let Some(name) = raw.strip_prefix("/app/public//")
+        && !name.contains(['/', '\\', '{', '}'])
+        && let GlobLookup::Matches { mut paths, .. } =
+            glob(&format!("/app/public/{name}"), glob_flags)
+    {
+        for item in &mut paths {
+            if let GlobItem::Path(path) = item {
+                path.insert("/app/public/".len(), '/');
+            }
+        }
+        assert_eq!(result, matches(paths), "separators in {raw:?}");
+    }
+    if let Some(name) = raw.strip_prefix(r"/app/public\/")
+        && !name.contains(['/', '\\', '{', '}'])
+    {
+        // The fixture has a directory named "public" but none named "public\".
+        let expected = if glob_flags & GLOB_NOESCAPE == 0 {
+            glob(&format!("/app/public/{name}"), glob_flags)
+        } else if glob_flags & (GLOB_NOCHECK | GLOB_ONLYDIR) == GLOB_NOCHECK {
+            matches(vec![raw.into()])
+        } else {
+            matches(Vec::new())
+        };
+        assert_eq!(result, expected, "quoted separator in {raw:?}");
+    }
+    if glob_flags & GLOB_ONLYDIR == 0
+        && let GlobLookup::Matches { paths, .. } = &result
+    {
+        let blocked = paths.iter().any(|entry| {
+            matches!(entry, GlobItem::Path(path) if !vfs.check_open_basedir(path, "/app/public", cwd))
+        });
+        let restricted: Vec<GlobItem> = paths
+            .iter()
+            .filter_map(|entry| match entry {
+                GlobItem::Path(path) if vfs.check_open_basedir(path, "/app/public", cwd) => {
+                    Some(GlobItem::Path(path.clone()))
+                }
+                GlobItem::Path(_) => None,
+                GlobItem::NativePattern(pat) => Some(GlobItem::NativePattern(pat.clone())),
+            })
+            .collect();
+        assert_eq!(
+            vfs.glob(
+                body,
+                cwd,
+                glob_flags,
+                b"/app/public",
+                &mut GlobLimits::new(4096)
+            ),
+            GlobLookup::Matches {
+                paths: restricted,
+                blocked,
+            },
+            "open_basedir filter without GLOB_ONLYDIR for {raw:?}"
+        );
+    }
+    if glob_flags & GLOB_ONLYDIR != 0
+        && let GlobLookup::Matches { mut paths, .. } = glob(raw, glob_flags & !GLOB_ONLYDIR)
+    {
+        // A denied file or fallback counts even if only directories can reach PHP.
+        let blocked = paths.iter().any(|entry| {
+            matches!(entry, GlobItem::Path(path) if !vfs.check_open_basedir(path, "/app/public", cwd))
+        });
+        paths.retain(|entry| match entry {
+            GlobItem::Path(path) => {
+                // PHP calls VCWD_STAT on the marked path, including any final slash.
+                let len = if path.starts_with('/') {
+                    path.len()
+                } else {
+                    cwd.map_or(0, |base| base.len() + 1) + path.len()
+                };
+                len < 4095
+                    && matches!(
+                        vfs.lookup(path, cwd, true),
+                        VfsLookup::Found {
+                            node: VfsNode::Dir { .. },
+                            ..
+                        }
+                    )
+            }
+            GlobItem::NativePattern(_) => true,
+        });
+        let GlobLookup::Matches { paths: dirs, .. } = &result else {
+            panic!("onlydir changed the lookup for {raw:?}");
+        };
+        assert_eq!(dirs, &paths, "onlydir for {raw:?}");
+        paths.retain(|entry| match entry {
+            GlobItem::Path(path) => vfs.check_open_basedir(path, "/app/public", cwd),
+            GlobItem::NativePattern(_) => true,
+        });
+        assert_eq!(
+            vfs.glob(
+                body,
+                cwd,
+                glob_flags,
+                b"/app/public",
+                &mut GlobLimits::new(4096)
+            ),
+            GlobLookup::Matches { paths, blocked },
+            "restricted directories for {raw:?}"
+        );
+    }
+    if raw == "/app/public/[[:bogus:]]" {
+        let expected = if glob_flags & (GLOB_NOCHECK | GLOB_ONLYDIR) == GLOB_NOCHECK {
+            vec!["/app/public/b]".into()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(result, matches(expected), "unknown class");
+    }
+    if glob_flags & GLOB_NOCHECK == 0
+        && let Some(prefix) = raw.strip_suffix("[[:alnum:]]")
+        && prefix.starts_with("/app/public/")
+        && !prefix.contains(['[', '\\', '{'])
+    {
+        // Both sets exclude dots and use the same number of pattern bytes.
+        let ranges = format!("{prefix}[0-9A-Za-z]");
+        let mut expected = glob(&ranges, glob_flags);
+        if let GlobLookup::Matches { paths, .. } = &mut expected
+            && let [GlobItem::NativePattern(pattern)] = paths.as_mut_slice()
+        {
+            assert_eq!(pattern, ranges.as_bytes());
+            *pattern = body.to_vec();
+        }
+        assert_eq!(result, expected, "alnum for {raw:?}");
+    }
+    if let GlobLookup::Matches { paths, blocked } = result {
+        assert!(!blocked);
+        if cwd == Some("/app/public") && raw == ".*" {
+            let slash = if glob_flags & GLOB_MARK != 0 { "/" } else { "" };
+            assert!(paths.contains(&GlobItem::Path(format!(".{slash}"))));
+            assert!(paths.contains(&GlobItem::Path(format!("..{slash}"))));
+        }
+        if glob_flags & GLOB_BRACE != 0 && raw.contains('{') {
+            // Compare a flat list of alternatives with separate calls in declaration order.
+            if let Some(alternatives) = raw
+                .strip_prefix("/app/public/{")
+                .and_then(|s| s.strip_suffix('}'))
+                && !alternatives.contains(['{', '}', '[', '\\', '/'])
+            {
+                let mut expected = Vec::new();
+                for part in alternatives.split(',') {
+                    let name = format!("/app/public/{part}");
+                    let GlobLookup::Matches { paths: items, .. } =
+                        glob(&name, glob_flags & !GLOB_BRACE)
+                    else {
+                        unreachable!("a single segment under /app/public stays in the mount");
+                    };
+                    expected.extend(items);
+                }
+                assert_eq!(paths, expected, "glob alternatives for {raw:?}");
+            }
+        } else if glob_flags & GLOB_NOSORT == 0 {
             assert!(
                 paths.windows(2).all(|w| w[0] <= w[1]),
                 "glob output is not sorted for {raw:?} flags={glob_flags:#x}: {paths:?}"
             );
         }
-        for item in &paths {
+        for entry in &paths {
+            let item = match entry {
+                GlobItem::Path(path) => path,
+                GlobItem::NativePattern(_) => continue,
+            };
+            assert!(item.len() < 4096, "path exceeds the PHP limit: {item:?}");
             if glob_flags & GLOB_ONLYDIR != 0 {
                 assert!(
                     matches!(
