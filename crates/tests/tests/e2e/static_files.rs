@@ -1216,28 +1216,46 @@ fn large_static_file_modified_mid_stream_aborts_cleanly() {
     use std::net::TcpStream;
     use std::os::fd::AsRawFd;
 
-    const SIZE: u64 = 8 * 1024 * 1024 - 17;
+    struct Case {
+        name: &'static str,
+        size: u64,
+        new_len: u64,
+    }
+    const SIZE: u64 = 8 * 1024 * 1024;
+    let cases = [
+        Case {
+            name: "trunc.bin",
+            size: SIZE - 17,
+            new_len: 64 * 1024,
+        },
+        Case {
+            name: "grow.bin",
+            size: SIZE - 17,
+            new_len: SIZE,
+        },
+        Case {
+            name: "grow-aligned.bin",
+            size: SIZE,
+            new_len: SIZE + 1,
+        },
+    ];
     let root = scratch_dir();
-    let trunc_path = root.join("trunc.bin");
-    let grow_path = root.join("grow.bin");
     let clean_path = root.join("clean.bin");
-    std::fs::File::create(&trunc_path)
-        .expect("create trunc.bin")
-        .set_len(SIZE)
-        .expect("size trunc.bin");
-    std::fs::File::create(&grow_path)
-        .expect("create grow.bin")
-        .set_len(SIZE)
-        .expect("size grow.bin");
     let clean_bytes = vec![b'z'; 400 * 1024];
     std::fs::write(&clean_path, &clean_bytes).expect("write clean.bin");
 
     let srv = spawn_echo_loop(&root, None);
 
-    for (target, file_path, new_len) in [
-        ("/trunc.bin", &trunc_path, 64 * 1024),
-        ("/grow.bin", &grow_path, SIZE + 1024 * 1024),
-    ] {
+    for Case {
+        name,
+        size,
+        new_len,
+    } in cases
+    {
+        let target = format!("/{name}");
+        let file_path = root.join(name);
+        let file = std::fs::File::create(&file_path).expect(name);
+        file.set_len(size).expect(name);
         let mut client = TcpStream::connect_timeout(&srv.addr, T).expect("connect");
         client.set_read_timeout(Some(T)).expect("read timeout");
         client.set_write_timeout(Some(T)).expect("write timeout");
@@ -1273,7 +1291,7 @@ fn large_static_file_modified_mid_stream_aborts_cleanly() {
             .position(|w| w == b"\r\n\r\n")
             .expect("response head");
         assert!(head_end + 4 < prefix.len());
-        let expected_cl = format!("content-length: {SIZE}");
+        let expected_cl = format!("content-length: {size}");
         assert!(
             String::from_utf8_lossy(&prefix[..head_end])
                 .to_ascii_lowercase()
@@ -1281,19 +1299,20 @@ fn large_static_file_modified_mid_stream_aborts_cleanly() {
             "{target}: missing {expected_cl}"
         );
 
-        std::fs::File::options()
-            .write(true)
-            .open(file_path)
-            .expect("open for mutation")
-            .set_len(new_len)
-            .expect("resize file");
+        file.set_len(new_len).expect("resize file");
 
         let mut rest = Vec::new();
-        let _ = client.read_to_end(&mut rest);
+        if let Err(err) = client.read_to_end(&mut rest) {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset,
+                "{name}: {err}"
+            );
+        }
         let total = (prefix.len() - head_end - 4) + rest.len();
         assert!(
-            total < SIZE as usize,
-            "{target}: expected aborted transfer < {SIZE}, got {total}"
+            total < size as usize,
+            "{target}: expected aborted transfer < {size}, got {total}"
         );
     }
 

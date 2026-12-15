@@ -4,6 +4,8 @@
 //! Request hooks run outer to inner. Response head hooks run inner to outer
 //! and apply only to outer middlewares `0..idx` when middleware `idx` short-circuits.
 
+pub mod coding;
+
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -87,11 +89,11 @@ impl ResponseHead {
     }
 }
 
-/// Representation metadata for a `304 Not Modified` response whose wire headers omit `Content-Type` or `Content-Length`.
+/// The full representation determines `Vary` for both 206 and 304.
 #[derive(Clone, Debug)]
 pub struct RepresentationMeta {
     pub content_type: http::header::HeaderValue,
-    pub known_len: Option<u64>,
+    pub len: u64,
 }
 
 /// Push-based body transform (for example gzip or zstd compression).

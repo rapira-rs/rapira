@@ -158,8 +158,8 @@ impl Store {
     }
 
     fn take(&mut self, path: &Path) {
-        if let Some(entry) = self.map.remove(path) {
-            self.bytes -= Self::footprint(path, entry.body.len());
+        if let Some((stored, entry)) = self.map.remove_entry(path) {
+            self.bytes -= Self::footprint(&stored, entry.body.len());
         }
     }
 
@@ -167,13 +167,12 @@ impl Store {
         body + path.as_os_str().len() + ENTRY_OVERHEAD
     }
 
-    /// A replacement first releases the size of the old entry. A reload of the same size
-    /// therefore always fits.
+    /// Equal paths can have different lengths, for example `a/b` and `a//b`.
     fn fits(&self, path: &Path, body: u64) -> bool {
         let reclaimed = self
             .map
-            .get(path)
-            .map_or(0, |e| Self::footprint(path, e.body.len()));
+            .get_key_value(path)
+            .map_or(0, |(stored, e)| Self::footprint(stored, e.body.len()));
         self.bytes - reclaimed + Self::footprint(path, body as usize) <= MAX_TOTAL
     }
 
@@ -502,6 +501,43 @@ impl VfsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equivalent_paths_release_the_space_of_the_stored_name() {
+        let short = Path::new("css/app.css");
+        let long = Path::new("css//app.css");
+        let now = Instant::now();
+        let mut store = Store::default();
+        // Fill each slot with the same number of bytes, including its name.
+        let len = MAX_FILE - (ENTRY_OVERHEAD + short.as_os_str().len()) as u64;
+        let meta = CachedMeta {
+            changed: ChangeTime { secs: 0, nsec: 0 },
+            modified: Some(UNIX_EPOCH),
+            len,
+            dev: 0,
+            ino: 1,
+        };
+        let body = Bytes::from(vec![b'x'; len as usize]);
+        for i in 1..MAX_TOTAL / MAX_FILE as usize {
+            let path = PathBuf::from(format!("css/f{i:02}.css"));
+            store.put(path, body.clone(), meta, None, None, now);
+        }
+        store.put(short.into(), body.clone(), meta, None, None, now);
+        assert!(!store.make_room(long, len, now));
+        assert!(store.make_room(long, len - 1, now));
+        let smaller = CachedMeta {
+            len: len - 1,
+            ..meta
+        };
+        store.put(long.into(), body.slice(1..), smaller, None, None, now);
+        assert!(store.make_room(short, len, now));
+        store.put(short.into(), body, meta, None, None, now);
+        let changed = CachedMeta { ino: 2, ..meta };
+        assert!(store.revalidate(long, &changed, now + TTL).is_none());
+        let next = Path::new("css/new.css");
+        assert!(store.fits(next, len));
+        assert!(!store.fits(next, len + 1));
+    }
 
     #[test]
     fn full_cache_uses_the_first_possible_expiry() {
