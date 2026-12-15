@@ -83,6 +83,7 @@ jobs:
             ref: ${{ needs.rapira-check.outputs.tag }}
             version: ${{ needs.rapira-check.outputs.version }}
             php: ${{ needs.rapira-check.outputs.php }}
+            pgo: auto
 
     rapira-aliases:
         needs: [rapira-check, rapira-images]

@@ -52,6 +52,7 @@ jobs:
             ref: ${{ needs.guard.outputs.sha }}
             version: ${{ needs.guard.outputs.version }}
             alias: nightly
+            pgo: auto
 
     cleanup:
         needs: [guard, images]

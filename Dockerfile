@@ -8,7 +8,12 @@ ARG PHP_IMAGE=docker.io/library/php:8.6-cli-trixie
 ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian13:nonroot
 
 # The tag moves to each stable Rust release, as rust-toolchain.toml and the CI workflows do.
-FROM rust:1-trixie AS rust
+ARG RUST_IMAGE=docker.io/library/rust:1-trixie
+
+# Keep this stage empty by default so local builds pass without flags. CI replaces it with build-contexts: pgo=<dir>.
+FROM scratch AS pgo
+
+FROM ${RUST_IMAGE} AS rust
 
 FROM ${PHP_IMAGE} AS builder
 
@@ -29,9 +34,22 @@ COPY . .
 ENV RUSTFLAGS="--cfg tokio_unstable -C link-arg=-Wl,-rpath,/usr/local/lib -C link-arg=-Wl,--enable-new-dtags"
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=bind,from=pgo,target=/pgo \
     set -eux; \
-    cargo build --release --locked --bin rapira; \
-    cp target/release/rapira /usr/local/bin/rapira; \
+    if [ -f /pgo/merged.profdata ]; then \
+        triple="$(rustc -vV | awk '/^host:/ { print $2 }')"; \
+        RUSTFLAGS="$RUSTFLAGS -Cprofile-use=/pgo/merged.profdata -Cllvm-args=-disable-vp" \
+            cargo build --release --locked --bin rapira --target "$triple"; \
+        cp "target/${triple}/release/rapira" /usr/local/bin/rapira; \
+    else \
+        cargo build --release --locked --bin rapira; \
+        cp target/release/rapira /usr/local/bin/rapira; \
+    fi; \
+    sections="$(readelf -SW /usr/local/bin/rapira)"; \
+    if printf '%s\n' "$sections" | grep -q '__llvm_prf_'; then \
+        echo "Binary /usr/local/bin/rapira contains LLVM profile instrumentation sections." >&2; \
+        exit 1; \
+    fi; \
     ldd /usr/local/bin/rapira | grep -q '/usr/local/lib/libphp.so'
 
 # igbinary 3.2.17RC1 supports PHP 8.4 and 8.5.

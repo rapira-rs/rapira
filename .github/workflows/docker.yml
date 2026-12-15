@@ -20,6 +20,10 @@ on:
                 description: "PHP minors to build, separated by spaces"
                 type: string
                 default: "8.4 8.5 8.6"
+            pgo:
+                description: "PGO profile policy for supported Linux targets: required, auto, or off"
+                type: string
+                default: "auto"
         outputs:
             php:
                 description: "The PHP minors that the run built, separated by spaces"
@@ -38,6 +42,11 @@ on:
                 description: "PHP minors to build, separated by spaces"
                 type: string
                 default: "8.4 8.5 8.6"
+            pgo:
+                description: "PGO profile policy for supported Linux targets"
+                type: choice
+                options: ["auto", "required", "off"]
+                default: "auto"
 
 permissions:
     contents: read
@@ -48,7 +57,7 @@ env:
 jobs:
     resolve:
         runs-on: ubuntu-26.04
-        timeout-minutes: 5
+        timeout-minutes: 10
         permissions:
             contents: read
             packages: read
@@ -57,6 +66,9 @@ jobs:
             php: ${{ steps.base.outputs.php }}
             distroless_name: ${{ steps.base.outputs.distroless_name }}
             distroless_digest: ${{ steps.base.outputs.distroless_digest }}
+            rust_name: ${{ steps.base.outputs.rust_name }}
+            rust_digest: ${{ steps.base.outputs.rust_digest }}
+            rustc_vv: ${{ steps.base.outputs.rustc_vv }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -74,6 +86,7 @@ jobs:
               shell: bash
               env:
                   MINORS: ${{ inputs.php }}
+                  PGO_MODE: ${{ inputs.pgo }}
               run: |
                   set -euo pipefail
                   BASE=$(sed -n 's/^ARG PHP_IMAGE=//p' Dockerfile)
@@ -108,6 +121,29 @@ jobs:
                           echo "distroless_digest=$DISTROLESS_DIGEST"
                       } >> "$GITHUB_OUTPUT"
                   fi
+                  RUST=$(sed -n 's/^ARG RUST_IMAGE=//p' Dockerfile)
+                  if [ -n "$RUST" ] && grep -q '^FROM scratch AS pgo$' Dockerfile; then
+                      RUST_DIGEST=$(docker buildx imagetools inspect "$RUST" --format '{{json .Manifest}}' | jq -er .digest)
+                      echo "rust: $RUST@$RUST_DIGEST"
+                      {
+                          echo "rust_name=$RUST"
+                          echo "rust_digest=$RUST_DIGEST"
+                      } >> "$GITHUB_OUTPUT"
+                      if [ "$PGO_MODE" != "off" ]; then
+                          if RUSTC_VV=$(docker run --rm "$RUST@$RUST_DIGEST" rustc -vV) && [ -n "$RUSTC_VV" ]; then
+                              {
+                                  echo "rustc_vv<<RUSTC_VV_EOF"
+                                  printf '%s\n' "$RUSTC_VV"
+                                  echo "RUSTC_VV_EOF"
+                              } >> "$GITHUB_OUTPUT"
+                          elif [ "$PGO_MODE" = "required" ]; then
+                              echo "::error::failed to read rustc -vV from $RUST@$RUST_DIGEST"
+                              exit 1
+                          else
+                              echo "::warning::failed to read rustc -vV from $RUST@$RUST_DIGEST; falling back to non-PGO build"
+                          fi
+                      fi
+                  fi
 
     build:
         needs: resolve
@@ -135,11 +171,46 @@ jobs:
                   registry: ghcr.io
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
+            - name: Resolve PGO profile (linux/amd64)
+              id: pgo
+              if: matrix.arch == 'amd64' && inputs.pgo != 'off'
+              shell: bash
+              env:
+                  PGO_MODE: ${{ inputs.pgo }}
+                  RUST_DIGEST: ${{ needs.resolve.outputs.rust_digest }}
+                  RUSTC_VV: ${{ needs.resolve.outputs.rustc_vv }}
+              run: |
+                  set -euo pipefail
+                  if [ -z "$RUST_DIGEST" ] || [ ! -f .github/fetch-pgo.py ]; then
+                    if [ "$PGO_MODE" = "required" ]; then
+                      echo "::error::PGO build support is missing from ref"
+                      exit 1
+                    fi
+                    echo "::warning::PGO build support is missing from ref; falling back to non-PGO build"
+                    exit 0
+                  fi
+                  if [ -z "$RUSTC_VV" ]; then
+                    if [ "$PGO_MODE" = "required" ]; then
+                      echo "::error::rustc -vV is unavailable for PGO validation"
+                      exit 1
+                    fi
+                    echo "::warning::rustc -vV is unavailable; falling back to non-PGO build"
+                    exit 0
+                  fi
+                  printf '%s\n' "$RUSTC_VV" | python3 .github/fetch-pgo.py \
+                    --mode "$PGO_MODE" \
+                    --target x86_64-unknown-linux-gnu \
+                    --out-root "$RUNNER_TEMP/pgo" \
+                    --rustc-vv-file - \
+                    --github-output "$GITHUB_OUTPUT"
             - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
               with:
                   context: .
                   target: runtime
-                  build-args: PHP_IMAGE=${{ matrix.image.name }}@${{ matrix.image.digest }}
+                  build-args: |
+                      PHP_IMAGE=${{ matrix.image.name }}@${{ matrix.image.digest }}
+                      ${{ needs.resolve.outputs.rust_digest != '' && format('RUST_IMAGE={0}@{1}', needs.resolve.outputs.rust_name, needs.resolve.outputs.rust_digest) || '' }}
+                  build-contexts: ${{ steps.pgo.outputs.enabled == 'true' && format('pgo={0}', steps.pgo.outputs.dir) || '' }}
                   push: true
                   tags: ${{ env.IMAGE }}:${{ inputs.version }}-php${{ matrix.image.php }}-${{ matrix.arch }}
                   cache-from: type=gha,scope=${{ matrix.image.php }}-${{ matrix.arch }}
@@ -152,6 +223,8 @@ jobs:
                   build-args: |
                       PHP_IMAGE=${{ matrix.image.name }}@${{ matrix.image.digest }}
                       DISTROLESS_IMAGE=${{ needs.resolve.outputs.distroless_name }}@${{ needs.resolve.outputs.distroless_digest }}
+                      ${{ needs.resolve.outputs.rust_digest != '' && format('RUST_IMAGE={0}@{1}', needs.resolve.outputs.rust_name, needs.resolve.outputs.rust_digest) || '' }}
+                  build-contexts: ${{ steps.pgo.outputs.enabled == 'true' && format('pgo={0}', steps.pgo.outputs.dir) || '' }}
                   load: true
                   push: false
                   tags: rapira-distroless-test:php${{ matrix.image.php }}
@@ -168,6 +241,8 @@ jobs:
                   build-args: |
                       PHP_IMAGE=${{ matrix.image.name }}@${{ matrix.image.digest }}
                       DISTROLESS_IMAGE=${{ needs.resolve.outputs.distroless_name }}@${{ needs.resolve.outputs.distroless_digest }}
+                      ${{ needs.resolve.outputs.rust_digest != '' && format('RUST_IMAGE={0}@{1}', needs.resolve.outputs.rust_name, needs.resolve.outputs.rust_digest) || '' }}
+                  build-contexts: ${{ steps.pgo.outputs.enabled == 'true' && format('pgo={0}', steps.pgo.outputs.dir) || '' }}
                   push: true
                   tags: ${{ env.IMAGE }}:${{ inputs.version }}-php${{ matrix.image.php }}-distroless-${{ matrix.arch }}
                   cache-from: type=gha,scope=${{ matrix.image.php }}-${{ matrix.arch }}
