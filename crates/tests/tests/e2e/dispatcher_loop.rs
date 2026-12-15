@@ -957,7 +957,6 @@ fn multipart_parse_outcomes_leave_no_spool_file() -> anyhow::Result<()> {
 
 fn held_upload_server(config: &str) -> Server {
     Spawn::http(Mode::Dispatcher, fixture("dispatcher/held-worker.php"))
-        .http_listen(ListenAddr::Tcp(([127, 0, 0, 1], 0).into()))
         .http_extra(config)
         .json_log()
         .spawn()

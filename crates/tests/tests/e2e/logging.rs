@@ -1,5 +1,6 @@
 use crate::harness::*;
 use rapira_config::Mode;
+use rapira_net::ListenAddr;
 use std::time::Duration;
 use tests::poll;
 use tests::server_log;
@@ -65,13 +66,15 @@ fn plain_format_is_uncolored_when_redirected() {
 /// `[log.targets] php = "warn"` shows the PHP diagnostics that `level = "error"` alone hides.
 #[test]
 fn log_targets_php_restores_php_diagnostics() {
+    // The filter hides the TCP port in the listener log.
+    let dir = scratch_dir();
+    let sock = dir.join("http.sock");
     let mut srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/warn-worker.php"))
+        .http_listen(ListenAddr::Unix(sock.clone()))
         .toml("[log]\nlevel = \"error\"")
         .no_rust_log()
         .spawn();
-    let code = http_get(srv.addr, "/", Duration::from_secs(10))
-        .expect("GET /")
-        .status;
+    let code = unix_get(&sock, "/").expect("GET /").status;
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
     srv.stop();
     let text = std::fs::read_to_string(srv.dir.join("server.log")).unwrap_or_default();
@@ -81,12 +84,11 @@ fn log_targets_php_restores_php_diagnostics() {
     );
 
     let srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/warn-worker.php"))
+        .http_listen(ListenAddr::Unix(sock.clone()))
         .toml("[log]\nlevel = \"error\"\n[log.targets]\nphp = \"warn\"")
         .no_rust_log()
         .spawn();
-    let code = http_get(srv.addr, "/", Duration::from_secs(10))
-        .expect("GET /")
-        .status;
+    let code = unix_get(&sock, "/").expect("GET /").status;
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
     assert!(
         wait_log_contains(&srv, "WARN-MARK", Duration::from_secs(2)),
@@ -158,15 +160,17 @@ fn log_filter_source_and_target_prefix() {
         },
     ];
     for case in cases {
-        let spawn = Spawn::http(Mode::Dispatcher, fixture_path(MARKS)).toml(case.log);
+        let dir = scratch_dir();
+        let sock = dir.join("http.sock");
+        let spawn = Spawn::http(Mode::Dispatcher, fixture_path(MARKS))
+            .http_listen(ListenAddr::Unix(sock.clone()))
+            .toml(case.log);
         let mut srv = match case.rust_log {
             None => spawn.no_rust_log(),
             Some(filter) => spawn.rust_log(filter),
         }
         .spawn();
-        let code = http_get(srv.addr, "/", Duration::from_secs(10))
-            .expect("GET /")
-            .status;
+        let code = unix_get(&sock, "/").expect("GET /").status;
         assert_eq!(code, 200, "{}\n{}", case.name, diagnostics(&srv));
         srv.stop();
         let text = std::fs::read_to_string(srv.log_file()).expect("read server.log");
@@ -248,14 +252,17 @@ fn filtered_log_context_does_not_call_the_serializer() {
         },
     ];
     for case in cases {
+        let dir = scratch_dir();
+        let sock = dir.join("http.sock");
         let mut srv = Spawn::http(Mode::Dispatcher, fixture_path("logging/context-worker.php"))
+            .http_listen(ListenAddr::Unix(sock.clone()))
             .toml(&format!(
                 "[log]\nlevel = \"warn\"\nformat = \"json\"\n[log.targets]\n{}",
                 case.targets
             ))
             .no_rust_log()
             .spawn();
-        let response = http_get(srv.addr, "/", Duration::from_secs(10)).expect("GET /");
+        let response = unix_get(&sock, "/").expect("GET /");
         srv.stop();
         assert_eq!(response.status, 200, "{}\n{}", case.name, diagnostics(&srv));
         assert_eq!(response.body, case.body.as_bytes(), "{}", case.name);

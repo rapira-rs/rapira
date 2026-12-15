@@ -1,6 +1,5 @@
 //! End-to-end tests for `Rapira\OpenTelemetry\*`, `rapira_otel_spans_dropped_total`, and OTLP exports.
 
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use opentelemetry_proto::tonic::common::v1::AnyValue;
@@ -10,7 +9,7 @@ use opentelemetry_proto::tonic::trace::v1::{Status, span, status};
 use rapira_config::Mode;
 use tests::{fixture, poll, server_log};
 
-use crate::harness::{Spawn, diagnostics, free_port, get, scrape, wait_observability};
+use crate::harness::{Spawn, diagnostics, get, scrape};
 use crate::otel_collector::{
     CollectorProto, MockCollector, REQ_TIMEOUT, attrs_map, find_span, wait_spans,
 };
@@ -37,17 +36,14 @@ fn otel_php_types_defaults_and_disabled_noop() {
     ];
 
     for case in cases {
-        let obs = SocketAddr::from(([127, 0, 0, 1], free_port()));
-        let mut spawn =
-            Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php")).toml(&format!(
-                "[observability]\nlisten = \"{obs}\"\n[observability.metrics]\n{}",
-                case.extra_toml
-            ));
+        let mut spawn = Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php"))
+            .observability("[observability.metrics]")
+            .toml(case.extra_toml);
         for &(k, v) in case.env_vars {
             spawn = spawn.env(k, v);
         }
         let srv = spawn.spawn();
-        wait_observability(&srv, obs);
+        let obs = srv.observability_addr();
 
         let resp = get(srv.addr, "/types");
         assert_eq!(resp.status(), 200, "{}: {}", case.name, diagnostics(&srv));
@@ -65,7 +61,6 @@ fn otel_php_types_defaults_and_disabled_noop() {
 #[test]
 fn otel_http_protobuf_exports_php_spans_normalizes_and_counts_drops() {
     let collector = MockCollector::start(CollectorProto::Http);
-    let obs = SocketAddr::from(([127, 0, 0, 1], free_port()));
 
     let srv = Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php"))
         .json_log()
@@ -75,15 +70,15 @@ fn otel_http_protobuf_exports_php_spans_normalizes_and_counts_drops() {
             "service.name=ignored-env,deployment.environment=e2e",
         )
         .env("OTEL_BSP_SCHEDULE_DELAY", "100")
+        .observability("[observability.metrics]")
         .toml(&format!(
-            "[observability]\nlisten = \"{obs}\"\n[observability.metrics]\n\
-             [otel]\nendpoint = \"http://{}\"\nprotocol = \"http/protobuf\"\n\
+            "[otel]\nendpoint = \"http://{}\"\nprotocol = \"http/protobuf\"\n\
              service_name = \"rapira-e2e-svc\"\n\
              [otel.headers]\nuser-agent = \"rapira-e2e/1.0\"\nx-literal = \"100%safe\"\n",
             collector.addr
         ))
         .spawn();
-    wait_observability(&srv, obs);
+    let obs = srv.observability_addr();
 
     let resp = get(srv.addr, "/export-rich");
     assert_eq!(resp.status(), 200, "{}", diagnostics(&srv));
@@ -453,19 +448,18 @@ fn otel_classic_mode_and_shutdown_flush() {
 #[test]
 fn otel_queue_full_drops_increment_metrics_counter() {
     let (collector, gate) = MockCollector::start_gated(CollectorProto::Http);
-    let obs = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let mut srv = Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php"))
         .env("OTEL_BSP_MAX_QUEUE_SIZE", "2")
         .env("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "1")
         .env("OTEL_BSP_SCHEDULE_DELAY", "60000")
+        .observability("[observability.metrics]")
         .toml(&format!(
-            "[observability]\nlisten = \"{obs}\"\n[observability.metrics]\n\
-             [otel]\nendpoint = \"http://{}\"\nprotocol = \"http/protobuf\"\n\
+            "[otel]\nendpoint = \"http://{}\"\nprotocol = \"http/protobuf\"\n\
              service_name = \"queue-drop-svc\"\n",
             collector.addr
         ))
         .spawn();
-    wait_observability(&srv, obs);
+    let obs = srv.observability_addr();
 
     let resp = get(srv.addr, "/export-one");
     assert_eq!(resp.status(), 200, "{}", diagnostics(&srv));

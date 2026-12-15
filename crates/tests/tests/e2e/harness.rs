@@ -1,8 +1,7 @@
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -27,6 +26,9 @@ pub const EXIT_OK: i32 = 0;
 /// This includes the default `server.stop_timeout_secs` of 30 seconds.
 pub const STOP_BUDGET: Duration = Duration::from_secs(45);
 
+// Only the server binds the port. The test reads the address from that server's log.
+const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+
 /// A server and the directory that holds its config and log.
 pub struct Server {
     child: Child,
@@ -49,6 +51,13 @@ impl Server {
         self.dir.join("server.log")
     }
 
+    pub fn observability_addr(&self) -> SocketAddr {
+        poll(OBSERVABILITY_TIMEOUT, || {
+            logged_tcp_addr(&self.dir, "observability")
+        })
+        .unwrap_or_else(|| panic!("observability did not open\n{}", diagnostics(self)))
+    }
+
     /// Sends SIGQUIT and waits for the server to exit. The log stays available until drop.
     pub fn stop(&mut self) {
         signal(self.pid(), libc::SIGQUIT);
@@ -63,6 +72,33 @@ impl Server {
 
     pub fn try_status(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().ok().flatten()
+    }
+
+    fn wait_for_listener(&mut self, pool: &str, mut listen: ListenAddr) {
+        poll(BOOT, || {
+            if let Some(status) = self.child.try_wait().expect("check server exit") {
+                panic!("server exited with {status} before {pool} was ready");
+            }
+            if matches!(&listen, ListenAddr::Tcp(addr) if addr.port() == 0) {
+                listen = ListenAddr::Tcp(logged_tcp_addr(&self.dir, pool)?);
+            }
+            let connected = match &listen {
+                ListenAddr::Tcp(addr) => {
+                    TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
+                }
+                ListenAddr::Unix(path) => UnixStream::connect(path).is_ok(),
+            };
+            connected.then_some(())
+        })
+        .unwrap_or_else(|| panic!("{pool} did not accept connections within {BOOT:?}"));
+        if pool == self.first_pool
+            && let ListenAddr::Tcp(addr) = &listen
+        {
+            self.addr = *addr;
+        }
+        if pool == "grpc" {
+            self.grpc = Some(listen);
+        }
     }
 }
 
@@ -124,78 +160,6 @@ pub fn php_version() -> String {
     php_config("--version").expect("run php-config --version")
 }
 
-/// The `listen` value of a TCP pool on `port`.
-fn tcp(port: u16) -> String {
-    format!("127.0.0.1:{port}")
-}
-
-/// Tries up to three ports. Another process can bind a port between its allocation and the server boot.
-fn spawn_ready(spawn: &Spawn, dir: PathBuf, render: &dyn Fn(u16) -> String) -> Server {
-    let mut last_log = String::new();
-    for _ in 0..3 {
-        let Attempt { mut child, addr } = spawn_attempt(spawn, &dir, render);
-        let first_pool = spawn.first_pool();
-        let listen = match first_pool {
-            "http" => &spawn.http_listen,
-            _ => &spawn.grpc_listen,
-        };
-        let listen = listen.clone().unwrap_or(ListenAddr::Tcp(addr));
-        if let Some(bound) = wait_for_listener(listen, first_pool, &dir, &mut child) {
-            return Server {
-                child,
-                addr: match bound {
-                    ListenAddr::Tcp(bound) => bound,
-                    ListenAddr::Unix(_) => addr,
-                },
-                dir,
-                first_pool,
-                grpc: None,
-            };
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        last_log = log_tail(&dir);
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-    panic!("rapira never accepted a connection after 3 attempts\n{last_log}");
-}
-
-/// One attempt to start the server.
-struct Attempt {
-    child: Child,
-    /// The TCP address of the port that `render` got.
-    addr: SocketAddr,
-}
-
-/// Starts the server in `dir` with a config for a fresh port. The caller decides how to wait.
-fn spawn_attempt(spawn: &Spawn, dir: &Path, render: &dyn Fn(u16) -> String) -> Attempt {
-    let port = free_port();
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    std::fs::write(dir.join("rapira.toml"), render(port)).expect("write config");
-    let log = File::create(dir.join("server.log")).expect("create server.log");
-    let mut cmd = Command::new(rapira_bin());
-    cmd.arg("serve").arg(dir.join("rapira.toml"));
-    cmd.current_dir(dir);
-    if spawn.phprc {
-        cmd.env("PHPRC", dir);
-    } else {
-        cmd.env_remove("PHPRC");
-    }
-    match &spawn.rust_log {
-        Some(v) => cmd.env("RUST_LOG", v),
-        None => cmd.env_remove("RUST_LOG"),
-    };
-    for (k, v) in &spawn.env {
-        cmd.env(k, v);
-    }
-    let child = cmd
-        .stdout(Stdio::from(log.try_clone().expect("clone log fd")))
-        .stderr(Stdio::from(log))
-        .spawn()
-        .expect("spawn rapira");
-    Attempt { child, addr }
-}
-
 /// A server that exited.
 pub struct Exited {
     pub status: ExitStatus,
@@ -203,28 +167,11 @@ pub struct Exited {
     pub log: String,
 }
 
-/// One spawn that must exit. [`Exited::log`] holds the whole log and not only the tail. With `RUST_BACKTRACE` set, the backtrace after the error line is longer than the tail window.
-fn exit_of(spawn: &Spawn, dir: PathBuf, render: &dyn Fn(u16) -> String) -> Exited {
-    let Attempt { child, addr } = spawn_attempt(spawn, &dir, render);
-    let mut srv = Server {
-        child,
-        addr,
-        dir,
-        first_pool: spawn.first_pool(),
-        grpc: None,
-    };
-    let Some(status) = srv.wait_exit(BOOT) else {
-        panic!("rapira did not exit");
-    };
-    let log = std::fs::read_to_string(srv.dir.join("server.log")).unwrap_or_default();
-    Exited { status, log }
-}
-
 /// Renders `[http.pool]` before `[http]`.
 /// TOML accepts an explicit super-table header after its sub-table.
 /// `http_extra` renders last, so a header it opens ends the file.
 fn render_config(
-    listen: &str,
+    listen: &ListenAddr,
     workers: usize,
     fixture: &str,
     http_extra: &str,
@@ -237,7 +184,7 @@ fn render_config(
 
 /// Renders a `[grpc]` pool with `workers` threads. A `None` value for `services` leaves the key out.
 fn render_grpc(
-    listen: &str,
+    listen: &ListenAddr,
     workers: usize,
     entrypoint: &str,
     descriptor_set: &str,
@@ -260,11 +207,9 @@ fn render_grpc(
 /// PHPRC names a `php.ini` in the scratch dir with the contents of `crates/tests/fixtures/ini/shared/php.ini`, unless [`Spawn::php_ini`] replaces them or [`Spawn::no_phprc`] leaves PHPRC unset.
 pub struct Spawn {
     http: Option<HttpPool>,
-    /// The listener of the `[http]` pool; None listens on a TCP port that the harness picks.
-    http_listen: Option<ListenAddr>,
+    http_listen: ListenAddr,
     grpc: Option<PathBuf>,
-    /// The listener of the `[grpc]` pool; None listens on a TCP port that the harness picks.
-    grpc_listen: Option<ListenAddr>,
+    grpc_listen: ListenAddr,
     /// The `[grpc] services` list; None leaves the key out.
     services: Option<Vec<String>>,
     /// The `[grpc] descriptor_set`; None stages `echo.binpb`.
@@ -358,9 +303,9 @@ impl Spawn {
         let ini = tests::fixture("ini/shared/php.ini");
         Spawn {
             http: None,
-            http_listen: None,
+            http_listen: ListenAddr::Tcp(LOOPBACK),
             grpc: None,
-            grpc_listen: None,
+            grpc_listen: ListenAddr::Tcp(LOOPBACK),
             services: Some(vec![tests::grpc::ECHO_SERVICE.to_owned()]),
             descriptor_set: None,
             workers: 1,
@@ -386,13 +331,13 @@ impl Spawn {
 
     /// The `[http]` pool listens on `listen`.
     pub fn http_listen(mut self, listen: ListenAddr) -> Spawn {
-        self.http_listen = Some(listen);
+        self.http_listen = listen;
         self
     }
 
     /// The `[grpc]` pool listens on `listen`.
     pub fn grpc_listen(mut self, listen: ListenAddr) -> Spawn {
-        self.grpc_listen = Some(listen);
+        self.grpc_listen = listen;
         self
     }
 
@@ -447,6 +392,13 @@ impl Spawn {
         self.toml += tables;
         self.toml.push('\n');
         self
+    }
+
+    /// Let the OS select the observability port. Read it with `Server::observability_addr`.
+    pub fn observability(self, tables: &str) -> Spawn {
+        self.toml(&format!(
+            "[observability]\nlisten = \"{LOOPBACK}\"\n{tables}"
+        ))
     }
 
     /// `[log] format = "json"`, for the readers in `tests::server_log`. RUST_LOG still selects the records.
@@ -504,37 +456,37 @@ impl Spawn {
         self
     }
 
-    /// Starts the server and waits for its first listener. Use [`wait_serving`] to wait for PHP.
+    /// Start the server and wait for its listeners. Use [`wait_serving`] to wait for PHP.
     pub fn spawn(mut self) -> Server {
         if let Some(packed) = self.packed.take() {
-            return self.spawn_packed(packed);
+            let dir = packed.work_dir.unwrap_or_else(|| scratch_dir().into_path());
+            std::fs::create_dir_all(&dir).expect("create packed work_dir");
+            let mut cmd = Command::new(&packed.bin);
+            cmd.args(&packed.args)
+                .env_remove("RAPIRA_EXTRACT_DIR")
+                .stdin(Stdio::null());
+            let mut srv = self.start(cmd, dir, packed.pool);
+            srv.wait_for_listener(packed.pool, ListenAddr::Tcp(LOOPBACK));
+            return srv;
         }
-        let grpc_port = Cell::new(0);
-        let dir = scratch_dir().into_path();
-        let render = self.stage(&dir, &grpc_port);
-        let mut srv = spawn_ready(&self, dir, &render);
+        let mut srv = self.spawn_without_waiting();
+        if self.http.is_some() {
+            srv.wait_for_listener("http", self.http_listen);
+        }
         if self.grpc.is_some() {
-            srv.grpc = Some(match &self.grpc_listen {
-                Some(ListenAddr::Tcp(addr)) if self.http.is_none() && addr.port() == 0 => {
-                    ListenAddr::Tcp(srv.addr)
-                }
-                Some(listen) => listen.clone(),
-                None => ListenAddr::Tcp(SocketAddr::from(([127, 0, 0, 1], grpc_port.get()))),
-            });
+            srv.wait_for_listener("grpc", self.grpc_listen);
         }
         srv
     }
 
-    fn spawn_packed(&self, packed: PackedRun) -> Server {
-        let dir = packed.work_dir.unwrap_or_else(|| scratch_dir().into_path());
-        std::fs::create_dir_all(&dir).expect("create packed work_dir");
+    fn start(&self, mut cmd: Command, dir: PathBuf, first_pool: &'static str) -> Server {
         let log = File::create(dir.join("server.log")).expect("create server.log");
-        let mut cmd = Command::new(&packed.bin);
-        cmd.args(&packed.args)
-            .current_dir(&dir)
-            .env_remove("PHPRC")
-            .env_remove("RAPIRA_EXTRACT_DIR")
-            .stdin(Stdio::null());
+        cmd.current_dir(&dir);
+        if self.phprc {
+            cmd.env("PHPRC", &dir);
+        } else {
+            cmd.env_remove("PHPRC");
+        }
         match &self.rust_log {
             Some(v) => cmd.env("RUST_LOG", v),
             None => cmd.env_remove("RUST_LOG"),
@@ -542,67 +494,58 @@ impl Spawn {
         for (k, v) in &self.env {
             cmd.env(k, v);
         }
-        let mut child = cmd
+        let child = cmd
             .stdout(Stdio::from(log.try_clone().expect("clone log fd")))
             .stderr(Stdio::from(log))
             .spawn()
-            .unwrap_or_else(|e| panic!("spawn packed binary {}: {e}", packed.bin.display()));
-        let listen = ListenAddr::Tcp(SocketAddr::from(([127, 0, 0, 1], 0)));
-        let Some(ListenAddr::Tcp(addr)) = wait_for_listener(listen, packed.pool, &dir, &mut child)
-        else {
-            let _ = child.kill();
-            let _ = child.wait();
-            let tail = log_tail(&dir);
-            let _ = std::fs::remove_dir_all(&dir);
-            panic!(
-                "packed binary did not bind {} within {BOOT:?}\n{tail}",
-                packed.pool
-            );
-        };
+            .unwrap_or_else(|e| panic!("spawn {:?}: {e}", cmd.get_program()));
         Server {
             child,
-            addr,
+            addr: LOOPBACK,
             dir,
-            first_pool: packed.pool,
-            grpc: (packed.pool == "grpc").then_some(ListenAddr::Tcp(addr)),
+            first_pool,
+            grpc: None,
         }
     }
 
-    fn first_pool(&self) -> &'static str {
-        if self.http.is_some() { "http" } else { "grpc" }
-    }
-
-    /// Starts a server that must fail its boot and waits for its exit.
-    pub fn boot_failure(self) -> Exited {
-        let grpc_port = Cell::new(0);
+    /// Start once without waiting for a listener. Competing servers can share the same address.
+    pub fn spawn_without_waiting(&self) -> Server {
         let dir = scratch_dir().into_path();
-        let render = self.stage(&dir, &grpc_port);
-        exit_of(&self, dir, &render)
+        let config = dir.join("rapira.toml");
+        std::fs::write(&config, self.stage(&dir)).expect("write config");
+        let mut cmd = Command::new(rapira_bin());
+        cmd.arg("serve").arg(config);
+        self.start(cmd, dir, if self.http.is_some() { "http" } else { "grpc" })
     }
 
-    /// Fills the scratch dir `dir` and returns the config for a port; `grpc_port` gets the port of the `[grpc]` pool.
-    fn stage<'a>(
-        &'a self,
-        dir: &Path,
-        grpc_port: &'a Cell<u16>,
-    ) -> impl Fn(u16) -> String + use<'a> {
-        struct StagedHttp {
-            mode: Mode,
-            entrypoint: String,
-        }
-        struct StagedGrpc {
-            entrypoint: String,
-            descriptor_set: String,
-        }
+    /// Spawn the server, wait for it to exit, and return its status with the full log. A long backtrace can hide the boot error in the last 40 lines.
+    pub fn boot_failure(self) -> Exited {
+        let mut srv = self.spawn_without_waiting();
+        let status = srv.wait_exit(BOOT).expect("rapira did not exit");
+        let log = std::fs::read_to_string(srv.log_file()).unwrap_or_default();
+        Exited { status, log }
+    }
+
+    /// Copy the fixtures and render the configuration.
+    fn stage(&self, dir: &Path) -> String {
         std::fs::write(dir.join("php.ini"), &self.php_ini).expect("write php.ini");
-        let http = self.http.as_ref().map(|pool| StagedHttp {
-            mode: pool.mode,
-            entrypoint: match &pool.entrypoint {
+        let mut config = String::new();
+        if let Some(pool) = &self.http {
+            let entrypoint = match &pool.entrypoint {
                 Entrypoint::Fixture(fixture) => stage_dir(dir, "http", fixture),
                 Entrypoint::Verbatim(path) => path.clone(),
-            },
-        });
-        let grpc = self.grpc.as_ref().map(|fixture| {
+            };
+            let extra = format!("mode = \"{}\"\n{}", pool.mode, self.http_pool);
+            config += &render_config(
+                &self.http_listen,
+                self.workers,
+                &entrypoint,
+                &self.http_extra,
+                &extra,
+            );
+            config.push('\n');
+        }
+        if let Some(fixture) = &self.grpc {
             let descriptor_set = match &self.descriptor_set {
                 Some(path) => path.display().to_string(),
                 None => {
@@ -611,50 +554,18 @@ impl Spawn {
                     "echo.binpb".to_owned()
                 }
             };
-            StagedGrpc {
-                entrypoint: stage_dir(dir, "grpc", fixture),
-                descriptor_set,
-            }
-        });
-        move |port| {
-            // The first pool without a listen address gets this port.
-            let mut port = Some(port);
-            let mut config = String::new();
-            if let Some(StagedHttp { mode, entrypoint }) = &http {
-                let listen = match &self.http_listen {
-                    Some(listen) => listen.to_string(),
-                    None => tcp(port.take().unwrap_or_else(free_port)),
-                };
-                let pool = format!("mode = \"{mode}\"\n{}", self.http_pool);
-                config +=
-                    &render_config(&listen, self.workers, entrypoint, &self.http_extra, &pool);
-                config.push('\n');
-            }
-            if let Some(StagedGrpc {
-                entrypoint,
-                descriptor_set,
-            }) = &grpc
-            {
-                let listen = match &self.grpc_listen {
-                    Some(listen) => listen.to_string(),
-                    None => {
-                        grpc_port.set(port.take().unwrap_or_else(free_port));
-                        tcp(grpc_port.get())
-                    }
-                };
-                config += &render_grpc(
-                    &listen,
-                    self.workers,
-                    entrypoint,
-                    descriptor_set,
-                    self.services.as_deref(),
-                    &self.grpc_extra,
-                    &self.grpc_pool,
-                );
-                config.push('\n');
-            }
-            config + &self.toml
+            config += &render_grpc(
+                &self.grpc_listen,
+                self.workers,
+                &stage_dir(dir, "grpc", fixture),
+                &descriptor_set,
+                self.services.as_deref(),
+                &self.grpc_extra,
+                &self.grpc_pool,
+            );
+            config.push('\n');
         }
+        config + &self.toml
     }
 }
 
@@ -682,7 +593,7 @@ fn stage_dir(dir: &Path, sub: &str, fixture: &Path) -> String {
 fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
     let log = std::fs::read_to_string(dir.join("server.log")).ok()?;
     let prefix = format!("{pool}: listening on ");
-    log.lines().find_map(|line| {
+    log.rsplit_once('\n')?.0.lines().find_map(|line| {
         if let Some((_, addr)) = line.split_once(&prefix) {
             return addr.parse().ok();
         }
@@ -698,28 +609,17 @@ fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
     })
 }
 
-fn wait_for_listener(
-    mut listen: ListenAddr,
-    pool: &str,
-    dir: &Path,
-    child: &mut Child,
-) -> Option<ListenAddr> {
-    poll(BOOT, || {
-        if child.try_wait().expect("check server exit").is_some() {
-            return Some(None);
-        }
-        if matches!(&listen, ListenAddr::Tcp(addr) if addr.port() == 0) {
-            listen = ListenAddr::Tcp(logged_tcp_addr(dir, pool)?);
-        }
-        let connected = match &listen {
-            ListenAddr::Tcp(addr) => {
-                TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
-            }
-            ListenAddr::Unix(path) => UnixStream::connect(path).is_ok(),
-        };
-        connected.then(|| Some(listen.clone()))
+/// Send one HTTP/1.0 GET over a Unix socket.
+pub fn unix_get(sock: &Path, target: &str) -> io::Result<StatusBody<Vec<u8>>> {
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    write!(stream, "GET {target} HTTP/1.0\r\n\r\n")?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    parse_status_and_body(&raw).map(|StatusBody { status, body }| StatusBody {
+        status,
+        body: body.to_vec(),
     })
-    .flatten()
 }
 
 /// An HTTP/1.1 GET with `Connection: close`. The body is close-delimited, so the client needs no chunked or keep-alive parsing.
@@ -1078,7 +978,7 @@ pub fn fan_out<T: Send + 'static>(
     all
 }
 
-/// A port that no listener holds when this returns.
+/// Bind and release an ephemeral loopback port. Only address-conflict tests require the same nonzero port for two listeners.
 pub fn free_port() -> u16 {
     let l = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
     l.local_addr().expect("local_addr").port()
@@ -1425,12 +1325,4 @@ pub fn scrape(addr: SocketAddr) -> BTreeMap<String, u64> {
         resp.body_string()
     );
     tests::metrics::samples(&resp.body_string())
-}
-
-/// Waits until the observability TCP listener accepts a connection.
-pub fn wait_observability(srv: &Server, addr: SocketAddr) {
-    poll(OBSERVABILITY_TIMEOUT, || {
-        TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()
-    })
-    .unwrap_or_else(|| panic!("observability did not open\n{}", diagnostics(srv)));
 }
