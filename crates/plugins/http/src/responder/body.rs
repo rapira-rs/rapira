@@ -6,7 +6,7 @@ use std::future::Future;
 use std::io;
 use std::os::fd::AsRawFd as _;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
@@ -30,39 +30,29 @@ impl fmt::Display for StreamAbort {
 
 impl std::error::Error for StreamAbort {}
 
-/// Runs `encoders` inner-to-outer on `input`. When `finish` is true, finalizes each encoder; otherwise flushes after writing.
-pub(super) fn run_encoders(
-    encoders: &mut [Box<dyn BodyEncoder>],
+/// Encode a body chunk, flushing intermediate chunks and finalizing the last chunk.
+pub(super) fn encode(
+    encoder: &mut dyn BodyEncoder,
     input: &[u8],
     finish: bool,
 ) -> io::Result<Bytes> {
-    let apply = |enc: &mut dyn BodyEncoder, data: &[u8], out: &mut Vec<u8>| -> io::Result<()> {
-        if finish {
-            if !data.is_empty() {
-                enc.write(data, out)?;
-            }
-            enc.finish(out)
-        } else {
-            enc.write(data, out)?;
-            enc.flush(out)
-        }
-    };
-    if encoders.len() == 1 {
-        let mut out = Vec::new();
-        apply(encoders[0].as_mut(), input, &mut out)?;
-        return Ok(Bytes::from(out));
+    let mut out = Vec::new();
+    if !input.is_empty() {
+        encoder.write(input, &mut out)?;
     }
-    let mut cur = input.to_vec();
-    let mut next = Vec::new();
-    for enc in encoders.iter_mut() {
-        next.clear();
-        apply(enc.as_mut(), &cur, &mut next)?;
-        std::mem::swap(&mut cur, &mut next);
+    if finish {
+        encoder.finish(&mut out)?;
+    } else {
+        encoder.flush(&mut out)?;
     }
-    Ok(Bytes::from(cur))
+    Ok(Bytes::from(out))
 }
 
-type FileRead = (File, Vec<u8>, io::Result<usize>);
+struct FileRead {
+    file: File,
+    buf: Vec<u8>,
+    result: io::Result<usize>,
+}
 
 /// Reads a `sendFile()` slice asynchronously via `spawn_blocking` using pooled buffers.
 struct ActiveFile {
@@ -92,11 +82,11 @@ impl ActiveFile {
                         out
                     }
                 };
-                let Ok((file, buf, res)) = out else {
+                let Ok(FileRead { file, buf, result }) = out else {
                     return Poll::Ready(Some(Err(())));
                 };
                 self.file = Some(file);
-                match res {
+                match result {
                     Ok(0) => {
                         tracing::warn!(target: "http", "the file shrank mid-send");
                         return Poll::Ready(Some(Err(())));
@@ -122,8 +112,8 @@ impl ActiveFile {
             let offset = self.offset;
             self.in_flight = Some(tokio::task::spawn_blocking(move || {
                 let mut buf = take_pooled_buf(want);
-                let res = pread_into(&file, &mut buf, want, offset);
-                (file, buf, res)
+                let result = pread_into(&file, &mut buf, want, offset);
+                FileRead { file, buf, result }
             }));
         }
     }
@@ -269,7 +259,7 @@ impl StreamSource {
 /// Unified streaming body handling PHP chunks/files, middleware streams, and truncated responses.
 pub(crate) struct StreamBody {
     source: StreamSource,
-    encoders: Vec<Box<dyn BodyEncoder>>,
+    encoder: Option<Box<dyn BodyEncoder>>,
     declared_len: Option<u64>,
     sent_raw: u64,
     pending_error: bool,
@@ -279,7 +269,7 @@ pub(crate) struct StreamBody {
 impl StreamBody {
     pub(super) fn php(
         rx: mpsc::Receiver<Chunk>,
-        encoders: Vec<Box<dyn BodyEncoder>>,
+        encoder: Option<Box<dyn BodyEncoder>>,
         declared_len: Option<u64>,
     ) -> Self {
         Self::new(
@@ -287,7 +277,7 @@ impl StreamBody {
                 rx,
                 active_file: None,
             },
-            encoders,
+            encoder,
             declared_len,
         )
     }
@@ -295,7 +285,7 @@ impl StreamBody {
     pub(super) fn middleware(
         first: Bytes,
         rest: Box<dyn BodyStream>,
-        encoders: Vec<Box<dyn BodyEncoder>>,
+        encoder: Option<Box<dyn BodyEncoder>>,
         declared_len: Option<u64>,
     ) -> Self {
         Self::new(
@@ -303,23 +293,23 @@ impl StreamBody {
                 first: Some(first),
                 rest: Some(rest),
             },
-            encoders,
+            encoder,
             declared_len,
         )
     }
 
     pub(super) fn truncated(data: Option<Bytes>, declared_len: Option<u64>) -> Self {
-        Self::new(StreamSource::Truncated { data }, Vec::new(), declared_len)
+        Self::new(StreamSource::Truncated { data }, None, declared_len)
     }
 
     fn new(
         source: StreamSource,
-        encoders: Vec<Box<dyn BodyEncoder>>,
+        encoder: Option<Box<dyn BodyEncoder>>,
         declared_len: Option<u64>,
     ) -> Self {
         Self {
             source,
-            encoders,
+            encoder,
             declared_len,
             sent_raw: 0,
             pending_error: false,
@@ -347,7 +337,7 @@ impl Body for StreamBody {
     }
 
     fn size_hint(&self) -> SizeHint {
-        if self.encoders.is_empty()
+        if self.encoder.is_none()
             && let Some(len) = self.declared_len
         {
             return SizeHint::with_exact(len.saturating_sub(self.sent_raw));
@@ -369,53 +359,38 @@ impl Body for StreamBody {
         }
 
         loop {
-            match this.source.poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(StreamEvent::Chunk(chunk)) => {
+            let last;
+            let chunk = match ready!(this.source.poll_next(cx)) {
+                StreamEvent::Chunk(chunk) => {
                     this.sent_raw += chunk.len() as u64;
-                    let reached = this.declared_len == Some(this.sent_raw);
-                    if this.encoders.is_empty() {
-                        if reached {
-                            this.source.stop();
-                            this.finished = true;
-                        }
-                        return Poll::Ready(Some(Ok(Frame::data(chunk))));
-                    }
-                    if reached {
-                        let encoded = match run_encoders(&mut this.encoders, &chunk, true) {
-                            Ok(b) => b,
-                            Err(_) => return this.trigger_abort(cx),
-                        };
-                        this.source.stop();
-                        this.finished = true;
-                        return Poll::Ready(
-                            (!encoded.is_empty()).then(|| Ok(Frame::data(encoded))),
-                        );
-                    }
-                    let encoded = match run_encoders(&mut this.encoders, &chunk, false) {
-                        Ok(b) => b,
-                        Err(_) => return this.trigger_abort(cx),
-                    };
-                    if !encoded.is_empty() {
-                        return Poll::Ready(Some(Ok(Frame::data(encoded))));
-                    }
+                    last = this.declared_len == Some(this.sent_raw);
+                    chunk
                 }
-                Poll::Ready(StreamEvent::End) => {
+                StreamEvent::End => {
                     if this.declared_len.is_some_and(|cl| this.sent_raw < cl) {
                         return this.trigger_abort(cx);
                     }
-                    let tail = if this.encoders.is_empty() {
-                        Bytes::new()
-                    } else {
-                        match run_encoders(&mut this.encoders, &[], true) {
-                            Ok(t) => t,
-                            Err(_) => return this.trigger_abort(cx),
-                        }
-                    };
-                    this.finished = true;
-                    return Poll::Ready((!tail.is_empty()).then(|| Ok(Frame::data(tail))));
+                    last = true;
+                    Bytes::new()
                 }
-                Poll::Ready(StreamEvent::Abort) => return this.trigger_abort(cx),
+                StreamEvent::Abort => return this.trigger_abort(cx),
+            };
+            let wire = match &mut this.encoder {
+                None => chunk,
+                Some(encoder) => match encode(encoder.as_mut(), &chunk, last) {
+                    Ok(bytes) => bytes,
+                    Err(_) => return this.trigger_abort(cx),
+                },
+            };
+            if last {
+                this.source.stop();
+                this.finished = true;
+            }
+            if !wire.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(wire))));
+            }
+            if last {
+                return Poll::Ready(None);
             }
         }
     }

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
-use http::{HeaderMap, Method, Request as HttpRequest, StatusCode, Uri, Version};
+use http::{HeaderMap, Method, Request as HttpRequest, StatusCode, Version};
 use http_body::{Body, Frame};
 use rapira_http_middleware::{
     Middleware, MiddlewareChain, Peer, PeerAddr, Phases, RequestCtx, RequestStep, ResponseHead,
@@ -190,15 +190,14 @@ fn headers_keep_the_per_name_wire_order() {
         HeaderName::from_static("x-probe"),
         HeaderValue::from_static("two"),
     );
+    let mut req = HttpRequest::get("/a/b?x=1").body(()).unwrap();
+    *req.headers_mut() = hdrs;
     let built = build_request(
-        Method::GET,
-        Uri::from_static("/a/b?x=1"),
-        Version::HTTP_11,
-        hdrs,
+        RequestCtx::new(req.into_parts().0, peer()),
         Authority::Explicit(Bytes::from_static(b"e2e")),
-        Chunks::default(),
-        peer(),
-    );
+        ReadBody::default(),
+    )
+    .request;
     let probes: Vec<&[u8]> = built
         .headers
         .get_all("x-probe")
@@ -209,6 +208,30 @@ fn headers_keep_the_per_name_wire_order() {
     assert_eq!(built.protocol, "HTTP/1.1");
     assert_eq!(built.authority_bytes(), Some(&b"e2e"[..]));
     assert_eq!(built.received_at, 1.5);
+
+    let mut mixed = HeaderMap::new();
+    for (name, val) in [
+        ("x-zero", "0"),
+        ("x_bad", "drop1"),
+        ("x-first", "a"),
+        ("x_bad", "drop2"),
+        ("x-second", "b"),
+        ("x-first", "c"),
+    ] {
+        mixed.append(
+            HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            HeaderValue::from_str(val).unwrap(),
+        );
+    }
+    drop_unsafe_field_names(&mut mixed);
+    let keys: Vec<&str> = mixed.keys().map(HeaderName::as_str).collect();
+    assert_eq!(keys, ["x-zero", "x-first", "x-second"]);
+    let first_vals: Vec<&[u8]> = mixed
+        .get_all("x-first")
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    assert_eq!(first_vals, [&b"a"[..], &b"c"[..]]);
 }
 
 /// PHP gets the origin-form view in `uri`; `target` keeps the absolute form and is None for the other forms. https://www.rfc-editor.org/rfc/rfc9112#section-3.2.2
@@ -252,15 +275,17 @@ fn the_target_forms_map_to_uri_and_target() {
         },
     ];
     for case in cases {
+        let req = HttpRequest::builder()
+            .method(case.method)
+            .uri(case.uri)
+            .body(())
+            .unwrap();
         let built = build_request(
-            Method::from_bytes(case.method.as_bytes()).unwrap(),
-            Uri::try_from(case.uri).unwrap(),
-            Version::HTTP_11,
-            HeaderMap::new(),
+            RequestCtx::new(req.into_parts().0, peer()),
             Authority::None,
-            Chunks::default(),
-            peer(),
-        );
+            ReadBody::default(),
+        )
+        .request;
         assert_eq!(built.uri.as_str(), case.want_uri, "{}", case.name);
         assert_eq!(built.target.as_deref(), case.want_target, "{}", case.name);
     }
@@ -571,12 +596,7 @@ async fn prepare_body_limits_coalescing_and_multipart() {
         };
 
         let out = match admit(req, peer(), &chain, &limits) {
-            Ok(Admit::Ready(request)) => Ok(Prepared::Dispatch {
-                request,
-                multipart: None,
-                budget_bytes: 0,
-                extensions: Extensions::new(),
-            }),
+            Ok(Admit::Ready(dispatch)) => Ok(Prepared::Dispatch(dispatch)),
             Ok(Admit::Pending(pending)) => pending.finish(&chain, &limits).await,
             Err(rej) => Err(rej),
         };
@@ -597,16 +617,16 @@ async fn prepare_body_limits_coalescing_and_multipart() {
         }
 
         match out.expect(case.name) {
-            Prepared::Short { short, .. } => {
+            Prepared::Short(reply) => {
                 assert!(case.want_short, "{}", case.name);
-                assert_eq!(short.head.status, 202, "{}", case.name);
+                assert_eq!(reply.response.head.status, 202, "{}", case.name);
             }
-            Prepared::Dispatch {
+            Prepared::Dispatch(Dispatch {
                 request,
                 multipart,
                 budget_bytes,
                 ..
-            } => {
+            }) => {
                 assert!(!case.want_short, "{}", case.name);
                 assert_eq!(request.body.len(), case.want_raw_len, "{}", case.name);
                 if let Some(want_parts) = case.want_parts {

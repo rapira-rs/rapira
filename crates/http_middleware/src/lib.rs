@@ -8,8 +8,6 @@ pub mod coding;
 
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -17,12 +15,7 @@ use std::task::{Context, Poll};
 use bytes::Bytes;
 use http::{Extensions, HeaderMap, Method, Uri, Version};
 
-/// Network address of a connection peer or listener.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PeerAddr {
-    Inet(SocketAddr),
-    Unix(Option<PathBuf>),
-}
+pub use rapira_net::PeerAddr;
 
 /// Connection peer metadata attached to each request.
 #[derive(Debug, Clone)]
@@ -62,6 +55,19 @@ pub struct RequestCtx {
     pub headers: HeaderMap,
     pub peer: Peer,
     pub extensions: Extensions,
+}
+
+impl RequestCtx {
+    pub fn new(parts: http::request::Parts, peer: Peer) -> Self {
+        Self {
+            method: parts.method,
+            uri: parts.uri,
+            version: parts.version,
+            headers: parts.headers,
+            peer,
+            extensions: Extensions::new(),
+        }
+    }
 }
 
 /// Mutable response status and headers passed to Phase-2 hooks before wire framing.
@@ -136,6 +142,13 @@ impl ShortResponse {
     }
 }
 
+/// Only the outer middleware can change this response.
+pub struct ShortCircuit {
+    pub outer_depth: usize,
+    pub response: ShortResponse,
+    pub extensions: Extensions,
+}
+
 /// Synchronous fast path or async future returned by `Middleware::on_request`.
 pub enum RequestStep<'a> {
     Next,
@@ -184,47 +197,49 @@ impl MiddlewareChain {
         self.active.contains(Phases::REQUEST)
     }
 
-    /// Runs Phase-1 hooks in config order (outer -> inner).
-    /// Returns `Some((outer_depth, response))` when middleware `outer_depth` short-circuits.
-    pub async fn run_request(&self, req: &mut RequestCtx) -> Option<(usize, ShortResponse)> {
+    /// Run request hooks in order. A direct response takes the request extensions.
+    pub async fn run_request(&self, req: &mut RequestCtx) -> Option<ShortCircuit> {
         for (idx, mw) in self.all.iter().enumerate() {
             if !mw.phases().contains(Phases::REQUEST) {
                 continue;
             }
-            match mw.on_request(req) {
-                RequestStep::Next => {}
-                RequestStep::Async(fut) => {
-                    if let Some(response) = fut.await {
-                        return Some((idx, response));
-                    }
-                }
+            let response = match mw.on_request(req) {
+                RequestStep::Next => continue,
+                RequestStep::Async(fut) => fut.await,
+            };
+            if let Some(response) = response {
+                return Some(ShortCircuit {
+                    outer_depth: idx,
+                    response,
+                    extensions: std::mem::take(&mut req.extensions),
+                });
             }
         }
         None
     }
 
-    /// Runs Phase-2 hooks inner -> outer for all middlewares (or strictly below `outer_depth` on short-circuit).
-    /// Returns any active `BodyEncoder`s in inner -> outer order.
+    /// Run response hooks from inner to outer. Only one middleware can supply an encoder.
     pub fn run_response_head(
         &self,
         outer_depth: Option<usize>,
         is_head: bool,
         extensions: &Extensions,
         head: &mut ResponseHead,
-    ) -> Vec<Box<dyn BodyEncoder>> {
+    ) -> Option<Box<dyn BodyEncoder>> {
         if !self.active.contains(Phases::RESPONSE_HEAD) {
-            return Vec::new();
+            return None;
         }
-        let mut encoders = Vec::new();
+        let mut encoder = None;
         let limit = outer_depth.map_or(self.all.len(), |d| d.min(self.all.len()));
         for mw in self.all[..limit].iter().rev() {
             if mw.phases().contains(Phases::RESPONSE_HEAD)
                 && let Some(enc) = mw.on_response_head(is_head, extensions, head)
             {
-                encoders.push(enc);
+                debug_assert!(encoder.is_none());
+                encoder = Some(enc);
             }
         }
-        encoders
+        encoder
     }
 }
 
@@ -348,10 +363,13 @@ mod tests {
             }),
         ]);
         let mut ctx = test_ctx();
-        let (outer_depth, mut resp) =
-            poll_ready(chain.run_request(&mut ctx)).expect("short circuit");
-        assert_eq!(outer_depth, 1);
-        chain.run_response_head(Some(outer_depth), false, &ctx.extensions, &mut resp.head);
+        let mut reply = poll_ready(chain.run_request(&mut ctx)).expect("short circuit");
+        chain.run_response_head(
+            Some(reply.outer_depth),
+            false,
+            &reply.extensions,
+            &mut reply.response.head,
+        );
 
         assert_eq!(
             *log.lock().unwrap(),

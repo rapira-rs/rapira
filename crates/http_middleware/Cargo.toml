@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 bytes = { workspace = true }
 http = { workspace = true }
+rapira_net = { workspace = true }

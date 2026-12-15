@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
-use http::{Extensions, Method, Request as HttpRequest, Response, StatusCode};
+use http::{Method, Request as HttpRequest, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -27,7 +27,7 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::LocalSet;
 
-use crate::intake::{self, Admit, IntakeLimits, Prepared};
+use crate::intake::{self, Admit, Dispatch, IntakeLimits, Prepared};
 use crate::io::{ConnPhase, RequestScope, TimedIo, TrackBody};
 use crate::php::ExchangeState;
 use crate::responder::{HttpResponder, ResponseBody, build_php_response, build_short_response};
@@ -94,42 +94,29 @@ async fn handle_request(
         uploads: shared.cfg.uploads.as_ref(),
     };
 
-    let (request, multipart, budget_bytes, extensions) =
-        match intake::admit(req, peer, &shared.chain, &limits) {
-            Ok(Admit::Ready(request)) => (request, None, 0, Extensions::new()),
-            Ok(Admit::Pending(pending)) => match pending.finish(&shared.chain, &limits).await {
-                Ok(Prepared::Short {
-                    outer_depth,
-                    short,
-                    extensions,
-                }) => {
-                    let closing = shared.closing.load(Ordering::Acquire);
-                    return Ok(
-                        match build_short_response(
-                            &shared.chain,
-                            outer_depth,
-                            is_head,
-                            closing,
-                            &extensions,
-                            short,
-                        )
-                        .await
-                        {
-                            Ok(resp) => scope.track(resp),
-                            Err(status) => scope.refuse(status),
-                        },
-                    );
-                }
-                Ok(Prepared::Dispatch {
-                    request,
-                    multipart,
-                    budget_bytes,
-                    extensions,
-                }) => (request, multipart, budget_bytes, extensions),
-                Err(status) => return Ok(scope.refuse(status)),
-            },
-            Err(status) => return Ok(scope.refuse(status)),
-        };
+    let prepared = match intake::admit(req, peer, &shared.chain, &limits) {
+        Ok(Admit::Ready(dispatch)) => Ok(Prepared::Dispatch(dispatch)),
+        Ok(Admit::Pending(pending)) => pending.finish(&shared.chain, &limits).await,
+        Err(status) => Err(status),
+    };
+    let Dispatch {
+        request,
+        multipart,
+        budget_bytes,
+        extensions,
+    } = match prepared {
+        Ok(Prepared::Dispatch(dispatch)) => dispatch,
+        Ok(Prepared::Short(reply)) => {
+            let closing = shared.closing.load(Ordering::Acquire);
+            return Ok(
+                match build_short_response(&shared.chain, is_head, closing, reply).await {
+                    Ok(resp) => scope.track(resp),
+                    Err(status) => scope.refuse(status),
+                },
+            );
+        }
+        Err(status) => return Ok(scope.refuse(status)),
+    };
 
     let responder = HttpResponder::with_slot(scope.response_slot(), is_head);
     let unit = if shared.cfg.superglobals {
@@ -448,6 +435,7 @@ mod tests {
     use std::time::Instant;
 
     use bytes::Bytes;
+    use http::Extensions;
     use rapira_http_middleware::{
         BodyEncoder, Middleware, Phases, RequestCtx, RequestStep, ResponseHead, ShortResponse,
     };

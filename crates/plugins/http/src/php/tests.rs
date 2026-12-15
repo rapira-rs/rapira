@@ -1,9 +1,8 @@
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use http::{Extensions, StatusCode, header};
+use http::{Extensions, Method, StatusCode, header};
 use http_body::Body as _;
 use http_body_util::BodyExt;
 use rapira_http_middleware::MiddlewareChain;
@@ -16,7 +15,7 @@ use crate::responder::{ResponseSlot, Start, build_php_response, refusal};
 
 fn base_req() -> Request {
     Request {
-        method: Cow::Borrowed("GET"),
+        method: Method::GET,
         uri: RequestUri::Static("/"),
         target: None,
         authority: Authority::None,
@@ -119,7 +118,7 @@ fn state_of(req: Request) -> Attached {
         .enable_all()
         .build()
         .unwrap();
-    let is_head = req.method == "HEAD";
+    let is_head = req.method == Method::HEAD;
     let slot = ResponseSlot::new();
     let responder = HttpResponder::with_slot(Arc::clone(&slot), is_head);
     Attached {
@@ -551,39 +550,39 @@ fn truncated_bodiless_response_omits_transfer_encoding() {
 
     struct Case {
         name: &'static str,
-        method: &'static str,
+        method: Method,
         status: u16,
         want_status: StatusCode,
     }
     let cases = [
         Case {
             name: "truncated HEAD without content-length",
-            method: "HEAD",
+            method: Method::HEAD,
             status: 200,
             want_status: StatusCode::OK,
         },
         Case {
             name: "truncated 204",
-            method: "GET",
+            method: Method::GET,
             status: 204,
             want_status: StatusCode::NO_CONTENT,
         },
         Case {
             name: "truncated 304",
-            method: "GET",
+            method: Method::GET,
             status: 304,
             want_status: StatusCode::NOT_MODIFIED,
         },
         Case {
             name: "truncated 101 mapped to 502",
-            method: "GET",
+            method: Method::GET,
             status: 101,
             want_status: StatusCode::BAD_GATEWAY,
         },
     ];
     for case in cases {
         let mut req = base_req();
-        req.method = Cow::Borrowed(case.method);
+        req.method = case.method;
         let mut a = state_of(req);
         let responder = a.state.responder.take().expect("responder");
         Box::new(responder).respond(

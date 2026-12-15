@@ -1,9 +1,8 @@
 use bytes::{Buf, Bytes};
+use http::Method;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName};
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub type RequestHeaders = http::HeaderMap;
@@ -25,12 +24,7 @@ impl ResponseHead {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Addr {
-    Inet(std::net::SocketAddr),
-    /// None is an unnamed endpoint, the usual case for a unix peer.
-    Unix(Option<PathBuf>),
-}
+pub use rapira_net::PeerAddr as Addr;
 
 /// Direct response sink for classic and worker CGI modes.
 pub trait CgiResponder: Send + 'static {
@@ -55,6 +49,14 @@ impl ChunkParts {
             Self::Empty => &[],
             Self::Single(one) => one.as_slice(),
             Self::Many(many) => many.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [Bytes] {
+        match self {
+            Self::Empty => &mut [],
+            Self::Single(one) => one,
+            Self::Many(parts) => parts,
         }
     }
 }
@@ -158,13 +160,8 @@ impl From<Chunks> for CgiBody {
 impl CgiBody {
     fn share(&mut self) -> &Arc<BodyData> {
         self.shared.get_or_insert_with(|| {
-            let source = match std::mem::take(&mut self.source) {
-                ChunkParts::Empty => VecDeque::new(),
-                ChunkParts::Single(one) => VecDeque::from(one),
-                ChunkParts::Many(many) => VecDeque::from(many),
-            };
             Arc::new(BodyData::Input(Box::new(Mutex::new(InputBuffer {
-                source,
+                parts: std::mem::take(&mut self.source),
                 ..InputBuffer::default()
             }))))
         })
@@ -178,10 +175,7 @@ impl CgiBody {
                 parts: std::mem::take(&mut self.source),
                 len: self.len,
             },
-            Some(BodyData::Input(input)) => {
-                let mut input = lock_input(input);
-                Chunks::new(std::mem::take(input.split_unread_tail()).into())
-            }
+            Some(BodyData::Input(input)) => lock_input(input).take_unread(),
             Some(BodyData::Fixed(_)) => Chunks::default(),
         };
         self.shared = Some(Arc::new(BodyData::Fixed(body)));
@@ -201,9 +195,8 @@ impl CgiBody {
             // After a size warning the handler sees only the current buffer.
             // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/main/php_variables.c#L439-L450
             (BodyView::Form, BodyData::Input(input)) => {
-                let mut input = lock_input(input);
-                input.split_unread_tail();
-                Arc::new(BodyData::Fixed(Chunks::new(input.parts.clone())))
+                let input = lock_input(input);
+                Arc::new(BodyData::Fixed(input.snapshot()))
             }
             _ => Arc::clone(data),
         };
@@ -238,21 +231,82 @@ enum BodyData {
 // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/ext/standard/php_fopen_wrapper.c#L74-L102
 #[derive(Default)]
 struct InputBuffer {
-    source: VecDeque<Bytes>,
+    parts: ChunkParts,
+    /// The first unread frame. Earlier slots hold buffered bytes or are empty
+    /// if the multipart parser consumed them.
+    next: usize,
     consumed: usize,
     buffered: usize,
-    parts: Vec<Bytes>,
-    /// Only a parser needs to split the last part at the read position.
+    /// Unread bytes in the last buffered frame.
     unbuffered_tail: usize,
+    /// A parser can consume the tail without growing the list of frames.
+    pending: Bytes,
 }
 
 impl InputBuffer {
+    // A warning leaves the transport intact. Trim only the copy for the form handler.
+    fn snapshot(&self) -> Chunks {
+        if self.buffered == 0 {
+            return Chunks::default();
+        }
+        let slice = &self.parts.as_slice()[..self.next];
+        if let [part] = slice {
+            debug_assert!(self.unbuffered_tail < part.len());
+            let mut part = part.clone();
+            part.truncate(part.len() - self.unbuffered_tail);
+            return Chunks::single(part);
+        }
+        let mut parts: Vec<Bytes> = slice.iter().filter(|p| !p.is_empty()).cloned().collect();
+        if let Some(last) = parts.last_mut() {
+            debug_assert!(self.unbuffered_tail < last.len());
+            last.truncate(last.len() - self.unbuffered_tail);
+        }
+        Chunks::new(parts)
+    }
+
+    fn take_unread(&mut self) -> Chunks {
+        self.split_unread_tail();
+        let len = self.parts.as_slice().len();
+        if self.next == len {
+            return Chunks::single(std::mem::take(&mut self.pending));
+        }
+        if self.next == 0 {
+            return match std::mem::take(&mut self.parts) {
+                ChunkParts::Empty => Chunks::default(),
+                ChunkParts::Single([one]) => Chunks::single(one),
+                ChunkParts::Many(parts) => Chunks::new(parts),
+            };
+        }
+        let ChunkParts::Many(parts) = &mut self.parts else {
+            unreachable!("0 < next < len requires multiple frames");
+        };
+        let tail = parts.split_off(self.next);
+        if self.pending.is_empty() {
+            Chunks::new(tail)
+        } else {
+            let mut out = Vec::with_capacity(1 + tail.len());
+            out.push(std::mem::take(&mut self.pending));
+            out.extend(tail);
+            Chunks::new(out)
+        }
+    }
+
     fn fill(&mut self, count: usize) {
+        if !self.pending.is_empty() {
+            let unread = std::mem::take(&mut self.pending);
+            match &mut self.parts {
+                ChunkParts::Single([first]) => {
+                    self.parts = ChunkParts::Many(vec![std::mem::take(first), unread]);
+                }
+                ChunkParts::Many(parts) => parts.insert(self.next, unread),
+                ChunkParts::Empty => unreachable!("a partial read needs a frame"),
+            }
+        }
         while self.unbuffered_tail < count
-            && let Some(bytes) = self.source.pop_front()
+            && let Some(bytes) = self.parts.as_slice().get(self.next)
         {
             self.unbuffered_tail += bytes.len();
-            self.parts.push(bytes);
+            self.next += 1;
         }
         let take = count.min(self.unbuffered_tail);
         self.unbuffered_tail -= take;
@@ -260,32 +314,33 @@ impl InputBuffer {
         self.buffered += take;
     }
 
-    /// Splits the unread tail off the last buffered part and pushes it back to `source`.
+    /// Splits the unread tail off the last buffered part into `pending`.
     /// Each part is nonempty and `fill()` stops once `unbuffered_tail >= count`, so
-    /// `unbuffered_tail` stays strictly less than `parts.last().len()`.
-    fn split_unread_tail(&mut self) -> &mut VecDeque<Bytes> {
-        if self.unbuffered_tail > 0
-            && let Some(last) = self.parts.last_mut()
-        {
-            debug_assert!(self.unbuffered_tail < last.len());
-            self.source
-                .push_front(last.split_off(last.len() - self.unbuffered_tail));
-            self.unbuffered_tail = 0;
+    /// `unbuffered_tail` stays strictly less than `parts[next - 1].len()`.
+    fn split_unread_tail(&mut self) {
+        if self.unbuffered_tail == 0 {
+            return;
         }
-        &mut self.source
+        let last = &mut self.parts.as_mut_slice()[self.next - 1];
+        debug_assert!(self.unbuffered_tail < last.len());
+        self.pending = last.split_off(last.len() - self.unbuffered_tail);
+        self.unbuffered_tail = 0;
     }
 
     fn read_post(&mut self, dst: &mut [u8]) -> usize {
-        let source = self.split_unread_tail();
-        let mut copied = 0;
+        self.split_unread_tail();
+        let mut copied = self.pending.len().min(dst.len());
+        self.pending.copy_to_slice(&mut dst[..copied]);
         while copied < dst.len()
-            && let Some(part) = source.front_mut()
+            && let Some(part) = self.parts.as_mut_slice().get_mut(self.next)
         {
             let take = part.len().min(dst.len() - copied);
             part.copy_to_slice(&mut dst[copied..copied + take]);
             copied += take;
             if part.is_empty() {
-                source.pop_front();
+                // A retained input must release each frame that the parser consumes.
+                *part = Bytes::new();
+                self.next += 1;
             }
         }
         self.consumed += copied;
@@ -341,7 +396,7 @@ impl BodyCursor {
                 let count = dst
                     .len()
                     .min(input.buffered.saturating_sub(self.stream_offset));
-                self.chunk.read(&input.parts, &mut dst[..count])
+                self.chunk.read(input.parts.as_slice(), &mut dst[..count])
             }
         };
         self.stream_offset += bytes;
@@ -396,7 +451,7 @@ pub enum Authority {
 }
 
 pub struct Request {
-    pub method: Cow<'static, str>,
+    pub method: Method,
     pub uri: RequestUri,
     /// The request-target bytes. A plugin can rebuild them from its parsed URI. None uses the bytes of `uri`.
     pub target: Option<Vec<u8>>,
@@ -459,21 +514,19 @@ pub(crate) fn cgi_cstring(field: &str, bytes: impl Into<Vec<u8>>) -> CString {
     })
 }
 
-fn cgi_method(method: Cow<'static, str>) -> Cow<'static, CStr> {
-    match method.as_ref() {
-        "GET" => Cow::Borrowed(c"GET"),
-        "POST" => Cow::Borrowed(c"POST"),
-        "PUT" => Cow::Borrowed(c"PUT"),
-        "DELETE" => Cow::Borrowed(c"DELETE"),
-        "HEAD" => Cow::Borrowed(c"HEAD"),
-        "OPTIONS" => Cow::Borrowed(c"OPTIONS"),
-        "PATCH" => Cow::Borrowed(c"PATCH"),
-        "CONNECT" => Cow::Borrowed(c"CONNECT"),
-        "TRACE" => Cow::Borrowed(c"TRACE"),
-        _ => Cow::Owned(cgi_cstring(
-            "REQUEST_METHOD",
-            method.into_owned().into_bytes(),
-        )),
+pub fn cgi_method(method: &Method) -> Cow<'static, CStr> {
+    match *method {
+        Method::GET => Cow::Borrowed(c"GET"),
+        Method::POST => Cow::Borrowed(c"POST"),
+        Method::PUT => Cow::Borrowed(c"PUT"),
+        Method::DELETE => Cow::Borrowed(c"DELETE"),
+        Method::HEAD => Cow::Borrowed(c"HEAD"),
+        Method::OPTIONS => Cow::Borrowed(c"OPTIONS"),
+        Method::PATCH => Cow::Borrowed(c"PATCH"),
+        Method::CONNECT => Cow::Borrowed(c"CONNECT"),
+        Method::TRACE => Cow::Borrowed(c"TRACE"),
+        Method::QUERY => Cow::Borrowed(c"QUERY"),
+        _ => Cow::Owned(cgi_cstring("REQUEST_METHOD", method.as_str().as_bytes())),
     }
 }
 
@@ -501,7 +554,7 @@ impl From<Request> for CgiRequest {
             .get(CONTENT_TYPE)
             .map(|v| cgi_cstring("CONTENT_TYPE", v.as_bytes()));
         Self {
-            method: cgi_method(r.method),
+            method: cgi_method(&r.method),
             query,
             path_len: path_len.min(uri.to_bytes().len()),
             uri,
@@ -729,7 +782,7 @@ pub(crate) mod tests {
 
     pub(crate) fn empty_request() -> Request {
         Request {
-            method: Cow::Borrowed(""),
+            method: Method::GET,
             uri: RequestUri::Static(""),
             target: None,
             authority: Authority::None,
@@ -1160,5 +1213,158 @@ pub(crate) mod tests {
         assert_eq!(BodyView::from_ffi(1), Some(BodyView::Input));
         assert_eq!(BodyView::from_ffi(2), Some(BodyView::Form));
         assert_eq!(BodyView::from_ffi(3), None);
+    }
+
+    #[test]
+    fn input_buffer_snapshot_take_unread_and_pending_fill_invariants() {
+        // 1. After read_post empties frame 0, snapshot must emit zero empty frames.
+        let mut buf = InputBuffer {
+            parts: ChunkParts::Many(vec![
+                Bytes::from_static(b"aa"),
+                Bytes::from_static(b"bbcc"),
+                Bytes::from_static(b"dd"),
+            ]),
+            ..InputBuffer::default()
+        };
+        let mut post = [0u8; 2];
+        assert_eq!(buf.read_post(&mut post), 2);
+        assert_eq!(&post, b"aa");
+        let empty_snap = buf.snapshot();
+        assert!(empty_snap.is_empty());
+        assert!(
+            empty_snap.parts().is_empty(),
+            "empty snapshot must not retain empty frames"
+        );
+
+        // Fill 2 bytes from frame 1 ("bb") while leaving "cc" unbuffered; snapshot must omit empty frame 0.
+        buf.fill(2);
+        let partial_snap = buf.snapshot();
+        assert_eq!(partial_snap.len(), 2);
+        assert!(
+            partial_snap.parts().iter().all(|p| !p.is_empty()),
+            "snapshot must omit empty frames: {:?}",
+            partial_snap.parts()
+        );
+
+        // Partial read_post leaves pending ("c"), then fill re-inserts pending into Many and buffers it.
+        let mut one = [0u8; 1];
+        assert_eq!(buf.read_post(&mut one), 1);
+        assert_eq!(&one, b"c");
+        buf.fill(2);
+        let after_pending = buf.snapshot();
+        assert_eq!(after_pending.len(), 4);
+        assert!(after_pending.parts().iter().all(|p| !p.is_empty()));
+
+        // 2. Single frame: fill -> partial read_post -> fill promotes Single to Many cleanly.
+        let mut single = CgiBody::from(Chunks::single(Bytes::from_static(b"abcdef")));
+        let mut input = single.cursor(BodyView::Input);
+        let mut head = [0u8; 2];
+        assert_eq!(input.read(&mut head), 2);
+        assert_eq!(&head, b"ab");
+        let mut skipped = [0u8; 1];
+        assert_eq!(single.read_post(&mut skipped), 1);
+        assert_eq!(&skipped, b"c");
+        let mut rest = [0u8; 8];
+        let n = input.read(&mut rest);
+        assert_eq!(&rest[..n], b"def");
+
+        // 3. take_unread on unread Single and unread Many frames, plus mid-Many with existing cursor.
+        let mut unread_single = CgiBody::from(Chunks::single(Bytes::from_static(b"solo")));
+        let _ = unread_single.cursor(BodyView::Input);
+        unread_single.buffer_form();
+        let mut out = [0u8; 8];
+        let n = unread_single.cursor(BodyView::Form).read(&mut out);
+        assert_eq!(&out[..n], b"solo");
+
+        let mut unread_many = CgiBody::from(Chunks::new(vec![
+            Bytes::from_static(b"ab"),
+            Bytes::from_static(b"cd"),
+        ]));
+        let _ = unread_many.cursor(BodyView::Input);
+        unread_many.buffer_form();
+        let n = unread_many.cursor(BodyView::Form).read(&mut out);
+        assert_eq!(&out[..n], b"abcd");
+
+        let mut mid = CgiBody::from(Chunks::new(vec![
+            Bytes::from_static(b"11"),
+            Bytes::from_static(b"2233"),
+            Bytes::from_static(b"44"),
+        ]));
+        let mut post2 = [0u8; 2];
+        assert_eq!(mid.read_post(&mut post2), 2);
+        let mut retained = mid.cursor(BodyView::Input);
+        // read_post consumed 2 bytes without buffering them, so reading 3 bytes triggers fill(3).
+        let mut first = [0u8; 3];
+        assert_eq!(retained.read(&mut first), 3);
+        assert_eq!(&first, b"223");
+        mid.buffer_form();
+        let n = mid.cursor(BodyView::Form).read(&mut out);
+        assert_eq!(&out[..n], b"344");
+        // Existing cursor can rewind and re-read its buffered bytes without index corruption.
+        assert_eq!(retained.seek(0, libc::SEEK_SET), Some(0));
+        let n = retained.read(&mut out);
+        assert_eq!(&out[..n], b"223");
+    }
+
+    #[test]
+    fn cgi_method_maps_all_standard_and_custom_methods() {
+        struct Case {
+            raw: &'static str,
+            want: &'static [u8],
+        }
+        let cases = [
+            Case {
+                raw: "GET",
+                want: b"GET",
+            },
+            Case {
+                raw: "POST",
+                want: b"POST",
+            },
+            Case {
+                raw: "PUT",
+                want: b"PUT",
+            },
+            Case {
+                raw: "DELETE",
+                want: b"DELETE",
+            },
+            Case {
+                raw: "HEAD",
+                want: b"HEAD",
+            },
+            Case {
+                raw: "OPTIONS",
+                want: b"OPTIONS",
+            },
+            Case {
+                raw: "PATCH",
+                want: b"PATCH",
+            },
+            Case {
+                raw: "CONNECT",
+                want: b"CONNECT",
+            },
+            Case {
+                raw: "TRACE",
+                want: b"TRACE",
+            },
+            Case {
+                raw: "QUERY",
+                want: b"QUERY",
+            },
+            Case {
+                raw: "query",
+                want: b"query",
+            },
+            Case {
+                raw: "Custom-Long-Method-Name",
+                want: b"Custom-Long-Method-Name",
+            },
+        ];
+        for case in cases {
+            let method = Method::from_bytes(case.raw.as_bytes()).unwrap();
+            assert_eq!(cgi_method(&method).to_bytes(), case.want, "{}", case.raw);
+        }
     }
 }
