@@ -581,6 +581,15 @@ mod tests {
                 }),
             },
             UploadsCase {
+                name: "field limit above four GiB",
+                toml: "max_body_size_mb = 4097\n[pool]\nentrypoint = \"a.php\"\n\
+                       [uploads]\nmax_field_size_kb = 4194305\n",
+                want: Some(Limits {
+                    max_field_size: (1usize << 32) + 1024,
+                    ..default_limits()
+                }),
+            },
+            UploadsCase {
                 name: "an empty table keeps the defaults",
                 toml: "[pool]\nentrypoint = \"a.php\"\n[uploads]\n",
                 want: Some(default_limits()),
