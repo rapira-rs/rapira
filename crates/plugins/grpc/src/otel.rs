@@ -33,7 +33,12 @@ pub(crate) struct GrpcSpan {
     span: Span,
     protocol: Protocol,
     until: Option<Instant>,
-    ended: bool,
+    failure: Option<Failure>,
+}
+
+struct Failure {
+    code: ErrorCode,
+    message: String,
 }
 
 impl GrpcSpan {
@@ -74,13 +79,27 @@ impl GrpcSpan {
             span,
             protocol,
             until,
-            ended: false,
+            failure: None,
         })
     }
 
-    /// Ends the span after a successful unary or server-streaming RPC reply.
-    pub(crate) fn finish_ok(mut self) {
-        self.ended = true;
+    /// The deadline can still replace the application status while ConnectRPC encodes it.
+    pub(crate) fn set_failure(&mut self, err: &ConnectError) {
+        self.failure = Some(Failure {
+            code: err.code,
+            message: if is_server_error(err.code) {
+                err.message.clone().unwrap_or_default()
+            } else {
+                String::new()
+            },
+        });
+    }
+
+    pub(crate) fn finish(mut self) {
+        if let Some(failure) = self.failure.take() {
+            self.finish_code(failure.code, failure.message);
+            return;
+        }
         let code = match self.protocol {
             Protocol::Grpc | Protocol::GrpcWeb => "OK",
             Protocol::Connect | _ => "ok",
@@ -90,23 +109,13 @@ impl GrpcSpan {
         self.span.end();
     }
 
-    /// Ends the span with a protocol error code and marks server-side failures as errors.
-    pub(crate) fn finish_err(mut self, err: &ConnectError) {
-        self.finish_code(err.code, err.message.as_deref());
-    }
-
-    fn finish_code(&mut self, code: ErrorCode, message: Option<&str>) {
-        if self.ended {
-            return;
-        }
-        self.ended = true;
+    fn finish_code(&mut self, code: ErrorCode, message: String) {
         let code_str = status_code_str(self.protocol, code);
         self.span
             .set_attribute(KeyValue::new(RPC_RESPONSE_STATUS_CODE, code_str));
         if is_server_error(code) {
             self.span.set_attribute(KeyValue::new(ERROR_TYPE, code_str));
-            self.span
-                .set_status(Status::error(message.unwrap_or_default().to_owned()));
+            self.span.set_status(Status::error(message));
         }
         self.span.end();
     }
@@ -114,16 +123,16 @@ impl GrpcSpan {
 
 impl Drop for GrpcSpan {
     fn drop(&mut self) {
-        if self.ended {
+        if !self.span.is_recording() {
             return;
         }
         if crate::call::expired(self.until) {
             self.finish_code(
                 ErrorCode::DeadlineExceeded,
-                Some("request deadline exceeded"),
+                "request deadline exceeded".to_owned(),
             );
         } else {
-            self.finish_code(ErrorCode::Canceled, None);
+            self.finish_code(ErrorCode::Canceled, String::new());
         }
     }
 }

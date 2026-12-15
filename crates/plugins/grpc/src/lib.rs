@@ -13,7 +13,7 @@ use tokio::sync::watch;
 
 pub mod call;
 pub mod config;
-mod dispatch;
+pub mod dispatch;
 mod health;
 mod json_budget;
 mod otel;

@@ -3,9 +3,13 @@
 #![no_main]
 
 use std::sync::{Arc, LazyLock};
+use std::time::Instant;
 
 use buffa_descriptor::DynamicMessage;
 use buffa_descriptor::reflect::{ReflectMessageMut, Value};
+use bytes::Bytes;
+use connectrpc::{CodecFormat, ErrorCode};
+use rapira_grpc::dispatch::encode;
 use rapira_grpc::schema::{Method, Schema, Source};
 
 const SAMPLE_BINPB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/grpc/sample.binpb");
@@ -23,12 +27,12 @@ fn decode(s: &Schema, m: &Method, bytes: &[u8]) -> DynamicMessage {
         .expect("decoding a transcoded message")
 }
 
-/// Reads a float or a double field as raw bits. An absent field is +0.0.
-fn float_bits(msg: &DynamicMessage, number: u32) -> (bool, u64) {
+/// An absent field is +0.0. All NaN payloads compare equal.
+fn float_bits(msg: &DynamicMessage, number: u32) -> Option<u64> {
     match msg.field_by_number(number) {
-        None => (false, 0),
-        Some(Value::F32(f)) => (f.is_nan(), u64::from(f.to_bits())),
-        Some(Value::F64(f)) => (f.is_nan(), f.to_bits()),
+        None => Some(0),
+        Some(Value::F32(f)) => (!f.is_nan()).then_some(u64::from(f.to_bits())),
+        Some(Value::F64(f)) => (!f.is_nan()).then_some(f.to_bits()),
         Some(other) => panic!("float field {other:?}"),
     }
 }
@@ -40,9 +44,11 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let Ok(p1) = c.json_to_proto(m, data) else {
         return;
     };
-    let j1 = c
-        .proto_to_json(m, &p1)
-        .unwrap_or_else(|e| panic!("proto_to_json of an accepted message: {e}"));
+    let p1 = Bytes::from(p1);
+    let reply = |until| encode(c, *m, ECHO, CodecFormat::Json, p1.clone(), until);
+    let j1 = reply(None).expect("an accepted message must encode");
+    let err = reply(Some(Instant::now())).expect_err("expired reply");
+    assert_eq!(err.code, ErrorCode::DeadlineExceeded);
     let mut m1 = decode(c, m, &p1);
     let p2 = c.json_to_proto(m, &j1).unwrap_or_else(|e| {
         panic!(
@@ -53,11 +59,10 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let mut m2 = decode(c, m, &p2);
     // DynamicMessage::PartialEq uses IEEE-754 float equality where NaN != NaN, so compare float fields by bits and clear them before comparing the rest.
     for number in [FLOAT, DOUBLE] {
-        let (nan1, bits1) = float_bits(&m1, number);
-        let (nan2, bits2) = float_bits(&m2, number);
-        assert!(
-            (nan1 && nan2) || bits1 == bits2,
-            "field {number}: {bits1:#x} -> {bits2:#x}"
+        assert_eq!(
+            float_bits(&m1, number),
+            float_bits(&m2, number),
+            "field {number}"
         );
         let field = c
             .pool()

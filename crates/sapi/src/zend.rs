@@ -6,8 +6,8 @@ use crate::{
     IS_REFERENCE, IS_STRING, rapira_eg, rapira_zval_string_alloc, rapira_zval_stringl,
     zend_class_entry, zend_hash_get_current_data_ex, zend_hash_get_current_key_ex,
     zend_hash_internal_pointer_reset_ex, zend_hash_move_forward_ex, zend_object,
-    zend_property_info, zend_read_property, zend_string, zend_throw_error, zend_throw_exception,
-    zend_ulong, zend_update_property, zend_value_error, zval,
+    zend_property_info, zend_string, zend_throw_error, zend_throw_exception, zend_ulong,
+    zend_update_property, zend_value_error, zval,
 };
 
 pub fn ptr_or_empty(bytes: &[u8]) -> *const c_char {
@@ -171,27 +171,6 @@ pub unsafe fn deref(zv: *mut zval) -> *mut zval {
         } else {
             zv
         }
-    }
-}
-
-/// The engine writes a `__get` or hook result into `rv` and returns a pointer into it, so `rv` must outlive the returned pointer. The pointer is never NULL, because an unset property gives `EG(uninitialized_zval)`.
-/// # Safety
-/// `ce` is a registered class, `obj` is alive, and the engine is active.
-pub unsafe fn read_prop(
-    ce: *mut zend_class_entry,
-    obj: *mut zend_object,
-    name: &CStr,
-    rv: &mut zval,
-) -> *mut zval {
-    unsafe {
-        deref(zend_read_property(
-            ce,
-            obj,
-            name.as_ptr(),
-            name.count_bytes(),
-            true,
-            rv,
-        ))
     }
 }
 

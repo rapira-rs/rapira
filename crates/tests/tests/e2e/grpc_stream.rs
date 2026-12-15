@@ -886,6 +886,42 @@ async fn a_passed_deadline_ends_the_wait_for_a_client_that_does_not_read() {
     stop(srv).await;
 }
 
+/// The deadline in `Call\Context` applies to the final status even after PHP returns.
+#[tokio::test]
+async fn the_deadline_can_pass_between_buffered_data_and_the_final_status() -> anyhow::Result<()> {
+    let srv = stream_worker();
+    let mut conn = Conn::open(&listen(&srv), Wire::H2).await?;
+    let response = conn
+        .request(
+            Method::POST,
+            WATCH_PATH,
+            &[
+                ("content-type", "application/grpc"),
+                ("te", "trailers"),
+                ("grpc-timeout", "2S"),
+                ("grpc-encoding", "gzip"),
+                ("grpc-accept-encoding", "gzip"),
+            ],
+            &envelope(&echo("buffered")),
+        )
+        .await?;
+    // Keep the window full until the deadline. PHP must finish before the client reads.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        server_log::app_contexts(&srv.log_file(), "buffered").len(),
+        1
+    );
+    let body =
+        tokio::time::timeout(Duration::from_secs(5), response.into_body().collect()).await??;
+    let trailers = body.trailers().expect("gRPC status");
+    assert_eq!(trailers["grpc-status"], "4");
+    let messages = envelopes(&body.to_bytes());
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].flags, 1);
+    stop(srv).await;
+    Ok(())
+}
+
 /// A passed deadline closes the call while the generator does not wait at a yield and the client does not read. Sources: PROTOCOL-HTTP2 (`grpc-timeout: 300m` is 300 ms, status 4 is DEADLINE_EXCEEDED), `Work` (`isCancelled()`: the deadline passed; `isFinalized()`: the host committed the call on the deadline) and `StreamingResponder::respond` (the host that closes the call arrives as WorkDiscardedException at the yield).
 #[tokio::test]
 async fn a_passed_deadline_closes_the_call_when_the_client_does_not_read() {

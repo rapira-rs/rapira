@@ -21,8 +21,8 @@ use tests::grpc::{
 use tests::{fixture, server_log};
 
 use crate::harness::{
-    Spawn, calls, exited, http_raw, listen, logged_remote, plugin_error, scratch_dir, signal, stop,
-    wait_log_contains,
+    Spawn, calls, exited, fixture_path, http_raw, listen, logged_remote, plugin_error, scratch_dir,
+    signal, stop, wait_log_contains,
 };
 
 /// Logs a `call` record for each call and answers as the request metadata asks.
@@ -56,7 +56,6 @@ async fn each_protocol_reaches_php_over_the_wire() {
         php: bool,
     }
     let grpc: Fields = &[("content-type", "application/grpc"), ("te", "trailers")];
-    let over_limit = envelope(&vec![0; 4 * 1024 * 1024 + 1]);
     let cases = [
         Case {
             name: "grpc over h2c tcp",
@@ -264,25 +263,6 @@ async fn each_protocol_reaches_php_over_the_wire() {
             reply: Some(HI_FRAME),
             php: true,
         },
-        Case {
-            name: "message over 4 MiB",
-            on: On::Tcp,
-            wire: Wire::H2,
-            method: Method::POST,
-            path: ECHO_PATH,
-            // A short reply keeps a failure message short when the call reaches PHP.
-            headers: &[
-                ("content-type", "application/grpc"),
-                ("te", "trailers"),
-                ("x-reply", "ff"),
-            ],
-            body: &over_limit,
-            status: 200,
-            grpc_status: Some("8"),
-            content_type: None,
-            reply: Some(b""),
-            php: false,
-        },
     ];
 
     let dir = scratch_dir();
@@ -338,6 +318,112 @@ async fn each_protocol_reaches_php_over_the_wire() {
 
     stop(on_tcp).await;
     stop(on_unix).await;
+}
+
+/// The 4 MiB limit applies to the message after decompression. The envelope adds five wire bytes.
+#[tokio::test]
+async fn message_limit_excludes_the_envelope() -> anyhow::Result<()> {
+    use flate2::{Compression, write::GzEncoder};
+    use prost::Message;
+
+    const LIMIT: usize = 4 * 1024 * 1024;
+    struct Case {
+        name: &'static str,
+        len: usize,
+        grpc_status: &'static str,
+        connect_status: u16,
+    }
+    let cases = [
+        Case {
+            name: "one byte below the message limit",
+            len: LIMIT - 1,
+            grpc_status: "0",
+            connect_status: 200,
+        },
+        Case {
+            name: "exactly at the message limit",
+            len: LIMIT,
+            grpc_status: "0",
+            connect_status: 200,
+        },
+        Case {
+            name: "one byte above the message limit",
+            len: LIMIT + 1,
+            grpc_status: "8",
+            connect_status: 429,
+        },
+    ];
+    let srv = Spawn::grpc(fixture_path("grpc/echo-worker.php")).spawn();
+    let addr = listen(&srv);
+    let mut grpc = Conn::open(&addr, Wire::H2).await?;
+    let mut http = Conn::open(&addr, Wire::Http1).await?;
+    for case in cases {
+        // EchoRequest.text is field one. Its length takes four varint bytes at this size.
+        let message = "a".repeat(case.len - 5).encode_to_vec();
+        assert_eq!(message.len(), case.len, "{}", case.name);
+        let frame = envelope(&message);
+        let got = grpc.grpc(ECHO_PATH, &[], &frame).await?;
+        assert_eq!(
+            got.grpc_status(),
+            Some(case.grpc_status),
+            "gRPC: {}",
+            case.name
+        );
+        let web = http
+            .send(
+                Method::POST,
+                ECHO_PATH,
+                &[("content-type", "application/grpc-web+proto")],
+                &frame,
+            )
+            .await?;
+        assert_eq!(
+            web_trailers(&web.body)["grpc-status"],
+            case.grpc_status,
+            "gRPC-Web: {}",
+            case.name
+        );
+        let connect = http
+            .send(
+                Method::POST,
+                ECHO_PATH,
+                &[("content-type", "application/proto")],
+                &message,
+            )
+            .await?;
+        assert_eq!(
+            connect.status, case.connect_status,
+            "Connect: {}",
+            case.name
+        );
+        if case.connect_status == 200 {
+            assert!(got.body == frame, "gRPC body: {}", case.name);
+            assert!(web.body.starts_with(&frame), "gRPC-Web body: {}", case.name);
+            assert!(connect.body == message, "Connect body: {}", case.name);
+        } else {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&connect.body)?["code"],
+                "resource_exhausted",
+                "Connect error: {}",
+                case.name
+            );
+        }
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+        gzip.write_all(&message)?;
+        let mut compressed = envelope(&gzip.finish()?);
+        compressed[0] = 1;
+        let got = grpc
+            .grpc(ECHO_PATH, &[("grpc-encoding", "gzip")], &compressed)
+            .await?;
+        assert_eq!(
+            got.grpc_status(),
+            Some(case.grpc_status),
+            "gzip: {}",
+            case.name
+        );
+    }
+    stop(srv).await;
+    Ok(())
 }
 
 /// Sources: compression.md (a reply MAY use another compression or none), the grpc-go server (a reply uses the compressor of its request), the Connect protocol (Accept-Encoding for a unary reply), RFC 9110 section 12.5.5 (Vary), and the plugin README (gzip replies from 1 KiB).

@@ -1,5 +1,6 @@
 //! The `PhpDispatcher`: one call through the intake to PHP, the JSON transcoding, and the PHP reply, stream or status as a connectrpc response or error.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -41,14 +42,82 @@ impl Dispatcher for PhpDispatcher {
     fn call_unary(
         &self,
         path: &str,
-        ctx: RequestContext,
+        mut ctx: RequestContext,
         request: Payload,
         format: CodecFormat,
     ) -> UnaryResult {
         let Some((path, method)) = self.0.schema.route(path) else {
             return Box::pin(async { Err(ConnectError::unimplemented("unknown method")) });
         };
-        Box::pin(Arc::clone(&self.0).unary(method, path, ctx, request, format))
+        let routes = Arc::clone(&self.0);
+        let span = GrpcSpan::start(
+            routes.tracer.as_ref(),
+            &path,
+            &mut ctx,
+            routes.server_addr.as_ref(),
+        )
+        .map(Box::new);
+        let deadline = ctx.deadline();
+        let plain = plain_reply(&ctx);
+        // Connect can send a unary request to a streaming method.
+        let prepared = if method.kind == MethodKind::Unary {
+            request
+                .encoded()
+                .and_then(|bytes| call(&routes.schema, method, path, &mut ctx, bytes, format))
+        } else {
+            Err(ConnectError::unimplemented(format!(
+                "{path} is a streaming method"
+            )))
+        };
+        let call = match prepared {
+            Ok(call) => call,
+            Err(err) => {
+                return Box::pin(async move {
+                    TimedReply::stage(deadline, span, Some(&err));
+                    Err(err)
+                });
+            }
+        };
+        let (tx, reply) = oneshot::channel();
+        let state = Box::new(CallState::new(call, Reply::Unary(tx)));
+        Box::pin(async move {
+            let result: Result<EncodedResponse, ConnectError> = async {
+                let call = state.request();
+                let path = Arc::clone(&call.method);
+                let protocol = call.protocol;
+                routes.submit(state).await?;
+                // A closed channel means that PHP lost the call. The drop of this future closes the call for PHP.
+                let Ok(reply) = reply.await else {
+                    return Err(missing_reply(&path, deadline));
+                };
+                let message = match reply.outcome {
+                    Ok(message) => message,
+                    Err(err) => {
+                        return Err(err
+                            .with_headers(reply.headers)
+                            .with_trailers(reply.trailers));
+                    }
+                };
+                let body = encode(&routes.schema, method, &path, format, message, deadline)?;
+                let mut response = EncodedResponse::new(EncodedBody::from(body));
+                response.headers = reply.headers;
+                response.trailers = reply.trailers;
+                if plain {
+                    response.compress = Some(false);
+                }
+                // A Connect reply is compressed when the client accepts it, so a cache keys a Connect GET reply on Accept-Encoding. See https://www.rfc-editor.org/rfc/rfc9110#section-12.5.5
+                if protocol == Protocol::Connect {
+                    response.headers.append(
+                        http::header::VARY,
+                        http::HeaderValue::from_static("accept-encoding"),
+                    );
+                }
+                Ok(response)
+            }
+            .await;
+            TimedReply::stage(deadline, span, result.as_ref().err());
+            result
+        })
     }
 
     fn call_server_streaming(
@@ -105,6 +174,12 @@ fn call(
     body: Bytes,
     format: CodecFormat,
 ) -> Result<Call, ConnectError> {
+    let received_at = now_unix_f64();
+    let until = ctx.deadline();
+    let deadline = until.map(|at| Deadline {
+        at,
+        unix: received_at + at.saturating_duration_since(Instant::now()).as_secs_f64(),
+    });
     let message = match format {
         CodecFormat::Proto => body,
         CodecFormat::Json => schema
@@ -117,15 +192,12 @@ fn call(
             )));
         }
     };
-    let received_at = now_unix_f64();
+    check_deadline(until)?;
     Ok(Call {
         method: path,
         protocol: ctx.protocol().unwrap_or(Protocol::Connect),
         metadata: std::mem::take(ctx.headers_mut()),
-        deadline: ctx.deadline().map(|at| Deadline {
-            at,
-            unix: received_at + at.saturating_duration_since(Instant::now()).as_secs_f64(),
-        }),
+        deadline,
         remote: ctx
             .extensions_mut()
             .remove::<Addr>()
@@ -135,124 +207,92 @@ fn call(
     })
 }
 
+// Tokio polls the inner future first. A ready reply can finish conversion after its deadline.
+fn check_deadline(until: Option<Instant>) -> Result<(), ConnectError> {
+    if expired(until) {
+        return Err(ConnectError::deadline_exceeded("request deadline exceeded"));
+    }
+    Ok(())
+}
+
 /// Encodes one output message in the format of the client.
-fn encode(
+pub fn encode(
     schema: &Schema,
     method: Method,
     path: &str,
     format: CodecFormat,
     message: Bytes,
+    until: Option<Instant>,
 ) -> Result<Bytes, ConnectError> {
-    if format != CodecFormat::Json {
-        return Ok(message);
-    }
-    match schema.proto_to_json(&method, &message) {
-        Ok(json) => Ok(Bytes::from(json)),
-        Err(e) => {
-            tracing::warn!(target: "grpc", "{path}: the reply does not decode: {e:#}");
-            Err(ConnectError::internal("internal error"))
+    let bytes = if format == CodecFormat::Json {
+        schema
+            .proto_to_json(&method, &message)
+            .map_err(|e| {
+                tracing::warn!(target: "grpc", "{path}: the reply does not decode: {e:#}");
+                ConnectError::internal("internal error")
+            })?
+            .into()
+    } else {
+        message
+    };
+    check_deadline(until)?;
+    Ok(bytes)
+}
+
+pub(crate) struct TimedReply {
+    deadline: Instant,
+    span: Option<Box<GrpcSpan>>,
+}
+
+tokio::task_local! {
+    pub(crate) static TIMED_REPLY: RefCell<Option<TimedReply>>;
+}
+
+impl TimedReply {
+    // ConnectRPC still has to build the head, compress the message or encode the trailers.
+    pub(crate) fn stage(
+        until: Option<Instant>,
+        mut span: Option<Box<GrpcSpan>>,
+        failure: Option<&ConnectError>,
+    ) {
+        if let Some(err) = failure
+            && let Some(span) = &mut span
+        {
+            span.set_failure(err);
         }
+        if let Some(deadline) = until {
+            TIMED_REPLY.with(|reply| *reply.borrow_mut() = Some(Self { deadline, span }));
+        } else if let Some(span) = span {
+            span.finish();
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<(), ConnectError> {
+        // On expiry, GrpcSpan::drop records DEADLINE_EXCEEDED and replaces the pending status.
+        check_deadline(Some(self.deadline))?;
+        if let Some(span) = self.span {
+            span.finish();
+        }
+        Ok(())
     }
 }
 
 /// A sender can close because PHP saw the deadline before the IO timer ran.
 fn missing_reply(path: &str, until: Option<Instant>) -> ConnectError {
-    if expired(until) {
-        return ConnectError::deadline_exceeded("request deadline exceeded");
+    if let Err(err) = check_deadline(until) {
+        return err;
     }
     tracing::warn!(target: "grpc", "{path}: the app lost the call");
     ConnectError::internal("internal error")
 }
 
 impl Routes {
-    async fn submit(&self, call: Call, reply: Reply) -> Result<(), ConnectError> {
-        let bytes = call.message.len();
-        let unit = Unit::Dispatcher(Box::new(CallState::new(call, reply)));
+    async fn submit(&self, state: Box<CallState>) -> Result<(), ConnectError> {
+        let bytes = state.request().message.len();
         self.intake
-            .submit(unit, bytes)
+            .submit(Unit::Dispatcher(state), bytes)
             .await
             .map_err(|e| ConnectError::unavailable(e.to_string()))
-    }
-
-    async fn unary(
-        self: Arc<Self>,
-        method: Method,
-        path: Arc<str>,
-        mut ctx: RequestContext,
-        request: Payload,
-        format: CodecFormat,
-    ) -> Result<EncodedResponse, ConnectError> {
-        let span = GrpcSpan::start(
-            self.tracer.as_ref(),
-            &path,
-            &mut ctx,
-            self.server_addr.as_ref(),
-        );
-        let res = self.unary_inner(method, path, ctx, request, format).await;
-        if let Some(span) = span {
-            match &res {
-                Ok(_) => span.finish_ok(),
-                Err(err) => span.finish_err(err),
-            }
-        }
-        res
-    }
-
-    async fn unary_inner(
-        &self,
-        method: Method,
-        path: Arc<str>,
-        mut ctx: RequestContext,
-        request: Payload,
-        format: CodecFormat,
-    ) -> Result<EncodedResponse, ConnectError> {
-        // connectrpc gives a Connect unary request to this handler for a method of each kind.
-        if method.kind != MethodKind::Unary {
-            return Err(ConnectError::unimplemented(format!(
-                "{path} is a streaming method"
-            )));
-        }
-        let plain_reply = plain_reply(&ctx);
-        let call = call(
-            &self.schema,
-            method,
-            Arc::clone(&path),
-            &mut ctx,
-            request.encoded()?,
-            format,
-        )?;
-        drop(request);
-        let protocol = call.protocol;
-        let until = call.until();
-        let (tx, reply) = oneshot::channel();
-        self.submit(call, Reply::Unary(tx)).await?;
-        // A closed channel means that PHP lost the call. The drop of this future closes the call for PHP.
-        let Ok(reply) = reply.await else {
-            return Err(missing_reply(&path, until));
-        };
-        let message = match reply.outcome {
-            Ok(message) => message,
-            Err(err) => {
-                return Err(err
-                    .with_headers(reply.headers)
-                    .with_trailers(reply.trailers));
-            }
-        };
-        let body = encode(&self.schema, method, &path, format, message)?;
-        let mut response = EncodedResponse::new(EncodedBody::from(body));
-        response.headers = reply.headers;
-        response.trailers = reply.trailers;
-        if plain_reply {
-            response.compress = Some(false);
-        }
-        // A Connect reply is compressed when the client accepts it, so a cache keys a Connect GET reply on Accept-Encoding. See https://www.rfc-editor.org/rfc/rfc9110#section-12.5.5
-        if protocol == Protocol::Connect {
-            response.headers.append(
-                http::header::VARY,
-                http::HeaderValue::from_static("accept-encoding"),
-            );
-        }
-        Ok(response)
     }
 
     async fn server_streaming(
@@ -268,13 +308,15 @@ impl Routes {
             &path,
             &mut ctx,
             self.server_addr.as_ref(),
-        );
+        )
+        .map(Box::new);
         let plain_reply = plain_reply(&ctx);
         match self
             .prepare_stream(method, &path, &mut ctx, request, format)
             .await
         {
             Ok(PreparedStream { head, parts, until }) => {
+                TimedReply::stage(until, None, None);
                 let body = Body {
                     parts,
                     until,
@@ -293,9 +335,7 @@ impl Routes {
                 Ok(response)
             }
             Err(err) => {
-                if let Some(span) = span {
-                    span.finish_err(&err);
-                }
+                TimedReply::stage(ctx.deadline(), span, Some(&err));
                 Err(err)
             }
         }
@@ -315,7 +355,8 @@ impl Routes {
         // The channel holds one message. When the buffers of the connection are full, hyper stops the poll of the body, so the generator waits at its yield.
         let (parts_tx, parts) = mpsc::channel(1);
         let reply = StreamReply::new(head_tx, parts_tx);
-        self.submit(call, Reply::Stream(reply)).await?;
+        self.submit(Box::new(CallState::new(call, Reply::Stream(reply))))
+            .await?;
         // This future holds both receivers until the head arrives, so its drop closes the call for PHP.
         let head = head.await.map_err(|_| missing_reply(path, until))??;
         Ok(PreparedStream { head, parts, until })
@@ -337,52 +378,112 @@ struct Body {
     method: Method,
     path: Arc<str>,
     format: CodecFormat,
-    span: Option<GrpcSpan>,
+    span: Option<Box<GrpcSpan>>,
 }
 
 impl Body {
-    fn finish_span_err(&mut self, err: &ConnectError) {
-        if let Some(span) = self.span.take() {
-            span.finish_err(err);
-        }
-    }
-
     /// Returns one message of the response stream, with the body for the next step. Returns None when PHP ended the stream with success. An error ends the stream and drops the body.
     async fn next(mut self) -> Result<Option<(EncodedBody, Self)>, ConnectError> {
-        match self.parts.recv().await {
-            Some(Part::Message(message)) => {
-                match encode(&self.schema, self.method, &self.path, self.format, message) {
-                    Ok(message) => Ok(Some((EncodedBody::from(message), self))),
-                    Err(err) => {
-                        self.finish_span_err(&err);
-                        Err(err)
-                    }
-                }
-            }
-            Some(Part::End) => {
-                if let Some(span) = self.span.take() {
-                    span.finish_ok();
-                }
-                Ok(None)
-            }
-            Some(Part::Fail(err)) => {
-                self.finish_span_err(&err);
-                Err(err)
-            }
-            None => {
-                let err = missing_reply(&self.path, self.until);
-                self.finish_span_err(&err);
-                Err(err)
-            }
+        let next = match self.parts.recv().await {
+            Some(Part::Message(message)) => encode(
+                &self.schema,
+                self.method,
+                &self.path,
+                self.format,
+                message,
+                self.until,
+            )
+            .map(Some),
+            Some(Part::End) => Ok(None),
+            Some(Part::Fail(err)) => Err(err),
+            None => Err(missing_reply(&self.path, self.until)),
+        };
+        if let Ok(Some(message)) = next {
+            TimedReply::stage(self.until, None, None);
+            return Ok(Some((EncodedBody::from(message), self)));
         }
+
+        check_deadline(self.until)?;
+        // ConnectRPC sends buffered messages before the terminal frame. Keep the span
+        // and deadline here until the transport asks for that frame.
+        if self.until.is_some() && TIMED_REPLY.with(|reply| reply.borrow().is_some()) {
+            tokio::task::yield_now().await;
+        }
+        TimedReply::stage(self.until, self.span, next.as_ref().err());
+        next.map(|_| None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use buffa_descriptor::DescriptorPool;
+    use buffa_descriptor::generated::descriptor::{
+        DescriptorProto, FileDescriptorProto, FileDescriptorSet,
+    };
     use rapira_sapi::work::Held;
     use std::time::Duration;
+
+    /// A slow reader can leave a complete message or the end of the stream ready after the deadline.
+    #[tokio::test]
+    async fn a_ready_stream_part_cannot_succeed_after_the_deadline() {
+        let pool = DescriptorPool::new(FileDescriptorSet {
+            file: vec![FileDescriptorProto {
+                name: Some("empty.proto".into()),
+                message_type: vec![DescriptorProto {
+                    name: Some("Empty".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let empty = pool.message_index("Empty").unwrap();
+        let schema = Arc::new(Schema {
+            pool: Arc::new(pool),
+            methods: Default::default(),
+            services: Vec::new(),
+        });
+        struct Case {
+            name: &'static str,
+            part: Part,
+        }
+        for case in [
+            Case {
+                name: "message",
+                part: Part::Message(Bytes::new()),
+            },
+            Case {
+                name: "end of stream",
+                part: Part::End,
+            },
+        ] {
+            let (tx, parts) = mpsc::channel(1);
+            tx.try_send(case.part).unwrap();
+            let body = Body {
+                parts,
+                until: Some(Instant::now()),
+                schema: Arc::clone(&schema),
+                method: Method {
+                    input: empty,
+                    output: empty,
+                    idempotent: false,
+                    kind: MethodKind::ServerStreaming,
+                },
+                path: Arc::from("Echo/Watch"),
+                format: CodecFormat::Json,
+                span: None,
+            };
+            let err = body.next().await.err().expect(case.name);
+            assert_eq!(
+                err.code,
+                connectrpc::ErrorCode::DeadlineExceeded,
+                "{}",
+                case.name
+            );
+        }
+    }
 
     #[test]
     fn the_unary_pull_observes_the_deadline_with_its_reply_receiver_open() {
@@ -423,6 +524,160 @@ mod tests {
             let state = CallState::new(req, Reply::Unary(tx));
             assert_eq!(state.cancelled(), case.cancelled, "{}", case.name);
             assert_eq!(state.is_finalized(), case.cancelled, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn missing_reply_reports_deadline_exceeded_when_expired() {
+        use connectrpc::ErrorCode;
+
+        struct Case {
+            name: &'static str,
+            until: Option<Instant>,
+            want: ErrorCode,
+        }
+        let now = Instant::now();
+        for case in [
+            Case {
+                name: "no deadline",
+                until: None,
+                want: ErrorCode::Internal,
+            },
+            Case {
+                name: "live deadline",
+                until: Some(now + Duration::from_secs(60)),
+                want: ErrorCode::Internal,
+            },
+            Case {
+                name: "expired deadline",
+                until: Some(now - Duration::from_millis(1)),
+                want: ErrorCode::DeadlineExceeded,
+            },
+        ] {
+            assert_eq!(
+                missing_reply("Echo/Say", case.until).code,
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn timed_reply_finishes_or_overrides_span_status_at_deadline() {
+        use std::sync::Mutex;
+
+        use connectrpc::ErrorCode;
+        use rapira_otel::opentelemetry::trace::TracerProvider as _;
+        use rapira_otel::opentelemetry::{InstrumentationScope, Value};
+        use rapira_otel::opentelemetry_sdk::error::OTelSdkResult;
+        use rapira_otel::opentelemetry_sdk::trace::{
+            Sampler, SdkTracerProvider, SpanData, SpanExporter,
+        };
+        use rapira_otel::opentelemetry_semantic_conventions::trace::{
+            ERROR_TYPE, RPC_RESPONSE_STATUS_CODE,
+        };
+
+        #[derive(Clone, Debug)]
+        struct RecordingExporter {
+            exported: Arc<Mutex<Vec<SpanData>>>,
+        }
+
+        impl SpanExporter for RecordingExporter {
+            async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+                self.exported.lock().unwrap().extend(batch);
+                Ok(())
+            }
+        }
+
+        struct Case {
+            name: &'static str,
+            expired: bool,
+            failure: Option<ErrorCode>,
+            want_finish_err: Option<ErrorCode>,
+            want_span_status: &'static str,
+            want_error_type: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "live deadline records OK on finish",
+                expired: false,
+                failure: None,
+                want_finish_err: None,
+                want_span_status: "OK",
+                want_error_type: None,
+            },
+            Case {
+                name: "live deadline records staged application failure",
+                expired: false,
+                failure: Some(ErrorCode::NotFound),
+                want_finish_err: None,
+                want_span_status: "NOT_FOUND",
+                want_error_type: None,
+            },
+            Case {
+                name: "expired deadline overrides staged failure with DEADLINE_EXCEEDED",
+                expired: true,
+                failure: Some(ErrorCode::NotFound),
+                want_finish_err: Some(ErrorCode::DeadlineExceeded),
+                want_span_status: "DEADLINE_EXCEEDED",
+                want_error_type: Some("DEADLINE_EXCEEDED"),
+            },
+        ];
+
+        for case in cases {
+            let exported = Arc::new(Mutex::new(Vec::new()));
+            let provider = SdkTracerProvider::builder()
+                .with_sampler(Sampler::AlwaysOn)
+                .with_simple_exporter(RecordingExporter {
+                    exported: Arc::clone(&exported),
+                })
+                .build();
+            let tracer =
+                provider.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
+            let now = Instant::now();
+            let deadline = if case.expired {
+                now - Duration::from_millis(1)
+            } else {
+                now + Duration::from_secs(60)
+            };
+            let mut ctx = RequestContext::new(http::HeaderMap::new())
+                .with_protocol(Some(Protocol::Grpc))
+                .with_deadline(Some(deadline));
+            let span = GrpcSpan::start(Some(&tracer), "/Echo/Say", &mut ctx, None).map(Box::new);
+            let failure = case.failure.map(|code| ConnectError::new(code, "boom"));
+
+            let finish_err = TIMED_REPLY.sync_scope(RefCell::new(None), || {
+                TimedReply::stage(Some(deadline), span, failure.as_ref());
+                TIMED_REPLY
+                    .with(RefCell::take)
+                    .expect("staged reply")
+                    .finish()
+                    .err()
+                    .map(|e| e.code)
+            });
+            let _ = provider.shutdown();
+
+            assert_eq!(finish_err, case.want_finish_err, "{}", case.name);
+            let spans = exported.lock().unwrap();
+            assert_eq!(spans.len(), 1, "{}", case.name);
+            let attr = |key: &str| {
+                spans[0]
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key.as_str() == key)
+                    .and_then(|kv| match &kv.value {
+                        Value::String(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+            };
+            assert_eq!(
+                attr(RPC_RESPONSE_STATUS_CODE),
+                Some(case.want_span_status),
+                "{}",
+                case.name
+            );
+            assert_eq!(attr(ERROR_TYPE), case.want_error_type, "{}", case.name);
         }
     }
 }

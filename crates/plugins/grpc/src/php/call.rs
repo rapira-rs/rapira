@@ -28,6 +28,7 @@ static METHOD_INFO_SLOTS: OnceLock<[u32; 4]> = OnceLock::new();
 static SERVICE_INFO_SLOTS: OnceLock<[u32; 2]> = OnceLock::new();
 static METADATA_SLOTS: OnceLock<[u32; 1]> = OnceLock::new();
 static CONTEXT_SLOTS: OnceLock<[u32; 7]> = OnceLock::new();
+static ERROR_DETAIL_SLOTS: OnceLock<[u32; 2]> = OnceLock::new();
 
 impl Held for CallState {
     fn settled(&self) -> bool {
@@ -235,13 +236,13 @@ unsafe fn build_context(dst: *mut zval, st: &mut CallState) {
     }
 }
 
-/// Reads a string property of an `ErrorDetail`, returning `None` when not an initialized string.
+/// Read a declared slot directly. A Zend property read can allocate while Rust owns the details.
 /// # Safety
-/// `obj` is a live `ErrorDetail`. The borrow must not outlive it.
-unsafe fn detail_prop<'a>(obj: *mut zend_object, name: &CStr) -> Option<&'a [u8]> {
+/// `obj` is a live `ErrorDetail`. `offset` is a declared property offset of that class. The borrow must not outlive the object.
+unsafe fn detail_prop<'a>(obj: *mut zend_object, offset: u32) -> Option<&'a [u8]> {
+    // SAFETY: ErrorDetail is final. Its two readonly string properties have no hooks.
     unsafe {
-        let mut rv: zval = std::mem::zeroed();
-        let zv = zend::read_prop(rapira_ce_grpc_error_detail, obj, name, &mut rv);
+        let zv = obj.byte_add(offset as usize).cast::<zval>();
         (zend::zval_type(zv) == IS_STRING).then(|| zend::zstr_bytes((*zv).value.str_))
     }
 }
@@ -254,19 +255,17 @@ unsafe fn read_details(
     protocol: Protocol,
 ) -> Result<Vec<ErrorDetail>, *mut zval> {
     unsafe {
+        let ce = rapira_ce_grpc_error_detail;
+        let [type_url_slot, value_slot] = *ERROR_DETAIL_SLOTS
+            .get_or_init(|| [c"typeUrl", c"value"].map(|n| zend::prop_offset(ce, n)));
         let mut out = Vec::new();
         for zend::Entry { val: item, .. } in zend::entries(details) {
-            let pair = if zend::zval_type(item) == IS_OBJECT
-                && zend::instanceof((*(*item).value.obj).ce, rapira_ce_grpc_error_detail)
-            {
-                let obj = (*item).value.obj;
-                detail_prop(obj, c"typeUrl").zip(detail_prop(obj, c"value"))
-            } else {
-                None
-            };
-            let Some((url, value)) = pair else {
+            if zend::zval_type(item) != IS_OBJECT || (*(*item).value.obj).ce != ce {
                 return Err(item);
-            };
+            }
+            let obj = (*item).value.obj;
+            let url = detail_prop(obj, type_url_slot).ok_or(item)?;
+            let value = detail_prop(obj, value_slot).ok_or(item)?;
             out.push(normalize_error_detail(protocol, url, value));
         }
         Ok(out)

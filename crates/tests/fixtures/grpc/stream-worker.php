@@ -185,6 +185,15 @@ function serve(ServerStreamingCall $call): void
                 'cancelled' => $call->isCancelled(),
             ]);
             return;
+        case 'buffered':
+            $call->respond((function () {
+                // The first message exceeds the 2 MiB stream window even after gzip.
+                yield "\x0a\x80\x80\xc0\x01" . base64_encode(random_bytes(9 << 18));
+                // The second message and the end of the stream fit in one batch.
+                yield "\x0a\x80\x80\x40" . str_repeat('x', 1 << 20);
+            })());
+            \Rapira\log('buffered');
+            return;
         case 'stall':
             $call->respond((function () use ($call, $md) {
                 // 8 MiB is more than the 5 MiB connection flow-control window of the test client, which is DEFAULT_CONN_WINDOW of the hyper 1.12 HTTP/2 client. So the connection takes no other message while the client does not read

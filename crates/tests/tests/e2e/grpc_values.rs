@@ -25,6 +25,14 @@ const CASES: &[(&str, &str)] = &[
         "metadata rejects a control byte in a text value",
         "ValueError: a value of metadata key x-a is not printable ASCII",
     ),
+    (
+        "metadata list error keeps the full key",
+        "TypeError: metadata key x\0a must map to a list of strings",
+    ),
+    (
+        "metadata value error keeps the full key",
+        "ValueError: a value of metadata key x\0a is not printable ASCII",
+    ),
     ("metadata accepts an empty text value", "ok"),
     ("metadata keeps any bytes under a -bin key", "ok"),
     (

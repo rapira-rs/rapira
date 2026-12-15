@@ -114,6 +114,23 @@ ZEND_METHOD(Rapira_Grpc_Status, __construct) {
     grpc_status_ctor(INTERNAL_FUNCTION_PARAM_PASSTHRU, grpc_status_props);
 }
 
+// A PHP array key can contain NUL. Keep its full length in the exception.
+void rapira_grpc_metadata_type_error(const char *key, size_t len) {
+    zend_string *message =
+        zend_string_concat3(ZEND_STRL("metadata key "), key, len,
+                            ZEND_STRL(" must map to a list of strings"));
+    zend_throw_error_exception(zend_ce_type_error, message, 0, 0);
+    zend_string_release(message);
+}
+
+void rapira_grpc_metadata_value_error(const char *key, size_t len) {
+    zend_string *message =
+        zend_string_concat3(ZEND_STRL("a value of metadata key "), key, len,
+                            ZEND_STRL(" is not printable ASCII"));
+    zend_throw_error_exception(zend_ce_value_error, message, 0, 0);
+    zend_string_release(message);
+}
+
 ZEND_METHOD(Rapira_Grpc_Metadata, __construct) {
     zval empty;
     ZVAL_EMPTY_ARRAY(&empty);

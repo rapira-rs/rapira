@@ -1,5 +1,6 @@
 //! The accept loop, one connectrpc connection per socket, and the drain at the stop.
 
+use std::cell::RefCell;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,11 +10,13 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
+use connectrpc::envelope::HEADER_SIZE;
 use connectrpc::http_body::{Body, Frame, SizeHint};
 use connectrpc::server::serve_connection;
+use connectrpc::service::DEFAULT_MAX_MESSAGE_SIZE;
 use connectrpc::{
     Chain, CompressionRegistry, ConnectRpcBody, ConnectRpcService, ConnectionConfig,
-    ConnectionInfo, GzipProvider, Router, http,
+    ConnectionInfo, GzipProvider, Limits, Router, http,
 };
 use connectrpc_health::Status;
 use rapira_net::{Connections, Serve};
@@ -26,7 +29,7 @@ use tokio_util::io::InspectWriter;
 use tower::Service as _;
 
 use crate::Server;
-use crate::dispatch::{PhpDispatcher, Routes};
+use crate::dispatch::{PhpDispatcher, Routes, TIMED_REPLY};
 use crate::otel::ServerEndpoint;
 
 /// Counts one call in flight until it drops, also when the client leaves first.
@@ -48,6 +51,7 @@ impl Drop for InFlight {
 /// Keep the call in the drain count until the transport drops the response body.
 struct ResponseBody {
     inner: ConnectRpcBody,
+    timed_stream: Option<http::HeaderValue>,
     _call: InFlight,
 }
 
@@ -59,7 +63,25 @@ impl Body for ResponseBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+        let body = self.get_mut();
+        if body.timed_stream.is_none() {
+            return Pin::new(&mut body.inner).poll_frame(cx);
+        }
+        // Check only a poll that consumed a new message or end; a later poll can return the payload of an envelope whose header is already sent.
+        TIMED_REPLY.sync_scope(RefCell::new(None), || {
+            let frame = Pin::new(&mut body.inner).poll_frame(cx);
+            if let Some(reply) = TIMED_REPLY.with(RefCell::take)
+                && let Err(err) = reply.finish()
+            {
+                let mut headers = http::HeaderMap::new();
+                if let Some(content_type) = body.timed_stream.take() {
+                    headers.insert(http::header::CONTENT_TYPE, content_type);
+                }
+                body.inner = err.into_http_response(&headers).into_body();
+                return Pin::new(&mut body.inner).poll_frame(cx);
+            }
+            frame
+        })
     }
 
     fn is_end_stream(&self) -> bool {
@@ -105,8 +127,18 @@ impl Serving {
             let draining = draining.clone();
             let counted = InFlight::start(&inflight);
             let call = service.call(req);
-            async move {
-                let mut response = status_in_trailers(call.await?);
+            // Each RPC call has its own reply and deadline.
+            TIMED_REPLY.scope(RefCell::new(None), async move {
+                let mut response = call.await?;
+                let mut timed_stream = None;
+                if let Some(reply) = TIMED_REPLY.with(RefCell::take) {
+                    if let Err(err) = reply.finish() {
+                        response = err.into_http_response(response.headers());
+                    } else if matches!(response.body(), ConnectRpcBody::Streaming(_)) {
+                        timed_stream = response.headers().get(http::header::CONTENT_TYPE).cloned();
+                    }
+                }
+                status_in_trailers(response.headers_mut());
                 if http1 && *draining.borrow() == Status::NotServing {
                     response.headers_mut().insert(
                         http::header::CONNECTION,
@@ -115,9 +147,10 @@ impl Serving {
                 }
                 Ok::<_, Infallible>(response.map(|inner| ResponseBody {
                     inner,
+                    timed_stream,
                     _call: counted,
                 }))
-            }
+            })
         });
         let connection = serve_connection(io, info, service, self.connection.clone(), async move {
             let _ = stop.changed().await;
@@ -181,13 +214,11 @@ impl Serve for Serving {
 }
 
 /// A gRPC error carries its whole status in the trailers. connectrpc also copies the code and the message into the head. A client that takes the status from the head, such as tonic, then drops the details and the trailers. See https://github.com/connectrpc/connect-rust/issues/286. Only that copy puts these fields in a head, because PHP cannot set a `grpc-` field.
-fn status_in_trailers(
-    mut response: http::Response<ConnectRpcBody>,
-) -> http::Response<ConnectRpcBody> {
-    let headers = response.headers_mut();
-    headers.remove("grpc-status");
-    headers.remove("grpc-message");
-    response
+fn status_in_trailers(headers: &mut http::HeaderMap) {
+    const GRPC_STATUS: http::HeaderName = http::HeaderName::from_static("grpc-status");
+    if headers.remove(&GRPC_STATUS).is_some() {
+        headers.remove("grpc-message");
+    }
 }
 
 pub(crate) async fn serve(
@@ -209,6 +240,10 @@ pub(crate) async fn serve(
     }));
     // The plugin routes come first, so a configured service cannot hide health or reflection.
     let mut service = ConnectRpcService::new(Chain(server.router, dispatcher))
+        // Only the wire limit includes the envelope. ConnectRPC checks the message size separately.
+        .with_limits(
+            Limits::default().with_max_request_body_size(DEFAULT_MAX_MESSAGE_SIZE + HEADER_SIZE),
+        )
         .with_deadline_policy(server.deadlines)
         // The default registry offers every codec that the build compiles, zstd included.
         // The default policy compresses a reply of 1 KiB or more for a client that accepts gzip. The dispatcher turns it off per reply.
@@ -239,7 +274,7 @@ mod tests {
     use super::*;
     use crate::schema::Schema;
 
-    fn test_serving() -> (Serving, watch::Receiver<Status>, Arc<AtomicUsize>) {
+    fn test_serving(router: Router) -> (Serving, watch::Receiver<Status>, Arc<AtomicUsize>) {
         let (_queue, intake) = PoolQueue::new();
         let schema = Arc::new(Schema {
             pool: Arc::new(DescriptorPool::decode(&[]).expect("empty descriptor pool")),
@@ -253,7 +288,7 @@ mod tests {
             tracer: None,
             server_addr: None,
         }));
-        let service = ConnectRpcService::new(Chain(Router::new(), dispatcher));
+        let service = ConnectRpcService::new(Chain(router, dispatcher));
         let (health_tx, health_rx) = watch::channel(Status::Serving);
         let serving = Serving {
             service,
@@ -301,7 +336,7 @@ mod tests {
         ];
 
         for case in cases {
-            let (serving, mut health_rx, inflight) = test_serving();
+            let (serving, mut health_rx, inflight) = test_serving(Router::new());
             let finished = Arc::new(AtomicBool::new(false));
             let finished_clone = Arc::clone(&finished);
             let inflight_clone = Arc::clone(&inflight);
@@ -343,5 +378,258 @@ mod tests {
                 }
             }
         }
+    }
+
+    struct MemStream {
+        rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl MemStream {
+        fn pair() -> (Self, Self) {
+            let (a_tx, b_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (b_tx, a_rx) = tokio::sync::mpsc::unbounded_channel();
+            (
+                Self {
+                    rx: a_rx,
+                    tx: Some(a_tx),
+                    buf: Vec::new(),
+                    pos: 0,
+                },
+                Self {
+                    rx: b_rx,
+                    tx: Some(b_tx),
+                    buf: Vec::new(),
+                    pos: 0,
+                },
+            )
+        }
+    }
+
+    impl AsyncRead for MemStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            dst: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            while self.pos == self.buf.len() {
+                match self.rx.poll_recv(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => return Poll::Ready(Ok(())),
+                    Poll::Ready(Some(chunk)) => {
+                        self.buf = chunk;
+                        self.pos = 0;
+                    }
+                }
+            }
+            let n = dst.remaining().min(self.buf.len() - self.pos);
+            dst.put_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for MemStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let Some(tx) = &self.tx else {
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            };
+            if tx.send(buf.to_vec()).is_err() {
+                return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.tx = None;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn expired_reply_is_replaced_with_protocol_deadline_error() {
+        use std::time::Instant;
+
+        use buffa_descriptor::generated::descriptor::DescriptorProto;
+        use connectrpc::handler::{FnHandler, FnStreamingHandler};
+        use connectrpc::{RequestContext, Response};
+
+        use crate::dispatch::TimedReply;
+
+        let make_router = || {
+            Router::new()
+                .route(
+                    "test.Svc",
+                    "Unary",
+                    FnHandler::new(|_ctx: RequestContext, _req: DescriptorProto| async {
+                        TimedReply::stage(
+                            Some(Instant::now() - Duration::from_millis(1)),
+                            None,
+                            None,
+                        );
+                        Ok(Response::new(DescriptorProto::default()))
+                    }),
+                )
+                .route_server_stream(
+                    "test.Svc",
+                    "Stream",
+                    FnStreamingHandler::new(|_ctx: RequestContext, _req: DescriptorProto| async {
+                        TimedReply::stage(
+                            Some(Instant::now() + Duration::from_secs(60)),
+                            None,
+                            None,
+                        );
+                        let parts = futures_util::stream::once(async {
+                            TimedReply::stage(
+                                Some(Instant::now() - Duration::from_millis(1)),
+                                None,
+                                None,
+                            );
+                            Ok(DescriptorProto::default())
+                        });
+                        Ok(Response::stream(parts))
+                    }),
+                )
+        };
+
+        struct Case {
+            name: &'static str,
+            path: &'static str,
+            content_type: &'static str,
+            body: &'static [u8],
+            want_status: &'static str,
+            want_body_contains: &'static str,
+            forbid_head_contains: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "Connect unary late expiry returns HTTP 504 JSON",
+                path: "/test.Svc/Unary",
+                content_type: "application/proto",
+                body: b"",
+                want_status: "HTTP/1.1 504",
+                want_body_contains: "\"code\":\"deadline_exceeded\"",
+                forbid_head_contains: None,
+            },
+            Case {
+                name: "gRPC-Web unary late expiry returns status 4 trailer frame",
+                path: "/test.Svc/Unary",
+                content_type: "application/grpc-web+proto",
+                body: &[0, 0, 0, 0, 0],
+                want_status: "HTTP/1.1 200",
+                want_body_contains: "grpc-status: 4\r\n",
+                forbid_head_contains: Some("grpc-status:"),
+            },
+            Case {
+                name: "gRPC-Web streaming mid-stream expiry returns status 4 trailer frame",
+                path: "/test.Svc/Stream",
+                content_type: "application/grpc-web+proto",
+                body: &[0, 0, 0, 0, 0],
+                want_status: "HTTP/1.1 200",
+                want_body_contains: "grpc-status: 4\r\n",
+                forbid_head_contains: Some("grpc-status:"),
+            },
+            Case {
+                name: "Connect streaming mid-stream expiry returns end-stream error envelope",
+                path: "/test.Svc/Stream",
+                content_type: "application/connect+proto",
+                body: &[0, 0, 0, 0, 0],
+                want_status: "HTTP/1.1 200",
+                want_body_contains: "\"code\":\"deadline_exceeded\"",
+                forbid_head_contains: None,
+            },
+        ];
+
+        for case in cases {
+            let (serving, _health, _inflight) = test_serving(make_router());
+            let (server_io, mut client_io) = MemStream::pair();
+            serving.spawn(server_io, ConnectionInfo::new());
+
+            let mut req = format!(
+                "POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                case.path,
+                case.content_type,
+                case.body.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(case.body);
+            client_io.tx.as_ref().unwrap().send(req).unwrap();
+
+            let mut raw = Vec::new();
+            while let Some(chunk) = client_io.rx.recv().await {
+                raw.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let (head, body) = text
+                .split_once("\r\n\r\n")
+                .unwrap_or_else(|| panic!("{}: invalid HTTP response: {text:?}", case.name));
+            assert!(
+                head.starts_with(case.want_status),
+                "{}: head={head:?}",
+                case.name
+            );
+            if let Some(forbidden) = case.forbid_head_contains {
+                assert!(
+                    !head.to_ascii_lowercase().contains(forbidden),
+                    "{}: unexpected header in {head:?}",
+                    case.name
+                );
+            }
+            assert!(
+                body.contains(case.want_body_contains),
+                "{}: body={body:?}",
+                case.name
+            );
+            serving.drain(Ok(()), Duration::from_secs(1)).await.unwrap();
+        }
+
+        // gRPC delivers status in HTTP/2 trailing HEADERS (Frame::trailers).
+        let (mut serving, _health, inflight) = test_serving(make_router());
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/test.Svc/Stream")
+            .header(http::header::CONTENT_TYPE, "application/grpc+proto")
+            .body(connectrpc::ConnectRpcBody::Full(
+                Bytes::from_static(&[0, 0, 0, 0, 0]).into(),
+            ))
+            .unwrap();
+        let response = TIMED_REPLY
+            .scope(RefCell::new(None), serving.service.call(req))
+            .await
+            .unwrap();
+        let content_type = response
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .cloned()
+            .expect("gRPC content-type");
+        let mut body = ResponseBody {
+            inner: response.into_body(),
+            timed_stream: Some(content_type),
+            _call: InFlight::start(&inflight),
+        };
+        let frame = futures_util::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .expect("trailer frame")
+            .unwrap();
+        let trailers = frame.into_trailers().expect("gRPC Frame::trailers");
+        assert_eq!(trailers["grpc-status"], "4");
+        assert!(
+            futures_util::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                .await
+                .is_none()
+        );
     }
 }
