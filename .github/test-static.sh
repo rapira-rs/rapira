@@ -12,6 +12,10 @@ if command -v readelf >/dev/null 2>&1; then
         echo "Binary $bin contains TEXTREL relocations." >&2
         exit 1
     fi
+    if readelf -SW "$bin" | grep -q '__llvm_prf_'; then
+        echo "Binary $bin contains LLVM profile instrumentation sections." >&2
+        exit 1
+    fi
     bad=$(printf '%s\n' "$dyn" \
         | awk '/\(NEEDED\)/ { gsub(/^\[|\]$/, "", $NF); print $NF }' \
         | grep -Ev '^(libc\.so\.6|libm\.so\.6|libdl\.so\.2|libpthread\.so\.0|librt\.so\.1|libresolv\.so\.2|libgcc_s\.so\.1|libstdc\+\+\.so\.6|ld-linux-x86-64\.so\.2|ld-linux-aarch64\.so\.1)$' || true)

@@ -102,3 +102,4 @@ jobs:
             static: false
             upload_to: nightly
             rolling: true
+            pgo: auto

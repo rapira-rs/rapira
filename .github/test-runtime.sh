@@ -1,6 +1,10 @@
 #!/bin/sh
 # Exercise the packaged interpreter through the server. --version does not start PHP.
 set -eu
+if command -v readelf >/dev/null 2>&1 && readelf -SW "$1" | grep -q '__llvm_prf_'; then
+    echo "Binary $1 contains LLVM profile instrumentation sections." >&2
+    exit 1
+fi
 dir=$(mktemp -d)
 pid=
 cleanup() {
