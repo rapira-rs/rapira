@@ -675,27 +675,30 @@ fn chunked_body_over_the_cap_answers_413() {
     assert_eq!(status, 413, "\n{}", diagnostics(&srv));
 }
 
-/// An under-cap chunked body dispatches normally. This shows that the cap check is not too strict.
+/// PHP gets the body bytes and the original fields. Request trailers stay separate.
 #[test]
-fn chunked_body_under_the_cap_is_served() {
+fn chunked_body_under_the_cap_keeps_data_and_ignores_trailers() {
     let srv = Spawn::http(
         Mode::Dispatcher,
-        fixture_path("lifecycle/fidelity-worker.php"),
+        tests::fixture("dispatcher/request-worker.php"),
     )
     .http_extra("max_body_size_mb = 1")
     .spawn();
-    wait_serving(&srv, "http", 1);
-
-    let mut c = Conn::open(srv.addr, Duration::from_secs(10)).expect("connect");
-    c.send(
-        b"POST / HTTP/1.1\r\nHost: e2e\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    let response = http_raw(
+        srv.addr,
+        b"POST / HTTP/1.1\r\nHost: e2e\r\nTransfer-Encoding: chunked\r\n\
+          X-Probe: first\r\nTrailer: X-Probe\r\nConnection: close\r\n\r\n\
+          2\r\nhe\r\n3\r\nllo\r\n0\r\nX-Probe: last\r\n\r\n",
+        Duration::from_secs(10),
     )
-    .expect("head");
-    c.send(b"5\r\nhello\r\n0\r\n\r\n").expect("body");
-    let status = c.read_head(Duration::from_secs(10)).expect("head").status;
-    assert_eq!(status, 200, "\n{}", diagnostics(&srv));
-    c.read_body_until(b"ok", Duration::from_secs(10))
-        .expect("body");
+    .expect("chunked request");
+    assert_eq!(response.status, 200, "{}", diagnostics(&srv));
+    let body = std::str::from_utf8(&response.body).unwrap();
+    assert!(body.split('\n').any(|line| line == "body=hello"), "{body}");
+    assert!(
+        body.split('\n').any(|line| line == "x-probe=first"),
+        "{body}"
+    );
 }
 
 /// A chunked body that does not decode answers 400 before dispatch. The fixture answers 200 to each request it gets, so a 400 shows that PHP did not get the request.

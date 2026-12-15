@@ -250,8 +250,14 @@ function serve(ServerStreamingCall $call): void
             ]);
             return;
         case 'late':
-            // the deadline of the call passes during the sleep
-            usleep(400_000);
+        case 'reset-before-start':
+            if ($probe === 'reset-before-start') {
+                \Rapira\log('before-reset');
+            }
+            $limit = microtime(true) + 5;
+            while (!$call->isCancelled() && microtime(true) < $limit) {
+                usleep(1_000);
+            }
             try {
                 $call->respond((function () {
                     \Rapira\log('started');
@@ -261,7 +267,7 @@ function serve(ServerStreamingCall $call): void
             } catch (WorkDiscardedException $e) {
                 $late = $e::class;
             }
-            \Rapira\log('late', context: ['result' => $late]);
+            \Rapira\log($probe, context: ['result' => $late]);
             return;
     }
 }
@@ -272,5 +278,5 @@ try {
         serve($d->receive());
     }
 } catch (ClosedException) {
-    // Every intake clone is gone.
+    // The intake is closed.
 }

@@ -41,7 +41,7 @@ The grpc plugin of the `rapira` binary. It serves unary and server-streaming RPC
 - `src/dispatch.rs`: `PhpDispatcher`: the route to PHP, the JSON transcoding, the PHP outcome as a connectrpc response or error, and the body of a streaming response.
 - `src/schema.rs`: the descriptor set and its `Source` (a file or a URL), the download, the method routes, the JSON transcoding, and the service list of `getServices()`.
 - `src/json_budget.rs`: single-pass memory and recursion budget wrapper (`decode_json_bounded`) for Connect JSON decoding.
-- `src/call/`: the PHP-free call state machine (`CallState` with `Held`), `Call`, `UnaryReply`, `Head`, `Part`, metadata validation, and unit tests (`mod.rs`, `tests.rs`).
+- `src/call/`: call state, response writes, metadata validation and unit tests (`mod.rs`, `tests.rs`).
 - `src/php/`: the Rust behind the PHP methods: the class entries and the declarations of `rapira_grpc_plugin` and `rapira_grpc_register_classes` (`mod.rs`), the PHP method bindings over `CallState` (`call.rs`), and the `Metadata` constructor (`values.rs`).
 
 ## Protocols

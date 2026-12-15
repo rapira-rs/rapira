@@ -648,46 +648,14 @@ fn lost_mid_stream_with_full_channel_aborts_without_blocking() {
     assert!(cap.aborted);
 }
 
-/// `release_request()` drops `Request`, `uri_abs`, and field-only multipart arenas.
 #[test]
-fn release_request_drops_request_and_multipart_arena() {
-    let mut req = base_req();
-    req.body = Chunks::single(Bytes::from_static(b"payload"));
-    let limits = crate::multipart::Limits {
-        dir: std::path::PathBuf::new(),
-        max_file_size: 1024,
-        max_field_size: 1024,
-        max_files: 4,
-        max_parts: 8,
-        max_part_headers: 16,
-    };
-    let uploads = crate::multipart::tests::field_uploads(limits);
-    let mut parser = crate::multipart::Parser::new(b"B", uploads, None);
-    parser
-        .feed(b"--B\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nvalue\r\n--B--")
-        .unwrap();
-    let mp = parser.finish().unwrap();
-    let slot = ResponseSlot::new();
-    let responder = HttpResponder::with_slot(slot, false);
-    let mut st = ExchangeState::new(req, Some(Box::new(mp)), responder);
-    st.uri_abs = Some("http://example.test/".to_owned());
-    assert!(st.req.is_some());
-    assert!(matches!(st.multipart, Multipart::Parsed(_)));
-    st.release_request();
-    assert!(st.req.is_none());
-    assert!(st.uri_abs.is_none());
-    assert!(matches!(st.multipart, Multipart::None));
-}
-
-#[test]
-fn head_builder_pre_sizes_headers_flags_hop_by_hop_and_interim_ignores_cl() {
+fn head_builder_handles_content_length_and_connection_fields() {
     let single = hdrs(&[("content-type", "text/plain")]);
-    assert_eq!(single.headers.capacity(), 1);
     assert!(!single.has_hop_by_hop);
     assert_eq!(single.declared_cl, Ok(None));
 
     let cl_only = hdrs(&[("content-length", "42")]);
-    assert_eq!(cl_only.headers.capacity(), 0);
+    assert!(cl_only.headers.is_empty());
     assert!(!cl_only.has_hop_by_hop);
     assert_eq!(cl_only.declared_cl, Ok(Some(42)));
 

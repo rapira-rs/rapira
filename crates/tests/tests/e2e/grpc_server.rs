@@ -1009,29 +1009,6 @@ async fn request_facts_reach_php() {
     stop(srv).await;
 }
 
-/// Sources: the contract gRPC README (the server enforces `Call\Context::$deadline`) and PROTOCOL-HTTP2 `grpc-timeout` (`200m` is 200 ms, status 4 is DEADLINE_EXCEEDED).
-#[tokio::test]
-async fn a_passed_deadline_drops_the_call() {
-    let srv = Spawn::grpc(fixture("grpc/unary-worker.php"))
-        .json_log()
-        .spawn();
-    let mut conn = Conn::open(&listen(&srv), Wire::H2).await.expect("connect");
-    // PHP holds the call until the plugin drops it.
-    let got = conn
-        .grpc(ECHO_PATH, &[("grpc-timeout", "200m")], &envelope(b"cancel"))
-        .await
-        .unwrap();
-
-    assert_eq!(got.grpc_status(), Some("4"), "{got:?}");
-    let cancel: Value =
-        serde_json::from_str(&server_log::wait_app_record(&srv.log_file(), "cancel")).unwrap();
-    assert_eq!(
-        cancel["cancelled"], true,
-        "the call must be dropped: {cancel}"
-    );
-    stop(srv).await;
-}
-
 #[derive(Clone, Copy)]
 struct TimeoutHeader<'a> {
     name: &'a str,

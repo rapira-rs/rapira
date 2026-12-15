@@ -239,6 +239,28 @@ fn assert_completed_response_finalizes(path: &str, contents: &[u8]) {
 }
 
 #[test]
+fn cancelling_the_next_request_preserves_the_flushed_exchange() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Dispatcher,
+        fixture_path("lifecycle/completed-response-worker.php"),
+    )
+    .spawn();
+    let mut client = Conn::open(srv.addr, T)?;
+    client.send(b"GET /retain HTTP/1.1\r\nHost: e2e\r\n\r\n")?;
+    assert_eq!(client.read_head(T)?.status, 200);
+    assert_eq!(client.read_n(5, T)?, b"01234");
+    client.send(b"GET /cancel HTTP/1.1\r\nHost: e2e\r\n\r\n")?;
+    assert_eq!(client.read_head(T)?.status, 200);
+    client.read_body_until(b"started", T)?;
+    client.leave();
+
+    let result = http_get(srv.addr, "/state", T)?;
+    assert_eq!(result.status, 200);
+    assert_eq!(result.body, b"3:finalized", "{}", diagnostics(&srv));
+    Ok(())
+}
+
+#[test]
 fn later_connection_error_does_not_cancel_completed_response() {
     let srv = Spawn::http(
         Mode::Dispatcher,

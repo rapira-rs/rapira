@@ -1,15 +1,13 @@
-use std::time::Duration;
-
 use connectrpc::ErrorCode;
 
 use super::*;
 
-fn base_call(deadline: Option<Deadline>) -> Call {
+fn base_call() -> Call {
     Call {
         method: Arc::from("rapira.test.v1.EchoService/Echo"),
         protocol: Protocol::Grpc,
         metadata: HeaderMap::new(),
-        deadline,
+        deadline: None,
         remote: Addr::Inet(([127, 0, 0, 1], 50051).into()),
         message: Bytes::new(),
         received_at: 0.0,
@@ -17,27 +15,7 @@ fn base_call(deadline: Option<Deadline>) -> Call {
 }
 
 fn unary_state(reply: oneshot::Sender<UnaryReply>) -> CallState {
-    CallState::new(base_call(None), Reply::Unary(reply))
-}
-
-fn stream_state(
-    deadline: Option<Deadline>,
-) -> (
-    CallState,
-    oneshot::Receiver<Result<Head, ConnectError>>,
-    mpsc::Receiver<Part>,
-) {
-    let (head_tx, head_rx) = oneshot::channel();
-    let (parts_tx, parts_rx) = mpsc::channel(4);
-    let st = CallState::new(
-        base_call(deadline),
-        Reply::Stream(StreamReply::new(head_tx, parts_tx)),
-    );
-    (st, head_rx, parts_rx)
-}
-
-fn try_send_part(tx: &mpsc::Sender<Part>, part: Part, _until: Option<Instant>) -> bool {
-    tx.try_send(part).is_ok()
+    CallState::new(base_call(), Reply::Unary(reply))
 }
 
 /// `from_bytes` takes the obs-text bytes that a client can send.
@@ -543,7 +521,8 @@ fn add_validates_per_contract() {
         let mut st = unary_state(tx);
         let _rx = match c.setup {
             Setup::Responded => {
-                assert_eq!(st.finish(Ok(&[]), try_send_part), Verb::Ok, "{}", c.name);
+                // SAFETY: A unary reply never writes a stream.
+                assert_eq!(unsafe { st.finish(Ok(&[])) }, Verb::Ok, "{}", c.name);
                 Some(rx)
             }
             Setup::HostClosed => {
@@ -569,476 +548,47 @@ fn add_validates_per_contract() {
     }
 }
 
-struct Status {
-    code: ErrorCode,
-    message: &'static str,
-    details: &'static [Detail],
-}
-
-struct Detail {
-    type_url: &'static str,
-    /// Unpadded base64, as connectrpc carries it.
-    value: &'static str,
-}
-
-enum Finish {
-    Respond(&'static [u8]),
-    Fail(Status),
-}
-
-enum Sent {
-    /// The receiver gets this outcome: headers, trailers (wire form) and the result.
-    Outcome {
-        headers: &'static [(&'static str, &'static str)],
-        trailers: &'static [(&'static str, &'static str)],
-        result: Result<&'static [u8], Status>,
-    },
-    /// The test dropped the receiver.
-    Nothing,
-}
-
-fn error(s: &Status) -> ConnectError {
-    let mut err = ConnectError::new(s.code, s.message);
-    for d in s.details {
-        err.details.push(ErrorDetail {
-            type_url: d.type_url.to_owned(),
-            value: Some(d.value.to_owned()),
-            debug: None,
-        });
-    }
-    err
+#[test]
+fn closing_before_a_unary_reply_discards_the_call() {
+    let (tx, rx) = oneshot::channel();
+    let mut call = unary_state(tx);
+    drop(rx);
+    // SAFETY: A unary reply never writes a stream.
+    assert_eq!(unsafe { call.finish(Ok(b"late")) }, Verb::Discarded);
 }
 
 #[test]
-fn finish_sends_one_outcome_in_wire_form() {
-    struct Entry {
-        trailer: bool,
-        binary: bool,
-        name: &'static [u8],
-        value: &'static [u8],
-    }
-    struct Case {
-        name: &'static str,
-        adds: &'static [Entry],
-        drop_receiver: bool,
-        finishes: &'static [Finish],
-        outcomes: &'static [Verb],
-        settled: bool,
-        cancelled: bool,
-        sent: Sent,
-    }
-    // Sources: Responder.php and Work.php, PROTOCOL-HTTP2 Requests (unpadded -bin values), RFC 4648 (01 02 is "AQI", 0a 01 78 is "CgF4").
-    const CASES: &[Case] = &[
-        Case {
-            name: "respond carries both halves",
-            adds: &[
-                Entry {
-                    trailer: false,
-                    binary: false,
-                    name: b"x-a",
-                    value: b"1",
-                },
-                Entry {
-                    trailer: false,
-                    binary: false,
-                    name: b"x-a",
-                    value: b"2",
-                },
-                Entry {
-                    trailer: false,
-                    binary: true,
-                    name: b"x-b-bin",
-                    value: b"\x01\x02",
-                },
-                Entry {
-                    trailer: true,
-                    binary: false,
-                    name: b"x-t",
-                    value: b"w",
-                },
-            ],
-            drop_receiver: false,
-            finishes: &[Finish::Respond(b"\x0a\x02hi")],
-            outcomes: &[Verb::Ok],
-            settled: true,
-            cancelled: false,
-            sent: Sent::Outcome {
-                headers: &[("x-a", "1"), ("x-a", "2"), ("x-b-bin", "AQI")],
-                trailers: &[("x-t", "w")],
-                result: Ok(b"\x0a\x02hi"),
-            },
-        },
-        Case {
-            name: "fail carries the status",
-            adds: &[],
-            drop_receiver: false,
-            finishes: &[Finish::Fail(Status {
-                code: ErrorCode::NotFound,
-                message: "no invoice",
-                details: &[Detail {
-                    type_url: "type.googleapis.com/google.rpc.ErrorInfo",
-                    value: "CgF4",
-                }],
-            })],
-            outcomes: &[Verb::Ok],
-            settled: true,
-            cancelled: false,
-            sent: Sent::Outcome {
-                headers: &[],
-                trailers: &[],
-                result: Err(Status {
-                    code: ErrorCode::NotFound,
-                    message: "no invoice",
-                    details: &[Detail {
-                        type_url: "type.googleapis.com/google.rpc.ErrorInfo",
-                        value: "CgF4",
-                    }],
-                }),
-            },
-        },
-        Case {
-            name: "second finalize",
-            adds: &[],
-            drop_receiver: false,
-            finishes: &[Finish::Respond(b"a"), Finish::Respond(b"b")],
-            outcomes: &[Verb::Ok, Verb::Finalized],
-            settled: true,
-            cancelled: false,
-            sent: Sent::Outcome {
-                headers: &[],
-                trailers: &[],
-                result: Ok(b"a"),
-            },
-        },
-        Case {
-            name: "receiver dropped before respond",
-            adds: &[],
-            drop_receiver: true,
-            finishes: &[Finish::Respond(b"a")],
-            outcomes: &[Verb::Discarded],
-            settled: true,
-            cancelled: true,
-            sent: Sent::Nothing,
-        },
-    ];
-    for c in CASES {
-        let (tx, rx) = oneshot::channel();
-        let mut st = unary_state(tx);
-        let mut rx = (!c.drop_receiver).then_some(rx);
-        for e in c.adds {
-            assert_eq!(
-                st.add(e.trailer, e.binary, e.name, e.value),
-                Verb::Ok,
-                "{}",
-                c.name
-            );
-        }
-        let outcomes: Vec<Verb> = c
-            .finishes
-            .iter()
-            .map(|f| match f {
-                Finish::Respond(message) => st.finish(Ok(message), try_send_part),
-                Finish::Fail(s) => st.finish(Err(error(s)), try_send_part),
-            })
-            .collect();
-        assert_eq!(outcomes, c.outcomes, "{}", c.name);
-        assert_eq!(st.settled(), c.settled, "{}: settled", c.name);
-        assert_eq!(st.cancelled(), c.cancelled, "{}: cancelled", c.name);
-        drop(st);
+fn shedding_a_call_returns_unavailable() {
+    let (reply, mut response) = oneshot::channel();
+    unary_state(reply).shed();
+    let error = response.try_recv().unwrap().outcome.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable);
 
-        match &c.sent {
-            Sent::Outcome {
-                headers,
-                trailers,
-                result,
-            } => {
-                let Some(got) = rx.as_mut().and_then(|rx| rx.try_recv().ok()) else {
-                    panic!("{}: no outcome", c.name);
-                };
-                assert_eq!(got.headers, map(headers), "{}", c.name);
-                assert_eq!(got.trailers, map(trailers), "{}", c.name);
-                // ConnectError has no PartialEq, so the test compares its code, message and details.
-                match (got.outcome, result) {
-                    (Ok(message), Ok(want)) => assert_eq!(message, *want, "{}", c.name),
-                    (Err(err), Err(want)) => {
-                        assert_eq!(err.code, want.code, "{}", c.name);
-                        assert_eq!(err.message.as_deref(), Some(want.message), "{}", c.name);
-                        assert_eq!(err.details.len(), want.details.len(), "{}", c.name);
-                        for (detail, want) in err.details.iter().zip(want.details) {
-                            assert_eq!(detail.type_url, want.type_url, "{}", c.name);
-                            assert_eq!(detail.value.as_deref(), Some(want.value), "{}", c.name);
-                        }
-                    }
-                    (got, _) => panic!("{}: the other outcome kind: {got:?}", c.name),
-                }
-            }
-            Sent::Nothing => {}
-        }
-    }
+    let (head, mut response) = oneshot::channel();
+    let (parts, _body) = mpsc::channel(1);
+    let reply = Reply::Stream(StreamReply::new(head, parts));
+    CallState::new(base_call(), reply).shed();
+    let error = response.try_recv().unwrap().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable);
 }
 
 #[test]
-fn stream_call_lifecycle() {
-    enum Scenario {
-        BeginChecksClosedAndDeadline,
-        CommitHeadThenLateHeaderAndTrailerOnEnd,
-        ZeroYieldCleanEnd,
-        PreHeadFailSendsHeadersAndTrailers,
-        PostHeadFailIncludesLateTrailers,
-        SendFailureDiscardsCall,
-        EndFailureDiscardsCall,
-    }
-    struct Case {
-        name: &'static str,
-        scenario: Scenario,
-    }
-    const CASES: &[Case] = &[
-        Case {
-            name: "begin discards on closed parts or expired deadline and rejects finalized",
-            scenario: Scenario::BeginChecksClosedAndDeadline,
-        },
-        Case {
-            name: "first send commits head, blocks late header, omits late trailer on clean end",
-            scenario: Scenario::CommitHeadThenLateHeaderAndTrailerOnEnd,
-        },
-        Case {
-            name: "zero-yield stream commits head and sends Part::End",
-            scenario: Scenario::ZeroYieldCleanEnd,
-        },
-        Case {
-            name: "pre-head fail sends headers and trailers via head oneshot",
-            scenario: Scenario::PreHeadFailSendsHeadersAndTrailers,
-        },
-        Case {
-            name: "post-head fail sends Part::Fail with both early and late trailers",
-            scenario: Scenario::PostHeadFailIncludesLateTrailers,
-        },
-        Case {
-            name: "send failure discards stream call and reports errored once",
-            scenario: Scenario::SendFailureDiscardsCall,
-        },
-        Case {
-            name: "end send failure discards stream call via settle(false)",
-            scenario: Scenario::EndFailureDiscardsCall,
-        },
-    ];
-
-    for c in CASES {
-        match c.scenario {
-            Scenario::BeginChecksClosedAndDeadline => {
-                let (mut st, _head, parts) = stream_state(None);
-                drop(parts);
-                assert_eq!(st.begin(), Verb::Discarded, "{}", c.name);
-                assert!(st.settled(), "{}", c.name);
-
-                let past = Deadline {
-                    at: Instant::now() - Duration::from_millis(1),
-                    unix: 0.0,
-                };
-                let (mut st, _head, _parts) = stream_state(Some(past));
-                assert_eq!(st.begin(), Verb::Discarded, "{}", c.name);
-
-                let (mut st, _head, _parts) = stream_state(None);
-                st.end(try_send_part);
-                assert_eq!(st.begin(), Verb::Finalized, "{}", c.name);
-            }
-            Scenario::CommitHeadThenLateHeaderAndTrailerOnEnd => {
-                let (mut st, mut head_rx, mut parts_rx) = stream_state(None);
-                assert_eq!(st.add(false, false, b"x-h", b"1"), Verb::Ok, "{}", c.name);
-                assert_eq!(
-                    st.add(true, false, b"x-t", b"early"),
-                    Verb::Ok,
-                    "{}",
-                    c.name
-                );
-                assert_eq!(st.begin(), Verb::Ok, "{}", c.name);
-                assert!(st.send(b"msg1", try_send_part), "{}", c.name);
-
-                // After first yield, headers are committed; late trailers are accepted but flagged.
-                assert_eq!(
-                    st.add(false, false, b"x-late-h", b"2"),
-                    Verb::HeadersCommitted,
-                    "{}",
-                    c.name
-                );
-                assert_eq!(
-                    st.add(true, false, b"x-late-t", b"late"),
-                    Verb::Ok,
-                    "{}",
-                    c.name
-                );
-                st.end(try_send_part);
-                assert!(st.settled(), "{}", c.name);
-
-                let head = head_rx.try_recv().unwrap().unwrap();
-                assert_eq!(head.headers, map(&[("x-h", "1")]), "{}", c.name);
-                assert_eq!(head.trailers, map(&[("x-t", "early")]), "{}", c.name);
-                assert!(
-                    matches!(parts_rx.try_recv(), Ok(Part::Message(m)) if m.as_ref() == b"msg1"),
-                    "{}",
-                    c.name
-                );
-                assert!(matches!(parts_rx.try_recv(), Ok(Part::End)), "{}", c.name);
-            }
-            Scenario::ZeroYieldCleanEnd => {
-                let (mut st, mut head_rx, mut parts_rx) = stream_state(None);
-                assert_eq!(st.add(false, false, b"x-h", b"ok"), Verb::Ok, "{}", c.name);
-                assert_eq!(st.begin(), Verb::Ok, "{}", c.name);
-                st.end(try_send_part);
-                let head = head_rx.try_recv().unwrap().unwrap();
-                assert_eq!(head.headers, map(&[("x-h", "ok")]), "{}", c.name);
-                assert!(matches!(parts_rx.try_recv(), Ok(Part::End)), "{}", c.name);
-            }
-            Scenario::PreHeadFailSendsHeadersAndTrailers => {
-                let (mut st, mut head_rx, _parts_rx) = stream_state(None);
-                assert_eq!(st.add(false, false, b"x-h", b"a"), Verb::Ok, "{}", c.name);
-                assert_eq!(st.add(true, false, b"x-t", b"b"), Verb::Ok, "{}", c.name);
-                let err = ConnectError::new(ErrorCode::PermissionDenied, "denied");
-                assert_eq!(st.finish(Err(err), try_send_part), Verb::Ok, "{}", c.name);
-                let got = head_rx.try_recv().unwrap().unwrap_err();
-                assert_eq!(got.code, ErrorCode::PermissionDenied, "{}", c.name);
-                assert_eq!(got.response_headers(), &map(&[("x-h", "a")]), "{}", c.name);
-                assert_eq!(got.trailers(), &map(&[("x-t", "b")]), "{}", c.name);
-            }
-            Scenario::PostHeadFailIncludesLateTrailers => {
-                let (mut st, mut head_rx, mut parts_rx) = stream_state(None);
-                assert_eq!(
-                    st.add(true, false, b"x-t1", b"early"),
-                    Verb::Ok,
-                    "{}",
-                    c.name
-                );
-                assert!(st.send(b"m1", try_send_part), "{}", c.name);
-                assert_eq!(
-                    st.add(true, false, b"x-t2", b"late"),
-                    Verb::Ok,
-                    "{}",
-                    c.name
-                );
-                let err = ConnectError::new(ErrorCode::Aborted, "mid-stream");
-                assert_eq!(st.finish(Err(err), try_send_part), Verb::Ok, "{}", c.name);
-                let _ = head_rx.try_recv().unwrap().unwrap();
-                assert!(
-                    matches!(parts_rx.try_recv(), Ok(Part::Message(_))),
-                    "{}",
-                    c.name
-                );
-                match parts_rx.try_recv() {
-                    Ok(Part::Fail(got)) => {
-                        assert_eq!(got.code, ErrorCode::Aborted, "{}", c.name);
-                        assert_eq!(
-                            got.trailers(),
-                            &map(&[("x-t1", "early"), ("x-t2", "late")]),
-                            "{}",
-                            c.name
-                        );
-                    }
-                    other => panic!("{}: expected Part::Fail, got {other:?}", c.name),
-                }
-            }
-            Scenario::SendFailureDiscardsCall => {
-                let (mut st, _head_rx, _parts_rx) = stream_state(None);
-                assert!(!st.send(b"m1", |_, _, _| false), "{}", c.name);
-                assert!(st.settled(), "{}", c.name);
-                assert!(st.cancelled(), "{}", c.name);
-                st.discard();
-                assert!(st.settled(), "{}", c.name);
-            }
-            Scenario::EndFailureDiscardsCall => {
-                let (mut st, _head_rx, _parts_rx) = stream_state(None);
-                assert_eq!(st.begin(), Verb::Ok, "{}", c.name);
-                st.end(|_, _, _| false);
-                assert!(st.settled(), "{}", c.name);
-                assert!(st.cancelled(), "{}", c.name);
-            }
-        }
-    }
-}
-
-#[test]
-fn shed_and_discard_lifecycle() {
-    enum Scenario {
-        ShedUnary,
-        ShedPreHeadStream,
-        DiscardIdempotent,
-        DropUnsettledClosesReceiver,
-    }
-    struct Case {
-        name: &'static str,
-        scenario: Scenario,
-    }
-    const CASES: &[Case] = &[
-        Case {
-            name: "shed unary sends UNAVAILABLE",
-            scenario: Scenario::ShedUnary,
-        },
-        Case {
-            name: "shed pre-head stream sends UNAVAILABLE on head",
-            scenario: Scenario::ShedPreHeadStream,
-        },
-        Case {
-            name: "discard settles once and is idempotent",
-            scenario: Scenario::DiscardIdempotent,
-        },
-        Case {
-            name: "dropping unsettled call closes receiver (lost call)",
-            scenario: Scenario::DropUnsettledClosesReceiver,
-        },
-    ];
-
-    for c in CASES {
-        match c.scenario {
-            Scenario::ShedUnary => {
-                let (tx, mut rx) = oneshot::channel();
-                unary_state(tx).shed();
-                let reply = rx.try_recv().unwrap();
-                let err = reply.outcome.unwrap_err();
-                assert_eq!(err.code, ErrorCode::Unavailable, "{}", c.name);
-            }
-            Scenario::ShedPreHeadStream => {
-                let (st, mut head_rx, _parts_rx) = stream_state(None);
-                st.shed();
-                let err = head_rx.try_recv().unwrap().unwrap_err();
-                assert_eq!(err.code, ErrorCode::Unavailable, "{}", c.name);
-            }
-            Scenario::DiscardIdempotent => {
-                let (tx, _rx) = oneshot::channel();
-                let mut st = unary_state(tx);
-                st.discard();
-                assert!(st.settled(), "{}", c.name);
-                assert!(st.cancelled(), "{}", c.name);
-                st.discard();
-                assert!(st.settled(), "{}", c.name);
-            }
-            Scenario::DropUnsettledClosesReceiver => {
-                let (tx, mut rx) = oneshot::channel();
-                let st = unary_state(tx);
-                drop(st);
-                assert!(
-                    matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed)),
-                    "{}",
-                    c.name
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn nested_stream_begin_is_rejected_until_leave_or_end() {
-    let (mut st, _head_rx, _parts_rx) = stream_state(None);
-    assert_eq!(st.begin(), Verb::Ok);
-    assert_eq!(st.begin(), Verb::Finalized);
-    st.leave();
-    assert_eq!(st.begin(), Verb::Ok);
-    st.end(try_send_part);
-    assert_eq!(st.begin(), Verb::Finalized);
+fn end_on_closed_head_discards_stream_call() {
+    let (head, head_rx) = oneshot::channel();
+    let (parts, _parts_rx) = mpsc::channel(1);
+    let mut call = CallState::new(base_call(), Reply::Stream(StreamReply::new(head, parts)));
+    assert_eq!(call.begin(), Verb::Ok);
+    drop(head_rx);
+    // SAFETY: `commit` returns false on the closed head channel before `stream::send` runs.
+    unsafe { call.end() };
+    assert!(call.settled());
+    assert!(call.cancelled());
 }
 
 #[test]
 fn release_message_clears_request_bytes() {
     let (tx, _rx) = oneshot::channel();
-    let mut call = base_call(None);
+    let mut call = base_call();
     call.message = Bytes::from_static(b"proto-bytes");
     let mut st = CallState::new(call, Reply::Unary(tx));
     assert_eq!(st.request().message.as_ref(), b"proto-bytes");

@@ -6,7 +6,9 @@ use http::Method;
 use http_body_util::BodyExt;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
 use serde_json::{Value, json};
-use tests::grpc::{Conn, Envelope, Fields, WATCH_PATH, Wire, envelope, envelopes, web_trailers};
+use tests::grpc::{
+    Conn, Envelope, Fields, WATCH_PATH, Wire, echo, envelope, envelopes, web_trailers,
+};
 use tests::{fixture, poll, server_log};
 
 use crate::harness::{Server, Spawn, exited, listen, plugin_error, signal, stop};
@@ -21,12 +23,6 @@ fn stream_worker() -> Server {
     Spawn::grpc(fixture("grpc/stream-worker.php"))
         .json_log()
         .spawn()
-}
-
-/// `EchoRequest { text }`, and `EchoResponse { text }` with the same bytes: field 1, length-delimited.
-fn echo(text: &str) -> Vec<u8> {
-    assert!(text.len() < 128, "the length must fit one varint byte");
-    [&[0x0a, text.len() as u8], text.as_bytes()].concat()
 }
 
 /// Sources: PROTOCOL-HTTP2 (a response is the headers, the length-prefixed messages and the trailers with `grpc-status`), PROTOCOL-WEB (the trailers are the last body frame, with the flag 0x80), the Connect protocol (a streaming response is HTTP 200 with enveloped messages; its last envelope has the flag 0x02 and holds the EndStreamResponse JSON, which has no `error` key on success) and proto3 JSON.
@@ -971,7 +967,7 @@ async fn a_passed_deadline_closes_the_call_when_the_client_does_not_read() {
     stop(srv).await;
 }
 
-/// Sources: the contract (`StreamingResponder::respond` throws WorkDiscardedException "without starting the generator" when the host closed the call first) and PROTOCOL-HTTP2 (`grpc-timeout: 200m` is 200 ms, status 4 is DEADLINE_EXCEEDED).
+/// `StreamingResponder::respond` must throw before the first generator instruction.
 #[tokio::test]
 async fn respond_on_a_closed_call_does_not_start_the_generator() {
     let srv = stream_worker();
@@ -987,14 +983,28 @@ async fn respond_on_a_closed_call_does_not_start_the_generator() {
         .unwrap();
 
     assert_eq!(got.grpc_status(), Some("4"), "{got:?}");
-    // The app logs this record after respond() threw.
     server_log::wait_app_record(&log, "late");
     assert_eq!(server_log::app_results(&log, "late"), [DISCARDED]);
+
+    // Drop the second request before the response head. This call has no deadline.
+    let body = envelope(&echo("reset-before-start"));
+    let ready = log.clone();
+    tokio::select! {
+        reply = conn.grpc(WATCH_PATH, &[], &body) => panic!("early reply: {reply:?}"),
+        record = tokio::task::spawn_blocking(move || server_log::wait_app_record(&ready, "before-reset")) => record.unwrap(),
+    };
+    // The reset closes one stream. The same HTTP/2 connection can start another.
+    let next = conn
+        .grpc(WATCH_PATH, &[], &envelope(&echo("empty")))
+        .await
+        .unwrap();
+    assert_eq!(next.grpc_status(), Some("0"), "{next:?}");
+    server_log::wait_app_record(&log, "reset-before-start");
     assert_eq!(
-        server_log::app_contexts(&log, "started"),
-        Vec::<String>::new(),
-        "the generator must not start"
+        server_log::app_results(&log, "reset-before-start"),
+        [DISCARDED]
     );
+    assert!(server_log::app_contexts(&log, "started").is_empty());
     stop(srv).await;
 }
 

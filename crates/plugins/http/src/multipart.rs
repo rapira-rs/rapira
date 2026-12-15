@@ -1380,7 +1380,7 @@ impl Uploads {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -1394,7 +1394,7 @@ pub(crate) mod tests {
         );
     }
 
-    pub(crate) fn field_uploads(limits: Limits) -> Arc<Uploads> {
+    fn field_uploads(limits: Limits) -> Arc<Uploads> {
         Arc::new(Uploads {
             limits,
             lock: Weak::new(),

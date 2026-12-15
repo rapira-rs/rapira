@@ -14,6 +14,9 @@ try {
         $target = $held[0]->getRequest()->target;
         parse_str(parse_url($target, PHP_URL_QUERY) ?: '', $q);
         $phase = $q['phase'] ?? '';
+        if ($phase === 'fill') {
+            $held[0]->writeBody('started', eos: false);
+        }
 
         while (count($held) < 128) {
             $next = $d->tryReceive();
@@ -32,13 +35,15 @@ try {
             }
         }
 
-        // Wait until request #129 is queued so non-blocking polls at cap 128 prove capacity gating.
-        $deadline = microtime(true) + 5.0;
-        while ($d->getInfo()->pendingCount() < 1 && microtime(true) < $deadline) {
+        $activeAtCap = $d->getInfo()->activeCount();
+        \Rapira\log('cancel-first');
+        $deadline = microtime(true) + 5;
+        while (!$held[0]->isCancelled() && microtime(true) < $deadline) {
             usleep(1_000);
         }
+        $activeAfterCancel = $d->getInfo()->activeCount();
 
-        $activeAtCap = $d->getInfo()->activeCount();
+        // The client leaves after two more requests enter the queue.
         $tryAtCap = $d->tryReceive() === null ? 'null' : 'unit';
 
         try {
@@ -62,20 +67,23 @@ try {
             $foreverAtCap = 'error:' . $e->getMessage();
         }
 
-        $first = array_shift($held);
-        $first->writeBody(json_encode([
+        unset($held[0]);
+        $extra = $d->receive(5_000_000);
+        $activeWithExtra = $d->getInfo()->activeCount();
+        $extra->writeBody('ok');
+        $activeAfterFinish = $d->getInfo()->activeCount();
+        $last = $d->receive(5_000_000);
+        $last->writeBody(json_encode([
             'activeAtCap' => $activeAtCap,
             'tryAtCap' => $tryAtCap,
             'zeroAtCap' => $zeroAtCap,
             'waitAtCap' => $waitAtCap,
             'foreverAtCap' => $foreverAtCap,
+            'activeAfterCancel' => $activeAfterCancel,
+            'activeWithExtra' => $activeWithExtra,
+            'activeAfterFinish' => $activeAfterFinish,
+            'activeWithLast' => $d->getInfo()->activeCount(),
         ]));
-
-        $activeAfterOne = $d->getInfo()->activeCount();
-        $extra = $d->tryReceive();
-        if ($extra !== null) {
-            $extra->writeBody("extra:after1={$activeAfterOne}:now=" . $d->getInfo()->activeCount());
-        }
 
         foreach ($held as $ex) {
             $ex->writeBody('ok');

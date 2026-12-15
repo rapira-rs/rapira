@@ -65,6 +65,14 @@ fn static_files_serve_over_the_wire() {
     assert!(head.contains("\r\naccept-ranges: bytes\r\n"), "{head}");
     assert!(text.ends_with("body{color:red}"), "{text}");
 
+    // A hit must return the file before the client sends the request body.
+    let mut client = Conn::open(srv.addr, T).unwrap();
+    client
+        .send(b"GET /app.css HTTP/1.1\r\nHost: e2e\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+        .unwrap();
+    assert_eq!(client.read_head(T).unwrap().status, 200);
+    assert_eq!(client.read_n(15, T).unwrap(), b"body{color:red}");
+
     let StatusBody { status: code, body } = http_get(srv.addr, "/nope", T).expect("GET /nope");
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
     assert!(body.starts_with(b"ok:"), "a miss must reach php");

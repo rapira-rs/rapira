@@ -251,11 +251,11 @@ const OUTCOME_CASES: &[OutcomeCase] = &[
         log: None,
     },
     OutcomeCase {
-        name: "response metadata rides the outcome",
+        name: "response metadata keeps both header values in order",
         steps: &[Step {
             message: "meta",
             want: Want::Reply {
-                headers: &[("x-h", "v"), ("x-b-bin", "AQI")],
+                headers: &[("x-h", "first"), ("x-h", "second"), ("x-b-bin", "AQI")],
                 trailers: &[("x-t", "w")],
                 message: "meta",
             },
