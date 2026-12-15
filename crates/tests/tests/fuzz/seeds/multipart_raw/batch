@@ -1,0 +1,11 @@
+multipart/form-data; boundary=split
+--split
+Content-Disposition: form-data; name="file"; filename="batch.bin"
+Content-Type: application/octet-stream
+
+payload before a second part
+--split
+Content-Disposition: form-data; name="note"
+
+last
+--split--

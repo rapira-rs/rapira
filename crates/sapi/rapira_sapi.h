@@ -292,9 +292,8 @@ rapira_prop_obj_or_null(zend_class_entry *ce, zend_object *obj,
 }
 // Binds create_object and the shared rapira_unit_obj handlers for a unit class.
 void rapira_unit_wire(zend_class_entry *ce);
-// Call after php_module_startup to register the POST reader and the activation
-// hook for buffered request bodies.
-void rapira_register_post_reader(void);
+// Call after php_module_startup and before the first worker starts.
+void rapira_install_request_hooks(void);
 
 #if PHP_VERSION_ID >= 80500
 // In-memory VFS hooks (rapira_vfs.c). They do nothing unless rapira_bundle

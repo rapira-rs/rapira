@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, HeaderValue, Method, header};
 use httpdate::HttpDate;
 use rapira_http_middleware::coding::{NegotiatedEncoding, compressible};
@@ -238,7 +238,8 @@ pub fn select(
         {
             return Selection::PreconditionFailed;
         }
-    } else if let (Some(since), Some(time)) = (date(header::IF_UNMODIFIED_SINCE), modified)
+    } else if let Some(time) = modified
+        && let Some(since) = date(header::IF_UNMODIFIED_SINCE)
         && time > since
     {
         return Selection::PreconditionFailed;
@@ -251,7 +252,8 @@ pub fn select(
         {
             return Selection::NotModified;
         }
-    } else if let (Some(since), Some(time)) = (date(header::IF_MODIFIED_SINCE), modified)
+    } else if let Some(time) = modified
+        && let Some(since) = date(header::IF_MODIFIED_SINCE)
         && time <= since
     {
         return Selection::NotModified;
@@ -400,8 +402,9 @@ async fn respond(
         return Ok(ShortResponse::full(head, Bytes::new()));
     }
     let mut stream = match file.body {
-        FileBody::Memory(bytes) => {
-            let mut body = bytes.slice(range.start as usize..range.end as usize);
+        FileBody::Memory(mut body) => {
+            body.truncate(range.end as usize);
+            body.advance(range.start as usize);
             if body.len() <= CHUNK {
                 return Ok(ShortResponse::full(head, body));
             }

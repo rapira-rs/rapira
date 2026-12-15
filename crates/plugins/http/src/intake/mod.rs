@@ -12,7 +12,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{Extensions, HeaderMap, Request as HttpRequest, StatusCode, Version};
-use http_body::Body;
+use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use rapira_http_middleware::{MiddlewareChain, Peer, RequestCtx, ShortCircuit};
@@ -322,6 +322,23 @@ fn finish_multipart(mp: Box<MultipartBody>, total: usize) -> ReadBody {
     }
 }
 
+fn frame_data(
+    frame: Result<Frame<Bytes>, hyper::Error>,
+    total: &mut usize,
+    max_body_size: usize,
+) -> Result<Bytes, StatusCode> {
+    // PHP has no request trailer API.
+    let data = frame
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .into_data()
+        .unwrap_or_default();
+    *total = total.saturating_add(data.len());
+    if *total > max_body_size {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(data)
+}
+
 async fn read_request_body(
     mut body: Incoming,
     mut mode: BodyMode<'_>,
@@ -335,17 +352,9 @@ async fn read_request_body(
         Ok(next) => next,
         Err(()) => return Err(StatusCode::REQUEST_TIMEOUT),
     } {
-        let frame = frame_res.map_err(|_| StatusCode::BAD_REQUEST)?;
-        let Ok(data) = frame.into_data() else {
-            // Request trailers are ignored (PHP has no request trailer API).
-            continue;
-        };
+        let data = frame_data(frame_res, &mut total, max_body_size)?;
         if data.is_empty() {
             continue;
-        }
-        total = total.saturating_add(data.len());
-        if total > max_body_size {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         match &mut mode {
             BodyMode::Raw {
@@ -391,6 +400,25 @@ async fn read_request_body(
                 size_hint,
                 parser,
             } => {
+                // Stop at eight frames or when the batch reaches 128 KiB.
+                // Yield once for a pending frame before starting the write.
+                let mut last = body.is_end_stream();
+                let start = total - data.len();
+                let mut batch = Vec::new();
+                while !last && total - start < 128 << 10 && batch.len() < 7 {
+                    let next = tokio::select! {
+                        biased;
+                        frame = body.frame() => frame,
+                        _ = tokio::task::yield_now() => break,
+                    };
+                    let Some(frame) = next else {
+                        last = true;
+                        break;
+                    };
+                    let part = frame_data(frame, &mut total, max_body_size);
+                    last = part.is_err() || body.is_end_stream();
+                    batch.push(part);
+                }
                 let mut current = match parser.0.take() {
                     Some(current) => current,
                     None => Box::new(multipart::Parser::new(
@@ -399,9 +427,8 @@ async fn read_request_body(
                         *size_hint,
                     )),
                 };
-                let last = body.is_end_stream();
                 let step = tokio::task::spawn_blocking(move || {
-                    current.feed(&data)?;
+                    current.feed_batch(&data, batch)?;
                     if last {
                         current
                             .finish()

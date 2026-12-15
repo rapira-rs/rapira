@@ -198,6 +198,9 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 b"bytes=0001-0002" | b"bytes=, 1-2,," => {
                     assert!(matches!(&get, Selection::Partial(r) if *r == (1..3)))
                 }
+                b"bytes=1-3" => {
+                    assert!(matches!(&get, Selection::Partial(r) if *r == (1..4)))
+                }
                 b"bytes=0002-18446744073709551616" => {
                     assert!(matches!(&get, Selection::Partial(r) if *r == (2..size)))
                 }
@@ -212,6 +215,13 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 _ => {}
             }
         }
+    }
+    // Without a modification time, neither date condition can select a status.
+    if modified.is_none()
+        && !headers.contains_key(header::IF_MATCH)
+        && !headers.contains_key(header::IF_NONE_MATCH)
+    {
+        assert!(matches!(head, Selection::Full));
     }
     if modified.is_some()
         && !headers.contains_key(header::IF_MATCH)

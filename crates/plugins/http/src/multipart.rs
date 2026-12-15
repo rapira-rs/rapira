@@ -15,6 +15,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use bytes::Bytes;
 use http::StatusCode;
 use memchr::{memchr, memchr2, memchr3, memmem};
 
@@ -670,6 +671,19 @@ impl Parser {
                 files: Vec::new(),
             },
         }
+    }
+
+    /// Keep a transport error after all preceding data. The parser can reject that data first.
+    pub fn feed_batch(
+        &mut self,
+        first: &[u8],
+        frames: Vec<Result<Bytes, StatusCode>>,
+    ) -> Result<(), StatusCode> {
+        self.feed(first)?;
+        for frame in frames {
+            self.feed(&frame?)?;
+        }
+        Ok(())
     }
 
     /// Takes the next bytes of the body. After an error the parser takes no more bytes.

@@ -784,6 +784,30 @@ fn queued_uploads_leave_the_body_budget_free() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn multipart_field_limit_precedes_a_later_chunk_error() -> anyhow::Result<()> {
+    let srv = Spawn::http(Mode::Dispatcher, fixture("dispatcher/multipart-worker.php"))
+        .http_extra("[http.uploads]\ndir = \"uploads\"\nmax_field_size_kb = 1")
+        .spawn();
+    let field = Part {
+        headers: "content-disposition: form-data; name=\"x\"",
+        content: &"x".repeat(1025),
+    };
+    let body = multipart("/", &[field]).into_body();
+    let mut request = format!(
+        "POST / HTTP/1.1\r\nHost: e2e\r\nTransfer-Encoding: chunked\r\n\
+         Content-Type: multipart/form-data; boundary={BOUNDARY}\r\n\r\n{:x}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    request.extend(body);
+    request.extend_from_slice(b"\r\nzz\r\n");
+    let mut conn = crate::harness::Conn::open(srv.addr, READ)?;
+    conn.send(&request)?;
+    assert_eq!(conn.read_head(READ)?.status, 413);
+    Ok(())
+}
+
 /// The parse outcomes that the client sees: a file part between two fields keeps document order, an empty filename makes a file part, a file part of 300 KiB reaches PHP complete, an empty name is a 400, and a field over the limit after a file part is a 413.
 /// Part header names keep the case that the client sent, and the values of one name keep their line order (contract FormField and UploadedFile `$headers`).
 /// No spool file outlives its request, also when a later part rejects the body after a file part was spooled.

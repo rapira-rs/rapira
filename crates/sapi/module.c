@@ -106,16 +106,15 @@ PHP_FUNCTION(rapira_finish_request) {
     RETURN_TRUE;
 }
 
-// ext/filter frees its cached raw input only in RSHUTDOWN (filter.c:190-196).
-// PECL imap frees its error and alert stacks only in RSHUTDOWN. Without the
-// RSHUTDOWN and RINIT calls per unit, a resident worker leaks, and unit N reads
-// the errors of unit N-1.
-static const char *RELOAD_MODULES[] = {"filter", "imap", NULL};
+// RSHUTDOWN clears the raw input in filter and the error and alert stacks in
+// imap. The main thread sets these pointers after MINIT and joins all workers
+// before MSHUTDOWN.
+static const zend_module_entry *worker_modules[2];
 
 static void rapira_modules_request(bool startup) {
-    zend_module_entry *module = NULL;
-    for (const char **name = RELOAD_MODULES; *name; name++) {
-        module = zend_hash_str_find_ptr(&module_registry, *name, strlen(*name));
+    for (size_t i = 0; i < sizeof(worker_modules) / sizeof(worker_modules[0]);
+         i++) {
+        const zend_module_entry *module = worker_modules[i];
         if (!module) {
             continue;
         }
@@ -897,6 +896,8 @@ void rapira_process_shutdown(void) {
     }
     php_module_shutdown();
     rapira_orig_error_cb = NULL;
+    worker_modules[0] = NULL;
+    worker_modules[1] = NULL;
     sapi_shutdown();
     tsrm_shutdown();
 }
@@ -1350,11 +1351,12 @@ static int rapira_activate(void) {
     return SUCCESS;
 }
 
-// Registers the activation hook, the php:// wrapper, and the POST reader hooks
-// (default_post_reader on PHP < 8.7; pre_request_init and read_post on
-// PHP >= 8.7) after php_module_startup().
-void rapira_register_post_reader(void) {
+void rapira_install_request_hooks(void) {
     if (!rapira_cli_mode) {
+        worker_modules[0] =
+            zend_hash_str_find_ptr(&module_registry, ZEND_STRL("filter"));
+        worker_modules[1] =
+            zend_hash_str_find_ptr(&module_registry, ZEND_STRL("imap"));
 #if PHP_VERSION_ID < 80700
         // https://github.com/php/php-src/blob/php-8.6.0/main/php_content_types.c#L39-L46
         sapi_register_default_post_reader(rapira_default_post_reader);

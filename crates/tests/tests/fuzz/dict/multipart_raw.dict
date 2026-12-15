@@ -23,3 +23,6 @@
 "; note=\"a;b\""
 "(a; b)"
 "; (copy) NOTE=x"
+"--split\x0a"
+"filename=\x22batch.bin\x22"
+"--B\x0a--B--\x0a"
