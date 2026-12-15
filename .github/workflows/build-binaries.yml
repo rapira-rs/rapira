@@ -34,6 +34,10 @@ on:
                 description: "Move the upload_to tag to the built commit and drop assets of older builds. The caller passes a commit sha as ref."
                 type: boolean
                 default: false
+            pgo:
+                description: "PGO profile policy for supported Linux targets: required, auto, or off"
+                type: string
+                default: "auto"
     workflow_dispatch:
         inputs:
             ref:
@@ -76,6 +80,11 @@ on:
                 description: "Build macOS aarch64 dynamic tarballs"
                 type: boolean
                 default: true
+            pgo:
+                description: "PGO profile policy for supported Linux targets"
+                type: choice
+                options: [auto, required, off]
+                default: auto
 
 permissions:
     contents: read
@@ -229,17 +238,58 @@ jobs:
                   prefix-key: rel-gcc16
                   cache-on-failure: true
 
+            - name: Resolve PGO profile (linux-x86_64)
+              id: pgo
+              if: runner.os == 'Linux' && runner.arch == 'X64' && inputs.pgo != 'off'
+              shell: bash
+              env:
+                  PGO_MODE: ${{ inputs.pgo }}
+              run: |
+                  set -euo pipefail
+                  if [ ! -f .github/fetch-pgo.py ]; then
+                    if [ "$PGO_MODE" = "required" ]; then
+                      echo "::error::.github/fetch-pgo.py is missing from ref"
+                      exit 1
+                    fi
+                    echo "::warning::.github/fetch-pgo.py is missing from ref; falling back to non-PGO build"
+                    exit 0
+                  fi
+                  python3 .github/fetch-pgo.py \
+                    --mode "$PGO_MODE" \
+                    --target x86_64-unknown-linux-gnu \
+                    --out-root "$RUNNER_TEMP/pgo" \
+                    --github-output "$GITHUB_OUTPUT"
+
             - name: Build rapira
-              run: cargo build --release --locked --bin rapira
+              shell: bash
+              env:
+                  PGO_ENABLED: ${{ steps.pgo.outputs.enabled }}
+                  PGO_PROFDATA: ${{ steps.pgo.outputs.profdata }}
+              run: |
+                  set -euo pipefail
+                  if [ "$PGO_ENABLED" = "true" ]; then
+                    export RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_PROFDATA -Cllvm-args=-disable-vp"
+                    cargo build --release --locked --bin rapira --target x86_64-unknown-linux-gnu
+                    mkdir -p target/release
+                    cp target/x86_64-unknown-linux-gnu/release/rapira target/release/rapira
+                  else
+                    cargo build --release --locked --bin rapira
+                  fi
 
             - name: Assemble layout
               shell: bash
+              env:
+                  PGO_PROVENANCE: ${{ steps.pgo.outputs.provenance }}
               run: |
                   set -euo pipefail
                   ROOT="dist/$STEM"; mkdir -p "$ROOT/bin" "$ROOT/lib/rapira" "$ROOT/share/php"
                   cp target/release/rapira "$ROOT/bin/rapira"
                   cp README.md LICENSE "$ROOT/"
                   echo "$PHP_FULL" > "$ROOT/share/php/PHP_VERSION.txt"
+                  if [ -n "${PGO_PROVENANCE:-}" ] && [ -f "$PGO_PROVENANCE" ]; then
+                    mkdir -p "$ROOT/share/rapira"
+                    cp "$PGO_PROVENANCE" "$ROOT/share/rapira/pgo.json"
+                  fi
                   if [ "${PHP_FULL%.*}" = "8.4" ]; then
                     EXT_DIR=$("$PHP_PREFIX/bin/php-config" --extension-dir)
                     cp "$EXT_DIR/opcache.so" "$ROOT/lib/rapira/"
@@ -415,11 +465,48 @@ jobs:
                   prefix-key: static-gcc16-${{ matrix.php_branch }}
                   cache-on-failure: true
 
+            - name: Resolve PGO profile (linux-x86_64)
+              id: pgo
+              if: runner.os == 'Linux' && runner.arch == 'X64' && inputs.pgo != 'off'
+              shell: bash
+              env:
+                  PGO_MODE: ${{ inputs.pgo }}
+              run: |
+                  set -euo pipefail
+                  if [ ! -f .github/fetch-pgo.py ]; then
+                    if [ "$PGO_MODE" = "required" ]; then
+                      echo "::error::.github/fetch-pgo.py is missing from ref"
+                      exit 1
+                    fi
+                    echo "::warning::.github/fetch-pgo.py is missing from ref; falling back to non-PGO build"
+                    exit 0
+                  fi
+                  python3 .github/fetch-pgo.py \
+                    --mode "$PGO_MODE" \
+                    --target x86_64-unknown-linux-gnu \
+                    --out-root "$RUNNER_TEMP/pgo" \
+                    --github-output "$GITHUB_OUTPUT"
+
             - name: Build static rapira
-              run: cargo build --release --locked --bin rapira
+              shell: bash
+              env:
+                  PGO_ENABLED: ${{ steps.pgo.outputs.enabled }}
+                  PGO_PROFDATA: ${{ steps.pgo.outputs.profdata }}
+              run: |
+                  set -euo pipefail
+                  if [ "$PGO_ENABLED" = "true" ]; then
+                    export RUSTFLAGS="$RUSTFLAGS -Cprofile-use=$PGO_PROFDATA -Cllvm-args=-disable-vp"
+                    cargo build --release --locked --bin rapira --target x86_64-unknown-linux-gnu
+                    mkdir -p target/release
+                    cp target/x86_64-unknown-linux-gnu/release/rapira target/release/rapira
+                  else
+                    cargo build --release --locked --bin rapira
+                  fi
 
             - name: Assemble and verify static binary
               shell: bash
+              env:
+                  PGO_PROVENANCE: ${{ steps.pgo.outputs.provenance }}
               run: |
                   set -euo pipefail
                   ROOT="dist/$STEM"; mkdir -p "$ROOT/bin" "$ROOT/share/php"
@@ -427,6 +514,10 @@ jobs:
                   cp README.md LICENSE "$ROOT/"
                   cat "$PHP_PREFIX/share/licenses/PHP_LICENSES.txt" "$STATIC_PREFIX/share/licenses/THIRD_PARTY_LICENSES.txt" > "$ROOT/THIRD_PARTY_LICENSES.txt"
                   echo "$PHP_FULL" > "$ROOT/share/php/PHP_VERSION.txt"
+                  if [ -n "${PGO_PROVENANCE:-}" ] && [ -f "$PGO_PROVENANCE" ]; then
+                    mkdir -p "$ROOT/share/rapira"
+                    cp "$PGO_PROVENANCE" "$ROOT/share/rapira/pgo.json"
+                  fi
                   strip --strip-unneeded "$ROOT/bin/rapira"
                   arch=$(uname -m)
                   api=$("$PHP_PREFIX/bin/php" -n -i | awk '/^PHP Extension =>/{print $NF}')
