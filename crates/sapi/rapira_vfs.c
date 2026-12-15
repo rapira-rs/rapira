@@ -617,11 +617,13 @@ static const char *rapira_glob_lookup_path(const char *path,
             continue;
         }
         // The suffix can already be in expanded. Join it in the other buffer.
-        len = strlcat(resolved, rest, sizeof(resolved));
-        if (len >= sizeof(resolved)) {
+        size_t resolved_len = strlen(resolved);
+        size_t rest_len = strlen(rest);
+        if (rest_len >= sizeof(resolved) - resolved_len) {
             return NULL;
         }
-        memcpy(expanded, resolved, len + 1);
+        memcpy(resolved + resolved_len, rest, rest_len + 1);
+        memcpy(expanded, resolved, resolved_len + rest_len + 1);
         path = expanded;
     }
 }
