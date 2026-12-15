@@ -154,7 +154,7 @@ unsafe fn build_file(keys: &HeaderKeys, dst: *mut zval, body: &MultipartBody, f:
         zend::slot_stringl(o, client_filename_slot, body.file_client_filename(f));
         zend::slot_str_or_null(o, client_media_type_slot, body.file_client_media_type(f));
         zend::slot_init(o, headers_slot, &headers);
-        zend::slot_stringl(o, tmp_path_slot, f.file.path.as_os_str().as_bytes());
+        zend::slot_stringl(o, tmp_path_slot, f.file.path().as_os_str().as_bytes());
         zend::slot_long(o, size_slot, f.size as i64);
     }
 }

@@ -50,7 +50,9 @@ struct ServeArgs {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let result = run();
+    rapira_sapi::exit::cleanup();
+    match result {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
             eprintln!("Error: {err:?}");

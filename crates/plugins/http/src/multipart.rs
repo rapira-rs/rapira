@@ -2,32 +2,48 @@
 
 use anyhow::Context as _;
 use std::borrow::Cow;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, ErrorKind, Write};
 use std::ops::Range;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use http::StatusCode;
 use memchr::memmem;
 
-/// `unlink` is the only remover. seal calls it at finalize, and Drop removes a file that a bailout after a fatal error or a timeout leaves behind.
+/// The exchange removes the upload at finalization. Drop also covers a PHP bailout.
 pub struct SpooledFile {
-    pub path: PathBuf,
-    /// The first `unlink` sets it, so a reused file name is never removed twice.
-    unlinked: bool,
+    path: CString,
+    /// The upload can outlive the listener. Release the directory after unlink.
+    uploads: Option<Arc<Uploads>>,
 }
 
 impl SpooledFile {
+    pub fn path(&self) -> &Path {
+        Path::new(OsStr::from_bytes(self.path.as_bytes()))
+    }
+
     /// Removes the file once; a later call and the Drop do nothing.
     pub fn unlink(&mut self) {
-        if std::mem::replace(&mut self.unlinked, true) {
+        let Some(uploads) = self.uploads.take() else {
             return;
-        }
-        if let Err(e) = std::fs::remove_file(&self.path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::warn!(target: "rapira", "removing spool file {}: {e}", self.path.display());
+        };
+        let Some(dir) = uploads.lock.upgrade() else {
+            return;
+        };
+        let name = dir.relative_name(&self.path);
+        // SAFETY: The locked directory and the generated relative name stay live for unlinkat.
+        if unsafe { libc::unlinkat(dir.file.as_raw_fd(), name.as_ptr(), 0) } == -1 {
+            let e = io::Error::last_os_error();
+            if e.kind() != ErrorKind::NotFound {
+                tracing::warn!(target: "rapira", "removing spool file {}: {e}", self.path().display());
+            }
         }
     }
 }
@@ -188,70 +204,305 @@ pub struct Limits {
     pub max_part_headers: usize,
 }
 
-pub(crate) struct SpoolDir {
-    dir: PathBuf,
-    _lock: File,
+/// The parser and each upload keep the process directory until the last unlink.
+pub struct Uploads {
+    limits: Limits,
+    lock: Weak<LockedDir>,
     _cleanup: rapira_sapi::exit::CleanupGuard,
 }
 
-impl SpoolDir {
-    /// Removes stale directories and sets `limits.dir` to the new process spool directory.
-    pub(crate) fn prepare(limits: &mut Limits) -> anyhow::Result<Self> {
+impl Uploads {
+    pub fn prepare(limits: Limits) -> anyhow::Result<Arc<Self>> {
         let base = &limits.dir;
         fs::create_dir_all(base)
             .with_context(|| format!("creating http.uploads.dir {}", base.display()))?;
         sweep_spool_dirs(base);
         // Containers can share this directory and have the same PID.
         let name = format!("rapira-spool-{}", std::process::id());
-        let mut dir = base.join(&name);
-        let mut suffix = 0;
-        loop {
+        for suffix in 0..=u32::MAX {
+            let dir = if suffix == 0 {
+                base.join(&name)
+            } else {
+                base.join(format!("{name}-{suffix}"))
+            };
             match fs::DirBuilder::new().mode(0o700).create(&dir) {
-                Ok(()) => break,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    suffix += 1;
-                    dir = base.join(format!("{name}-{suffix}"));
-                }
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e) => {
                     return Err(e).with_context(|| format!("creating spool dir {}", dir.display()));
                 }
             }
+            // A peer can sweep this name between mkdir and open.
+            let Some(lock) = lock_directory(&dir)
+                .with_context(|| format!("locking spool dir {}", dir.display()))?
+            else {
+                continue;
+            };
+            let spool = Arc::new(lock);
+            let lock = Arc::downgrade(&spool);
+            // Both paths remove the directory under the exit lock. A forced
+            // exit waits for removal if normal cleanup has started.
+            return Ok(Arc::new(Self {
+                limits,
+                lock,
+                _cleanup: rapira_sapi::exit::register(move || {
+                    if let Err(e) = spool.remove() {
+                        tracing::warn!(
+                            target: "rapira",
+                            "removing spool dir {}: {e}",
+                            spool.path.display()
+                        );
+                    }
+                }),
+            }));
         }
-        // Keep the lock until the last cleanup. A sweep in another PID namespace cannot rely on kill(pid, 0).
-        let lock = File::open(&dir)?;
-        lock.try_lock_shared()
-            .with_context(|| format!("locking spool dir {}", dir.display()))?;
-        anyhow::ensure!(
-            same_directory(&lock, &dir),
-            "spool dir {} changed during startup",
-            dir.display()
-        );
-        limits.dir.clone_from(&dir);
-        let cleanup_dir = dir.clone();
-        let cleanup = rapira_sapi::exit::register(move || {
-            let _ = std::fs::remove_dir_all(&cleanup_dir);
-        });
-        Ok(Self {
-            dir,
-            _lock: lock,
-            _cleanup: cleanup,
-        })
+        anyhow::bail!("no free spool directory under {}", base.display())
     }
 }
 
-impl Drop for SpoolDir {
+/// Stop issuing names when cleanup starts.
+const CLOSED: u64 = 1 << 63;
+
+struct LockedDir {
+    path: PathBuf,
+    file: File,
+    dev: u64,
+    ino: u64,
+    next: AtomicU64,
+}
+
+impl LockedDir {
+    fn relative_name<'a>(&self, path: &'a CStr) -> &'a CStr {
+        &path[self.path.as_os_str().len() + 1..]
+    }
+
+    fn reserve(&self) -> io::Result<u64> {
+        // Publish the parser's directory reference before cleanup counts it.
+        let n = self.next.fetch_add(1, Ordering::Release);
+        if n >= CLOSED || !self.matches()? {
+            return Err(io::Error::other("spool directory changed"));
+        }
+        Ok(n)
+    }
+
+    fn remove(self: &Arc<Self>) -> io::Result<()> {
+        self.next.fetch_or(CLOSED, Ordering::Acquire);
+        // Each parser with a reservation can still add one directory and one file.
+        let retries = 2 * (Arc::strong_count(self) - 1);
+        self.remove_with_retries(retries)
+    }
+
+    fn remove_with_retries(&self, mut retries: usize) -> io::Result<()> {
+        loop {
+            match clear_dir(&self.file) {
+                Ok(()) => {}
+                Err(e) if is_dir_not_empty(&e) && retries > 0 => {
+                    retries -= 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if !self.matches()? {
+                return Ok(());
+            }
+            match fs::remove_dir(&self.path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    if matches!(self.matches(), Ok(false)) {
+                        return Ok(());
+                    }
+                    if is_dir_not_empty(&e) && retries > 0 {
+                        retries -= 1;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn matches(&self) -> io::Result<bool> {
+        let entry = match fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        Ok(entry.is_dir() && self.ino == entry.ino() && self.dev == entry.dev())
+    }
+}
+
+struct DirStream {
+    raw: NonNull<libc::DIR>,
+    fd: RawFd,
+}
+
+impl DirStream {
+    fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+        let raw_fd = fd.as_raw_fd();
+        // SAFETY: raw_fd is an open directory descriptor; fdopendir takes ownership on non-null return.
+        let raw = unsafe { libc::fdopendir(raw_fd) };
+        let Some(raw) = NonNull::new(raw) else {
+            return Err(io::Error::last_os_error());
+        };
+        // Transfer descriptor ownership to libc::closedir.
+        let _ = fd.into_raw_fd();
+        Ok(Self { raw, fd: raw_fd })
+    }
+
+    fn open_dup(file: &File) -> io::Result<Self> {
+        let dup: OwnedFd = file.try_clone()?.into();
+        let stream = Self::from_fd(dup)?;
+        // Reset the shared directory offset so retries read every entry.
+        // SAFETY: stream.raw is an open DIR stream owned by stream.
+        unsafe { libc::rewinddir(stream.raw.as_ptr()) };
+        Ok(stream)
+    }
+
+    fn open_child(parent_fd: RawFd, name: &CStr) -> io::Result<Self> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        loop {
+            // SAFETY: parent_fd is open and name is a NUL-terminated entry name.
+            let fd = unsafe { libc::openat(parent_fd, name.as_ptr(), flags) };
+            if fd != -1 {
+                // SAFETY: A successful openat returns a new owned descriptor.
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                return Self::from_fd(owned);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+impl Drop for DirStream {
     fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.dir) {
-            tracing::warn!(target: "rapira", "removing spool dir {}: {e}", self.dir.display());
+        // SAFETY: self.raw is a live DIR stream owned by this guard.
+        unsafe {
+            libc::closedir(self.raw.as_ptr());
         }
     }
 }
 
-fn same_directory(lock: &File, path: &Path) -> bool {
-    let (Ok(open), Ok(entry)) = (lock.metadata(), fs::symlink_metadata(path)) else {
-        return false;
+fn is_dir_not_empty(err: &io::Error) -> bool {
+    // POSIX allows either ENOTEMPTY or EEXIST when removing a non-empty directory.
+    matches!(
+        err.kind(),
+        ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists
+    )
+}
+
+fn clear_errno() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: __errno_location returns the calling thread's errno pointer.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(target_os = "macos")]
+    // SAFETY: __error returns the calling thread's errno pointer.
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+fn clear_dir(file: &File) -> io::Result<()> {
+    let mut stream = DirStream::open_dup(file)?;
+    clear_dir_stream(&mut stream)
+}
+
+fn clear_dir_stream(stream: &mut DirStream) -> io::Result<()> {
+    loop {
+        clear_errno();
+        // SAFETY: stream.raw is a live DIR stream accessed exclusively through &mut self.
+        let entry = unsafe { libc::readdir(stream.raw.as_ptr()) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(0) | None => Ok(()),
+                Some(_) => Err(err),
+            };
+        }
+        // SAFETY: readdir returned a valid dirent whose d_name is NUL-terminated.
+        // Project through raw pointers because the kernel allocation can be shorter than size_of::<libc::dirent>().
+        let name = unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast()) };
+        // SAFETY: entry is a valid dirent returned by readdir.
+        let d_type = unsafe { (*entry).d_type };
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        remove_child(stream.fd, name, d_type)?;
+    }
+}
+
+fn remove_child(parent_fd: RawFd, name: &CStr, d_type: u8) -> io::Result<()> {
+    if d_type == libc::DT_DIR || d_type == libc::DT_UNKNOWN {
+        return remove_child_dir(parent_fd, name);
+    }
+    match unlinkat_entry(parent_fd, name, 0) {
+        Ok(()) => Ok(()),
+        // Linux returns EISDIR and macOS returns EPERM when unlinking a directory without AT_REMOVEDIR.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EISDIR | libc::EPERM)) => {
+            remove_child_dir(parent_fd, name)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_child_dir(parent_fd: RawFd, name: &CStr) -> io::Result<()> {
+    let mut child = match DirStream::open_child(parent_fd, name) {
+        Ok(child) => child,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotADirectory || e.raw_os_error() == Some(libc::ELOOP) => {
+            return unlinkat_entry(parent_fd, name, 0);
+        }
+        Err(e) => return Err(e),
     };
-    entry.is_dir() && open.ino() == entry.ino() && open.dev() == entry.dev()
+    clear_dir_stream(&mut child)?;
+    drop(child);
+    unlinkat_entry(parent_fd, name, libc::AT_REMOVEDIR)
+}
+
+fn unlinkat_entry(parent_fd: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: parent_fd is open and name is a NUL-terminated entry name.
+    if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), flags) } == -1 {
+        let err = io::Error::last_os_error();
+        if err.kind() != ErrorKind::NotFound {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn lock_directory(path: &Path) -> io::Result<Option<LockedDir>> {
+    let file = match File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Err(e)
+            if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Ok(None);
+        }
+        result => result?,
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(e)) => return Err(e),
+    }
+    let metadata = file.metadata()?;
+    let lock = LockedDir {
+        path: path.to_owned(),
+        file,
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        next: AtomicU64::new(0),
+    };
+    Ok(lock.matches()?.then_some(lock))
 }
 
 fn spool_dir_reclaimable(name: &str) -> bool {
@@ -287,13 +538,12 @@ fn sweep_spool_dirs(base: &Path) {
             continue;
         }
         let path = entry.path();
-        let Ok(lock) = File::open(&path) else {
-            continue;
+        let result = match lock_directory(&path) {
+            Ok(Some(lock)) => lock.remove_with_retries(0),
+            Ok(None) => continue,
+            Err(e) => Err(e),
         };
-        if lock.try_lock().is_ok()
-            && same_directory(&lock, &path)
-            && let Err(e) = fs::remove_dir_all(&path)
-        {
+        if let Err(e) = result {
             tracing::warn!(target: "rapira", "sweeping spool dir {}: {e}", path.display());
         }
     }
@@ -406,26 +656,22 @@ enum State {
     Done,
 }
 
-struct FileSink {
-    file: UploadedFile,
-    out: std::fs::File,
-}
-
-/// The target of the content bytes. Heavy variants are boxed to keep `Sink` small (16 bytes).
+/// The target of the content bytes.
 enum Sink {
     /// The preamble, or no open part.
     None,
     /// The part has this error. The parser reports it at the delimiter line that ends the part.
     Skip(StatusCode),
-    /// Index of the in-progress `FormField` already pushed into `Parser::fields`.
-    Field(usize),
-    File(Box<FileSink>),
+    /// Append to the last field in the body.
+    Field,
+    /// The last upload in the body owns the path.
+    File(File),
 }
 
 /// Parses a body while the transport delivers it. `feed` takes the body bytes in order, in pieces of any size, and `finish` ends the body. A file part goes to its spool file piece by piece, so the parser never holds the body.
 /// https://www.rfc-editor.org/rfc/rfc7578
 pub struct Parser {
-    limits: Limits,
+    uploads: Arc<Uploads>,
     /// Finds `--boundary`.
     finder: memmem::Finder<'static>,
     state: State,
@@ -436,38 +682,35 @@ pub struct Parser {
     head: Vec<u8>,
     /// The start of the current line in `head`.
     line: usize,
-    /// The opening delimiter line is complete.
-    opened: bool,
-    arena: Arena,
-    fields: Vec<FormField>,
-    files: Vec<UploadedFile>,
+    body: MultipartBody,
 }
 
 impl Parser {
-    pub fn new(boundary: &[u8], limits: Limits, size_hint: Option<usize>) -> Self {
+    pub fn new(boundary: &[u8], uploads: Arc<Uploads>, size_hint: Option<usize>) -> Self {
         let delimiter = [b"--".as_slice(), boundary].concat();
         // Pre-reserve only for medium form bodies (<= 64 KiB); larger bodies are often spooled files where arena.bytes stays tiny.
         let (bytes_cap, part_cap) = match size_hint {
-            Some(n) if n <= (64 << 10) => (n, (n / 64).min(limits.max_parts).min(256)),
+            Some(n) if n <= (64 << 10) => (n, (n / 64).min(uploads.limits.max_parts).min(256)),
             _ => (0, 0),
         };
         Self {
-            limits,
-            finder: memmem::Finder::new(&delimiter).into_owned(),
+            uploads,
+            finder: memmem::FinderBuilder::new().build_forward_owned(delimiter),
             // The body starts at a line start.
             state: State::LineStart(0),
             sink: Sink::None,
             held: Vec::new(),
             head: Vec::new(),
             line: 0,
-            opened: false,
-            arena: Arena {
-                bytes: Vec::with_capacity(bytes_cap),
-                headers: Vec::with_capacity(part_cap),
-                header_values: Vec::with_capacity(part_cap),
+            body: MultipartBody {
+                arena: Arena {
+                    bytes: Vec::with_capacity(bytes_cap),
+                    headers: Vec::with_capacity(part_cap),
+                    header_values: Vec::with_capacity(part_cap),
+                },
+                fields: Vec::with_capacity(part_cap),
+                files: Vec::new(),
             },
-            fields: Vec::with_capacity(part_cap),
-            files: Vec::new(),
         }
     }
 
@@ -496,80 +739,42 @@ impl Parser {
             }
             _ => return Err(StatusCode::BAD_REQUEST),
         }
-        Ok(MultipartBody {
-            arena: self.arena,
-            fields: self.fields,
-            files: self.files,
-        })
+        Ok(self.body)
     }
 
     /// Takes header lines up to the empty line, CRLF or bare LF. A line starts at the part start or after a LF, as in httparse. A delimiter line before the empty line ends a part that has no header/body separator.
     fn headers<'b>(&mut self, bytes: &'b [u8]) -> Result<&'b [u8], StatusCode> {
-        if self.head.is_empty() {
-            let mut from = 0;
-            while let Some(lf) = memchr::memchr(b'\n', &bytes[from..]) {
-                let end = from + lf + 1;
-                if end > MAX_PART_HEADER_BYTES {
-                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
-                }
-                let line = &bytes[from..end];
-                if matches!(line, b"\n" | b"\r\n") {
-                    open_part(
-                        &mut self.sink,
-                        &mut self.arena,
-                        &mut self.fields,
-                        &self.limits,
-                        self.files.len(),
-                        &bytes[..end],
-                    );
-                    // The content starts at a line start.
-                    self.state = State::LineStart(0);
-                    return Ok(&bytes[end..]);
-                }
-                if self.is_delimiter_line(line) {
-                    return Err(StatusCode::BAD_REQUEST);
-                }
-                from = end;
-            }
-            if bytes.len() > MAX_PART_HEADER_BYTES {
+        let remaining = MAX_PART_HEADER_BYTES - self.head.len();
+        let mut copied = 0;
+        for lf in memchr::memchr_iter(b'\n', bytes) {
+            let end = lf + 1;
+            if end > remaining {
                 return Err(StatusCode::PAYLOAD_TOO_LARGE);
             }
-            self.head.extend_from_slice(bytes);
-            self.line = from;
-            return Ok(&[]);
-        }
-        let mut from = 0;
-        while let Some(lf) = memchr::memchr(b'\n', &bytes[from..]) {
-            let end = from + lf + 1;
-            if self.head.len() + (end - from) > MAX_PART_HEADER_BYTES {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            self.head.extend_from_slice(&bytes[from..end]);
-            from = end;
-            let line = &self.head[self.line..];
+            // Borrow a complete header section. Copy only if it spans frames.
+            let head = if self.head.is_empty() {
+                &bytes[..end]
+            } else {
+                self.head.extend_from_slice(&bytes[copied..end]);
+                copied = end;
+                &self.head[..]
+            };
+            let line = &head[self.line..];
             if matches!(line, b"\n" | b"\r\n") {
-                open_part(
-                    &mut self.sink,
-                    &mut self.arena,
-                    &mut self.fields,
-                    &self.limits,
-                    self.files.len(),
-                    &self.head,
-                );
-                // The content starts at a line start.
+                self.sink =
+                    open_part(&mut self.body, &self.uploads, head).unwrap_or_else(Sink::Skip);
                 self.state = State::LineStart(0);
-                return Ok(&bytes[from..]);
+                return Ok(&bytes[end..]);
             }
             if self.is_delimiter_line(line) {
                 return Err(StatusCode::BAD_REQUEST);
             }
-            self.line = self.head.len();
+            self.line = head.len();
         }
-        let rem = &bytes[from..];
-        if self.head.len() + rem.len() > MAX_PART_HEADER_BYTES {
+        if bytes.len() > remaining {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
-        self.head.extend_from_slice(rem);
+        self.head.extend_from_slice(&bytes[copied..]);
         Ok(&[])
     }
 
@@ -750,29 +955,31 @@ impl Parser {
         }
         let error = match &mut self.sink {
             Sink::None | Sink::Skip(_) => return,
-            Sink::Field(idx) => {
-                let field = &mut self.fields[*idx];
-                let len = self.arena.bytes.len() - (field.value.start as usize);
-                if len + bytes.len() <= self.limits.max_field_size {
-                    self.arena.bytes.extend_from_slice(bytes);
-                    field.value.end = self.arena.bytes.len() as u32;
+            Sink::Field => {
+                let field = self.body.fields.last_mut().expect("open field");
+                let data = &mut self.body.arena.bytes;
+                let len = data.len() - (field.value.start as usize);
+                if len + bytes.len() <= self.uploads.limits.max_field_size {
+                    data.extend_from_slice(bytes);
+                    field.value.end = data.len() as u32;
                     return;
                 }
-                self.fields.pop();
                 StatusCode::PAYLOAD_TOO_LARGE
             }
-            Sink::File(f) => {
-                if f.file.size + bytes.len() as u64 > self.limits.max_file_size {
+            Sink::File(out) => {
+                let file = self.body.files.last_mut().expect("open file part");
+                let status = if file.size + bytes.len() as u64 > self.uploads.limits.max_file_size {
                     StatusCode::PAYLOAD_TOO_LARGE
-                } else if f.out.write_all(bytes).is_err() {
+                } else if out.write_all(bytes).is_err() {
                     StatusCode::INTERNAL_SERVER_ERROR
                 } else {
-                    f.file.size += bytes.len() as u64;
+                    file.size += bytes.len() as u64;
                     return;
-                }
+                };
+                self.body.files.pop();
+                status
             }
         };
-        // The drop of a file part removes its spool file.
         self.sink = Sink::Skip(error);
     }
 
@@ -782,21 +989,15 @@ impl Parser {
         self.held.clear();
         match std::mem::replace(&mut self.sink, Sink::None) {
             Sink::None => {}
-            Sink::Field(_) if bare => {
-                self.fields.pop();
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            Sink::Field(_) => {}
             _ if bare => return Err(StatusCode::BAD_REQUEST),
             Sink::Skip(status) => return Err(status),
-            Sink::File(f) => self.files.push(f.file),
+            Sink::Field | Sink::File(_) => {}
         }
-        self.opened = true;
         if close {
             self.state = State::Done;
             return Ok(());
         }
-        if self.fields.len() + self.files.len() + 1 > self.limits.max_parts {
+        if self.body.fields.len() + self.body.files.len() >= self.uploads.limits.max_parts {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         self.head.clear();
@@ -806,31 +1007,20 @@ impl Parser {
     }
 }
 
-/// Reads the header section and writes the opened field, file, or error directly into `sink`.
+/// Add a part to the body and select the target for its content.
 /// A filename parameter, even an empty one, makes the part a file part.
 fn open_part(
-    sink: &mut Sink,
-    arena: &mut Arena,
-    fields: &mut Vec<FormField>,
-    limits: &Limits,
-    file_count: usize,
+    body: &mut MultipartBody,
+    uploads: &Arc<Uploads>,
     head: &[u8],
-) {
-    debug_assert!(matches!(sink, Sink::None));
-    if let Err(status) = parse_part(sink, arena, fields, limits, file_count, head) {
-        *sink = Sink::Skip(status);
-    }
-}
-
-fn parse_part(
-    sink: &mut Sink,
-    arena: &mut Arena,
-    fields: &mut Vec<FormField>,
-    limits: &Limits,
-    file_count: usize,
-    head: &[u8],
-) -> Result<(), StatusCode> {
+) -> Result<Sink, StatusCode> {
     const STACK_HEADERS: usize = 8;
+    let MultipartBody {
+        arena,
+        fields,
+        files,
+    } = body;
+    let limits = &uploads.limits;
     let mut stack_buf = [httparse::EMPTY_HEADER; STACK_HEADERS];
     let mut heap_buf;
     let stack_cap = limits.max_part_headers.min(STACK_HEADERS);
@@ -903,16 +1093,14 @@ fn parse_part(
     let name_span = arena.push_bytes(&name);
     let Some(client_filename) = filename else {
         let value_start = arena.bytes.len();
-        let idx = fields.len();
         fields.push(FormField {
             name: name_span,
             value: Span::new(value_start, value_start),
             headers,
         });
-        *sink = Sink::Field(idx);
-        return Ok(());
+        return Ok(Sink::Field);
     };
-    if file_count + 1 > limits.max_files {
+    if files.len() >= limits.max_files {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let filename_span = arena.push_bytes(&client_filename);
@@ -920,19 +1108,19 @@ fn parse_part(
     let media_span = media_type
         .filter(|v| !v.is_empty())
         .map(|v| arena.push_bytes(v));
-    let (out, file) = spool(&limits.dir).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    *sink = Sink::File(Box::new(FileSink {
-        file: UploadedFile {
-            name: name_span,
-            client_filename: filename_span,
-            client_media_type: media_span,
-            headers,
-            file,
-            size: 0,
-        },
-        out,
-    }));
-    Ok(())
+    let OpenSpool { file, out } = uploads.open_spool().map_err(|e| {
+        tracing::error!(target: "rapira", "creating spool file in {}: {e}", limits.dir.display());
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    files.push(UploadedFile {
+        name: name_span,
+        client_filename: filename_span,
+        client_media_type: media_span,
+        headers,
+        file,
+        size: 0,
+    });
+    Ok(Sink::File(out))
 }
 
 /// The name and filename parameters of a content-disposition value.
@@ -1017,74 +1205,103 @@ fn disposition_params(v: &[u8]) -> Result<Disposition<'_>, StatusCode> {
     Ok(Disposition { name, filename })
 }
 
-/// Spool file names are unique per process; the fuzz targets share one dir across processes, so the pid stays in the name.
-static SPOOL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// The number of subdirectories of the spool directory. A file create and an unlink take the lock of their directory. With one directory, all IO threads and PHP threads wait for the same lock.
 const SPOOL_SUBDIRS: u64 = 64;
 
-/// Creates the spool file of a file part. The SpooledFile removes the file when it drops.
-fn spool(dir: &Path) -> std::io::Result<(std::fs::File, SpooledFile)> {
-    use std::fmt::NumBuffer;
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    use std::os::unix::fs::OpenOptionsExt;
+struct OpenSpool {
+    file: SpooledFile,
+    out: File,
+}
 
-    static PID: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
-    let pid = PID.get_or_init(|| {
-        std::process::id()
-            .format_into(&mut NumBuffer::new())
-            .as_bytes()
-            .into()
-    });
-    let n = SPOOL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir_bytes = dir.as_os_str().as_bytes();
-    let mut sub_buf = NumBuffer::new();
-    let sub = (n % SPOOL_SUBDIRS).format_into(&mut sub_buf).as_bytes();
-    let mut seq_buf = NumBuffer::new();
-    let seq = n.format_into(&mut seq_buf).as_bytes();
-
-    let mut raw =
-        Vec::with_capacity(dir_bytes.len() + 1 + sub.len() + 1 + pid.len() + 1 + seq.len());
-    raw.extend_from_slice(dir_bytes);
-    if !raw.ends_with(b"/") {
-        raw.push(b'/');
+fn spool_path(dir: &Path, sub: &str, seq: &str) -> io::Result<CString> {
+    let base = dir.as_os_str().as_bytes();
+    // PHP requires a path shorter than MAXPATHLEN - 1 bytes.
+    // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/Zend/zend_virtual_cwd.c#L1017
+    if base.len() + sub.len() + seq.len() + 2 >= libc::PATH_MAX as usize - 1 {
+        return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
     }
-    raw.extend_from_slice(sub);
-    raw.push(b'/');
-    raw.extend_from_slice(pid);
-    raw.push(b'-');
-    raw.extend_from_slice(seq);
-    let path = PathBuf::from(std::ffi::OsString::from_vec(raw));
-    let open = || {
-        std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-    };
-    let out = match open() {
-        // The first file of a subdirectory creates it. Another thread can create it at the same time.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(subdir) = path.parent()
-                && let Err(e) = std::fs::create_dir(subdir)
-                && e.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return Err(e);
+    Ok(CString::from_vec_with_nul(
+        [base, b"/", sub.as_bytes(), b"/", seq.as_bytes(), b"\0"].concat(),
+    )
+    .expect("the directory and decimal names have no NUL"))
+}
+
+impl Uploads {
+    fn open_spool(self: &Arc<Self>) -> io::Result<OpenSpool> {
+        use std::fmt::NumBuffer;
+
+        let dir = self.lock.upgrade().ok_or(ErrorKind::NotFound)?;
+        let n = dir.reserve()?;
+        let mut sub_buf = NumBuffer::new();
+        let mut seq_buf = NumBuffer::new();
+        let sub = (n % SPOOL_SUBDIRS).format_into(&mut sub_buf);
+        let seq = n.format_into(&mut seq_buf);
+        let path = spool_path(&dir.path, sub, seq)?;
+        let name = dir.relative_name(&path);
+        let open = || {
+            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+            // SAFETY: The directory is open. The name contains only two decimal numbers and a slash.
+            let fd = unsafe {
+                libc::openat(
+                    dir.file.as_raw_fd(),
+                    name.as_ptr(),
+                    flags,
+                    0o600 as libc::c_int,
+                )
+            };
+            if fd == -1 {
+                return Err(io::Error::last_os_error());
             }
-            open()?
-        }
-        out => out?,
-    };
-    let file = SpooledFile {
-        path,
-        unlinked: false,
-    };
-    Ok((out, file))
+            // SAFETY: A successful openat returns a new descriptor that this File owns.
+            Ok(unsafe { File::from_raw_fd(fd) })
+        };
+        let out = match open() {
+            // The first file of a subdirectory creates it. Another thread can create it at the same time.
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let sub = CString::new(sub).expect("decimal subdirectory");
+                // SAFETY: The directory and the decimal name stay live for mkdirat.
+                if unsafe { libc::mkdirat(dir.file.as_raw_fd(), sub.as_ptr(), 0o700) } == -1 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
+                }
+                open()
+            }
+            out => out,
+        }?;
+        Ok(OpenSpool {
+            file: SpooledFile {
+                path,
+                uploads: Some(Arc::clone(self)),
+            },
+            out,
+        })
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_longer_sequence_number_can_exceed_the_php_path_limit() {
+        let max = libc::PATH_MAX as usize - 2;
+        let dir = PathBuf::from("a".repeat(max - "/1/1".len()));
+        assert_eq!(spool_path(&dir, "1", "1").unwrap().as_bytes().len(), max);
+        assert_eq!(
+            spool_path(&dir, "1", "65").unwrap_err().raw_os_error(),
+            Some(libc::ENAMETOOLONG)
+        );
+    }
+
+    pub(crate) fn field_uploads(limits: Limits) -> Arc<Uploads> {
+        Arc::new(Uploads {
+            limits,
+            lock: Weak::new(),
+            _cleanup: rapira_sapi::exit::register(|| {}),
+        })
+    }
 
     #[test]
     fn a_restart_can_reclaim_the_same_pid_under_lock() {
@@ -1124,7 +1341,7 @@ mod tests {
         boundary: &[u8],
         limits: &Limits,
     ) -> Result<MultipartBody, StatusCode> {
-        let mut parser = Parser::new(boundary, limits.clone(), None);
+        let mut parser = Parser::new(boundary, field_uploads(limits.clone()), None);
         for piece in pieces {
             parser.feed(piece)?;
         }

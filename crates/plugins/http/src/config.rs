@@ -12,7 +12,7 @@ use rapira_config::{
 };
 use serde::Deserialize;
 
-use crate::multipart::Limits;
+use crate::multipart::{Limits, Uploads};
 use crate::{Config, Server};
 
 /// The `[http]` table.
@@ -273,11 +273,10 @@ impl Server {
             }
         }
 
-        let mut uploads = settings.uploads;
         // The spool sweep ends before the listener opens.
-        let spool = uploads
-            .as_mut()
-            .map(crate::multipart::SpoolDir::prepare)
+        let uploads = settings
+            .uploads
+            .map(Uploads::prepare)
             .transpose()
             .context("plugin http: prepare failed")?;
         let prepared = rapira_net::bind(&settings.listen).context("plugin http: prepare failed")?;
@@ -298,11 +297,7 @@ impl Server {
             sendfile_root: settings.sendfile_root,
         };
         tracing::info!(target: "http", "listening on {}", prepared.addr());
-        Ok(Self {
-            config,
-            prepared,
-            spool,
-        })
+        Ok(Self { config, prepared })
     }
 }
 

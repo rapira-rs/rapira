@@ -13,8 +13,8 @@ use tests::wire::{Frame, submit};
 use tests::{StatusBody, drain, drain_resp, fixture, poll, req, server_log};
 
 use crate::harness::{
-    Server, Spawn, fixture_path, parse_status_and_body, patterned, pool_line, scratch_dir, signal,
-    slot_line, spooled_files, wait_log_contains,
+    BOOT, EXIT_OK, Exited, Server, Spawn, fixture_path, parse_status_and_body, patterned,
+    pool_line, rapira_bin, scratch_dir, signal, slot_line, spooled_files, wait_log_contains,
 };
 
 /// The read timeout of a raw socket exchange.
@@ -955,6 +955,14 @@ fn multipart_parse_outcomes_leave_no_spool_file() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn held_upload_server(config: &str) -> Server {
+    Spawn::http(Mode::Dispatcher, fixture("dispatcher/held-worker.php"))
+        .http_listen(ListenAddr::Tcp(([127, 0, 0, 1], 0).into()))
+        .http_extra(config)
+        .json_log()
+        .spawn()
+}
+
 /// At boot the server removes the spool directory of a process that died with an upload in progress. It keeps directories for live processes and unrelated names.
 #[test]
 fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
@@ -964,10 +972,7 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
     }
     let uploads = scratch_dir();
     let config = format!("[http.uploads]\ndir = \"{}\"", uploads.display());
-    let mut first = Spawn::http(Mode::Dispatcher, fixture("dispatcher/held-worker.php"))
-        .http_extra(&config)
-        .json_log()
-        .spawn();
+    let mut first = held_upload_server(&config);
     let release = first.dir.join("release");
     let upload = submit(
         first.addr,
@@ -988,7 +993,11 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
     // A server outside our PID namespace can own a directory with no visible process.
     let locked = format!("{stale}-1");
     let abandoned = format!("{stale}-2");
-    std::fs::create_dir(uploads.join(&abandoned))?;
+    let outside = scratch_dir();
+    std::fs::write(outside.join("keep"), b"outside")?;
+    std::fs::create_dir_all(uploads.join(&abandoned).join("nested"))?;
+    std::fs::write(uploads.join(&abandoned).join("nested/item"), b"stale")?;
+    std::os::unix::fs::symlink(outside.as_ref(), uploads.join(&abandoned).join("escape"))?;
     let cases = [
         Case {
             name: locked.clone(),
@@ -1052,7 +1061,273 @@ fn spool_sweep_removes_only_dead_pid_dirs() -> anyhow::Result<()> {
         std::fs::read(uploads.join(locked).join("active"))?,
         b"payload"
     );
+    assert_eq!(std::fs::read(outside.join("keep"))?, b"outside");
     drop(next);
+    Ok(())
+}
+
+/// Two servers can share an upload base. A stop removes only the directory that the server locked.
+#[test]
+fn concurrent_upload_servers_own_separate_directories() -> anyhow::Result<()> {
+    let uploads = scratch_dir();
+    let config = format!("[http.uploads]\ndir = \"{}\"", uploads.display());
+    let start = || held_upload_server(&config);
+    let [mut first, mut second] = std::thread::scope(|scope| {
+        let peer = scope.spawn(start);
+        [start(), peer.join().unwrap()]
+    });
+    let dir = |srv: &Server| uploads.join(format!("rapira-spool-{}", srv.pid()));
+    let first_dir = dir(&first);
+    let second_dir = dir(&second);
+    let peer = std::fs::File::open(&first_dir).context("open first server's spool directory")?;
+    assert!(matches!(
+        peer.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(peer);
+    first.stop();
+    assert!(!first_dir.exists());
+    let part = Part {
+        headers: "content-disposition: form-data; name=f; filename=a",
+        content: "payload",
+    };
+    let release = second.dir.join("release");
+    let uri = format!("/?release={}", release.display());
+    let reply = submit(second.addr, multipart(&uri, std::slice::from_ref(&part)))?;
+    server_log::wait_app_record(&second.log_file(), "held");
+    let only_entry = |dir: &Path| -> anyhow::Result<PathBuf> {
+        let mut entries =
+            std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?;
+        let path = entries.next().context("missing upload entry")??.path();
+        assert!(entries.next().is_none(), "extra entry in {}", dir.display());
+        Ok(path)
+    };
+    let subdir = only_entry(&second_dir)?;
+    let file = only_entry(&subdir)?;
+    assert_eq!(std::fs::read(&file)?, b"payload");
+
+    // A replacement server can use the same file name while PHP holds the first upload.
+    let moved = uploads.join("moved");
+    let outside = scratch_dir();
+    std::fs::write(outside.join("keep"), b"outside")?;
+    std::fs::rename(&second_dir, &moved)?;
+    std::fs::create_dir_all(moved.join("nested"))?;
+    std::fs::write(moved.join("nested/leftover"), b"stale")?;
+    std::os::unix::fs::symlink(outside.as_ref(), moved.join("escape"))?;
+    std::fs::create_dir_all(&subdir)?;
+    std::fs::write(&file, b"keep")?;
+    std::fs::write(release, "")?;
+    assert_eq!(drain(reply).body, "done");
+    let next = drain(submit(second.addr, multipart(&uri, &[part]))?);
+    assert_eq!(next.status, 500);
+    second.stop();
+    assert_eq!(std::fs::read(&file)?, b"keep");
+    assert!(!moved.join(file.strip_prefix(&second_dir)?).exists());
+    assert_eq!(
+        std::fs::read_dir(&moved)?.count(),
+        0,
+        "locked spool directory must clear its children via its descriptor"
+    );
+    assert_eq!(std::fs::read(outside.join("keep"))?, b"outside");
+    Ok(())
+}
+
+/// A same-PID spool collision retries with suffix `-1` and keeps the colliding entry. The server removes the claimed directory on stop.
+#[test]
+fn spool_prepare_retries_same_pid_collisions_and_reports_io_errors() -> anyhow::Result<()> {
+    use std::net::SocketAddr;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, Command, Stdio};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    enum Collision {
+        File,
+        Symlink,
+        LockedDir,
+    }
+    struct Case {
+        name: &'static str,
+        collision: Collision,
+    }
+    let cases = [
+        Case {
+            name: "regular file at primary spool name",
+            collision: Collision::File,
+        },
+        Case {
+            name: "symlink at primary spool name",
+            collision: Collision::Symlink,
+        },
+        Case {
+            name: "locked directory at primary spool name",
+            collision: Collision::LockedDir,
+        },
+    ];
+
+    for case in cases {
+        let dir = scratch_dir();
+        let uploads = dir.join("uploads");
+        std::fs::create_dir(&uploads)?;
+        let script = fixture("dispatcher/multipart-worker.php");
+        std::fs::copy(fixture("ini/shared/php.ini"), dir.join("php.ini"))?;
+        let cfg = dir.join("rapira.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                "[log]\nlevel = \"info\"\n[http]\nlisten = \"127.0.0.1:0\"\n[http.uploads]\ndir = \"{}\"\n[http.pool]\nentrypoint = \"{}\"\nmode = \"dispatcher\"\nworkers = 1\n",
+                uploads.display(),
+                script.display()
+            ),
+        )?;
+        let log_path = dir.join("server.log");
+        let log_file = std::fs::File::create(&log_path)?;
+        let log_err = log_file.try_clone()?;
+
+        let shell_cmd = match case.collision {
+            Collision::File => r#"printf 'keep' > "$1/rapira-spool-$$" && exec "$2" serve "$3""#,
+            Collision::Symlink => {
+                r#"ln -s /nonexistent "$1/rapira-spool-$$" && exec "$2" serve "$3""#
+            }
+            Collision::LockedDir => {
+                r#"mkdir "$1/rapira-spool-$$" && printf '%s' "$$" > "$1/pid.tmp" && mv "$1/pid.tmp" "$1/pid" && while [ ! -f "$1/go" ]; do sleep 0.05; done && exec "$2" serve "$3""#
+            }
+        };
+
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(shell_cmd)
+            .arg("sh")
+            .arg(&uploads)
+            .arg(rapira_bin())
+            .arg(&cfg)
+            .current_dir(dir.as_ref())
+            .env("PHPRC", dir.as_ref())
+            .env_remove("RUST_LOG")
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
+            .spawn()
+            .context(case.name)?;
+        let mut guard = ChildGuard(child);
+        let pid = guard.0.id();
+
+        let _holder = if matches!(case.collision, Collision::LockedDir) {
+            let pid_file = uploads.join("pid");
+            let ready = poll(BOOT, || pid_file.exists().then_some(()));
+            assert!(
+                ready.is_some(),
+                "{}: timed out waiting for pid file",
+                case.name
+            );
+            let primary = uploads.join(format!("rapira-spool-{pid}"));
+            let owner = std::fs::File::open(&primary)?;
+            owner.lock_shared()?;
+            std::fs::write(uploads.join("go"), "")?;
+            Some(owner)
+        } else {
+            None
+        };
+
+        let addr: SocketAddr = poll(BOOT, || {
+            if let Ok(Some(status)) = guard.0.try_wait() {
+                let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+                panic!("{}: server exited early ({status})\n{text}", case.name);
+            }
+            let text = std::fs::read_to_string(&log_path).ok()?;
+            for line in text.lines() {
+                if let Some((_, rest)) = line.split_once("http: listening on ")
+                    && let Ok(addr) = rest.trim().parse::<SocketAddr>()
+                {
+                    return Some(addr);
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| {
+            let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            panic!("{}: server did not listen\n{text}", case.name);
+        });
+
+        let fallback = uploads.join(format!("rapira-spool-{pid}-1"));
+        assert!(
+            fallback.is_dir(),
+            "{}: expected {}",
+            case.name,
+            fallback.display()
+        );
+        let StatusBody { status, body } = drain(submit(
+            addr,
+            multipart(
+                "/",
+                &[Part {
+                    headers: "content-disposition: form-data; name=\"f\"; filename=\"a.txt\"",
+                    content: "OK",
+                }],
+            ),
+        )?);
+        assert_eq!(status, 200, "{}: {body:?}", case.name);
+        assert!(
+            body.contains("file0=f:a.txt:2:OK"),
+            "{}: {body:?}",
+            case.name
+        );
+
+        signal(pid, libc::SIGQUIT);
+        let exit = poll(BOOT, || guard.0.try_wait().transpose()).and_then(Result::ok);
+        assert_eq!(exit.and_then(|s| s.code()), Some(EXIT_OK), "{}", case.name);
+        assert!(
+            !fallback.exists(),
+            "{}: fallback spool dir must be removed on exit",
+            case.name
+        );
+        let primary = uploads.join(format!("rapira-spool-{pid}"));
+        assert!(
+            std::fs::symlink_metadata(&primary).is_ok(),
+            "{}: colliding entry must stay untouched",
+            case.name
+        );
+    }
+
+    // Real IO error when uploads base is blocked by a regular file.
+    let blocked = scratch_dir();
+    let blocker = blocked.join("uploads-file");
+    std::fs::write(&blocker, b"not a dir")?;
+    let Exited { status, log } =
+        Spawn::http(Mode::Dispatcher, fixture("dispatcher/multipart-worker.php"))
+            .http_extra(&format!("[http.uploads]\ndir = \"{}\"", blocker.display()))
+            .boot_failure();
+    assert_eq!(status.code(), Some(1), "blocked uploads dir:\n{log}");
+    assert!(
+        log.contains("creating http.uploads.dir"),
+        "blocked uploads dir:\n{log}"
+    );
+
+    // Real IO error when uploads base is read-only (root bypasses directory mode bits).
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        let ro_root = scratch_dir();
+        let ro = ro_root.join("readonly");
+        std::fs::create_dir(&ro)?;
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500))?;
+        let Exited { status, log } =
+            Spawn::http(Mode::Dispatcher, fixture("dispatcher/multipart-worker.php"))
+                .http_extra(&format!("[http.uploads]\ndir = \"{}\"", ro.display()))
+                .boot_failure();
+        let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700));
+        assert_eq!(status.code(), Some(1), "readonly uploads dir:\n{log}");
+        assert!(
+            log.contains("creating spool dir"),
+            "readonly uploads dir:\n{log}"
+        );
+    }
     Ok(())
 }
 

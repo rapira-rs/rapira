@@ -17,8 +17,8 @@ use tests::{StatusBody, drain, req, server_log};
 use tests::{drain_resp_deadline, fixture};
 
 use crate::harness::{
-    Conn, Head, Spawn, diagnostics, fixture_path, http_get, listen, signal, slot_line,
-    spooled_files, stop, wait_log_contains, wait_serving,
+    Conn, EXIT_OK, Head, Spawn, assert_exit_code, diagnostics, fixture_path, http_get, listen,
+    signal, slot_line, spooled_files, stop, wait_log_contains, wait_serving,
 };
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -358,10 +358,10 @@ fn max_requests_with_concurrent_units_respects_quota_and_recycles() -> anyhow::R
     Ok(())
 }
 
-/// A cancelled multipart unit keeps its spool file readable while another concurrent unit is pulled, drops and unlinks it once on unset, and counts `Event::Handled` once.
+/// A cancelled upload stays readable until PHP drops the exchange, even when the next pull ends the loop.
 #[test]
 fn cancelled_multipart_unit_keeps_spool_until_drop_and_counts_once() -> anyhow::Result<()> {
-    let srv = Spawn::http(
+    let mut srv = Spawn::http(
         Mode::Dispatcher,
         fixture_path("multi_unit/cancelled-multipart.php"),
     )
@@ -372,18 +372,21 @@ fn cancelled_multipart_unit_keeps_spool_until_drop_and_counts_once() -> anyhow::
     wait_serving(&srv, "http", 1);
 
     let body = "--B\r\ncontent-disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\nPAYLOAD_ONE\r\n--B--\r\n";
-    let mut client = Conn::open(srv.addr, WAIT).expect("connect");
     let raw_req = format!(
         "POST /upload HTTP/1.1\r\nHost: e2e\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    client.send(raw_req.as_bytes()).expect("send upload");
-    let Head { status, .. } = client.read_head(WAIT).expect("upload head");
-    assert_eq!(status, 200);
-    client.read_body_until(b"started\n", WAIT).expect("started");
-    server_log::wait_app_record(&srv.log_file(), "started");
-    client.leave();
+    let cancel_upload = || -> anyhow::Result<()> {
+        let mut client = Conn::open(srv.addr, WAIT)?;
+        client.send(raw_req.as_bytes())?;
+        let Head { status, .. } = client.read_head(WAIT)?;
+        assert_eq!(status, 200);
+        client.read_body_until(b"started\n", WAIT)?;
+        client.leave();
+        Ok(())
+    };
 
+    cancel_upload()?;
     let second = http_get(srv.addr, "/second", WAIT)
         .unwrap_or_else(|e| panic!("GET /second: {e}\n{}", diagnostics(&srv)));
     assert_eq!(second.status, 200);
@@ -398,6 +401,27 @@ fn cancelled_multipart_unit_keeps_spool_until_drop_and_counts_once() -> anyhow::
     );
     assert_eq!(spooled_files(&srv), Vec::<PathBuf>::new());
     slot_line(&srv, "state=idle handled=2 errors=1 recycles=0 ");
+
+    cancel_upload()?;
+    signal(srv.pid(), libc::SIGQUIT);
+    assert!(
+        wait_log_contains(&srv, "drained cleanly; accept loop stopped", WAIT),
+        "http drain log missing\n{}",
+        diagnostics(&srv)
+    );
+    std::fs::write(srv.dir.join("http/read"), "")?;
+    let log = srv.log_file();
+    server_log::wait_app_record(&log, "after drain");
+    slot_line(&srv, "handled=3 errors=2 recycles=0 ");
+    assert_eq!(std::fs::read_dir(srv.dir.join("uploads"))?.count(), 0);
+    std::fs::write(srv.dir.join("http/release"), "")?;
+    assert_exit_code(srv.wait_exit(WAIT), EXIT_OK, &srv);
+    let after = server_log::app_contexts(&log, "after drain");
+    assert_eq!(after.len(), 1, "{}", diagnostics(&srv));
+    assert_eq!(
+        serde_json::from_str::<Value>(&after[0])?,
+        serde_json::json!({"bytes":"PAYLOAD_ONE", "removed":true})
+    );
     Ok(())
 }
 
