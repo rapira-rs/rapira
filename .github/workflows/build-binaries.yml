@@ -83,8 +83,8 @@ on:
             pgo:
                 description: "PGO profile policy for supported Linux targets"
                 type: choice
-                options: [auto, required, off]
-                default: auto
+                options: ["auto", "required", "off"]
+                default: "auto"
 
 permissions:
     contents: read
