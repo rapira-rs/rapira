@@ -26,7 +26,7 @@ fn probe() -> Unit {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn submitters_share_the_body_budget_of_the_pool() {
+async fn queued_bodies_share_the_pool_budget() {
     struct Case {
         name: &'static str,
         queued_bytes: usize,
@@ -56,8 +56,7 @@ async fn submitters_share_the_body_budget_of_the_pool() {
     for case in cases {
         let (queue, intake) = PoolQueue::new();
         intake.submit(probe(), case.queued_bytes).await.unwrap();
-        let other = intake.clone();
-        let result = other.submit(probe(), case.next_bytes).await;
+        let result = intake.submit(probe(), case.next_bytes).await;
         assert_eq!(result, case.result, "{}", case.name);
         let stats = queue.stats();
         assert_eq!(
@@ -436,7 +435,7 @@ async fn boot_retry_keeps_the_next_unit_when_the_wait_expires() {
 
         let deadline = Instant::now();
         let result = if case.already_waiting {
-            slot.wait_loop::<{ WaitKind::Shed as u8 }>(Some(deadline), &|| false)
+            slot.wait_loop(WaitKind::Shed, Some(deadline), &|| false)
         } else {
             slot.pull_to_shed(deadline)
         };

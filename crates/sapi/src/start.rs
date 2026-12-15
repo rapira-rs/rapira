@@ -113,7 +113,6 @@ impl crate::Engine {
                                 settings.request_terminate_timeout,
                             )
                         };
-                        pool.bind(index);
                         init();
                         crate::env::enter_pool(env);
                         let worker = Worker::new(

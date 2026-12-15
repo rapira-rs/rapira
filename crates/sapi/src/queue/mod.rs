@@ -253,21 +253,21 @@ struct Waiters {
 }
 
 /// Shared queue core for one worker pool.
-/// Read-mostly control fields stay on cache line 0, isolated from every mutated counter and mutex.
+/// Keep the receiver and control flags together before the aligned admission counters.
 #[repr(C)]
 pub struct PoolQueue {
     rx: Receiver<Entry>,
     reload_gen: AtomicU64,
     failed_on_full_queue: AtomicU64,
     refused: AtomicU64,
-    /// Set by `CloseOnDrop` when the last plugin submitter drops.
+    /// Set after the plugin drops its sender.
     intake_closed: AtomicBool,
     /// Set by `close()` when `Engine` drops to stop workers immediately.
     force_closed: AtomicBool,
     /// True while at least one worker in the pool can serve. Written only under `waiters`.
     pool_ready: AtomicBool,
     limits: Limits,
-    /// Total parked threads (`idle.len() + shedders.len()`). Checked lock-free after a `SeqCst` fence on submit.
+    /// Check for idle, busy and shedding workers without locking `waiters` on each submit.
     waiter_count: CachePadded<AtomicUsize>,
     /// Idle or waking worker threads (`idle.len() + waking`, excluding failed-boot shedders).
     idle_or_waking: CachePadded<AtomicUsize>,
@@ -292,8 +292,9 @@ impl PoolQueue {
         });
         let intake = Intake {
             tx,
-            queue: Arc::clone(&queue),
-            _close: Arc::new(CloseOnDrop(Arc::clone(&queue))),
+            close: CloseOnDrop {
+                queue: Arc::clone(&queue),
+            },
         };
         (queue, intake)
     }
@@ -301,10 +302,28 @@ impl PoolQueue {
     /// Creates one worker-side pull slot bound to this queue at the current reload generation.
     pub(crate) fn worker_slot(self: &Arc<Self>) -> WorkerSlot {
         WorkerSlot {
-            rx: self.rx.clone(),
             queue: Arc::clone(self),
             seen_reload: Cell::new(self.reload_gen.load(Ordering::Acquire)),
         }
+    }
+
+    fn dequeue(self: &Arc<Self>) -> Option<Pull> {
+        let mut entry = match self.rx.try_recv() {
+            Ok(entry) => entry,
+            Err(TryRecvError::Disconnected) => return Some(Pull::Closed),
+            Err(TryRecvError::Empty) => return None,
+        };
+        self.limits.release_slot();
+        if entry.budget_bytes > 0 {
+            match &mut entry.unit {
+                Unit::Cgi(_) => self.limits.release_budget(entry.budget_bytes),
+                Unit::Dispatcher(held) => held.attach_budget(BudgetLease {
+                    queue: Arc::clone(self),
+                    bytes: entry.budget_bytes,
+                }),
+            }
+        }
+        Some(Pull::Unit(entry.unit))
     }
 
     pub(crate) fn pending(&self) -> u64 {
@@ -448,28 +467,28 @@ impl PoolQueue {
     }
 }
 
-struct CloseOnDrop(Arc<PoolQueue>);
+struct CloseOnDrop {
+    queue: Arc<PoolQueue>,
+}
 
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        self.0.intake_closed.store(true, Ordering::SeqCst);
-        self.0.wake_all();
+        self.queue.intake_closed.store(true, Ordering::SeqCst);
+        self.queue.wake_all();
     }
 }
 
-/// Submit end of a pool queue. Each plugin task can hold a clone.
-#[derive(Clone)]
+/// The plugin shares one intake across all its tasks.
 pub struct Intake {
     tx: Sender<Entry>,
-    queue: Arc<PoolQueue>,
-    /// Dropped after `tx`, so the channel disconnects before waking waiters.
-    _close: Arc<CloseOnDrop>,
+    /// Drop `tx` first so workers see the disconnect when they wake.
+    close: CloseOnDrop,
 }
 
 impl Intake {
     /// Reserves body bytes and a queue slot, then submits `unit`. A body larger than `BODY_BUDGET` reserves the full budget.
     pub async fn submit(&self, unit: Unit, bytes: usize) -> Result<(), Refused> {
-        let queue = &self.queue;
+        let queue = &self.close.queue;
         let budget_bytes = bytes.min(BODY_BUDGET) as u32;
         if !queue.limits.try_acquire_budget(budget_bytes) {
             queue.refused.fetch_add(1, Ordering::Relaxed);
@@ -498,7 +517,7 @@ impl Intake {
         };
         self.tx
             .send(entry)
-            .expect("workers keep the receiver until the last intake drops");
+            .expect("the intake keeps the receiver alive");
         // Pairs with the SeqCst fence in enter so saturated pools skip the mutex without risking a missed wake.
         std::sync::atomic::fence(Ordering::SeqCst);
         if queue.has_waiters() {
@@ -510,29 +529,11 @@ impl Intake {
 
 /// Worker-side pull end bound to one `PoolQueue`.
 pub(crate) struct WorkerSlot {
-    rx: Receiver<Entry>,
     queue: Arc<PoolQueue>,
     seen_reload: Cell<u64>,
 }
 
 impl WorkerSlot {
-    #[inline]
-    fn try_recv_unit(&self) -> Result<Unit, TryRecvError> {
-        self.rx.try_recv().map(|mut entry| {
-            self.queue.limits.release_slot();
-            if entry.budget_bytes > 0 {
-                match &mut entry.unit {
-                    Unit::Cgi(_) => self.queue.limits.release_budget(entry.budget_bytes),
-                    Unit::Dispatcher(held) => held.attach_budget(BudgetLease {
-                        queue: Arc::clone(&self.queue),
-                        bytes: entry.budget_bytes,
-                    }),
-                }
-            }
-            entry.unit
-        })
-    }
-
     /// Checks closed and reload control state without removing a unit from the channel.
     #[inline]
     pub(crate) fn poll_control(&self) -> Option<Pull> {
@@ -554,7 +555,7 @@ impl WorkerSlot {
             self.seen_reload.set(reload);
             return Some(Pull::Reload);
         }
-        if closed && self.rx.is_empty() {
+        if closed && self.queue.rx.is_empty() {
             return Some(Pull::Closed);
         }
         None
@@ -564,7 +565,7 @@ impl WorkerSlot {
     #[inline]
     pub(crate) fn is_closed(&self) -> bool {
         self.queue.force_closed.load(Ordering::Acquire)
-            || (self.queue.intake_closed.load(Ordering::Acquire) && self.rx.is_empty())
+            || (self.queue.intake_closed.load(Ordering::Acquire) && self.queue.rx.is_empty())
     }
 
     /// During drain, another worker can take the last unit without a wake, so take directly.
@@ -572,7 +573,7 @@ impl WorkerSlot {
     fn yield_to_idle_peers(&self) -> bool {
         let peers = self.queue.idle_or_waking.0.load(Ordering::Acquire);
         if peers > 0 {
-            let queued = self.rx.len();
+            let queued = self.queue.rx.len();
             if queued > 0 && queued <= peers && !self.queue.intake_closed.load(Ordering::Acquire) {
                 self.queue.wake_for_unit(queued);
                 return true;
@@ -587,32 +588,27 @@ impl WorkerSlot {
         self.recv_interruptible(Duration::ZERO, || false)
     }
 
-    /// Checks control state, then takes a queued unit if ready. When `KIND` is `Shed`, pulls units only while no worker is ready. When `KIND` is `Busy`, yields to idle peers first.
+    /// A failed worker sheds units only while no worker is ready. A busy worker gives idle workers priority.
     #[inline]
-    fn take<const KIND: u8>(&self) -> Option<Pull> {
-        let shed = KIND == WaitKind::Shed as u8;
-        let busy = KIND == WaitKind::Busy as u8;
+    fn take(&self, kind: WaitKind) -> Option<Pull> {
+        let shed = kind == WaitKind::Shed;
         if let Some(control) = self.control(shed) {
             return Some(control);
         }
         if shed && self.queue.pool_ready.load(Ordering::Acquire) {
             return None;
         }
-        if busy && self.yield_to_idle_peers() {
+        if kind == WaitKind::Busy && self.yield_to_idle_peers() {
             return None;
         }
-        match self.try_recv_unit() {
-            Ok(unit) => Some(Pull::Unit(unit)),
-            Err(TryRecvError::Disconnected) => Some(Pull::Closed),
-            Err(TryRecvError::Empty) => None,
-        }
+        self.queue.dequeue()
     }
 
     /// Hands off remaining queued units to another parked worker (including when this worker took `Reload`).
     #[inline]
     fn handoff_remaining(&self) {
         if self.queue.has_waiters() {
-            let rem = self.rx.len();
+            let rem = self.queue.rx.len();
             if rem > 0 {
                 self.queue.wake_for_unit(rem);
             }
@@ -622,7 +618,7 @@ impl WorkerSlot {
     /// Pulls the next event, waiting up to `timeout` and collecting unused mimalloc pages after `IDLE_PURGE_AFTER`.
     #[inline]
     pub(crate) fn recv(&self, timeout: Duration) -> Pull {
-        if let Some(pull) = self.take::<{ WaitKind::Idle as u8 }>() {
+        if let Some(pull) = self.take(WaitKind::Idle) {
             self.handoff_remaining();
             return pull;
         }
@@ -630,7 +626,7 @@ impl WorkerSlot {
             return Pull::NoUnit;
         }
         idle_wait(timeout, |t| {
-            self.wait_loop::<{ WaitKind::Idle as u8 }>(Instant::now().checked_add(t), &|| false)
+            self.wait_loop(WaitKind::Idle, Instant::now().checked_add(t), &|| false)
         })
     }
 
@@ -643,14 +639,15 @@ impl WorkerSlot {
         if interrupted() {
             return Pull::Interrupted;
         }
-        if let Some(pull) = self.take::<{ WaitKind::Busy as u8 }>() {
+        if let Some(pull) = self.take(WaitKind::Busy) {
             self.handoff_remaining();
             return pull;
         }
         if timeout.is_zero() {
             return Pull::NoUnit;
         }
-        self.wait_loop::<{ WaitKind::Busy as u8 }>(
+        self.wait_loop(
+            WaitKind::Busy,
             Instant::now().checked_add(timeout),
             &interrupted,
         )
@@ -663,11 +660,12 @@ impl WorkerSlot {
         if rem.is_zero() {
             return Pull::NoUnit;
         }
-        if let Some(pull) = self.take::<{ WaitKind::Shed as u8 }>() {
+        if let Some(pull) = self.take(WaitKind::Shed) {
             return pull;
         }
         idle_wait(rem, |t| {
-            self.wait_loop::<{ WaitKind::Shed as u8 }>(
+            self.wait_loop(
+                WaitKind::Shed,
                 Some(deadline.min(Instant::now() + t)),
                 &|| false,
             )
@@ -675,16 +673,12 @@ impl WorkerSlot {
     }
 
     #[cold]
-    fn wait_loop<const KIND: u8>(
+    fn wait_loop(
         &self,
+        kind: WaitKind,
         deadline: Option<Instant>,
         interrupted: &impl Fn() -> bool,
     ) -> Pull {
-        let kind = match KIND {
-            x if x == WaitKind::Idle as u8 => WaitKind::Idle,
-            x if x == WaitKind::Busy as u8 => WaitKind::Busy,
-            _ => WaitKind::Shed,
-        };
         let shed = kind == WaitKind::Shed;
         let poll = || {
             // A retry can become due while the worker waits or before it joins the waiter list.
@@ -693,7 +687,7 @@ impl WorkerSlot {
             } else if !shed && interrupted() {
                 Some(Pull::Interrupted)
             } else {
-                self.take::<KIND>()
+                self.take(kind)
             }
         };
         let me = thread::current();

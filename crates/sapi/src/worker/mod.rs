@@ -122,9 +122,21 @@ pub(crate) fn forget_held(ptr: *const ()) {
     let _ = with_active(|w| w.forget_held(ptr));
 }
 
-/// Decrements unsettled count and refreshes worker execution progress when other units remain unsettled during script execution.
-pub(crate) fn on_unit_settled() {
-    let _ = with_active(|w| w.on_unit_settled());
+/// Result of a Dispatcher unit on the PHP worker.
+pub enum Outcome {
+    Success,
+    Failure,
+}
+
+impl Outcome {
+    /// Count the result and release one unit on the worker that received it.
+    pub fn record(self) {
+        let _ = with_active(|w| {
+            let errored = matches!(self, Self::Failure);
+            w.pool.record_worker(w.index, Event::Handled { errored });
+            w.on_unit_settled();
+        });
+    }
 }
 
 /// Per-worker state owning Cycle, Pull, quota, OPcache wait/reload, and in-flight Dispatcher Units.
@@ -353,9 +365,8 @@ impl Worker {
 
     /// Reads OPcache state once at app boot (requires an active PHP request).
     fn note_opcache_at_boot(&self) {
-        let (state, last_restart) = opcache_state();
         self.opcache_wait.set(None);
-        match opcache_boot(state, last_restart, self.previous_end.get()) {
+        match opcache_boot(opcache_state(), self.previous_end.get()) {
             OpcacheBoot::Run => {}
             OpcacheBoot::LeaveAtFirstPull => self.mark_end(End::Recycle),
             OpcacheBoot::Wait { seen } => {
@@ -367,11 +378,9 @@ impl Worker {
 
     /// True when the app booted with OPcache off and the pending restart ran (or the state read failed).
     fn opcache_restart_ran(&self) -> bool {
-        self.opcache_wait.get().is_some_and(|seen| {
-            let (state, last_restart) = opcache_state();
-            // A read fails here only at the memory limit, and the app instance must end then.
-            state < 0 || last_restart != seen
-        })
+        self.opcache_wait
+            .get()
+            .is_some_and(|seen| opcache_state().is_none_or(|state| state.last_restart != seen))
     }
 
     /// Marks the worker idle across the pull and active before returning to PHP.
@@ -586,8 +595,8 @@ impl Worker {
             unsafe { run_script(script().filename()) };
             self.in_script.set(false);
             // The boot of the next app instance compares `last_restart_time` with this value.
-            let (state, last_restart) = opcache_state();
-            self.previous_end.set((state >= 0).then_some(last_restart));
+            self.previous_end
+                .set(opcache_state().map(|state| state.last_restart));
         } else {
             error!(target: "rapira", "php_request_startup() failed");
         }
@@ -881,10 +890,19 @@ impl Worker {
     }
 }
 
-fn opcache_state() -> (c_int, zend_long) {
-    let mut last_restart: zend_long = 0;
-    let state = unsafe { rapira_opcache_state(&mut last_restart) };
-    (state, last_restart)
+struct OpcacheState {
+    flags: c_int,
+    last_restart: zend_long,
+}
+
+fn opcache_state() -> Option<OpcacheState> {
+    let mut last_restart = 0;
+    // SAFETY: The worker has an active PHP request. The C function writes to a local value.
+    let flags = unsafe { rapira_opcache_state(&mut last_restart) };
+    (flags >= 0).then_some(OpcacheState {
+        flags,
+        last_restart,
+    })
 }
 
 /// Starts the boot request with `argv` of `php entrypoint.php` and builds `$_SERVER`, matching CLI.
@@ -972,22 +990,22 @@ fn run_classic_unit(ctx: Box<CgiExchange>) -> bool {
 /// Decides how an app boot reacts to OPcache state and the previous instance's `last_restart_time`.
 /// An instance that boots while a restart is pending has OPcache off for its whole life, and the restart runs
 /// only when no app holds the usage lock (`ZEND_RINIT_FUNCTION(zend_accelerator)` in `ZendAccelerator.c`).
-fn opcache_boot(
-    state: c_int,
-    last_restart: zend_long,
-    previous_end: Option<zend_long>,
-) -> OpcacheBoot {
-    if state < 0 {
+fn opcache_boot(state: Option<OpcacheState>, previous_end: Option<zend_long>) -> OpcacheBoot {
+    let Some(OpcacheState {
+        flags,
+        last_restart,
+    }) = state
+    else {
         return OpcacheBoot::Run;
-    }
-    if state & OPCACHE_ON != 0 {
-        return if state & OPCACHE_PENDING != 0 {
+    };
+    if flags & OPCACHE_ON != 0 {
+        return if flags & OPCACHE_PENDING != 0 {
             OpcacheBoot::LeaveAtFirstPull
         } else {
             OpcacheBoot::Run
         };
     }
-    let restart = state & (OPCACHE_PENDING | OPCACHE_RESTARTING) != 0
+    let restart = flags & (OPCACHE_PENDING | OPCACHE_RESTARTING) != 0
         || previous_end.is_some_and(|end| end != last_restart);
     if restart {
         OpcacheBoot::Wait {
@@ -1074,10 +1092,15 @@ pub unsafe extern "C" fn rapira_rs_try_receive(rv: *mut zval) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_dispatcher_counts(pending: *mut i64, active: *mut i64) {
     guard((), || unsafe {
-        let (p, a) =
-            with_active(|w| (w.pool.pending() as i64, w.active_count() as i64)).unwrap_or((0, 0));
-        *pending = p;
-        *active = a;
+        if with_active(|w| {
+            *pending = w.pool.pending() as i64;
+            *active = w.active_count() as i64;
+        })
+        .is_none()
+        {
+            *pending = 0;
+            *active = 0;
+        }
     })
 }
 

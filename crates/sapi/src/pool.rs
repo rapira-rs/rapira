@@ -1,6 +1,5 @@
 //! The record of a pool: its counters, and the state and the counters of each worker.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU64, AtomicUsize,
@@ -100,14 +99,6 @@ impl Pool {
         self.queue.pending()
     }
 
-    /// Binds the calling thread as worker `index` of this pool.
-    pub(crate) fn bind(self: &Arc<Self>, index: usize) {
-        BOUND.set(Some(Bound {
-            pool: Arc::clone(self),
-            index,
-        }));
-    }
-
     /// The state that a reader sees. After the drain starts, only an active worker keeps its state.
     pub(crate) fn state(&self, index: usize) -> State {
         let state = State::ALL[usize::from(self.workers[index].state.load(SeqCst))];
@@ -145,7 +136,7 @@ impl Pool {
         self.workers[index].last_activity_ms.store(now, Relaxed);
     }
 
-    /// Records an event for worker `index` directly without reading thread-local state.
+    /// Record a worker event and update pool readiness when it changes.
     #[inline]
     pub(crate) fn record_worker(&self, index: usize, event: Event) {
         let worker = &self.workers[index];
@@ -159,9 +150,11 @@ impl Pool {
         match event {
             Event::Handled { errored } => worker.count(errored),
             Event::Shed => worker.count(true),
-            Event::Recycled => {
+            Event::Starting | Event::Recycled => {
                 let was_serving = self.state(index).serving();
-                worker.recycles.fetch_add(1, Relaxed);
+                if matches!(event, Event::Recycled) {
+                    worker.recycles.fetch_add(1, Relaxed);
+                }
                 worker.inactive(State::Starting);
                 if was_serving {
                     self.queue.sync_ready(|| self.ready());
@@ -182,13 +175,6 @@ impl Pool {
                 worker.last_activity_ms.store(since, Relaxed);
                 worker.state.store(State::Active as u8, SeqCst);
                 if prev == State::Starting as u8 || (prev == State::Idle as u8 && self.draining()) {
-                    self.queue.sync_ready(|| self.ready());
-                }
-            }
-            Event::Starting => {
-                let was_serving = self.state(index).serving();
-                worker.inactive(State::Starting);
-                if was_serving {
                     self.queue.sync_ready(|| self.ready());
                 }
             }
@@ -243,17 +229,7 @@ impl Worker {
     }
 }
 
-struct Bound {
-    pool: Arc<Pool>,
-    index: usize,
-}
-
-thread_local! {
-    /// The pool and the index of the worker that runs on this thread.
-    static BOUND: RefCell<Option<Bound>> = const { RefCell::new(None) };
-}
-
-pub enum Event {
+pub(crate) enum Event {
     Handled { errored: bool },
     Shed,
     Recycled,
@@ -261,19 +237,6 @@ pub enum Event {
     Active,
     Starting,
     Stopped,
-}
-
-/// Records an event of the worker that runs on the calling thread.
-pub fn record(event: Event) {
-    let settled = matches!(event, Event::Handled { .. });
-    BOUND.with_borrow(|bound| {
-        if let Some(Bound { pool, index }) = bound {
-            pool.record_worker(*index, event);
-        }
-    });
-    if settled {
-        crate::worker::on_unit_settled();
-    }
 }
 
 /// Monotonic milliseconds from the first call in this process.
@@ -328,16 +291,13 @@ mod tests {
     #[test]
     fn a_live_shed_sample_counts_each_outcome_once() {
         const SHED: u64 = 65_536;
-        let pool = Arc::new(Pool::new("http", 1, PoolQueue::new().0));
-        let writer = Arc::clone(&pool);
+        let pool = Pool::new("http", 1, PoolQueue::new().0);
         let go = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
-            let go = &go;
-            let worker = scope.spawn(move || {
-                writer.bind(0);
+            let worker = scope.spawn(|| {
                 go.wait();
                 for _ in 0..SHED {
-                    record(Event::Shed);
+                    pool.record_worker(0, Event::Shed);
                 }
             });
             go.wait();
@@ -414,17 +374,16 @@ mod tests {
             },
         ];
         for case in cases {
-            let pool = Arc::new(Pool::new("http", 1, PoolQueue::new().0));
-            pool.bind(0);
+            let pool = Pool::new("http", 1, PoolQueue::new().0);
             pool.workers[0].state.store(case.state as u8, Relaxed);
             if case.draining {
                 pool.begin_drain();
             }
             match case.step {
                 Step::Drain => pool.begin_drain(),
-                Step::Idle => record(Event::Idle),
-                Step::BootFailed => record(Event::Starting),
-                Step::Stopped => record(Event::Stopped),
+                Step::Idle => pool.record_worker(0, Event::Idle),
+                Step::BootFailed => pool.record_worker(0, Event::Starting),
+                Step::Stopped => pool.record_worker(0, Event::Stopped),
             }
             let snapshot = pool.snapshot();
             assert_eq!(snapshot.workers[0].state, case.want, "{}", case.name);

@@ -99,7 +99,7 @@ pub(super) fn discard_unit(st: &mut ExchangeState) {
     }
     st.phase = Phase::Discarded;
     st.unlink_spools();
-    record(Event::Handled { errored: true });
+    Outcome::Failure.record();
     if let Some(mut responder) = st.responder.take() {
         responder.discard();
     }
@@ -239,12 +239,12 @@ fn send_complete(st: &mut ExchangeState, body: &[u8], accepted_len: u64) -> Verb
         .is_err()
     {
         st.phase = Phase::Discarded;
-        record(Event::Handled { errored: true });
+        Outcome::Failure.record();
         return Verb::Discarded;
     }
     st.sent_body = accepted_len;
     st.phase = Phase::Sealed;
-    record(Event::Handled { errored: false });
+    Outcome::Success.record();
     Verb::Ok
 }
 
@@ -327,7 +327,7 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_body(
 pub(super) unsafe fn seal(st: &mut ExchangeState) {
     st.unlink_spools();
     st.phase = Phase::Sealed;
-    record(Event::Handled { errored: false });
+    Outcome::Success.record();
     if let Some(mut responder) = st.responder.take() {
         unsafe { responder.finish() };
     }

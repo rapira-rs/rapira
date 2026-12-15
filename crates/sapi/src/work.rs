@@ -2,11 +2,11 @@ use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
 use crate::callbacks::guard;
-use crate::pool::{Event, record};
 use crate::types::CgiExchange;
 use crate::zend_class_entry;
 
 pub use crate::queue::{BudgetLease, Intake, Refused};
+pub use crate::worker::Outcome;
 
 /// A dispatcher-mode unit from submit to free_obj. It is the plugin state behind the object that receive() hands to PHP.
 pub trait Held: Send + 'static {
@@ -98,7 +98,7 @@ pub unsafe extern "C" fn rapira_rs_held_drop(held: *mut HeldPtr) {
                 }
                 st.lost();
             }
-            record(Event::Handled { errored: true });
+            Outcome::Failure.record();
         }
     })
 }
