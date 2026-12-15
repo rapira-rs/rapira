@@ -10,6 +10,8 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use http::{Extensions, Method, Request as HttpRequest, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -235,7 +237,7 @@ fn run_shard(
         shared,
         inflight: Rc::default(),
     });
-    let stranded = rt.block_on(async {
+    let run = async move {
         let tasks = LocalSet::new();
         tasks
             .run_until(async {
@@ -246,10 +248,11 @@ fn run_shard(
             .await;
         // Count unfinished requests before the local tasks drop their request scopes.
         shard.inflight.get()
-    });
-    // A blocking file operation must not delay the server past its stop deadline.
+    };
+    // Dropping the runtime during unwinding waits for blocking file operations.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(run)));
     rt.shutdown_background();
-    stranded
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 struct Serving {
@@ -268,6 +271,23 @@ async fn wait_shards_ready(ready: Vec<oneshot::Receiver<std::io::Result<()>>>) -
             .with_context(|| format!("starting HTTP IO runtime {i}"))?;
     }
     Ok(())
+}
+
+/// Waits for the first shard receiver to close unexpectedly.
+async fn wait_shard_exit(senders: &[mpsc::UnboundedSender<Accepted>]) -> Result<()> {
+    let mut pending: FuturesUnordered<_> = senders
+        .iter()
+        .enumerate()
+        .map(|(i, tx)| async move {
+            tx.closed().await;
+            i
+        })
+        .collect();
+    let i = pending
+        .next()
+        .await
+        .expect("serving starts at least one HTTP IO shard");
+    Err(anyhow::anyhow!("HTTP IO thread {i} exited while serving"))
 }
 
 impl Serving {
@@ -299,7 +319,13 @@ impl Serving {
         Ok(serving)
     }
 
-    async fn drain(mut self, grace: Duration) -> Result<()> {
+    async fn stop(mut self, result: Result<()>, grace: Duration) -> Result<()> {
+        if let Err(err) = result {
+            self.senders.clear();
+            // Report the failure now. The server starts its stop deadline on this error.
+            tokio::task::spawn_blocking(move || drop(self));
+            return Err(err);
+        }
         self.shared.closing.store(true, Ordering::Release);
         let open = self.open.receiver_count();
         tracing::info!(target: "http", "draining {open} open connections");
@@ -316,6 +342,7 @@ impl Serving {
 
     fn dispatch(&self, socket: Socket, remote: PeerAddr, server: PeerAddr) {
         let i = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
+        // The listener monitors receiver closure even when no connection arrives.
         let _ = self.senders[i].send(Accepted {
             socket,
             remote,
@@ -404,15 +431,13 @@ pub(crate) async fn serve(
         cfg: config,
         intake,
     });
-    let mut serving = Serving::start(shared).await?;
-    match prepared.run(stop, &serving).await {
-        Ok(()) => serving.drain(drain_grace).await,
-        Err(err) => {
-            serving.senders.clear();
-            let _ = tokio::task::spawn_blocking(move || serving.join()).await;
-            Err(err)
-        }
-    }
+    let serving = Serving::start(shared).await?;
+    let result = tokio::select! {
+        biased;
+        result = prepared.run(stop, &serving) => result,
+        result = wait_shard_exit(&serving.senders) => result,
+    };
+    serving.stop(result, drain_grace).await
 }
 
 #[cfg(test)]
@@ -493,22 +518,35 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn drain_bounds_shutdown_when_blocking_task_is_stuck() {
+    async fn stop_bounds_shutdown_when_blocking_task_is_stuck() {
         struct Case {
             name: &'static str,
             block_encode: bool,
-            want_err: bool,
+            run_err: Option<&'static str>,
+            grace: Duration,
+            want_err_contains: Option<&'static str>,
         }
         let cases = [
             Case {
                 name: "idle shard drains cleanly within grace",
                 block_encode: false,
-                want_err: false,
+                run_err: None,
+                grace: Duration::from_millis(50),
+                want_err_contains: None,
             },
             Case {
                 name: "drain deadline cuts off stuck spawn_blocking task without hanging join",
                 block_encode: true,
-                want_err: true,
+                run_err: None,
+                grace: Duration::from_millis(50),
+                want_err_contains: Some("http drain timed out"),
+            },
+            Case {
+                name: "shard exit error returns immediately without waiting for stuck blocking task",
+                block_encode: true,
+                run_err: Some("HTTP IO thread 0 exited while serving"),
+                grace: Duration::from_secs(5),
+                want_err_contains: Some("HTTP IO thread 0 exited while serving"),
             },
         ];
 
@@ -574,17 +612,106 @@ mod tests {
                 None
             };
 
-            let drain_start = Instant::now();
-            let res = serving.drain(Duration::from_millis(50)).await;
-            let elapsed = drain_start.elapsed();
+            let run_result = match case.run_err {
+                Some(msg) => Err(anyhow::anyhow!(msg)),
+                None => Ok(()),
+            };
+            let stop_start = Instant::now();
+            let res = serving.stop(run_result, case.grace).await;
+            let elapsed = stop_start.elapsed();
             let _ = release_tx.send(());
 
-            assert_eq!(res.is_err(), case.want_err, "{}: res={res:?}", case.name);
+            match case.want_err_contains {
+                None => assert!(res.is_ok(), "{}: res={res:?}", case.name),
+                Some(needle) => {
+                    let msg = format!("{:#}", res.expect_err(case.name));
+                    assert!(msg.contains(needle), "{}: msg={msg}", case.name);
+                }
+            }
             assert!(
                 elapsed < Duration::from_millis(500),
-                "{}: drain took {elapsed:?}, expected bounded shutdown after grace",
+                "{}: stop took {elapsed:?}, expected bounded shutdown",
                 case.name
             );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_shard_exit_reports_first_closed_shard() {
+        enum Action {
+            KeepOpen,
+            CloseBeforePoll(usize),
+            CloseAfterPoll(usize),
+        }
+        struct Case {
+            name: &'static str,
+            shards: usize,
+            action: Action,
+            want_err: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "all receivers stay open",
+                shards: 3,
+                action: Action::KeepOpen,
+                want_err: None,
+            },
+            Case {
+                name: "single shard closes after wait parks",
+                shards: 1,
+                action: Action::CloseAfterPoll(0),
+                want_err: Some("HTTP IO thread 0 exited while serving"),
+            },
+            Case {
+                name: "shard 0 closes before wait starts",
+                shards: 3,
+                action: Action::CloseBeforePoll(0),
+                want_err: Some("HTTP IO thread 0 exited while serving"),
+            },
+            Case {
+                name: "shard 2 closes after wait parks",
+                shards: 3,
+                action: Action::CloseAfterPoll(2),
+                want_err: Some("HTTP IO thread 2 exited while serving"),
+            },
+        ];
+
+        for case in cases {
+            let mut senders = Vec::with_capacity(case.shards);
+            let mut receivers = Vec::with_capacity(case.shards);
+            for _ in 0..case.shards {
+                let (tx, rx) = mpsc::unbounded_channel();
+                senders.push(tx);
+                receivers.push(Some(rx));
+            }
+            if let Action::CloseBeforePoll(i) = case.action {
+                receivers[i].take();
+            }
+            let mut wait = std::pin::pin!(wait_shard_exit(&senders));
+            let early = tokio::select! {
+                biased;
+                res = &mut wait => Some(res),
+                () = async {
+                    tokio::task::yield_now().await;
+                    tokio::task::yield_now().await;
+                } => None,
+            };
+            let got = match case.action {
+                Action::KeepOpen | Action::CloseBeforePoll(_) => early,
+                Action::CloseAfterPoll(i) => {
+                    assert!(early.is_none(), "{}: resolved early: {early:?}", case.name);
+                    receivers[i].take();
+                    Some(wait.await)
+                }
+            };
+            match (case.want_err, got) {
+                (None, None) => {}
+                (Some(needle), Some(Err(err))) => {
+                    let msg = format!("{err:#}");
+                    assert!(msg.contains(needle), "{}: msg={msg}", case.name);
+                }
+                (want, got) => panic!("{}: want={want:?}, got={got:?}", case.name),
+            }
         }
     }
 
