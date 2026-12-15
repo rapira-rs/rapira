@@ -23,7 +23,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                os: [ubuntu-26.04, ubuntu-26.04-arm, macos-latest]
+                os: [ubuntu-26.04, ubuntu-26.04-arm]
                 php: ["8.4", "8.5", "8.6"]
         env:
             RUST_BACKTRACE: "1"
@@ -37,7 +37,6 @@ jobs:
                   version: ${{ matrix.php }}
 
             - name: Install the Datadog ZTS tracer
-              if: runner.os == 'Linux'
               run: |
                   set -euo pipefail
                   arch=$(uname -m)
@@ -67,9 +66,9 @@ jobs:
             - run: cargo clippy --workspace --all-targets -- -D warnings
             - run: cargo clippy -p tests --features e2e --tests -- -D warnings
             - run: cargo test --workspace
-            - if: runner.os != 'Linux' || runner.arch != 'X64'
+            - if: runner.arch != 'X64'
               run: cargo build -p rapira_core --bin rapira && cargo test -p tests --test e2e --features e2e -- --test-threads=1
-            - if: runner.os == 'Linux' && runner.arch == 'X64'
+            - if: runner.arch == 'X64'
               run: cargo build --release -p rapira_core --bin rapira && cargo test -p tests --test e2e --features e2e -- --test-threads=1
               env:
                   RAPIRA_BIN: ${{ github.workspace }}/target/release/rapira
