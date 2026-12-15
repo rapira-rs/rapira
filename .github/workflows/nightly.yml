@@ -100,6 +100,7 @@ jobs:
             version: ${{ needs.guard.outputs.version }}
             packages: false
             static: false
+            macos: false
             upload_to: nightly
             rolling: true
             pgo: auto

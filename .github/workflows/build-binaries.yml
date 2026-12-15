@@ -22,6 +22,10 @@ on:
                 description: "Build and validate static Linux single-binary tarballs (PHP 8.5 and 8.6)"
                 type: boolean
                 default: true
+            macos:
+                description: "Build macOS aarch64 dynamic tarballs"
+                type: boolean
+                default: true
             upload_to:
                 description: "Release tag that gets the assets. Empty keeps them as run artifacts."
                 type: string
@@ -72,6 +76,10 @@ on:
                 description: "Build dynamic tarballs and deb/rpm packages"
                 type: boolean
                 default: true
+            macos:
+                description: "Build macOS aarch64 dynamic tarballs"
+                type: boolean
+                default: true
             pgo:
                 description: "PGO profile policy for supported Linux targets"
                 type: choice
@@ -92,6 +100,7 @@ jobs:
             php_84: ${{ steps.php.outputs.php_84 }}
             php_85: ${{ steps.php.outputs.php_85 }}
             php_86: ${{ steps.php.outputs.php_86 }}
+            targets: ${{ steps.targets.outputs.targets }}
         steps:
             - id: php
               shell: bash
@@ -121,13 +130,30 @@ jobs:
                   echo "php_86=$PHP_86" >> "$GITHUB_OUTPUT"
                   echo "PHP $PHP_84 / $PHP_85 / $PHP_86"
 
+            - id: targets
+              shell: bash
+              env:
+                  INCLUDE_MACOS: ${{ inputs.macos }}
+                  ROCKY_IMAGE: rockylinux/rockylinux:9@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f
+              run: |
+                  set -euo pipefail
+                  TARGETS=$(jq -cn --arg rocky "$ROCKY_IMAGE" --arg macos "$INCLUDE_MACOS" '
+                    [
+                      {target: "linux-x86_64", runner: "ubuntu-26.04", container: $rocky, target_os: "linux", arch: "x86_64", nfpm_arch: "amd64"},
+                      {target: "linux-aarch64", runner: "ubuntu-26.04-arm", container: $rocky, target_os: "linux", arch: "aarch64", nfpm_arch: "arm64"}
+                    ]
+                    + (if $macos == "true" then [{target: "macos-aarch64", runner: "macos-latest", target_os: "macos", arch: "aarch64"}] else [] end)
+                  ')
+                  echo "targets=$TARGETS" >> "$GITHUB_OUTPUT"
+
     build:
+        name: build (${{ matrix.php_branch }}, ${{ matrix.target.target }})
         needs: prepare
         if: inputs.dynamic
-        runs-on: ${{ matrix.runner }}
+        runs-on: ${{ matrix.target.runner }}
         timeout-minutes: 90
         container:
-            image: ${{ matrix.container }}
+            image: ${{ matrix.target.container }}
             options: --init
             env:
                 PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -137,33 +163,10 @@ jobs:
             fail-fast: false
             matrix:
                 php_branch: ["8.4", "8.5", "8.6"]
-                target: [linux-x86_64, linux-aarch64, macos-aarch64]
-                include:
-                    - {
-                          target: linux-x86_64,
-                          runner: ubuntu-26.04,
-                          container: "rockylinux/rockylinux:9@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f",
-                          target_os: linux,
-                          arch: x86_64,
-                          nfpm_arch: amd64,
-                      }
-                    - {
-                          target: linux-aarch64,
-                          runner: ubuntu-26.04-arm,
-                          container: "rockylinux/rockylinux:9@sha256:8101994123cf3d0a8fee517bee7f39e555c7d92bd2d9eb3303cc988a0eeed00f",
-                          target_os: linux,
-                          arch: aarch64,
-                          nfpm_arch: arm64,
-                      }
-                    - {
-                          target: macos-aarch64,
-                          runner: macos-latest,
-                          target_os: macos,
-                          arch: aarch64,
-                      }
+                target: ${{ fromJSON(needs.prepare.outputs.targets) }}
         env:
             PHP_PREFIX: ${{ github.workspace }}/.php-embed
-            STEM: rapira-v${{ inputs.version }}-php${{ matrix.php_branch }}-${{ matrix.target_os }}-${{ matrix.arch }}
+            STEM: rapira-v${{ inputs.version }}-php${{ matrix.php_branch }}-${{ matrix.target.target_os }}-${{ matrix.target.arch }}
             PHP_FULL: ${{ matrix.php_branch == '8.4' && needs.prepare.outputs.php_84 || matrix.php_branch == '8.5' && needs.prepare.outputs.php_85 || needs.prepare.outputs.php_86 }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -340,14 +343,14 @@ jobs:
               shell: bash
               run: |
                   set -euo pipefail
-                  PR="dist/pkgroot-${{ matrix.nfpm_arch }}-php${{ matrix.php_branch }}"
+                  PR="dist/pkgroot-${{ matrix.target.nfpm_arch }}-php${{ matrix.php_branch }}"
                   mkdir -p "$PR/usr/bin" "$PR/usr/lib/rapira"
                   cp "dist/$STEM/bin/rapira"           "$PR/usr/bin/rapira"
                   cp "dist/$STEM/lib/rapira/"*.so*     "$PR/usr/lib/rapira/"
 
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
-                  name: art-${{ matrix.target }}-php${{ matrix.php_branch }}
+                  name: art-${{ matrix.target.target }}-php${{ matrix.php_branch }}
                   path: |
                       dist/*.tar.gz
                       dist/pkgroot-*

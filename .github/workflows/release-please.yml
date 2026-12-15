@@ -50,8 +50,36 @@ jobs:
             ref: ${{ needs.release-please.outputs.tag_name }}
             version: ${{ needs.release-please.outputs.version }}
 
+    macos-test:
+        needs: release-please
+        if: needs.release-please.outputs.release_created == 'true'
+        runs-on: macos-latest
+        timeout-minutes: 60
+        permissions:
+            contents: read
+        env:
+            RUST_BACKTRACE: "1"
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ needs.release-please.outputs.tag_name }}
+                  persist-credentials: false
+            - uses: ./.github/actions/php-embed
+              with:
+                  version: "8.6"
+            - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+              with: { components: clippy }
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with:
+                  key: macos-8.6
+                  cache-on-failure: true
+            - run: cargo clippy --workspace --all-targets -- -D warnings
+            - run: cargo clippy -p tests --features e2e --tests -- -D warnings
+            - run: cargo test --workspace --locked
+            - run: cargo build -p rapira_core --locked --bin rapira && cargo test -p tests --test e2e --features e2e --locked -- --test-threads=1
+
     publish:
-        needs: [release-please, binaries, images]
+        needs: [release-please, binaries, images, macos-test]
         runs-on: ubuntu-26.04
         timeout-minutes: 15
         permissions:
