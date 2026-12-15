@@ -903,13 +903,38 @@ fn throw_after_output_truncates_classic() -> anyhow::Result<()> {
 /// Streams opened before the worker loop keep identity and read position. The cleanup between requests must not touch live resources.
 #[test]
 fn preloop_streams_survive_requests_worker() -> anyhow::Result<()> {
+    struct Case {
+        previous: &'static str,
+        input: &'static str,
+        expected: &'static str,
+    }
+
     let srv = Spawn::http(Mode::Worker, fixture("ported_tests/file-stream-worker.php")).spawn();
-    for expected in ["word1", "word2", "word3"] {
-        let StatusBody { status, body } = drain(submit(srv.addr, req("/file-stream-worker.php"))?);
-        assert_eq!(status, 200);
+    let cases = [
+        Case {
+            previous: "boot",
+            input: "",
+            expected: "word1:",
+        },
+        Case {
+            previous: "empty request",
+            input: "second",
+            expected: "word2:",
+        },
+        Case {
+            previous: "nonempty request",
+            input: "third",
+            expected: "word3:second",
+        },
+    ];
+    for case in cases {
+        let request = post("file-stream-worker.php", "", None, case.input.into());
+        let StatusBody { status, body } = drain(submit(srv.addr, request)?);
         assert_eq!(
-            body, expected,
-            "pre-loop stream must keep advancing cleanly"
+            (status, body.as_str()),
+            (200, case.expected),
+            "{}",
+            case.previous
         );
     }
     Ok(())
@@ -1118,15 +1143,16 @@ fn request_bodies_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// request_parse_body() reads a body above half of post_max_size whole. The expected lines are the output of php -S 8.5.12 with the same php.ini.
+/// Check the parse result and the input bytes against php -S.
 #[test]
 fn request_parse_body_worker() -> anyhow::Result<()> {
     struct Case {
         name: &'static str,
+        path: &'static str,
         method: Method,
         content_type: &'static str,
         body: Vec<u8>,
-        /// A line per field of $post, then a line per part of $files.
+        /// Expected response body for this case.
         expected: &'static str,
     }
     const MULTIPART: &str = "multipart/form-data; boundary=RAPIRA";
@@ -1138,34 +1164,128 @@ fn request_parse_body_worker() -> anyhow::Result<()> {
     );
     let mut form = b"a=".to_vec();
     form.resize(form.len() + (5 << 20), b'x');
+    // The second field starts at byte 8192, after PHP's first read.
+    let split_form = format!("a={}&b=2", "x".repeat(8189)).into_bytes();
+    let field =
+        b"--RAPIRA\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--RAPIRA--\r\n";
     let cases = [
         Case {
+            name: "opening an empty POST installs one reusable SAPI body",
+            path: "/empty",
+            method: Method::POST,
+            content_type: "text/xml",
+            body: Vec::new(),
+            expected: r#"["","",true,true]"#,
+        },
+        Case {
             name: "a multipart PUT with a 5 MiB file",
+            path: "/",
             method: Method::PUT,
             content_type: MULTIPART,
             body: multipart.clone(),
-            expected: "post note 3\nfile file 0 5242880\n",
+            expected: "post note 3\nfile file 0 5242880\nafter 0\n",
         },
         Case {
             name: "a multipart PATCH with a 5 MiB file",
+            path: "/",
             method: Method::PATCH,
             content_type: MULTIPART,
             body: multipart.clone(),
-            expected: "post note 3\nfile file 0 5242880\n",
+            expected: "post note 3\nfile file 0 5242880\nafter 0\n",
         },
         Case {
             name: "a multipart POST with a 5 MiB file",
+            path: "/",
             method: Method::POST,
             content_type: MULTIPART,
             body: multipart,
-            expected: "post note 3\nfile file 0 5242880\n",
+            expected: "post note 3\nfile file 0 5242880\nafter 0\n",
         },
         Case {
             name: "a urlencoded PUT with a 5 MiB field",
+            path: "/",
             method: Method::PUT,
             content_type: "application/x-www-form-urlencoded",
             body: form,
-            expected: "post a 5242880\n",
+            expected: "post a 5242880\nafter 5242882\n",
+        },
+        Case {
+            name: "input consumes the form before the parser",
+            path: "/read",
+            method: Method::PUT,
+            content_type: "application/x-www-form-urlencoded",
+            body: b"a=1".to_vec(),
+            expected: "before 3\nafter 0\n",
+        },
+        Case {
+            name: "input keeps the multipart bytes when it reads first",
+            path: "/read",
+            method: Method::PUT,
+            content_type: MULTIPART,
+            body: field.to_vec(),
+            expected: "before 69\nafter 69\n",
+        },
+        Case {
+            name: "the form reader replaces the input buffer with the unread field",
+            path: "/partial",
+            method: Method::PUT,
+            content_type: "application/x-www-form-urlencoded",
+            body: split_form.clone(),
+            expected: "before a\npost b 1\nafter 3 eof=0\nremaining 8191\n",
+        },
+        Case {
+            name: "the multipart reader skips the buffered preamble",
+            path: "/partial",
+            method: Method::PUT,
+            content_type: MULTIPART,
+            body: [&[b'x'; 8190][..], b"\r\n", field].concat(),
+            expected: "before x\npost a 1\nafter 8192 eof=0\nremaining 8191\n",
+        },
+        Case {
+            name: "seeking changes the input position but not the parser offset",
+            path: "/seek",
+            method: Method::PUT,
+            content_type: "application/x-www-form-urlencoded",
+            body: split_form.clone(),
+            expected: "before x\npost b 1\nafter 3\nremaining 8189\n",
+        },
+        Case {
+            name: "each size warning lets the handler parse the current input buffer",
+            path: "/limit",
+            method: Method::PUT,
+            content_type: "application/x-www-form-urlencoded",
+            body: split_form,
+            expected: "before a\nfirst a\nafter 8195\nsecond a,b\n",
+        },
+        Case {
+            name: "a size warning before opening input installs no SAPI body",
+            path: "/oversized",
+            method: Method::PUT,
+            content_type: "application/x-www-form-urlencoded",
+            body: b"a=1".to_vec(),
+            expected: r#"[[[],[]],true,"a=1"]"#,
+        },
+        Case {
+            name: "a rejected multipart body reports EOF on the read after the last byte",
+            path: "/reject",
+            method: Method::PUT,
+            content_type: MULTIPART,
+            body: b"abc".to_vec(),
+            expected: r#"[false,"abc",false,"",true]"#,
+        },
+        Case {
+            name: "input can read the tail after the multipart part limit",
+            path: "/parts",
+            method: Method::PUT,
+            content_type: MULTIPART,
+            body: [
+                &field[..field.len() - b"--RAPIRA--\r\n".len()],
+                b"--RAPIRA\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n",
+                &[b'y'; 20480],
+                b"\r\n--RAPIRA--\r\n",
+            ]
+            .concat(),
+            expected: "remaining RAPIRA--\r\n\n",
         },
     ];
 
@@ -1178,12 +1298,78 @@ fn request_parse_body_worker() -> anyhow::Result<()> {
         .spawn();
     let mut mismatches = Vec::new();
     for case in cases {
-        let mut request = req("/");
+        let mut request = req(case.path);
         *request.method_mut() = case.method;
         request
             .headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static(case.content_type));
         *request.body_mut() = case.body;
+        let resp = drain_resp(submit(srv.addr, request)?);
+        let got = (resp.status(), resp.body_string());
+        if got != (200, case.expected.to_owned()) {
+            mismatches.push(format!("{}: got {got:?}", case.name));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+    Ok(())
+}
+
+/// With automatic POST reading enabled, an empty POST installs a SAPI body (needed by
+/// mbstring.encoding_translation and SoapServer), while an oversized POST leaves it null.
+#[test]
+fn post_empty_and_oversized_sapi_body_worker() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        method: Method,
+        content_type: &'static str,
+        body: &'static [u8],
+        expected: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "empty urlencoded POST installs the SAPI body before script start",
+            method: Method::POST,
+            content_type: "application/x-www-form-urlencoded",
+            body: b"",
+            expected: r#"["","",false,true]"#,
+        },
+        Case {
+            name: "empty text/xml POST installs the SAPI body before script start",
+            method: Method::POST,
+            content_type: "text/xml",
+            body: b"",
+            expected: r#"["","",false,true]"#,
+        },
+        Case {
+            name: "empty text/xml PUT installs the SAPI body on the first input open",
+            method: Method::PUT,
+            content_type: "text/xml",
+            body: b"",
+            expected: r#"["","",true,true]"#,
+        },
+        Case {
+            name: "oversized text/xml POST leaves the SAPI body unset until input opens",
+            method: Method::POST,
+            content_type: "text/xml",
+            body: b"0123456789x",
+            expected: r#"["0123456789x","0123456789x",true,true]"#,
+        },
+    ];
+
+    let shared = std::fs::read_to_string(fixture("ini/shared/php.ini"))?;
+    let srv = Spawn::http(Mode::Worker, fixture("ported_tests/parse-body-worker.php"))
+        .php_ini(&format!(
+            "{shared}\ndisplay_errors = 0\npost_max_size = 10\nmbstring.encoding_translation = 1\n"
+        ))
+        .spawn();
+    let mut mismatches = Vec::new();
+    for case in cases {
+        let mut request = req("/empty");
+        *request.method_mut() = case.method;
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(case.content_type));
+        *request.body_mut() = case.body.to_vec();
         let resp = drain_resp(submit(srv.addr, request)?);
         let got = (resp.status(), resp.body_string());
         if got != (200, case.expected.to_owned()) {

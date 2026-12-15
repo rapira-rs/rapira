@@ -1,0 +1,10 @@
+’PUT / HTTP/1.1
+Host: worker
+Content-Type: multipart/form-data; boundary=x
+Content-Length: 63
+
+--x
+Content-Disposition: form-data; name="a"
+
+value
+--x--

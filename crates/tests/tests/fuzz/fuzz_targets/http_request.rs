@@ -1,5 +1,5 @@
-//! Passes an HTTP/1.x request head through `httparse`, admission checks, request build, and `$uri` of dispatcher mode.
-//! The first byte selects the superglobals, scheme, and server address. The rest is wire bytes.
+//! Checks HTTP/1.x admission, the Dispatcher URI and Worker input streams.
+//! The first byte selects CGI, the scheme, the server address and the read order.
 
 #![no_main]
 
@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use http::header::{HeaderName, HeaderValue};
 use http::uri::Authority as UriAuthority;
 use http::{HeaderMap, Method, Uri, Version};
-use rapira_fuzz::safe_name;
+use rapira_fuzz::{safe_name, split};
 use rapira_http::intake::{build_request, check_request};
 use rapira_http::otel::{ConnCache, ServerInfo};
 use rapira_http::php::uri_abs;
@@ -18,10 +18,14 @@ use rapira_otel::opentelemetry::trace::{
     SpanBuilder, SpanKind, TraceContextExt as _, Tracer as _, TracerProvider as _,
 };
 use rapira_otel::opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
-use rapira_sapi::types::Chunks;
+use rapira_sapi::types::{BodyView, CgiBody, Chunks, Request};
 
 const MAX_BODY: usize = 1024;
 const SERVER: &str = "127.0.0.1:8000";
+// POSIX whence constants for BodyCursor::seek.
+const SEEK_SET: i32 = 0;
+const SEEK_CUR: i32 = 1;
+const SEEK_END: i32 = 2;
 
 static TRACER_ON: OnceLock<SdkTracer> = OnceLock::new();
 static TRACER_OFF: OnceLock<SdkTracer> = OnceLock::new();
@@ -132,6 +136,106 @@ fn check_otel_and_server_addr(parts: &http::request::Parts, flags: u8) {
     }
 }
 
+// The parser gets the bytes after the input buffer. New input streams see
+// the form parser's buffer or the prefix from before multipart parsing.
+fn check_input(request: Request, bytes: &[u8], flags: u8) {
+    let mut body = CgiBody::from(request.body);
+    let mut buf = [0; MAX_BODY];
+    if !request.headers.contains_key(http::header::CONTENT_TYPE) {
+        let mut first = body.cursor(BodyView::Raw);
+        let mut second = body.cursor(BodyView::Raw);
+        let head = bytes.len().min(usize::from(flags >> 6));
+        assert_eq!(first.read(&mut buf[..head]), head);
+        assert_eq!(&buf[..head], &bytes[..head]);
+        drop(body);
+        assert_eq!(second.seek(-1, SEEK_SET), None);
+        let mid = bytes.len() / 2;
+        assert_eq!(second.seek(mid as i64, SEEK_SET), Some(mid as i64));
+        let read = second.read(&mut buf);
+        assert_eq!(&buf[..read], &bytes[mid..]);
+        assert_eq!(second.seek(-(bytes.len() as i64), SEEK_END), Some(0));
+        let read = second.read(&mut buf);
+        assert_eq!(&buf[..read], bytes);
+        if !bytes.is_empty() {
+            assert_eq!(second.seek(-1, SEEK_CUR), Some((bytes.len() - 1) as i64));
+            assert_eq!(second.read(&mut buf[..1]), 1);
+            assert_eq!(buf[0], *bytes.last().unwrap());
+        }
+        let read = first.read(&mut buf);
+        assert_eq!(&buf[..read], &bytes[head..]);
+        return;
+    }
+
+    let mut first = (flags & 16 != 0).then(|| body.cursor(BodyView::Input));
+    let form = flags & 32 != 0;
+    let head = if let Some(first) = &mut first {
+        let head = bytes.len().min(1 + usize::from(flags >> 6));
+        for dst in &mut buf[..head] {
+            assert_eq!(first.read(std::slice::from_mut(dst)), 1);
+        }
+        assert_eq!(&buf[..head], &bytes[..head]);
+        // Seeking inside the buffered prefix moves the cursor without consuming more transport bytes.
+        assert_eq!(first.seek(-1, SEEK_SET), None);
+        let back = head / 2;
+        assert_eq!(first.seek(back as i64, SEEK_SET), Some(back as i64));
+        let reread = first.read(&mut buf[..head - back]);
+        assert_eq!(reread, head - back);
+        assert_eq!(&buf[..reread], &bytes[back..head]);
+        assert_eq!(first.seek(0, SEEK_END), Some(head as i64));
+        head
+    } else {
+        0
+    };
+    let mut parsed = &bytes[head..];
+    if form {
+        if first.is_some() && flags & 64 != 0 {
+            // A size warning leaves the current buffer for the POST handler.
+            let read = body.cursor(BodyView::Form).read(&mut buf);
+            assert_eq!(read, head);
+            assert_eq!(&buf[..head], &bytes[..head]);
+        }
+        body.buffer_form();
+        let mut reader = body.cursor(BodyView::Form);
+        assert_eq!(reader.read(&mut buf), parsed.len());
+    } else {
+        // The multipart parser can stop before it consumes the last part.
+        if flags & 128 != 0 {
+            parsed = &parsed[..parsed.len() / 2];
+        }
+        assert_eq!(body.read_post(&mut buf[..parsed.len()]), parsed.len());
+    }
+    assert_eq!(&buf[..parsed.len()], parsed);
+    let mut second = body.cursor(BodyView::Input);
+    if form {
+        body.buffer_form();
+        assert_eq!(body.cursor(BodyView::Input).read(&mut buf), 0);
+    }
+    drop(body);
+
+    let read = second.read(&mut buf);
+    if form {
+        assert_eq!(&buf[..read], parsed);
+        if let Some(mut first) = first {
+            assert_eq!(first.read(&mut buf), 0);
+        }
+    } else {
+        let tail = &bytes[head + parsed.len()..];
+        assert_eq!(read, head + tail.len());
+        assert_eq!(&buf[..head], &bytes[..head]);
+        assert_eq!(&buf[head..read], tail);
+        assert_eq!(second.seek(0, SEEK_SET), Some(0));
+        let reread = second.read(&mut buf);
+        assert_eq!(reread, head + tail.len());
+        assert_eq!(&buf[..head], &bytes[..head]);
+        assert_eq!(&buf[head..reread], tail);
+        if let Some(mut first) = first {
+            let read = first.read(&mut buf);
+            assert_eq!(&buf[..read], tail);
+            assert_eq!(first.read(&mut buf), 0);
+        }
+    }
+}
+
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let Some((&flags, wire)) = data.split_first() else {
         return;
@@ -141,7 +245,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
 
     let mut raw_headers = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Request::new(&mut raw_headers);
-    let Ok(httparse::Status::Complete(_)) = parsed.parse(wire) else {
+    let Ok(httparse::Status::Complete(end)) = parsed.parse(wire) else {
         return;
     };
     let Some(method_str) = parsed.method else {
@@ -215,13 +319,14 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         https,
         received_at: 0.0,
     };
+    let bytes = &wire[end..wire.len().min(end + MAX_BODY)];
     let built = build_request(
         parts.method,
         parts.uri,
         parts.version,
         parts.headers,
         authority,
-        Chunks::default(),
+        Chunks::new(split(bytes)),
         peer,
     );
 
@@ -248,4 +353,5 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             "$uri path"
         );
     }
+    check_input(built, bytes, flags);
 });

@@ -74,7 +74,7 @@ pub(crate) fn build_sapi_module(cli: bool) -> sapi_module_struct {
         pretty_name: pretty_name.as_ptr() as *mut c_char,
         startup: None,
         shutdown: None,
-        // rapira_register_post_reader (module.c) sets activate, and default_post_reader (PHP < 8.7) or pre_request_init (PHP >= 8.7), after php_module_startup.
+        // rapira_register_post_reader (module.c) sets activate, and default_post_reader (PHP < 8.7) or pre_request_init and read_post (PHP >= 8.7), after php_module_startup.
         activate: None,
         deactivate: None,
         ub_write: Some(rapira_ub_write),
@@ -88,7 +88,7 @@ pub(crate) fn build_sapi_module(cli: bool) -> sapi_module_struct {
         header_handler: None,
         send_headers: Some(callbacks::send_headers),
         send_header: None,
-        read_post: Some(callbacks::read_post),
+        read_post: Some(callbacks::rapira_rs_read_post),
         read_cookies: Some(callbacks::read_cookies),
         register_server_variables: Some(callbacks::register_server_variables),
         log_message: Some(callbacks::log_message),

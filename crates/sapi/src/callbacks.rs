@@ -1,12 +1,12 @@
 use crate::context::{Permanent, ctx, with_ctx};
 use crate::diagnostics::syslog_to_level;
-use crate::types::{BodyCursor, RequestHeaders, ResponseHeaders};
+use crate::types::{BodyCursor, BodyView, CgiBody, Chunks, RequestHeaders, ResponseHeaders};
 use crate::*;
 use ::http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue};
 use core::slice;
 use std::ffi::{CStr, CString, c_void};
 use std::fmt::NumBuffer;
-use std::io::{Read, Write as _};
+use std::io::Write as _;
 use std::os::raw::{c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
@@ -322,48 +322,54 @@ pub unsafe extern "C" fn send_headers(h: *mut sapi_headers_struct) -> c_int {
     })
 }
 
-pub(crate) unsafe extern "C" fn read_post(buf: *mut c_char, count: usize) -> usize {
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn rapira_rs_read_post(buf: *mut c_char, count: usize) -> usize {
     with_ctx(0, |ctx| {
+        // SAFETY: PHP supplies a writable buffer for this read.
         let dst = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), count) };
-        ctx.req_mut().body.read(dst).unwrap_or(0)
-    })
-}
-/// Opens a zero-copy seekable body cursor backed by the bound request's raw byte chunks. Returns NULL when the body is empty.
-#[unsafe(no_mangle)]
-pub extern "C" fn rapira_rs_body_open() -> *mut c_void {
-    with_ctx(null_mut(), |ctx| match ctx.req_mut().body.body_data() {
-        Some(data) => Box::into_raw(Box::new(BodyCursor::new(data))).cast(),
-        None => null_mut(),
+        ctx.req_mut().body.read_post(dst)
     })
 }
 
-/// Opens a fresh cursor at byte 0 sharing the chunks of an existing `BodyCursor`.
-/// # Safety
-/// `cursor` must be a live pointer returned by `rapira_rs_body_open` or `rapira_rs_body_clone`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_body_clone(cursor: *const c_void) -> *mut c_void {
+pub extern "C" fn rapira_rs_buffer_form() {
+    with_ctx((), |ctx| ctx.req_mut().body.buffer_form());
+}
+
+/// A stream opened between Worker requests has an empty body.
+/// # Safety
+/// `no_buffer` points to a writable flag in the PHP stream opener.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rapira_rs_body_open(view: u8, no_buffer: *mut bool) -> *mut c_void {
     guard(null_mut(), || {
-        let src = unsafe { &*cursor.cast::<BodyCursor>() };
-        Box::into_raw(Box::new(src.clone_at_start())).cast()
+        let Some(view) = BodyView::from_ffi(view) else {
+            return null_mut();
+        };
+        // SAFETY: the PHP thread opens one cursor without a nested SAPI call.
+        let cursor = match unsafe { ctx() } {
+            Some(ctx) => ctx.req_mut().body.cursor(view),
+            None => CgiBody::from(Chunks::default()).cursor(BodyView::Raw),
+        };
+        // SAFETY: the C opener owns the flag until this call returns.
+        unsafe { *no_buffer = cursor.fixed_len().is_some() };
+        Box::into_raw(Box::new(cursor)).cast()
     })
 }
 
-/// Reads up to `count` bytes from `cursor` into `buf` and writes EOF state to `eof`.
+/// Reads up to `count` bytes from `cursor` into `buf`.
 /// # Safety
-/// `cursor` must be live, `buf` writable for `count` bytes, and `eof` writable.
+/// `cursor` must be live and `buf` writable for `count` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_body_read(
     cursor: *mut c_void,
     buf: *mut c_char,
     count: usize,
-    eof: *mut bool,
 ) -> usize {
     guard(0, || {
+        // SAFETY: PHP owns this cursor and its read buffer for the call.
         let cur = unsafe { &mut *cursor.cast::<BodyCursor>() };
         let dst = unsafe { slice::from_raw_parts_mut(buf.cast::<u8>(), count) };
-        let (n, is_eof) = cur.read(dst);
-        unsafe { *eof = is_eof };
-        n
+        cur.read(dst)
     })
 }
 
@@ -392,15 +398,17 @@ pub unsafe extern "C" fn rapira_rs_body_seek(
     })
 }
 
-/// Returns the total byte length of the body behind `cursor`.
+/// Returns the fixed size for `stat`, or zero for an empty or deferred input.
 /// # Safety
 /// `cursor` must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_body_len(cursor: *const c_void) -> usize {
-    guard(0, || unsafe { (*cursor.cast::<BodyCursor>()).len() })
+    guard(0, || unsafe {
+        (*cursor.cast::<BodyCursor>()).fixed_len().unwrap_or(0)
+    })
 }
 
-/// Drops a `BodyCursor` created by `rapira_rs_body_open` or `rapira_rs_body_clone`.
+/// Drops a `BodyCursor` created by `rapira_rs_body_open`.
 /// # Safety
 /// `cursor` must be live and dropped at most once.
 #[unsafe(no_mangle)]
@@ -568,7 +576,7 @@ pub(crate) unsafe extern "C" fn register_server_variables(track_vars_array: *mut
             put(s.content_type, ct.to_bytes());
         }
 
-        let content_length = reqc.body.len();
+        let content_length = reqc.body.len;
         if content_length == 0 {
             put_interned(s.content_length, s.zero);
         } else {

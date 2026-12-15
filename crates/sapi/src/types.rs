@@ -1,9 +1,10 @@
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub type RequestHeaders = http::HeaderMap;
 pub type ResponseHeaders = http::HeaderMap;
@@ -56,18 +57,34 @@ impl ChunkParts {
             Self::Many(many) => many.as_slice(),
         }
     }
+}
 
-    #[inline]
-    fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
-    }
+#[derive(Default)]
+struct ChunkPosition {
+    part: usize,
+    /// A seek can skip bytes in parts that PHP has not buffered yet.
+    offset: usize,
+}
 
-    fn take_vec(&mut self) -> Vec<Bytes> {
-        match std::mem::take(self) {
-            Self::Empty => Vec::new(),
-            Self::Single([one]) => vec![one],
-            Self::Many(many) => many,
+impl ChunkPosition {
+    fn read(&mut self, parts: &[Bytes], dst: &mut [u8]) -> usize {
+        let mut copied = 0;
+        while copied < dst.len()
+            && let Some(part) = parts.get(self.part)
+        {
+            if self.offset < part.len() {
+                let take = (part.len() - self.offset).min(dst.len() - copied);
+                dst[copied..copied + take].copy_from_slice(&part[self.offset..self.offset + take]);
+                self.offset += take;
+                copied += take;
+                if self.offset < part.len() {
+                    break;
+                }
+            }
+            self.offset -= part.len();
+            self.part += 1;
         }
+        copied
     }
 }
 
@@ -75,14 +92,8 @@ impl ChunkParts {
 #[derive(Default)]
 pub struct Chunks {
     parts: ChunkParts,
-    /// Shared read-only view created lazily when PHP opens the zero-copy body stream, while keeping `Read` (`read_post`) intact for `request_parse_body()`.
-    shared: Option<Arc<BodyData>>,
     /// The sum of the part lengths.
     len: usize,
-    /// The part where the next read starts.
-    part: usize,
-    /// The read position inside that part.
-    offset: usize,
 }
 
 impl Chunks {
@@ -93,10 +104,7 @@ impl Chunks {
         let len = bytes.len();
         Self {
             parts: ChunkParts::Single([bytes]),
-            shared: None,
             len,
-            part: 0,
-            offset: 0,
         }
     }
 
@@ -113,10 +121,7 @@ impl Chunks {
         };
         Self {
             parts: storage,
-            shared: None,
             len,
-            part: 0,
-            offset: 0,
         }
     }
 
@@ -129,130 +134,238 @@ impl Chunks {
     }
 
     pub fn parts(&self) -> &[Bytes] {
-        match &self.shared {
-            Some(data) => &data.parts,
-            None => self.parts.as_slice(),
-        }
-    }
-
-    /// Shares the raw byte chunks for PHP's zero-copy body stream while keeping `len()`, `parts()`, and `Read` (`read_post`) working.
-    pub(crate) fn body_data(&mut self) -> Option<Arc<BodyData>> {
-        if let Some(data) = &self.shared {
-            return Some(Arc::clone(data));
-        }
-        if self.parts.is_empty() {
-            return None;
-        }
-        let parts = self.parts.take_vec();
-        let data = Arc::new(BodyData {
-            parts,
-            len: self.len,
-        });
-        self.shared = Some(Arc::clone(&data));
-        Some(data)
+        self.parts.as_slice()
     }
 }
 
-/// Shared immutable request body chunks backing zero-copy PHP `request_body` and `php://input` streams.
-pub(crate) struct BodyData {
+/// Keep the original Content-Length when a parser consumes the transport.
+pub struct CgiBody {
+    pub(crate) len: usize,
+    source: ChunkParts,
+    shared: Option<Arc<BodyData>>,
+}
+
+impl From<Chunks> for CgiBody {
+    fn from(body: Chunks) -> Self {
+        Self {
+            len: body.len,
+            source: body.parts,
+            shared: None,
+        }
+    }
+}
+
+impl CgiBody {
+    fn share(&mut self) -> &Arc<BodyData> {
+        self.shared.get_or_insert_with(|| {
+            let source = match std::mem::take(&mut self.source) {
+                ChunkParts::Empty => VecDeque::new(),
+                ChunkParts::Single(one) => VecDeque::from(one),
+                ChunkParts::Many(many) => VecDeque::from(many),
+            };
+            Arc::new(BodyData::Input(Box::new(Mutex::new(InputBuffer {
+                source,
+                ..InputBuffer::default()
+            }))))
+        })
+    }
+
+    /// PHP gives the form handler the unread suffix. Existing handles keep
+    /// their buffer. A second parse starts with an empty transport.
+    pub fn buffer_form(&mut self) {
+        let body = match self.shared.as_deref() {
+            None => Chunks {
+                parts: std::mem::take(&mut self.source),
+                len: self.len,
+            },
+            Some(BodyData::Input(input)) => {
+                let mut input = lock_input(input);
+                Chunks::new(std::mem::take(input.split_unread_tail()).into())
+            }
+            Some(BodyData::Fixed(_)) => Chunks::default(),
+        };
+        self.shared = Some(Arc::new(BodyData::Fixed(body)));
+    }
+
+    /// Each PHP stream starts at byte zero of its own view of the input.
+    pub fn cursor(&mut self, view: BodyView) -> BodyCursor {
+        if matches!(view, BodyView::Raw) && self.shared.is_none() {
+            let body = Chunks {
+                parts: std::mem::take(&mut self.source),
+                len: self.len,
+            };
+            self.shared = Some(Arc::new(BodyData::Fixed(body)));
+        }
+        let data = self.share();
+        let data = match (view, data.as_ref()) {
+            // After a size warning the handler sees only the current buffer.
+            // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/main/php_variables.c#L439-L450
+            (BodyView::Form, BodyData::Input(input)) => {
+                let mut input = lock_input(input);
+                input.split_unread_tail();
+                Arc::new(BodyData::Fixed(Chunks::new(input.parts.clone())))
+            }
+            _ => Arc::clone(data),
+        };
+        BodyCursor {
+            data,
+            chunk: ChunkPosition::default(),
+            stream_offset: 0,
+        }
+    }
+
+    /// The multipart parser consumes bytes without adding them to `php://input`.
+    pub fn read_post(&mut self, dst: &mut [u8]) -> usize {
+        let BodyData::Input(input) = self.share().as_ref() else {
+            return 0;
+        };
+        lock_input(input).read_post(dst)
+    }
+}
+
+fn lock_input(input: &Mutex<InputBuffer>) -> MutexGuard<'_, InputBuffer> {
+    input.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+enum BodyData {
+    Fixed(Chunks),
+    /// Boxed so `BodyData` keeps the size of `Fixed(Chunks)` on the fast path.
+    Input(Box<Mutex<InputBuffer>>),
+}
+
+// PHP advances the transport by the read size, independent of the seek
+// position. Multipart reads advance the transport without filling the buffer.
+// https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/ext/standard/php_fopen_wrapper.c#L74-L102
+#[derive(Default)]
+struct InputBuffer {
+    source: VecDeque<Bytes>,
+    consumed: usize,
+    buffered: usize,
     parts: Vec<Bytes>,
-    len: usize,
+    /// Only a parser needs to split the last part at the read position.
+    unbuffered_tail: usize,
 }
 
-/// Independent seekable read cursor over shared `BodyData`.
-pub(crate) struct BodyCursor {
+impl InputBuffer {
+    fn fill(&mut self, count: usize) {
+        while self.unbuffered_tail < count
+            && let Some(bytes) = self.source.pop_front()
+        {
+            self.unbuffered_tail += bytes.len();
+            self.parts.push(bytes);
+        }
+        let take = count.min(self.unbuffered_tail);
+        self.unbuffered_tail -= take;
+        self.consumed += take;
+        self.buffered += take;
+    }
+
+    /// Splits the unread tail off the last buffered part and pushes it back to `source`.
+    /// Each part is nonempty and `fill()` stops once `unbuffered_tail >= count`, so
+    /// `unbuffered_tail` stays strictly less than `parts.last().len()`.
+    fn split_unread_tail(&mut self) -> &mut VecDeque<Bytes> {
+        if self.unbuffered_tail > 0
+            && let Some(last) = self.parts.last_mut()
+        {
+            debug_assert!(self.unbuffered_tail < last.len());
+            self.source
+                .push_front(last.split_off(last.len() - self.unbuffered_tail));
+            self.unbuffered_tail = 0;
+        }
+        &mut self.source
+    }
+
+    fn read_post(&mut self, dst: &mut [u8]) -> usize {
+        let source = self.split_unread_tail();
+        let mut copied = 0;
+        while copied < dst.len()
+            && let Some(part) = source.front_mut()
+        {
+            let take = part.len().min(dst.len() - copied);
+            part.copy_to_slice(&mut dst[copied..copied + take]);
+            copied += take;
+            if part.is_empty() {
+                source.pop_front();
+            }
+        }
+        self.consumed += copied;
+        copied
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyView {
+    /// No parser can consume bytes from this request.
+    Raw = 0,
+    /// `php://input` shares the transport with a parser.
+    Input = 1,
+    /// The URL-encoded POST handler reads the SAPI buffer.
+    Form = 2,
+}
+
+impl BodyView {
+    pub(crate) fn from_ffi(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Raw),
+            1 => Some(Self::Input),
+            2 => Some(Self::Form),
+            _ => None,
+        }
+    }
+}
+
+/// Independent seekable cursor over the request bytes.
+pub struct BodyCursor {
     data: Arc<BodyData>,
-    part: usize,
-    offset: usize,
-    pos: usize,
+    chunk: ChunkPosition,
+    stream_offset: usize,
 }
 
 impl BodyCursor {
-    pub(crate) fn new(data: Arc<BodyData>) -> Self {
-        Self {
-            data,
-            part: 0,
-            offset: 0,
-            pos: 0,
+    pub(crate) fn fixed_len(&self) -> Option<usize> {
+        match self.data.as_ref() {
+            BodyData::Fixed(body) => Some(body.len),
+            BodyData::Input(_) => None,
         }
     }
 
-    /// Opens a fresh cursor at byte 0 sharing the same underlying chunks without copying bytes.
-    pub(crate) fn clone_at_start(&self) -> Self {
-        Self::new(Arc::clone(&self.data))
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.data.len
-    }
-
-    /// Copies up to `dst.len()` bytes and reports whether the cursor reached or passed EOF.
-    pub(crate) fn read(&mut self, dst: &mut [u8]) -> (usize, bool) {
-        let n = read_parts(&self.data.parts, &mut self.part, &mut self.offset, dst);
-        self.pos += n;
-        (n, self.pos >= self.data.len)
+    pub fn read(&mut self, dst: &mut [u8]) -> usize {
+        let bytes = match self.data.as_ref() {
+            BodyData::Fixed(body) => self.chunk.read(body.parts(), dst),
+            BodyData::Input(input) => {
+                let mut input = lock_input(input);
+                if self.stream_offset.saturating_add(dst.len()) > input.consumed {
+                    input.fill(dst.len());
+                }
+                let count = dst
+                    .len()
+                    .min(input.buffered.saturating_sub(self.stream_offset));
+                self.chunk.read(&input.parts, &mut dst[..count])
+            }
+        };
+        self.stream_offset += bytes;
+        bytes
     }
 
     /// Repositions the cursor following `php_stream_memory_seek` semantics. Returns `None` on invalid whence or negative target position.
-    pub(crate) fn seek(&mut self, offset: i64, whence: i32) -> Option<i64> {
-        let target: i128 = match whence {
-            libc::SEEK_SET => i128::from(offset),
-            libc::SEEK_CUR => (self.pos as i128) + i128::from(offset),
-            libc::SEEK_END => (self.data.len as i128) + i128::from(offset),
+    pub fn seek(&mut self, offset: i64, whence: i32) -> Option<i64> {
+        let base = match whence {
+            libc::SEEK_SET => 0,
+            libc::SEEK_CUR => self.stream_offset,
+            libc::SEEK_END => match self.data.as_ref() {
+                BodyData::Fixed(body) => body.len,
+                BodyData::Input(input) => lock_input(input).buffered,
+            },
             _ => return None,
         };
-        if target < 0 || target > i128::from(i64::MAX) {
-            return None;
-        }
-        let pos = target as usize;
-        self.pos = pos;
-        if pos == 0 {
-            self.part = 0;
-            self.offset = 0;
-        } else if pos >= self.data.len {
-            self.part = self.data.parts.len();
-            self.offset = 0;
-        } else {
-            let mut rem = pos;
-            for (idx, part) in self.data.parts.iter().enumerate() {
-                if rem < part.len() {
-                    self.part = idx;
-                    self.offset = rem;
-                    break;
-                }
-                rem -= part.len();
-            }
-        }
-        Some(target as i64)
-    }
-}
-
-fn read_parts(parts: &[Bytes], part: &mut usize, offset: &mut usize, dst: &mut [u8]) -> usize {
-    let mut n = 0;
-    while n < dst.len()
-        && let Some(p) = parts.get(*part)
-    {
-        let take = (p.len() - *offset).min(dst.len() - n);
-        dst[n..n + take].copy_from_slice(&p[*offset..*offset + take]);
-        n += take;
-        *offset += take;
-        if *offset == p.len() {
-            *part += 1;
-            *offset = 0;
-        }
-    }
-    n
-}
-
-/// read_post reads through this. A read fills the buffer across the part boundaries, because sapi_read_post_block takes a short read as the end of the body.
-/// https://github.com/php/php-src/blob/php-8.5.11/main/SAPI.c#L232-L252
-impl std::io::Read for Chunks {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let parts = match &self.shared {
-            Some(data) => data.parts.as_slice(),
-            None => self.parts.as_slice(),
+        let target = i64::try_from(base).ok()?.checked_add(offset)?;
+        self.stream_offset = usize::try_from(target).ok()?;
+        self.chunk = ChunkPosition {
+            part: 0,
+            offset: self.stream_offset,
         };
-        Ok(read_parts(parts, &mut self.part, &mut self.offset, buf))
+        Some(target)
     }
 }
 
@@ -335,7 +448,7 @@ pub(crate) struct CgiRequest {
     pub https: bool,
     pub protocol: &'static str,
     pub headers: crate::callbacks::CgiHeaders,
-    pub body: Chunks,
+    pub body: CgiBody,
 }
 
 /// A NUL byte cannot cross the CGI boundary, so the value becomes empty.
@@ -398,7 +511,7 @@ impl From<Request> for CgiRequest {
             https: r.https,
             protocol: r.protocol,
             headers: crate::callbacks::CgiHeaders::new(r.headers),
-            body: r.body,
+            body: r.body.into(),
         }
     }
 }
@@ -829,7 +942,6 @@ pub(crate) mod tests {
     /// A read fills the buffer across the part boundaries and is short only at the end of the body.
     #[test]
     fn chunks_read_in_order_across_the_parts() {
-        use std::io::Read;
         struct Case {
             name: &'static str,
             parts: &'static [&'static [u8]],
@@ -871,12 +983,13 @@ pub(crate) mod tests {
             },
         ];
         for case in cases {
-            let mut chunks =
-                Chunks::new(case.parts.iter().map(|p| Bytes::from_static(p)).collect());
+            let mut body = CgiBody::from(Chunks::new(
+                case.parts.iter().map(|p| Bytes::from_static(p)).collect(),
+            ));
             let mut got: Vec<Vec<u8>> = Vec::new();
             for &n in case.reads {
                 let mut buf = vec![0; n];
-                let read = chunks.read(&mut buf).unwrap();
+                let read = body.read_post(&mut buf);
                 got.push(buf[..read].to_vec());
             }
             assert_eq!(got, case.want, "{}", case.name);
@@ -884,22 +997,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn chunks_remain_readable_after_sharing_body_data() {
-        use std::io::Read;
-        let mut chunks = Chunks::new(vec![
+    fn opening_input_does_not_consume_a_multipart_body() {
+        let mut chunks = CgiBody::from(Chunks::new(vec![
             Bytes::from_static(b"hello "),
             Bytes::from_static(b"world"),
-        ]);
-        let shared = chunks.body_data().expect("non-empty body");
-        let mut cursor = BodyCursor::new(shared);
-        let mut from_cursor = [0u8; 16];
-        let (n, eof) = cursor.read(&mut from_cursor);
-        assert!(eof);
-        assert_eq!(&from_cursor[..n], b"hello world");
-
-        let mut from_read = Vec::new();
-        chunks.read_to_end(&mut from_read).unwrap();
-        assert_eq!(from_read, b"hello world");
+        ]));
+        let mut cursor = chunks.cursor(BodyView::Input);
+        let mut from_read = [0; 11];
+        assert_eq!(chunks.read_post(&mut from_read), 11);
+        assert_eq!(&from_read, b"hello world");
+        assert_eq!(cursor.read(&mut [0; 16]), 0);
     }
 
     #[test]
@@ -927,17 +1034,131 @@ pub(crate) mod tests {
             },
         ];
         for case in cases {
-            let mut chunks = Chunks::new(vec![
+            let mut chunks = CgiBody::from(Chunks::new(vec![
                 Bytes::from_static(b"hello "),
                 Bytes::from_static(b"world"),
-            ]);
-            let mut cursor = BodyCursor::new(chunks.body_data().expect("non-empty body"));
+            ]));
+            let mut cursor = chunks.cursor(BodyView::Input);
             let mut head = [0u8; 6];
-            assert_eq!(cursor.read(&mut head), (6, false), "{}", case.name);
+            assert_eq!(cursor.read(&mut head), 6, "{}", case.name);
             assert_eq!(cursor.seek(case.offset, case.whence), None, "{}", case.name);
             let mut tail = [0u8; 5];
-            assert_eq!(cursor.read(&mut tail), (5, true), "{}", case.name);
+            assert_eq!(cursor.read(&mut tail), 5, "{}", case.name);
             assert_eq!(&tail, b"world", "{}", case.name);
         }
+    }
+
+    #[test]
+    fn body_cursor_seek_and_buffer_transitions() {
+        struct SeekCase {
+            name: &'static str,
+            view: BodyView,
+            first_read: usize,
+            offset: i64,
+            whence: i32,
+            want_pos: i64,
+            second_read: usize,
+            want_bytes: &'static [u8],
+            want_fixed_len: Option<usize>,
+        }
+        let seek_cases = [
+            SeekCase {
+                name: "raw cursor SEEK_END reads the tail",
+                view: BodyView::Raw,
+                first_read: 0,
+                offset: -5,
+                whence: libc::SEEK_END,
+                want_pos: 6,
+                second_read: 5,
+                want_bytes: b"world",
+                want_fixed_len: Some(11),
+            },
+            SeekCase {
+                name: "raw cursor SEEK_CUR rewinds across chunk boundary",
+                view: BodyView::Raw,
+                first_read: 8,
+                offset: -4,
+                whence: libc::SEEK_CUR,
+                want_pos: 4,
+                second_read: 4,
+                want_bytes: b"o wo",
+                want_fixed_len: Some(11),
+            },
+            SeekCase {
+                name: "input cursor SEEK_SET past buffered bytes fills on read",
+                view: BodyView::Input,
+                first_read: 2,
+                offset: 4,
+                whence: libc::SEEK_SET,
+                want_pos: 4,
+                second_read: 5,
+                // fill(5) advances buffered from 2 to 7, so offset 4..7 yields "o w".
+                want_bytes: b"o w",
+                want_fixed_len: None,
+            },
+            SeekCase {
+                name: "input cursor SEEK_END uses currently buffered length",
+                view: BodyView::Input,
+                first_read: 4,
+                offset: -2,
+                whence: libc::SEEK_END,
+                want_pos: 2,
+                second_read: 4,
+                want_bytes: b"llo ",
+                want_fixed_len: None,
+            },
+        ];
+        for case in seek_cases {
+            let mut body = CgiBody::from(Chunks::new(vec![
+                Bytes::from_static(b"hello "),
+                Bytes::from_static(b"world"),
+            ]));
+            let mut cursor = body.cursor(case.view);
+            assert_eq!(cursor.fixed_len(), case.want_fixed_len, "{}", case.name);
+            if case.first_read > 0 {
+                let mut head = vec![0; case.first_read];
+                assert_eq!(cursor.read(&mut head), case.first_read, "{}", case.name);
+            }
+            assert_eq!(
+                cursor.seek(case.offset, case.whence),
+                Some(case.want_pos),
+                "{}",
+                case.name
+            );
+            let mut got = vec![0; case.second_read];
+            let n = cursor.read(&mut got);
+            assert_eq!(&got[..n], case.want_bytes, "{}", case.name);
+        }
+
+        // Form snapshot sees only already-buffered bytes; buffer_form moves the unread suffix,
+        // and a second buffer_form or read_post on Fixed returns empty.
+        let mut body = CgiBody::from(Chunks::new(vec![
+            Bytes::from_static(b"a=1&"),
+            Bytes::from_static(b"b=2&c=3"),
+        ]));
+        let mut input = body.cursor(BodyView::Input);
+        let mut prefix = [0u8; 6];
+        assert_eq!(input.read(&mut prefix), 6);
+        assert_eq!(&prefix, b"a=1&b=");
+
+        let mut warn_form = body.cursor(BodyView::Form);
+        assert_eq!(warn_form.fixed_len(), Some(6));
+        let mut buf = [0u8; 16];
+        let n = warn_form.read(&mut buf);
+        assert_eq!(&buf[..n], b"a=1&b=");
+
+        body.buffer_form();
+        let mut parsed = body.cursor(BodyView::Form);
+        assert_eq!(parsed.fixed_len(), Some(5));
+        let n = parsed.read(&mut buf);
+        assert_eq!(&buf[..n], b"2&c=3");
+        assert_eq!(body.read_post(&mut buf), 0);
+
+        body.buffer_form();
+        assert_eq!(body.cursor(BodyView::Input).read(&mut buf), 0);
+        assert_eq!(BodyView::from_ffi(0), Some(BodyView::Raw));
+        assert_eq!(BodyView::from_ffi(1), Some(BodyView::Input));
+        assert_eq!(BodyView::from_ffi(2), Some(BodyView::Form));
+        assert_eq!(BodyView::from_ffi(3), None);
     }
 }
