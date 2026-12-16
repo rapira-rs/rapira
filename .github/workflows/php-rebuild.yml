@@ -1,5 +1,5 @@
-# Rebuilds the newest release when its PHP or Distroless base image changes.
-# The images hold the state, in the base annotations of php<minor> and php<minor>-distroless.
+# Rebuilds the newest release when its PHP, Alpine, or Distroless base image changes.
+# The images hold the state, in the base annotations of php<minor>, php<minor>-distroless, and php<minor>-alpine.
 name: PHP rebuild
 on:
     schedule:
@@ -7,8 +7,7 @@ on:
         - cron: "7,22,37,52 * * * *"
     workflow_dispatch:
 
-permissions:
-    contents: read
+permissions: {}
 
 concurrency:
     group: php-rebuild
@@ -48,7 +47,7 @@ jobs:
                   for MINOR in $PHP_MINORS; do
                       REBUILD=0
                       # A release moves php<minor> last. Tags without a base annotation come from an older release.
-                      for TAG_NAME in "$IMAGE:php$MINOR" "$IMAGE:php$MINOR-distroless"; do
+                      for TAG_NAME in "$IMAGE:php$MINOR" "$IMAGE:php$MINOR-distroless" "$IMAGE:php$MINOR-alpine"; do
                           INDEX=$(docker buildx imagetools inspect --raw "$TAG_NAME" || true)
                           for PREFIX in "org.opencontainers.image.base" "rs.rapira.php.base"; do
                               HAVE=$(jq -r --arg k "$PREFIX.digest" '.annotations[$k] // empty' <<< "$INDEX")
@@ -78,6 +77,9 @@ jobs:
         permissions:
             contents: read
             packages: write
+            id-token: write
+            attestations: write
+            artifact-metadata: write
         uses: ./.github/workflows/docker.yml
         with:
             ref: ${{ needs.rapira-check.outputs.tag }}

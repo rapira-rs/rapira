@@ -66,7 +66,7 @@ target "_common" {
     SOURCE_DATE_EPOCH = SOURCE_DATE_EPOCH
   } : {}
   output = PUSH_BY_DIGEST ? [
-    "type=image,name=${IMAGE},push=true,push-by-digest=true,name-canonical=true,rewrite-timestamp=true",
+    "type=image,name=${IMAGE},push=true,push-by-digest=true,name-canonical=true,oci-mediatypes=true,rewrite-timestamp=true",
   ] : []
 }
 

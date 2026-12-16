@@ -1,11 +1,11 @@
-# Moves the tags <major.minor>-php<minor> and php<minor> to the images of a release.
+# Moves release alias tags (<major.minor>-php<minor>, php<minor>, suite aliases, and default-PHP shorthands) to a release.
 # release-please.yml calls it after the release is published, and php-rebuild.yml after a rebuild.
 name: Docker aliases
 on:
     workflow_call:
         inputs:
             tag:
-                description: "Release tag, such as v0.10.0"
+                description: "Release tag, for example v0.12.0"
                 type: string
                 required: true
             php:
@@ -13,8 +13,7 @@ on:
                 type: string
                 required: true
 
-permissions:
-    contents: read
+permissions: {}
 
 jobs:
     move:
@@ -27,6 +26,7 @@ jobs:
             GH_TOKEN: ${{ github.token }}
             GH_REPO: ${{ github.repository }}
             IMAGE: ghcr.io/${{ github.repository }}
+            DEFAULT_PHP: "8.6"
             TAG: ${{ inputs.tag }}
             MINORS: ${{ inputs.php }}
         steps:
@@ -36,22 +36,72 @@ jobs:
                   registry: ghcr.io
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
-            - name: Move the php minor aliases
+            - name: Move the release aliases
               shell: bash
               run: |
                   set -euo pipefail
+                  set -f
                   if [ "$(gh release view --json tagName --jq .tagName)" != "$TAG" ]; then
                       echo "A newer release than $TAG is published. Its release run moves the aliases."
                       exit 0
                   fi
-                  V=${TAG#v}
-                  for PHP in $MINORS; do
-                      if docker buildx imagetools inspect "$IMAGE:$V-php$PHP-distroless" >/dev/null 2>&1; then
-                          docker buildx imagetools create \
-                            -t "$IMAGE:${V%.*}-php$PHP-distroless" -t "$IMAGE:php$PHP-distroless" \
-                            "$IMAGE:$V-php$PHP-distroless"
+
+                  tag_exists() {
+                      local err
+                      if err=$(docker buildx imagetools inspect "$1" 2>&1 >/dev/null); then
+                          return 0
                       fi
-                      docker buildx imagetools create \
-                        -t "$IMAGE:${V%.*}-php$PHP" -t "$IMAGE:php$PHP" \
-                        "$IMAGE:$V-php$PHP"
+                      case "$err" in
+                          *"not found"*|*"manifest unknown"*|*"404"*) return 1 ;;
+                          *) printf '%s\n' "$err" >&2; exit 1 ;;
+                      esac
+                  }
+
+                  V=${TAG#v}
+                  MM=${V%.*}
+                  COUNT=0
+                  for PHP in $MINORS; do
+                      if [[ ! "$PHP" =~ ^[0-9]+\.[0-9]+$ ]]; then
+                          echo "::error::invalid PHP minor '$PHP'"
+                          exit 1
+                      fi
+                      COUNT=$((COUNT + 1))
+
+                      HAS_SUITES=false
+                      if tag_exists "$IMAGE:$V-php$PHP-trixie"; then
+                          HAS_SUITES=true
+                      fi
+
+                      if tag_exists "$IMAGE:$V-php$PHP-distroless"; then
+                          DTAGS=(-t "$IMAGE:$MM-php$PHP-distroless" -t "$IMAGE:php$PHP-distroless")
+                          if [ "$HAS_SUITES" = "true" ] && [ "$PHP" = "$DEFAULT_PHP" ]; then
+                              DTAGS+=(-t "$IMAGE:$MM-distroless" -t "$IMAGE:distroless")
+                          fi
+                          docker buildx imagetools create "${DTAGS[@]}" "$IMAGE:$V-php$PHP-distroless"
+                      fi
+
+                      if tag_exists "$IMAGE:$V-php$PHP-alpine"; then
+                          ATAGS=(-t "$IMAGE:$MM-php$PHP-alpine" -t "$IMAGE:php$PHP-alpine")
+                          if [ "$PHP" = "$DEFAULT_PHP" ]; then
+                              ATAGS+=(-t "$IMAGE:$MM-alpine" -t "$IMAGE:alpine")
+                          fi
+                          docker buildx imagetools create "${ATAGS[@]}" "$IMAGE:$V-php$PHP-alpine"
+                      fi
+
+                      # Move php<minor> last so php-rebuild.yml sees a completed release.
+                      if [ "$HAS_SUITES" = "true" ]; then
+                          TTAGS=(-t "$IMAGE:$MM-php$PHP-trixie" -t "$IMAGE:php$PHP-trixie" -t "$IMAGE:$MM-php$PHP" -t "$IMAGE:php$PHP")
+                          if [ "$PHP" = "$DEFAULT_PHP" ]; then
+                              TTAGS+=(-t "$IMAGE:$MM-trixie" -t "$IMAGE:trixie" -t "$IMAGE:$MM" -t "$IMAGE:latest")
+                          fi
+                          docker buildx imagetools create "${TTAGS[@]}" "$IMAGE:$V-php$PHP-trixie"
+                      else
+                          docker buildx imagetools create \
+                            -t "$IMAGE:$MM-php$PHP" -t "$IMAGE:php$PHP" \
+                            "$IMAGE:$V-php$PHP"
+                      fi
                   done
+                  if [ "$COUNT" -eq 0 ]; then
+                      echo "::error::php input must list at least one PHP minor."
+                      exit 1
+                  fi

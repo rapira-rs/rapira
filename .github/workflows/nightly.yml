@@ -6,8 +6,7 @@ on:
         branches: [main]
     workflow_dispatch:
 
-permissions:
-    contents: read
+permissions: {}
 
 # github.sha of a workflow_run event is the last commit on main, so only the CI run of that commit publishes. See https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run
 concurrency:
@@ -19,6 +18,8 @@ jobs:
         if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)
         runs-on: ubuntu-26.04
         timeout-minutes: 5
+        permissions:
+            contents: read
         outputs:
             version: ${{ steps.v.outputs.version }}
             sha: ${{ steps.v.outputs.sha }}
@@ -47,6 +48,9 @@ jobs:
         permissions:
             contents: read
             packages: write
+            id-token: write
+            attestations: write
+            artifact-metadata: write
         uses: ./.github/workflows/docker.yml
         with:
             ref: ${{ needs.guard.outputs.sha }}
@@ -59,7 +63,6 @@ jobs:
         runs-on: ubuntu-26.04
         timeout-minutes: 10
         permissions:
-            contents: read
             packages: write
         env:
             GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -75,8 +78,9 @@ jobs:
                     .[]
                     | .metadata.container.tags as $t
                     | select(($t | length) > 0)
-                    | select([$t[] | test("-nightly\\.[0-9a-f]+-php|^nightly-php")] | all)
-                    | (([$t[] | capture("^(?<b>.*-nightly\\.[0-9a-f]+)-php")? | .b] | first) // empty) as $build
+                    | select([$t[] | test("^([0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.[0-9a-f]+-php[0-9]+\\.[0-9]+(-(trixie|alpine|distroless))?(-(amd64|arm64))?|nightly(-php[0-9]+\\.[0-9]+(-(trixie|alpine|distroless))?|-(trixie|alpine|distroless))?)$")] | all)
+                    | (([$t[] | capture("^(?<b>[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.[0-9a-f]+)-php")? | .b] | first) // empty) as $build
+                    | select($build != "")
                     | [$build, .created_at, .id] | @tsv
                   ' > candidates.tsv
 
