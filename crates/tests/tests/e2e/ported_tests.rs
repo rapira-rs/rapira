@@ -867,20 +867,39 @@ fn boot_global_object_survives_requests() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// exit() ends a classic cycle cleanly. The response is complete and is not an error.
+/// exit() ends a classic cycle cleanly. Flushed output streams chunked; un-flushed output keeps host-computed Content-Length.
 #[test]
 fn exit_after_output_is_complete_classic() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        target: &'static str,
+        want_cl: Option<u64>,
+    }
+    let cases = [
+        Case {
+            name: "exit after flush ends chunked stream cleanly",
+            target: "/exit-after-output-classic.php?flush=1",
+            want_cl: None,
+        },
+        Case {
+            name: "exit without flush computes content-length",
+            target: "/exit-after-output-classic.php?flush=0",
+            want_cl: Some("complete page".len() as u64),
+        },
+    ];
     let srv = Spawn::http(
         Mode::Classic,
         fixture("ported_tests/exit-after-output-classic.php"),
     )
     .spawn();
-    let resp = drain_resp(submit(srv.addr, req("/exit-after-output-classic.php"))?);
+    for case in cases {
+        let resp = drain_resp(submit(srv.addr, req(case.target))?);
 
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.body_string(), "complete page");
-    assert!(!resp.truncated, "exit() is a clean end, not a truncation");
-    assert_eq!(resp.content_length, Some("complete page".len() as u64));
+        assert_eq!(resp.status(), 200, "{}", case.name);
+        assert_eq!(resp.body_string(), "complete page", "{}", case.name);
+        assert!(!resp.truncated, "{}: exit() is a clean end", case.name);
+        assert_eq!(resp.content_length, case.want_cl, "{}", case.name);
+    }
     Ok(())
 }
 
