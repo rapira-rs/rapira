@@ -1,6 +1,6 @@
 use bytes::{Buf, Bytes};
 use http::Method;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName};
 use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -31,6 +31,47 @@ pub trait CgiResponder: Send + 'static {
     fn is_cancelled(&self) -> bool;
 
     fn respond(self: Box<Self>, head: ResponseHead, body: Vec<u8>, truncated: bool);
+
+    /// Starts incremental streaming on `\flush()`. Returns `false` if the receiver closed or cancelled.
+    /// Dropping the responder before `finish_stream()` aborts the stream.
+    fn start_stream(&mut self, head: ResponseHead, declared_cl: Option<u64>, body: Vec<u8>)
+    -> bool;
+
+    /// Sends one body chunk on an open stream. Returns `false` if the stream closed or was interrupted.
+    fn write_chunk(&mut self, chunk: &[u8]) -> bool;
+
+    /// Completes an open stream cleanly.
+    fn finish_stream(self: Box<Self>);
+}
+
+/// Parses a non-empty ASCII decimal `Content-Length` without signs or overflow.
+pub fn parse_content_length(raw: &[u8]) -> Option<u64> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut val: u64 = 0;
+    for &b in raw {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+/// Returns the declared `Content-Length` if at least one header is present and every value parses to the same non-negative integer.
+pub fn parse_declared_content_length(headers: &ResponseHeaders) -> Option<u64> {
+    let mut declared: Option<u64> = None;
+    for val in headers.get_all(CONTENT_LENGTH) {
+        let len = parse_content_length(val.as_bytes().trim_ascii())?;
+        if let Some(prev) = declared
+            && prev != len
+        {
+            return None;
+        }
+        declared = Some(len);
+    }
+    declared
 }
 
 /// Inline single-frame storage avoids a `Vec<Bytes>` heap allocation on single-chunk POST bodies.
@@ -570,6 +611,8 @@ impl From<Request> for CgiRequest {
 }
 
 const MAX_BUFFERED_BODY: usize = 1 << 30;
+/// Coalescing threshold for buffered writes once streaming has started via `\flush()`.
+const STREAM_FLUSH_THRESHOLD: usize = 64 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamState {
@@ -577,6 +620,13 @@ enum StreamState {
     HeadSent,
     /// Body output starts during the handler, not during the teardown flush.
     BodyStreamed,
+    /// Response head went onto the wire via `\flush()`.
+    Streaming {
+        bodiless: bool,
+        declared_cl: Option<u64>,
+        sent: u64,
+        cl_warned: bool,
+    },
 }
 
 /// Encapsulated per-request CGI exchange state for classic and worker modes.
@@ -620,6 +670,10 @@ impl CgiExchange {
         self.responder.as_ref().is_none_or(|r| r.is_cancelled())
     }
 
+    pub(crate) fn head_committed(&self) -> bool {
+        self.stream != StreamState::NotSent
+    }
+
     /// Commits headers once if no head has been sent yet, running `build` only when needed.
     #[inline]
     pub(crate) fn send_headers(&mut self, build: impl FnOnce() -> (u16, ResponseHeaders)) {
@@ -630,12 +684,16 @@ impl CgiExchange {
     }
 
     /// Buffers response body bytes from PHP `ub_write`, committing an implicit head on first write.
-    /// Returns `Err(())` and seals the exchange when the client cancelled or the buffer cap is exceeded.
+    /// Once streaming starts via `\flush()`, coalesces up to 64 KiB and drains onto the wire.
+    /// Returns `Err(())` and seals or aborts the exchange when the client cancelled or the buffer cap is exceeded.
     pub(crate) fn write_body(
         &mut self,
         data: &[u8],
         fallback_status: impl FnOnce() -> u16,
     ) -> Result<usize, ()> {
+        if matches!(self.stream, StreamState::Streaming { .. }) {
+            return self.write_streaming(data);
+        }
         if self.stream == StreamState::NotSent {
             self.commit_head(fallback_status(), ResponseHeaders::new());
         }
@@ -665,6 +723,204 @@ impl CgiExchange {
         Ok(data.len())
     }
 
+    /// Flushes the response head and any buffered bytes onto the wire. Returns `false` if the client cancelled or the write failed.
+    pub(crate) fn flush(&mut self, fallback_status: impl FnOnce() -> u16) -> bool {
+        if self.tearing_down || self.responder.is_none() {
+            return true;
+        }
+        if self.is_cancelled() {
+            self.abort_streaming();
+            return false;
+        }
+        if matches!(self.stream, StreamState::Streaming { .. }) {
+            return self.flush_stream_buffer();
+        }
+
+        if self.stream == StreamState::NotSent {
+            self.commit_head(fallback_status(), ResponseHeaders::new());
+        }
+        let head = self.head.take().unwrap_or_else(|| ResponseHead::new(200));
+        let bodiless = self.is_bodiless_head(head.status);
+        let declared_cl = parse_declared_content_length(&head.headers);
+        let mut body = std::mem::take(&mut self.body);
+        let mut cl_warned = false;
+        let mut sent = 0u64;
+        let mut sealed_at_cl = false;
+        if bodiless {
+            body.clear();
+        } else if let Some(cl) = declared_cl {
+            let len = body.len() as u64;
+            if len > cl {
+                tracing::warn!(
+                    target: "php",
+                    "response body exceeds declared Content-Length ({cl} bytes); dropping surplus bytes"
+                );
+                body.truncate(cl as usize);
+                cl_warned = true;
+            }
+            sent = body.len() as u64;
+            sealed_at_cl = sent == cl;
+        }
+        self.stream = StreamState::Streaming {
+            bodiless,
+            declared_cl,
+            sent,
+            cl_warned,
+        };
+        let started = self
+            .responder
+            .as_mut()
+            .is_some_and(|r| r.start_stream(head, declared_cl, body));
+        if !started {
+            self.abort_streaming();
+            return false;
+        }
+        if sealed_at_cl && let Some(responder) = self.responder.take() {
+            responder.finish_stream();
+        }
+        true
+    }
+
+    fn is_bodiless_head(&self, status: u16) -> bool {
+        status < 200 || matches!(status, 204 | 304) || self.req.method.as_ref() == c"HEAD"
+    }
+
+    fn abort_streaming(&mut self) {
+        self.body.clear();
+        self.responder = None;
+    }
+
+    fn send_stream_chunk(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let ok = self
+            .responder
+            .as_mut()
+            .is_some_and(|r| r.write_chunk(bytes));
+        if !ok {
+            self.abort_streaming();
+        }
+        ok
+    }
+
+    fn flush_stream_buffer(&mut self) -> bool {
+        if self.body.is_empty() {
+            return true;
+        }
+        let ok = self
+            .responder
+            .as_mut()
+            .is_some_and(|r| r.write_chunk(&self.body));
+        self.body.clear();
+        if !ok {
+            self.abort_streaming();
+        }
+        ok
+    }
+
+    fn write_streaming(&mut self, data: &[u8]) -> Result<usize, ()> {
+        if self.tearing_down && self.errored {
+            return Ok(data.len());
+        }
+        let StreamState::Streaming {
+            bodiless,
+            declared_cl,
+            sent,
+            cl_warned,
+        } = &mut self.stream
+        else {
+            unreachable!("write_streaming requires StreamState::Streaming");
+        };
+        if *bodiless {
+            if self.responder.as_ref().is_some_and(|r| r.is_cancelled()) {
+                self.abort_streaming();
+                return Err(());
+            }
+            return Ok(data.len());
+        }
+        if let Some(cl) = *declared_cl
+            && *sent >= cl
+        {
+            if !data.is_empty() && !*cl_warned {
+                tracing::warn!(
+                    target: "php",
+                    "response body exceeds declared Content-Length ({cl} bytes); dropping surplus bytes"
+                );
+                *cl_warned = true;
+            }
+            return Ok(data.len());
+        }
+        if self.responder.is_none() {
+            return Ok(data.len());
+        }
+        if self.responder.as_ref().is_some_and(|r| r.is_cancelled()) {
+            self.abort_streaming();
+            return Err(());
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let accepted = match *declared_cl {
+            Some(cl) => {
+                let remaining = (cl - *sent).min(usize::MAX as u64) as usize;
+                if data.len() > remaining {
+                    if !*cl_warned {
+                        tracing::warn!(
+                            target: "php",
+                            "response body exceeds declared Content-Length ({cl} bytes); dropping surplus bytes"
+                        );
+                        *cl_warned = true;
+                    }
+                    &data[..remaining]
+                } else {
+                    data
+                }
+            }
+            None => data,
+        };
+        *sent += accepted.len() as u64;
+        let reached_cl = declared_cl.is_some_and(|cl| *sent == cl);
+
+        if reached_cl {
+            let ok = if !self.body.is_empty()
+                && self.body.len().saturating_add(accepted.len()) <= STREAM_FLUSH_THRESHOLD
+            {
+                self.body.extend_from_slice(accepted);
+                self.flush_stream_buffer()
+            } else {
+                self.flush_stream_buffer() && self.send_stream_chunk(accepted)
+            };
+            if !ok {
+                return Err(());
+            }
+            if let Some(responder) = self.responder.take() {
+                responder.finish_stream();
+            }
+            return Ok(data.len());
+        }
+
+        if self.body.len().saturating_add(accepted.len()) >= STREAM_FLUSH_THRESHOLD {
+            if !self.flush_stream_buffer() {
+                return Err(());
+            }
+            if accepted.len() >= STREAM_FLUSH_THRESHOLD {
+                if !self.send_stream_chunk(accepted) {
+                    return Err(());
+                }
+            } else {
+                self.body.extend_from_slice(accepted);
+            }
+        } else {
+            if self.body.is_empty() {
+                self.body
+                    .reserve(accepted.len().clamp(4096, STREAM_FLUSH_THRESHOLD));
+            }
+            self.body.extend_from_slice(accepted);
+        }
+        Ok(data.len())
+    }
+
     /// Marks the exchange as tearing down so teardown writes stay buffered instead of starting a stream.
     pub(crate) fn begin_teardown(&mut self) {
         self.tearing_down = true;
@@ -684,8 +940,29 @@ impl CgiExchange {
         self.end(self.errored);
     }
 
-    /// The seal of a cycle. A failure gets a 500 head when none was sent, and a body cut mid-stream gets no content-length.
+    /// The seal of a cycle. A failure gets a 500 head when none was sent, and a body cut mid-stream gets no content-length or aborts the open stream.
     pub(crate) fn end(&mut self, errored: bool) {
+        if matches!(self.stream, StreamState::Streaming { .. }) {
+            let Some(mut responder) = self.responder.take() else {
+                self.body.clear();
+                return;
+            };
+            if errored {
+                self.body.clear();
+                drop(responder);
+                return;
+            }
+            if !self.body.is_empty() {
+                let ok = responder.write_chunk(&self.body);
+                self.body.clear();
+                if !ok {
+                    drop(responder);
+                    return;
+                }
+            }
+            responder.finish_stream();
+            return;
+        }
         let truncated = errored && self.stream == StreamState::BodyStreamed;
         if errored && self.stream == StreamState::NotSent {
             self.commit_head(500, ResponseHeaders::new());
@@ -734,13 +1011,23 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     struct TestResponder {
-        cancelled: bool,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
         log: Arc<Mutex<Vec<String>>>,
+        streaming: bool,
+        finished: bool,
+    }
+
+    impl Drop for TestResponder {
+        fn drop(&mut self) {
+            if self.streaming && !self.finished {
+                self.log.lock().unwrap().push("abort".to_owned());
+            }
+        }
     }
 
     impl CgiResponder for TestResponder {
         fn is_cancelled(&self) -> bool {
-            self.cancelled
+            self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
         }
 
         fn respond(self: Box<Self>, head: ResponseHead, body: Vec<u8>, truncated: bool) {
@@ -750,17 +1037,74 @@ pub(crate) mod tests {
                 String::from_utf8_lossy(&body)
             ));
         }
+
+        fn start_stream(
+            &mut self,
+            head: ResponseHead,
+            declared_cl: Option<u64>,
+            body: Vec<u8>,
+        ) -> bool {
+            if self.is_cancelled() {
+                return false;
+            }
+            self.streaming = true;
+            self.log.lock().unwrap().push(format!(
+                "start {} cl={declared_cl:?} body={}",
+                head.status,
+                String::from_utf8_lossy(&body)
+            ));
+            true
+        }
+
+        fn write_chunk(&mut self, chunk: &[u8]) -> bool {
+            if self.is_cancelled() {
+                return false;
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("chunk {}", String::from_utf8_lossy(chunk)));
+            true
+        }
+
+        fn finish_stream(mut self: Box<Self>) {
+            self.finished = true;
+            self.log.lock().unwrap().push("finish".to_owned());
+        }
     }
 
     pub(crate) fn responder(cancelled: bool) -> (Box<dyn CgiResponder>, Arc<Mutex<Vec<String>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         (
             Box::new(TestResponder {
-                cancelled,
+                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(cancelled)),
                 log: Arc::clone(&log),
+                streaming: false,
+                finished: false,
             }),
             log,
         )
+    }
+
+    struct ControllableResponder {
+        responder: Box<dyn CgiResponder>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn controllable_responder() -> ControllableResponder {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        ControllableResponder {
+            responder: Box::new(TestResponder {
+                cancelled: Arc::clone(&cancelled),
+                log: Arc::clone(&log),
+                streaming: false,
+                finished: false,
+            }),
+            cancelled,
+            log,
+        }
     }
 
     #[test]
@@ -1366,5 +1710,495 @@ pub(crate) mod tests {
             let method = Method::from_bytes(case.raw.as_bytes()).unwrap();
             assert_eq!(cgi_method(&method).to_bytes(), case.want, "{}", case.raw);
         }
+    }
+
+    #[test]
+    fn parse_declared_content_length_rules() {
+        struct Case {
+            name: &'static str,
+            values: &'static [&'static str],
+            want: Option<u64>,
+        }
+        let cases = [
+            Case {
+                name: "absent header returns none",
+                values: &[],
+                want: None,
+            },
+            Case {
+                name: "single decimal value parses",
+                values: &["42"],
+                want: Some(42),
+            },
+            Case {
+                name: "surrounding ascii whitespace is trimmed",
+                values: &["  128 \t "],
+                want: Some(128),
+            },
+            Case {
+                name: "zero is valid",
+                values: &["0"],
+                want: Some(0),
+            },
+            Case {
+                name: "u64 max parses",
+                values: &["18446744073709551615"],
+                want: Some(u64::MAX),
+            },
+            Case {
+                name: "overflow above u64 max returns none",
+                values: &["18446744073709551616"],
+                want: None,
+            },
+            Case {
+                name: "empty value returns none",
+                values: &[""],
+                want: None,
+            },
+            Case {
+                name: "plus sign returns none",
+                values: &["+10"],
+                want: None,
+            },
+            Case {
+                name: "negative value returns none",
+                values: &["-1"],
+                want: None,
+            },
+            Case {
+                name: "non-digit returns none",
+                values: &["10b"],
+                want: None,
+            },
+            Case {
+                name: "identical duplicate values parse",
+                values: &["10", " 10 "],
+                want: Some(10),
+            },
+            Case {
+                name: "conflicting duplicate values return none",
+                values: &["10", "20"],
+                want: None,
+            },
+            Case {
+                name: "valid followed by invalid returns none",
+                values: &["10", "bad"],
+                want: None,
+            },
+        ];
+        for case in cases {
+            let mut headers = ResponseHeaders::new();
+            for &v in case.values {
+                headers.append(CONTENT_LENGTH, http::HeaderValue::from_str(v).unwrap());
+            }
+            assert_eq!(
+                parse_declared_content_length(&headers),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn flush_streaming_lifecycle_and_errors() {
+        enum Op {
+            Head(u16, &'static [(&'static str, &'static str)]),
+            Write(&'static [u8]),
+            Flush,
+            Cancel,
+            FinishResponse(bool),
+            End(bool),
+        }
+        struct Case {
+            name: &'static str,
+            method: Method,
+            ops: &'static [Op],
+            want_ops_ok: &'static [bool],
+            want_log: &'static [&'static str],
+        }
+        let cases = [
+            Case {
+                name: "head-only flush starts stream and later writes flush cleanly",
+                method: Method::GET,
+                ops: &[
+                    Op::Head(200, &[("content-type", "text/event-stream")]),
+                    Op::Flush,
+                    Op::Write(b"a"),
+                    Op::Write(b"b"),
+                    Op::Flush,
+                    Op::Flush,
+                    Op::Write(b"c"),
+                    Op::End(false),
+                ],
+                want_ops_ok: &[true, true, true, true, true, true, true, true],
+                want_log: &["start 200 cl=None body=", "chunk ab", "chunk c", "finish"],
+            },
+            Case {
+                name: "flush without prior head uses fallback status",
+                method: Method::GET,
+                ops: &[Op::Flush, Op::End(false)],
+                want_ops_ok: &[true, true],
+                want_log: &["start 201 cl=None body=", "finish"],
+            },
+            Case {
+                name: "error after flush drops trailing bytes and aborts stream",
+                method: Method::GET,
+                ops: &[
+                    Op::Head(200, &[]),
+                    Op::Write(b"sent"),
+                    Op::Flush,
+                    Op::Write(b"unsent"),
+                    Op::End(true),
+                ],
+                want_ops_ok: &[true, true, true, true, true],
+                want_log: &["start 200 cl=None body=sent", "abort"],
+            },
+            Case {
+                name: "error after head-only flush aborts stream",
+                method: Method::GET,
+                ops: &[Op::Head(200, &[]), Op::Flush, Op::End(true)],
+                want_ops_ok: &[true, true, true],
+                want_log: &["start 200 cl=None body=", "abort"],
+            },
+            Case {
+                name: "finish_response after flush finishes stream and ignores later writes and flushes",
+                method: Method::GET,
+                ops: &[
+                    Op::Head(200, &[]),
+                    Op::Write(b"one"),
+                    Op::Flush,
+                    Op::Write(b"two"),
+                    Op::FinishResponse(false),
+                    Op::Write(b"after"),
+                    Op::Flush,
+                    Op::End(false),
+                ],
+                want_ops_ok: &[true, true, true, true, true, true, true, true],
+                want_log: &["start 200 cl=None body=one", "chunk two", "finish"],
+            },
+            Case {
+                name: "failed finish_response after flush aborts stream",
+                method: Method::GET,
+                ops: &[
+                    Op::Head(200, &[]),
+                    Op::Write(b"part"),
+                    Op::Flush,
+                    Op::FinishResponse(true),
+                    Op::End(true),
+                ],
+                want_ops_ok: &[true, true, true, true, true],
+                want_log: &["start 200 cl=None body=part", "abort"],
+            },
+            Case {
+                name: "cancelled client before flush returns Err without starting stream",
+                method: Method::GET,
+                ops: &[Op::Head(200, &[]), Op::Cancel, Op::Flush, Op::End(false)],
+                want_ops_ok: &[true, true, false, true],
+                want_log: &[],
+            },
+            Case {
+                name: "cancelled client after flush aborts on next flush",
+                method: Method::GET,
+                ops: &[
+                    Op::Head(200, &[]),
+                    Op::Write(b"first"),
+                    Op::Flush,
+                    Op::Cancel,
+                    Op::Flush,
+                    Op::End(false),
+                ],
+                want_ops_ok: &[true, true, true, true, false, true],
+                want_log: &["start 200 cl=None body=first", "abort"],
+            },
+            Case {
+                name: "cancelled client after flush aborts on next write",
+                method: Method::GET,
+                ops: &[
+                    Op::Head(200, &[]),
+                    Op::Flush,
+                    Op::Cancel,
+                    Op::Write(b"x"),
+                    Op::End(false),
+                ],
+                want_ops_ok: &[true, true, true, false, true],
+                want_log: &["start 200 cl=None body=", "abort"],
+            },
+            Case {
+                name: "HEAD flush drops body bytes and preserves declared length",
+                method: Method::HEAD,
+                ops: &[
+                    Op::Head(200, &[("content-length", "11")]),
+                    Op::Write(b"ignored"),
+                    Op::Flush,
+                    Op::Write(b"more"),
+                    Op::End(false),
+                ],
+                want_ops_ok: &[true, true, true, true, true],
+                want_log: &["start 200 cl=Some(11) body=", "finish"],
+            },
+            Case {
+                name: "204 flush drops body bytes",
+                method: Method::GET,
+                ops: &[
+                    Op::Head(204, &[]),
+                    Op::Write(b"ignored"),
+                    Op::Flush,
+                    Op::Write(b"more"),
+                    Op::End(false),
+                ],
+                want_ops_ok: &[true, true, true, true, true],
+                want_log: &["start 204 cl=None body=", "finish"],
+            },
+        ];
+
+        for case in cases {
+            let ControllableResponder {
+                responder: resp,
+                cancelled,
+                log,
+            } = controllable_responder();
+            let mut req = empty_request();
+            req.method = case.method.clone();
+            let mut ex = CgiExchange::new(req, resp);
+            let mut got_ok = Vec::new();
+            for op in case.ops {
+                let ok = match op {
+                    Op::Head(status, fields) => {
+                        let mut hdrs = ResponseHeaders::new();
+                        for (k, v) in *fields {
+                            hdrs.append(
+                                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                                http::HeaderValue::from_str(v).unwrap(),
+                            );
+                        }
+                        ex.send_headers(|| (*status, hdrs));
+                        true
+                    }
+                    Op::Write(bytes) => ex.write_body(bytes, || 201).is_ok(),
+                    Op::Flush => ex.flush(|| 201),
+                    Op::Cancel => {
+                        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                        true
+                    }
+                    Op::FinishResponse(failed) => {
+                        ex.finish_response(*failed);
+                        true
+                    }
+                    Op::End(errored) => {
+                        ex.end(*errored);
+                        true
+                    }
+                };
+                got_ok.push(ok);
+            }
+            assert_eq!(got_ok, case.want_ops_ok, "{}", case.name);
+            assert_eq!(
+                log.lock().unwrap().as_slice(),
+                case.want_log,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn flush_streaming_content_length_enforcement() {
+        struct Case {
+            name: &'static str,
+            cl_headers: &'static [&'static str],
+            before_flush: &'static [u8],
+            after_flush: &'static [&'static [u8]],
+            want_log: &'static [&'static str],
+        }
+        let cases = [
+            Case {
+                name: "exact match on initial flush seals immediately",
+                cl_headers: &["5"],
+                before_flush: b"01234",
+                after_flush: &[b"extra"],
+                want_log: &["start 200 cl=Some(5) body=01234", "finish"],
+            },
+            Case {
+                name: "overrun on initial flush truncates to declared length and seals",
+                cl_headers: &["5"],
+                before_flush: b"0123456789",
+                after_flush: &[b"more"],
+                want_log: &["start 200 cl=Some(5) body=01234", "finish"],
+            },
+            Case {
+                name: "exact match across later writes coalesces and seals",
+                cl_headers: &["5"],
+                before_flush: b"01",
+                after_flush: &[b"2", b"34", b"surplus"],
+                want_log: &["start 200 cl=Some(5) body=01", "chunk 234", "finish"],
+            },
+            Case {
+                name: "overrun on later write caps to remaining bytes and seals",
+                cl_headers: &["5"],
+                before_flush: b"012",
+                after_flush: &[b"3456789", b"more"],
+                want_log: &["start 200 cl=Some(5) body=012", "chunk 34", "finish"],
+            },
+            Case {
+                name: "zero declared content-length seals immediately and drops later writes",
+                cl_headers: &["0"],
+                before_flush: b"ignored",
+                after_flush: &[b"more"],
+                want_log: &["start 200 cl=Some(0) body=", "finish"],
+            },
+            Case {
+                name: "conflicting duplicate content-length falls back to chunked",
+                cl_headers: &["3", "5"],
+                before_flush: b"0123",
+                after_flush: &[b"45"],
+                want_log: &["start 200 cl=None body=0123", "chunk 45", "finish"],
+            },
+            Case {
+                name: "invalid content-length falls back to chunked",
+                cl_headers: &["abc"],
+                before_flush: b"0123",
+                after_flush: &[b"45"],
+                want_log: &["start 200 cl=None body=0123", "chunk 45", "finish"],
+            },
+        ];
+        for case in cases {
+            let (resp, log) = responder(false);
+            let mut ex = CgiExchange::new(empty_request(), resp);
+            let mut hdrs = ResponseHeaders::new();
+            for &cl in case.cl_headers {
+                hdrs.append(CONTENT_LENGTH, http::HeaderValue::from_str(cl).unwrap());
+            }
+            ex.send_headers(|| (200, hdrs));
+            if !case.before_flush.is_empty() {
+                assert_eq!(
+                    ex.write_body(case.before_flush, || 200),
+                    Ok(case.before_flush.len()),
+                    "{}",
+                    case.name
+                );
+            }
+            assert!(ex.flush(|| 200), "{}", case.name);
+            for &chunk in case.after_flush {
+                assert_eq!(
+                    ex.write_body(chunk, || 200),
+                    Ok(chunk.len()),
+                    "{}",
+                    case.name
+                );
+            }
+            assert!(ex.flush(|| 200), "{}", case.name);
+            ex.end(false);
+            assert_eq!(
+                log.lock().unwrap().as_slice(),
+                case.want_log,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn flush_streaming_coalesces_up_to_threshold_and_exceeds_buffer_cap() {
+        struct CountingResponder {
+            chunks: Arc<Mutex<Vec<usize>>>,
+            total: Arc<Mutex<u64>>,
+            finished: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl CgiResponder for CountingResponder {
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn respond(self: Box<Self>, _head: ResponseHead, _body: Vec<u8>, _truncated: bool) {
+                unreachable!("streamed response must not use one-shot respond");
+            }
+            fn start_stream(
+                &mut self,
+                _head: ResponseHead,
+                _declared_cl: Option<u64>,
+                body: Vec<u8>,
+            ) -> bool {
+                if !body.is_empty() {
+                    self.chunks.lock().unwrap().push(body.len());
+                    *self.total.lock().unwrap() += body.len() as u64;
+                }
+                true
+            }
+            fn write_chunk(&mut self, chunk: &[u8]) -> bool {
+                self.chunks.lock().unwrap().push(chunk.len());
+                *self.total.lock().unwrap() += chunk.len() as u64;
+                true
+            }
+            fn finish_stream(self: Box<Self>) {
+                self.finished
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let total = Arc::new(Mutex::new(0u64));
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let resp = Box::new(CountingResponder {
+            chunks: Arc::clone(&chunks),
+            total: Arc::clone(&total),
+            finished: Arc::clone(&finished),
+        });
+        let mut ex = CgiExchange::new(empty_request(), resp);
+        ex.send_headers(|| (200, ResponseHeaders::new()));
+        assert!(ex.flush(|| 200));
+
+        // Three 24 KiB writes coalesce to 48 KiB before the third crosses 64 KiB and drains.
+        let part = vec![b'x'; 24 << 10];
+        assert_eq!(ex.write_body(&part, || 200), Ok(part.len()));
+        assert_eq!(ex.write_body(&part, || 200), Ok(part.len()));
+        assert!(chunks.lock().unwrap().is_empty());
+        assert_eq!(ex.write_body(&part, || 200), Ok(part.len()));
+        assert_eq!(chunks.lock().unwrap().as_slice(), &[48 << 10]);
+
+        // Writing past MAX_BUFFERED_BODY (1 GiB) streams directly without hitting the buffered cap.
+        let one_mib = vec![b'y'; 1 << 20];
+        for _ in 0..1025 {
+            assert_eq!(ex.write_body(&one_mib, || 200), Ok(one_mib.len()));
+        }
+        ex.end(false);
+        assert!(finished.load(std::sync::atomic::Ordering::Relaxed));
+        let want_total = (3 * (24 << 10) as u64) + (1025 * (1 << 20) as u64);
+        assert_eq!(*total.lock().unwrap(), want_total);
+        assert!(want_total > MAX_BUFFERED_BODY as u64);
+    }
+
+    #[test]
+    fn teardown_suppresses_implicit_flush_and_errored_streaming_writes() {
+        // Unflushed response with teardown implicit flush stays buffered until end().
+        let (resp, log) = responder(false);
+        let mut ex = CgiExchange::new(empty_request(), resp);
+        ex.begin_teardown();
+        ex.mark_errored(true);
+        assert!(!ex.head_committed());
+        assert!(ex.flush(|| 200));
+        assert!(!ex.head_committed());
+        ex.end(true);
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            &["respond 500 truncated=false body="]
+        );
+
+        // Already-streaming errored exchange drops large teardown writes and aborts cleanly.
+        let (resp, log) = responder(false);
+        let mut ex = CgiExchange::new(empty_request(), resp);
+        ex.send_headers(|| (200, ResponseHeaders::new()));
+        assert!(ex.head_committed());
+        assert_eq!(ex.write_body(b"sent", || 200), Ok(4));
+        assert!(ex.flush(|| 200));
+        ex.begin_teardown();
+        ex.mark_errored(true);
+        let big = vec![b'z'; STREAM_FLUSH_THRESHOLD + 1];
+        assert_eq!(ex.write_body(&big, || 200), Ok(big.len()));
+        assert!(ex.flush(|| 200));
+        ex.end(true);
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            &["start 200 cl=None body=sent", "abort"]
+        );
     }
 }

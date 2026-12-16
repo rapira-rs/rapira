@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
-use http::header::CONTENT_LENGTH;
 use rapira_http_middleware::ResponseHead;
 use rapira_sapi::CgiResponder;
+use rapira_sapi::types::parse_declared_content_length;
 use tokio::sync::mpsc;
 
 const STREAM_CHANNEL_CAP: usize = 16;
@@ -476,9 +476,7 @@ impl CgiResponder for HttpResponder {
     ) {
         let bodiless = self.bodiless || super::is_bodiless_status(head.status);
         let known_len = if bodiless {
-            head.headers
-                .get(CONTENT_LENGTH)
-                .and_then(|v| crate::intake::parse_content_length(v.as_bytes().trim_ascii()))
+            parse_declared_content_length(&head.headers)
         } else if truncated {
             None
         } else {
@@ -500,6 +498,68 @@ impl CgiResponder for HttpResponder {
             truncated,
             needs_hop_strip: true,
         });
+    }
+
+    fn start_stream(
+        &mut self,
+        head: rapira_sapi::types::ResponseHead,
+        declared_cl: Option<u64>,
+        body: Vec<u8>,
+    ) -> bool {
+        let bodiless = self.bodiless || super::is_bodiless_status(head.status);
+        let head = ResponseHead {
+            headers: head.headers,
+            known_len: declared_cl,
+            ..ResponseHead::new(head.status)
+        };
+        if bodiless {
+            self.bodiless = true;
+            return self
+                .send_start(Start::Complete {
+                    head,
+                    body: Bytes::new(),
+                    truncated: false,
+                    needs_hop_strip: true,
+                })
+                .is_ok();
+        }
+        if declared_cl.is_some_and(|cl| (body.len() as u64) >= cl) {
+            return self
+                .send_start(Start::Complete {
+                    head,
+                    body: Bytes::from(body),
+                    truncated: false,
+                    needs_hop_strip: true,
+                })
+                .is_ok();
+        }
+        let (chunk_tx, chunk_rx) = mpsc::channel(STREAM_CHANNEL_CAP);
+        if !body.is_empty() {
+            // The new channel has capacity STREAM_CHANNEL_CAP, so try_send enqueues before waking the IO shard.
+            let _ = chunk_tx.try_send(Chunk::Data(Bytes::from(body)));
+        }
+        self.stream = Some(chunk_tx);
+        let ok = self
+            .send_start(Start::Stream {
+                head,
+                rx: chunk_rx,
+                needs_hop_strip: true,
+            })
+            .is_ok();
+        if !ok {
+            self.stream = None;
+        }
+        ok
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> bool {
+        // SAFETY: CgiExchange runs on a PHP worker thread inside the Tokio handle context.
+        unsafe { HttpResponder::write_chunk(self, chunk) }.is_ok()
+    }
+
+    fn finish_stream(mut self: Box<Self>) {
+        // SAFETY: CgiExchange runs on a PHP worker thread inside the Tokio handle context.
+        unsafe { HttpResponder::finish(&mut self) };
     }
 }
 

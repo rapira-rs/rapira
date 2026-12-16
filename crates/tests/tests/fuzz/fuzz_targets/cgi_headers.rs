@@ -2,10 +2,11 @@
 
 #![no_main]
 
-use http::header::COOKIE;
+use http::header::{CONTENT_LENGTH, COOKIE};
 use rapira_fuzz::safe_name;
 use rapira_http::intake::drop_unsafe_field_names;
 use rapira_sapi::callbacks::{CgiHeaders, cgi_header_name};
+use rapira_sapi::types::parse_declared_content_length;
 
 /// Fields that do not combine into a list, so the first line gives the value: https://www.rfc-editor.org/rfc/rfc9110#section-5.3
 const SINGLETONS: [&str; 6] = [
@@ -47,4 +48,30 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         );
     });
     assert_eq!(names.next(), None);
+
+    let want_cl = {
+        let mut parsed: Option<u64> = None;
+        let mut ok = true;
+        for v in sent.get_all(CONTENT_LENGTH) {
+            let trimmed = v.as_bytes().trim_ascii();
+            let valid = !trimmed.is_empty() && trimmed.iter().all(u8::is_ascii_digit);
+            let value = valid
+                .then(|| std::str::from_utf8(trimmed).ok()?.parse::<u64>().ok())
+                .flatten();
+            match (parsed, value) {
+                (_, None) => {
+                    ok = false;
+                    break;
+                }
+                (None, Some(n)) => parsed = Some(n),
+                (Some(prev), Some(n)) if prev == n => {}
+                (Some(_), Some(_)) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        ok.then_some(parsed).flatten()
+    };
+    assert_eq!(parse_declared_content_length(&sent), want_cl);
 });

@@ -27,12 +27,12 @@ use crate::work::{Held, HeldPtr};
 use crate::{
     E_CORE, FAILURE, RAPIRA_BAILOUT, RAPIRA_HANDLE_CONTINUE, RAPIRA_HANDLE_RECYCLE,
     RAPIRA_HANDLE_STOP, RAPIRA_OK, RAPIRA_THROW, SUCCESS, php_request_startup,
-    rapira_ce_closed_exception, rapira_ce_timeout_exception, rapira_clear_last_error, rapira_eg,
-    rapira_extend_timeout, rapira_opcache_reset, rapira_opcache_state, rapira_pg,
-    rapira_receive_timed, rapira_receive_untimed, rapira_request_activate, rapira_request_shutdown,
-    rapira_request_teardown, rapira_run_handler, rapira_sg, rapira_stash_boot_shutdown_functions,
-    rapira_unit_object, zend, zend_fcall_info, zend_fcall_info_cache, zend_is_auto_global_str,
-    zend_long, zval,
+    rapira_ce_closed_exception, rapira_ce_timeout_exception, rapira_clear_had_fatal,
+    rapira_clear_last_error, rapira_eg, rapira_extend_timeout, rapira_opcache_reset,
+    rapira_opcache_state, rapira_pg, rapira_receive_timed, rapira_receive_untimed,
+    rapira_request_activate, rapira_request_shutdown, rapira_request_teardown, rapira_run_handler,
+    rapira_sg, rapira_stash_boot_shutdown_functions, rapira_take_had_fatal, rapira_unit_object,
+    zend, zend_fcall_info, zend_fcall_info_cache, zend_is_auto_global_str, zend_long, zval,
 };
 
 /// Maximum unsettled dispatcher units held concurrently by one worker thread.
@@ -690,6 +690,7 @@ impl Worker {
 
         let bound = BoundContext::bind(ctx);
         unsafe {
+            rapira_clear_had_fatal();
             bound.with_mut(|c| populate_request_context(c));
         }
         let mut outcome = unsafe { rapira_request_activate() };
@@ -972,16 +973,20 @@ fn run_classic_unit(ctx: Box<CgiExchange>) -> bool {
         }
         bound.with_mut(|c| crate::context::apply_proto_num(c));
 
+        rapira_clear_had_fatal();
         let failed = !run_script(script().filename());
         let exec_err = failed && fatal_error_recorded();
         bound.with_mut(|c| {
             c.begin_teardown();
             c.mark_errored(exec_err);
         });
-        rapira_request_shutdown();
+        let shutdown_err =
+            rapira_request_shutdown() == RAPIRA_BAILOUT as c_int || rapira_take_had_fatal();
+        let errored = exec_err || shutdown_err;
         // RSHUTDOWN seals inside a zend_try; a bailout there leaves the seal to this call.
         bound.with_mut(|c| {
-            c.end(exec_err);
+            c.mark_errored(errored);
+            c.end(errored);
             c.errored()
         })
     }
@@ -1049,7 +1054,7 @@ pub extern "C" fn rapira_rs_finish_response(flush_failed: bool) {
     guard((), || unsafe {
         if let Some(c) = ctx() {
             // Shutdown functions, destructors, and the teardown flush can also report a fatal error.
-            c.finish_response(flush_failed || fatal_error_recorded());
+            c.finish_response(flush_failed || fatal_error_recorded() || rapira_take_had_fatal());
         }
     });
 }

@@ -78,11 +78,11 @@ pub(crate) fn build_sapi_module(cli: bool) -> sapi_module_struct {
         activate: None,
         deactivate: None,
         ub_write: Some(rapira_ub_write),
-        flush: if cli {
-            Some(callbacks::cli_flush)
+        flush: Some(if cli {
+            callbacks::cli_flush
         } else {
-            None
-        },
+            rapira_flush
+        }),
         get_stat: None,
         getenv: Some(rapira_sapi_getenv),
         header_handler: None,
