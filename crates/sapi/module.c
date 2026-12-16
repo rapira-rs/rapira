@@ -32,20 +32,18 @@ bool rapira_flush_failed(void) {
 // php_handle_aborted_connection (main.c:2722) longjmps past Rust's
 // catch_unwind. In worker mode a bailout runs the boot again, so the abort ends
 // only the unit. The handler stops as on exit(), and the teardown drops the
-// output.
-extern size_t rapira_rs_ub_write(const char *str, size_t len, bool *aborted);
-size_t rapira_ub_write(const char *str, size_t len) {
-    if (rapira_flush_failed()) {
-        return len;
+// output. Skip client-abort handling when a timeout already fired so Zend
+// raises its timeout error instead of UnwindExit or PHP_CONNECTION_ABORTED.
+static void rapira_abort_connection(void) {
+    if (rapira_timed_out()) {
+        return;
     }
-    bool aborted = false;
-    size_t written = rapira_rs_ub_write(str, len, &aborted);
-    if (aborted && rapira_current_mode() != RAPIRA_MODE_WORKER) {
+    if (rapira_current_mode() != RAPIRA_MODE_WORKER) {
         if (rapira_cli_mode) {
             EG(exit_status) = 255;
         }
         php_handle_aborted_connection();
-    } else if (aborted) {
+    } else {
         PG(connection_status) = PHP_CONNECTION_ABORTED;
         php_output_set_status(PHP_OUTPUT_DISABLED);
         if (rapira_in_handler && !PG(ignore_user_abort) && !EG(exception) &&
@@ -53,7 +51,37 @@ size_t rapira_ub_write(const char *str, size_t len) {
             zend_throw_unwind_exit();
         }
     }
+}
+
+extern size_t rapira_rs_ub_write(const char *str, size_t len, bool *aborted);
+size_t rapira_ub_write(const char *str, size_t len) {
+    if (rapira_flush_failed()) {
+        return len;
+    }
+    bool aborted = false;
+    size_t written = rapira_rs_ub_write(str, len, &aborted);
+    if (aborted) {
+        rapira_abort_connection();
+    }
     return written;
+}
+
+// Runs sapi_send_headers() and client-abort handling in C so neither a
+// header_register_callback() bailout nor php_handle_aborted_connection() can
+// longjmp across a Rust catch_unwind frame.
+extern bool rapira_rs_flush(void);
+void rapira_flush(void *server_context) {
+    if (server_context == NULL || EG(exception) != NULL) {
+        return;
+    }
+    if (!SG(headers_sent)) {
+        if (sapi_send_headers() == FAILURE || EG(exception) != NULL) {
+            return;
+        }
+    }
+    if (!rapira_rs_flush()) {
+        rapira_abort_connection();
+    }
 }
 
 // Sets the flag on a bailout and closes the observer frames the longjmp skips.
@@ -272,6 +300,16 @@ void rapira_extend_timeout(void) {
 #endif
 }
 
+static void rapira_mark_timed_out(void) {
+#if PHP_VERSION_ID >= 80700
+    atomic_store(&EG(timed_out), true);
+    atomic_store(&EG(vm_interrupt), true);
+#else
+    zend_atomic_bool_store_ex(&EG(timed_out), true);
+    zend_atomic_bool_store_ex(&EG(vm_interrupt), true);
+#endif
+}
+
 int rapira_timer_pause(rapira_timer *saved) {
 #ifdef ZEND_MAX_EXECUTION_TIMERS
     // zend_max_execution_timer_settime uses the same check for a missing timer.
@@ -288,6 +326,7 @@ int rapira_timer_pause(rapira_timer *saved) {
     }
     if (now.it_value.tv_sec == 0 && now.it_value.tv_nsec == 0) {
         rapira_timer_armed = false;
+        rapira_mark_timed_out();
         return RAPIRA_TIMER_EXPIRED;
     }
     struct itimerspec off = {0};
@@ -299,6 +338,7 @@ int rapira_timer_pause(rapira_timer *saved) {
         // The timer expired between timer_gettime and timer_settime; re-arm
         // 1 ns so the timeout signal still arrives if Linux discarded it.
         rapira_timer_armed = false;
+        rapira_mark_timed_out();
         struct itimerspec fire = {.it_value = {.tv_sec = 0, .tv_nsec = 1}};
         timer_settime(EG(max_execution_timer_timer), 0, &fire, NULL);
         return RAPIRA_TIMER_EXPIRED;
@@ -318,6 +358,7 @@ int rapira_timer_pause(rapira_timer *saved) {
     }
     if (saved->it_value.tv_sec == 0 && saved->it_value.tv_usec == 0) {
         rapira_timer_armed = false;
+        rapira_mark_timed_out();
         return RAPIRA_TIMER_EXPIRED;
     }
     rapira_timer_armed = false;

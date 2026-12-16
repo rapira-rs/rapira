@@ -2,10 +2,11 @@
 
 #![no_main]
 
-use http::header::COOKIE;
+use http::header::{CONTENT_LENGTH, COOKIE};
 use rapira_fuzz::safe_name;
 use rapira_http::intake::drop_unsafe_field_names;
 use rapira_sapi::callbacks::{CgiHeaders, cgi_header_name};
+use rapira_sapi::types::parse_declared_content_length;
 
 /// Fields that do not combine into a list, so the first line gives the value: https://www.rfc-editor.org/rfc/rfc9110#section-5.3
 const SINGLETONS: [&str; 6] = [
@@ -47,4 +48,19 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         );
     });
     assert_eq!(names.next(), None);
+
+    let want_cl = sent
+        .get_all(CONTENT_LENGTH)
+        .iter()
+        .try_fold(None, |prev, v| {
+            let trimmed = std::str::from_utf8(v.as_bytes().trim_ascii()).ok()?;
+            let n = trimmed
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| trimmed.parse::<u64>().ok())
+                .flatten()?;
+            prev.map_or(Some(Some(n)), |p| (p == n).then_some(Some(n)))
+        })
+        .flatten();
+    assert_eq!(parse_declared_content_length(&sent), want_cl);
 });

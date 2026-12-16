@@ -61,8 +61,9 @@ unsafe extern "C" {
         rv: *mut zval,
         ce: *mut zend_class_entry,
     ) -> *mut std::ffi::c_void;
-    // A C shim (module.c) over rapira_rs_ub_write. It raises the client-abort bailout from C, so the longjmp does not cross the Rust catch_unwind frame.
+    // C shims (module.c) over rapira_rs_ub_write and rapira_rs_flush. Both run header/abort bailouts from C so a longjmp never crosses a Rust catch_unwind frame.
     pub(crate) fn rapira_ub_write(str_: *const std::os::raw::c_char, len: usize) -> usize;
+    pub(crate) fn rapira_flush(server_context: *mut std::ffi::c_void);
 
     pub(crate) fn rapira_run_handler(
         fci: *mut zend_fcall_info,

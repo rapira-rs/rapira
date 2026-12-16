@@ -68,20 +68,7 @@ pub struct Dispatch {
     pub(crate) extensions: Extensions,
 }
 
-/// Parses a non-empty ASCII decimal `Content-Length` without signs or overflow.
-pub fn parse_content_length(raw: &[u8]) -> Option<u64> {
-    if raw.is_empty() {
-        return None;
-    }
-    let mut val: u64 = 0;
-    for &b in raw {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    Some(val)
-}
+pub use rapira_sapi::types::parse_content_length;
 
 /// True when `name` contains only ASCII letters, digits, and `-`, so `HTTP_*` CGI mangling cannot alias another header.
 #[inline]

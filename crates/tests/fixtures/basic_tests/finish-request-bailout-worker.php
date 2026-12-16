@@ -11,8 +11,11 @@ $handler = static function (): void {
     Counter::$n++;
     $failure = $_GET['boom'] ?? '';
     if ($failure !== '') {
-        if ($failure === 'stream') {
+        if ($failure === 'stream' || $failure === 'flushed' || $failure === 'flushed-implicit') {
             echo 'part';
+            if ($failure === 'flushed' || $failure === 'flushed-implicit') {
+                flush();
+            }
         }
         ob_start(static function () use ($failure) {
             if ($failure === 'fatal') {
@@ -24,7 +27,7 @@ $handler = static function (): void {
             throw new RuntimeException('exception in flush');
         });
         echo 'buffered';
-        if ($failure === 'implicit') {
+        if ($failure === 'implicit' || $failure === 'flushed-implicit') {
             return;
         }
         try {

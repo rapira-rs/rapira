@@ -1,4 +1,6 @@
 <?php
 echo 'complete page';
-flush();
+if (($_GET['flush'] ?? '1') === '1') {
+    flush();
+}
 exit;
