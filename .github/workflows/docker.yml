@@ -158,8 +158,8 @@ jobs:
                 image: ${{ fromJSON(needs.resolve.outputs.matrix) }}
                 arch: [amd64, arm64]
                 include:
-                    - { arch: amd64, runner: ubuntu-26.04 }
-                    - { arch: arm64, runner: ubuntu-26.04-arm }
+                    - { arch: amd64, runner: ubuntu-26.04, rust_target: x86_64-unknown-linux-gnu }
+                    - { arch: arm64, runner: ubuntu-26.04-arm, rust_target: aarch64-unknown-linux-gnu }
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -171,12 +171,13 @@ jobs:
                   registry: ghcr.io
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
-            - name: Resolve PGO profile (linux/amd64)
+            - name: Resolve PGO profile (linux/${{ matrix.arch }})
               id: pgo
-              if: matrix.arch == 'amd64' && inputs.pgo != 'off'
+              if: inputs.pgo != 'off'
               shell: bash
               env:
                   PGO_MODE: ${{ inputs.pgo }}
+                  PGO_TARGET: ${{ matrix.rust_target }}
                   RUST_DIGEST: ${{ needs.resolve.outputs.rust_digest }}
                   RUSTC_VV: ${{ needs.resolve.outputs.rustc_vv }}
               run: |
@@ -199,7 +200,7 @@ jobs:
                   fi
                   printf '%s\n' "$RUSTC_VV" | python3 .github/fetch-pgo.py \
                     --mode "$PGO_MODE" \
-                    --target x86_64-unknown-linux-gnu \
+                    --target "$PGO_TARGET" \
                     --out-root "$RUNNER_TEMP/pgo" \
                     --rustc-vv-file - \
                     --github-output "$GITHUB_OUTPUT"
