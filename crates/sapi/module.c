@@ -71,8 +71,7 @@ size_t rapira_ub_write(const char *str, size_t len) {
 // longjmp across a Rust catch_unwind frame.
 extern bool rapira_rs_flush(void);
 void rapira_flush(void *server_context) {
-    if (server_context == NULL || rapira_flush_failed() ||
-        EG(exception) != NULL) {
+    if (server_context == NULL || EG(exception) != NULL) {
         return;
     }
     if (!SG(headers_sent)) {

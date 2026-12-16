@@ -49,29 +49,18 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     });
     assert_eq!(names.next(), None);
 
-    let want_cl = {
-        let mut parsed: Option<u64> = None;
-        let mut ok = true;
-        for v in sent.get_all(CONTENT_LENGTH) {
-            let trimmed = v.as_bytes().trim_ascii();
-            let valid = !trimmed.is_empty() && trimmed.iter().all(u8::is_ascii_digit);
-            let value = valid
-                .then(|| std::str::from_utf8(trimmed).ok()?.parse::<u64>().ok())
-                .flatten();
-            match (parsed, value) {
-                (_, None) => {
-                    ok = false;
-                    break;
-                }
-                (None, Some(n)) => parsed = Some(n),
-                (Some(prev), Some(n)) if prev == n => {}
-                (Some(_), Some(_)) => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        ok.then_some(parsed).flatten()
-    };
+    let want_cl = sent
+        .get_all(CONTENT_LENGTH)
+        .iter()
+        .try_fold(None, |prev, v| {
+            let trimmed = std::str::from_utf8(v.as_bytes().trim_ascii()).ok()?;
+            let n = trimmed
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| trimmed.parse::<u64>().ok())
+                .flatten()?;
+            prev.map_or(Some(Some(n)), |p| (p == n).then_some(Some(n)))
+        })
+        .flatten();
     assert_eq!(parse_declared_content_length(&sent), want_cl);
 });

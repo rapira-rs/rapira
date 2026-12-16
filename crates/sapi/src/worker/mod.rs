@@ -982,12 +982,11 @@ fn run_classic_unit(ctx: Box<CgiExchange>) -> bool {
         });
         let shutdown_err =
             rapira_request_shutdown() == RAPIRA_BAILOUT as c_int || rapira_take_had_fatal();
-        let errored = exec_err || shutdown_err;
         // RSHUTDOWN seals inside a zend_try; a bailout there leaves the seal to this call.
         bound.with_mut(|c| {
-            c.mark_errored(errored);
+            let errored = c.errored() || shutdown_err;
             c.end(errored);
-            c.errored()
+            errored
         })
     }
 }

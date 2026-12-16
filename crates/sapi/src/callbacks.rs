@@ -259,6 +259,11 @@ pub(crate) unsafe extern "C" fn cli_flush(_server_context: *mut c_void) {
     unsafe { libc::fflush(null_mut()) };
 }
 
+#[inline]
+unsafe fn sapi_head_status() -> u16 {
+    head_status(unsafe { &(*rapira_sg()).sapi_headers })
+}
+
 /// # Safety
 /// `buf` must point at `len` readable bytes and `aborted` at a writable `bool`
 #[unsafe(no_mangle)]
@@ -276,10 +281,7 @@ pub unsafe extern "C" fn rapira_rs_ub_write(
             tracing::info!(target: "php", "{}", String::from_utf8_lossy(data));
             return Some(len);
         };
-        match ex.write_body(data, || unsafe {
-            let headers = &raw const (*rapira_sg()).sapi_headers;
-            head_status(&*headers)
-        }) {
+        match ex.write_body(data, || unsafe { sapi_head_status() }) {
             Ok(written) => Some(written),
             Err(()) => {
                 // SAFETY: called on an active PHP thread; reads atomic EG(timed_out).
@@ -306,10 +308,7 @@ pub unsafe extern "C" fn rapira_rs_flush() -> bool {
         let Some(ex) = (unsafe { ctx() }) else {
             return true;
         };
-        if ex.flush(|| unsafe {
-            let headers = &raw const (*rapira_sg()).sapi_headers;
-            head_status(&*headers)
-        }) {
+        if ex.flush(|| unsafe { sapi_head_status() }) {
             return true;
         }
         // SAFETY: called on an active PHP thread; reads atomic EG(timed_out).

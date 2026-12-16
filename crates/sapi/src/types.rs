@@ -615,18 +615,44 @@ const MAX_BUFFERED_BODY: usize = 1 << 30;
 const STREAM_FLUSH_THRESHOLD: usize = 64 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContentCap {
+    declared: u64,
+    remaining: u64,
+    warned: bool,
+}
+
+impl ContentCap {
+    fn new(declared: u64) -> Self {
+        Self {
+            declared,
+            remaining: declared,
+            warned: false,
+        }
+    }
+
+    fn accept(&mut self, len: usize) -> usize {
+        let fit = (len as u64).min(self.remaining) as usize;
+        if fit < len && !self.warned {
+            tracing::warn!(
+                target: "php",
+                "response body exceeds declared Content-Length ({} bytes); dropping surplus bytes",
+                self.declared
+            );
+            self.warned = true;
+        }
+        self.remaining -= fit as u64;
+        fit
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamState {
     NotSent,
     HeadSent,
     /// Body output starts during the handler, not during the teardown flush.
     BodyStreamed,
     /// Response head went onto the wire via `\flush()`.
-    Streaming {
-        bodiless: bool,
-        declared_cl: Option<u64>,
-        sent: u64,
-        cl_warned: bool,
-    },
+    Streaming(Option<ContentCap>),
 }
 
 /// Encapsulated per-request CGI exchange state for classic and worker modes.
@@ -691,7 +717,7 @@ impl CgiExchange {
         data: &[u8],
         fallback_status: impl FnOnce() -> u16,
     ) -> Result<usize, ()> {
-        if matches!(self.stream, StreamState::Streaming { .. }) {
+        if matches!(self.stream, StreamState::Streaming(_)) {
             return self.write_streaming(data);
         }
         if self.stream == StreamState::NotSent {
@@ -732,7 +758,7 @@ impl CgiExchange {
             self.abort_streaming();
             return false;
         }
-        if matches!(self.stream, StreamState::Streaming { .. }) {
+        if matches!(self.stream, StreamState::Streaming(_)) {
             return self.flush_stream_buffer();
         }
 
@@ -743,30 +769,19 @@ impl CgiExchange {
         let bodiless = self.is_bodiless_head(head.status);
         let declared_cl = parse_declared_content_length(&head.headers);
         let mut body = std::mem::take(&mut self.body);
-        let mut cl_warned = false;
-        let mut sent = 0u64;
-        let mut sealed_at_cl = false;
-        if bodiless {
+        let cap = if bodiless {
             body.clear();
-        } else if let Some(cl) = declared_cl {
-            let len = body.len() as u64;
-            if len > cl {
-                tracing::warn!(
-                    target: "php",
-                    "response body exceeds declared Content-Length ({cl} bytes); dropping surplus bytes"
-                );
-                body.truncate(cl as usize);
-                cl_warned = true;
-            }
-            sent = body.len() as u64;
-            sealed_at_cl = sent == cl;
-        }
-        self.stream = StreamState::Streaming {
-            bodiless,
-            declared_cl,
-            sent,
-            cl_warned,
+            None
+        } else {
+            declared_cl.map(|cl| {
+                let mut cap = ContentCap::new(cl);
+                let fit = cap.accept(body.len());
+                body.truncate(fit);
+                cap
+            })
         };
+        let sealed = bodiless || cap.is_some_and(|c| c.remaining == 0);
+        self.stream = StreamState::Streaming(cap);
         let started = self
             .responder
             .as_mut()
@@ -775,7 +790,7 @@ impl CgiExchange {
             self.abort_streaming();
             return false;
         }
-        if sealed_at_cl && let Some(responder) = self.responder.take() {
+        if sealed && let Some(responder) = self.responder.take() {
             responder.finish_stream();
         }
         true
@@ -788,20 +803,6 @@ impl CgiExchange {
     fn abort_streaming(&mut self) {
         self.body.clear();
         self.responder = None;
-    }
-
-    fn send_stream_chunk(&mut self, bytes: &[u8]) -> bool {
-        if bytes.is_empty() {
-            return true;
-        }
-        let ok = self
-            .responder
-            .as_mut()
-            .is_some_and(|r| r.write_chunk(bytes));
-        if !ok {
-            self.abort_streaming();
-        }
-        ok
     }
 
     fn flush_stream_buffer(&mut self) -> bool {
@@ -823,100 +824,66 @@ impl CgiExchange {
         if self.tearing_down && self.errored {
             return Ok(data.len());
         }
-        let StreamState::Streaming {
-            bodiless,
-            declared_cl,
-            sent,
-            cl_warned,
-        } = &mut self.stream
-        else {
+        let StreamState::Streaming(cap) = &mut self.stream else {
             unreachable!("write_streaming requires StreamState::Streaming");
         };
-        if *bodiless {
-            if self.responder.as_ref().is_some_and(|r| r.is_cancelled()) {
-                self.abort_streaming();
-                return Err(());
-            }
-            return Ok(data.len());
-        }
-        if let Some(cl) = *declared_cl
-            && *sent >= cl
+        if let Some(cap) = cap
+            && cap.remaining == 0
         {
-            if !data.is_empty() && !*cl_warned {
-                tracing::warn!(
-                    target: "php",
-                    "response body exceeds declared Content-Length ({cl} bytes); dropping surplus bytes"
-                );
-                *cl_warned = true;
-            }
+            cap.accept(data.len());
             return Ok(data.len());
         }
-        if self.responder.is_none() {
+        let Some(responder) = &self.responder else {
             return Ok(data.len());
-        }
-        if self.responder.as_ref().is_some_and(|r| r.is_cancelled()) {
+        };
+        if responder.is_cancelled() {
             self.abort_streaming();
             return Err(());
         }
         if data.is_empty() {
             return Ok(0);
         }
-        let accepted = match *declared_cl {
-            Some(cl) => {
-                let remaining = (cl - *sent).min(usize::MAX as u64) as usize;
-                if data.len() > remaining {
-                    if !*cl_warned {
-                        tracing::warn!(
-                            target: "php",
-                            "response body exceeds declared Content-Length ({cl} bytes); dropping surplus bytes"
-                        );
-                        *cl_warned = true;
-                    }
-                    &data[..remaining]
-                } else {
-                    data
-                }
+        let (accepted, reached_cl) = match cap {
+            Some(cap) => {
+                let fit = cap.accept(data.len());
+                (&data[..fit], cap.remaining == 0)
             }
-            None => data,
+            None => (data, false),
         };
-        *sent += accepted.len() as u64;
-        let reached_cl = declared_cl.is_some_and(|cl| *sent == cl);
-
-        if reached_cl {
-            let ok = if !self.body.is_empty()
-                && self.body.len().saturating_add(accepted.len()) <= STREAM_FLUSH_THRESHOLD
-            {
-                self.body.extend_from_slice(accepted);
-                self.flush_stream_buffer()
-            } else {
-                self.flush_stream_buffer() && self.send_stream_chunk(accepted)
-            };
-            if !ok {
-                return Err(());
-            }
-            if let Some(responder) = self.responder.take() {
-                responder.finish_stream();
-            }
-            return Ok(data.len());
-        }
-
-        if self.body.len().saturating_add(accepted.len()) >= STREAM_FLUSH_THRESHOLD {
-            if !self.flush_stream_buffer() {
-                return Err(());
-            }
-            if accepted.len() >= STREAM_FLUSH_THRESHOLD {
-                if !self.send_stream_chunk(accepted) {
-                    return Err(());
-                }
-            } else {
-                self.body.extend_from_slice(accepted);
-            }
+        let total = self.body.len().saturating_add(accepted.len());
+        let fits_buf = if reached_cl {
+            !self.body.is_empty() && total <= STREAM_FLUSH_THRESHOLD
         } else {
+            total < STREAM_FLUSH_THRESHOLD
+        };
+        if fits_buf {
             if self.body.is_empty() {
                 self.body
                     .reserve(accepted.len().clamp(4096, STREAM_FLUSH_THRESHOLD));
             }
             self.body.extend_from_slice(accepted);
+            if reached_cl && !self.flush_stream_buffer() {
+                return Err(());
+            }
+        } else {
+            if !self.flush_stream_buffer() {
+                return Err(());
+            }
+            if reached_cl || accepted.len() >= STREAM_FLUSH_THRESHOLD {
+                let ok = self
+                    .responder
+                    .as_mut()
+                    .is_some_and(|r| r.write_chunk(accepted));
+                if !ok {
+                    self.abort_streaming();
+                    return Err(());
+                }
+            } else {
+                self.body.extend_from_slice(accepted);
+            }
+        }
+        if reached_cl && let Some(responder) = self.responder.take() {
+            responder.finish_stream();
         }
         Ok(data.len())
     }
@@ -942,25 +909,14 @@ impl CgiExchange {
 
     /// The seal of a cycle. A failure gets a 500 head when none was sent, and a body cut mid-stream gets no content-length or aborts the open stream.
     pub(crate) fn end(&mut self, errored: bool) {
-        if matches!(self.stream, StreamState::Streaming { .. }) {
-            let Some(mut responder) = self.responder.take() else {
-                self.body.clear();
-                return;
-            };
+        if matches!(self.stream, StreamState::Streaming(_)) {
             if errored {
-                self.body.clear();
-                drop(responder);
-                return;
+                self.abort_streaming();
+            } else if self.flush_stream_buffer()
+                && let Some(responder) = self.responder.take()
+            {
+                responder.finish_stream();
             }
-            if !self.body.is_empty() {
-                let ok = responder.write_chunk(&self.body);
-                self.body.clear();
-                if !ok {
-                    drop(responder);
-                    return;
-                }
-            }
-            responder.finish_stream();
             return;
         }
         let truncated = errored && self.stream == StreamState::BodyStreamed;
@@ -1060,10 +1016,12 @@ pub(crate) mod tests {
             if self.is_cancelled() {
                 return false;
             }
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("chunk {}", String::from_utf8_lossy(chunk)));
+            let entry = if chunk.len() > 64 {
+                format!("chunk len={}", chunk.len())
+            } else {
+                format!("chunk {}", String::from_utf8_lossy(chunk))
+            };
+            self.log.lock().unwrap().push(entry);
             true
         }
 
@@ -1074,16 +1032,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn responder(cancelled: bool) -> (Box<dyn CgiResponder>, Arc<Mutex<Vec<String>>>) {
-        let log = Arc::new(Mutex::new(Vec::new()));
-        (
-            Box::new(TestResponder {
-                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(cancelled)),
-                log: Arc::clone(&log),
-                streaming: false,
-                finished: false,
-            }),
-            log,
-        )
+        let ctl = controllable_responder();
+        ctl.cancelled
+            .store(cancelled, std::sync::atomic::Ordering::Relaxed);
+        (ctl.responder, ctl.log)
     }
 
     struct ControllableResponder {
@@ -2099,50 +2051,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn flush_streaming_coalesces_up_to_threshold_and_exceeds_buffer_cap() {
-        struct CountingResponder {
-            chunks: Arc<Mutex<Vec<usize>>>,
-            total: Arc<Mutex<u64>>,
-            finished: Arc<std::sync::atomic::AtomicBool>,
-        }
-        impl CgiResponder for CountingResponder {
-            fn is_cancelled(&self) -> bool {
-                false
-            }
-            fn respond(self: Box<Self>, _head: ResponseHead, _body: Vec<u8>, _truncated: bool) {
-                unreachable!("streamed response must not use one-shot respond");
-            }
-            fn start_stream(
-                &mut self,
-                _head: ResponseHead,
-                _declared_cl: Option<u64>,
-                body: Vec<u8>,
-            ) -> bool {
-                if !body.is_empty() {
-                    self.chunks.lock().unwrap().push(body.len());
-                    *self.total.lock().unwrap() += body.len() as u64;
-                }
-                true
-            }
-            fn write_chunk(&mut self, chunk: &[u8]) -> bool {
-                self.chunks.lock().unwrap().push(chunk.len());
-                *self.total.lock().unwrap() += chunk.len() as u64;
-                true
-            }
-            fn finish_stream(self: Box<Self>) {
-                self.finished
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-
-        let chunks = Arc::new(Mutex::new(Vec::new()));
-        let total = Arc::new(Mutex::new(0u64));
-        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let resp = Box::new(CountingResponder {
-            chunks: Arc::clone(&chunks),
-            total: Arc::clone(&total),
-            finished: Arc::clone(&finished),
-        });
+    fn flush_streaming_coalesces_up_to_threshold_and_drains_large_writes() {
+        let (resp, log) = responder(false);
         let mut ex = CgiExchange::new(empty_request(), resp);
         ex.send_headers(|| (200, ResponseHeaders::new()));
         assert!(ex.flush(|| 200));
@@ -2151,20 +2061,32 @@ pub(crate) mod tests {
         let part = vec![b'x'; 24 << 10];
         assert_eq!(ex.write_body(&part, || 200), Ok(part.len()));
         assert_eq!(ex.write_body(&part, || 200), Ok(part.len()));
-        assert!(chunks.lock().unwrap().is_empty());
+        assert_eq!(log.lock().unwrap().as_slice(), &["start 200 cl=None body="]);
         assert_eq!(ex.write_body(&part, || 200), Ok(part.len()));
-        assert_eq!(chunks.lock().unwrap().as_slice(), &[48 << 10]);
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            &["start 200 cl=None body=", "chunk len=49152"]
+        );
+        assert_eq!(ex.body.len(), 24 << 10);
 
-        // Writing past MAX_BUFFERED_BODY (1 GiB) streams directly without hitting the buffered cap.
-        let one_mib = vec![b'y'; 1 << 20];
-        for _ in 0..1025 {
-            assert_eq!(ex.write_body(&one_mib, || 200), Ok(one_mib.len()));
-        }
+        // Writes at or above STREAM_FLUSH_THRESHOLD flush the buffer and bypass buffering.
+        let large = vec![b'y'; STREAM_FLUSH_THRESHOLD];
+        assert_eq!(ex.write_body(&large, || 200), Ok(large.len()));
+        assert!(ex.body.is_empty());
+        assert_eq!(ex.write_body(&large, || 200), Ok(large.len()));
+        assert!(ex.body.is_empty());
         ex.end(false);
-        assert!(finished.load(std::sync::atomic::Ordering::Relaxed));
-        let want_total = (3 * (24 << 10) as u64) + (1025 * (1 << 20) as u64);
-        assert_eq!(*total.lock().unwrap(), want_total);
-        assert!(want_total > MAX_BUFFERED_BODY as u64);
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            &[
+                "start 200 cl=None body=",
+                "chunk len=49152",
+                "chunk len=24576",
+                "chunk len=65536",
+                "chunk len=65536",
+                "finish",
+            ]
+        );
     }
 
     #[test]

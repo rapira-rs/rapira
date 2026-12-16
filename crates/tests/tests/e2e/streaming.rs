@@ -788,6 +788,43 @@ fn the_keepalive_timeout_ends_a_stalled_body_and_an_idle_connection() {
     }
 }
 
+fn has_field(fields: &[(String, String)], name: &str, value: &str) -> bool {
+    fields.iter().any(|(k, v)| k == name && v == value)
+}
+
+fn assert_chunked_incremental(
+    c: &mut Conn,
+    request: &[u8],
+    first: &[u8],
+    second: &str,
+    label: &str,
+) {
+    c.send(request).expect("send");
+    let started = Instant::now();
+    let Head { status, fields } = c.read_head(T).expect("head");
+    assert_eq!(status, 200, "{label}");
+    assert!(
+        has_field(&fields, "transfer-encoding", "chunked"),
+        "{label}: expected chunked framing, got {fields:?}"
+    );
+    c.read_body_until(first, T).expect("first chunk");
+    assert!(
+        started.elapsed() < Duration::from_millis(350),
+        "{label}: first chunk must beat 400ms sleep (took {:?})",
+        started.elapsed()
+    );
+    let rest = c.read_remaining(T).expect("second chunk and terminator");
+    assert!(
+        String::from_utf8_lossy(&rest).contains(second),
+        "{label}: second chunk missing: {:?}",
+        String::from_utf8_lossy(&rest)
+    );
+    assert!(
+        rest.ends_with(b"0\r\n\r\n"),
+        "{label}: chunked terminator expected"
+    );
+}
+
 /// `\flush()` in Classic and Worker modes puts the head and buffered output on the wire before later sleeps.
 #[test]
 fn sapi_flush_streams_head_and_chunks_incrementally() {
@@ -806,9 +843,7 @@ fn sapi_flush_streams_head_and_chunks_incrementally() {
             started.elapsed()
         );
         assert!(
-            fields
-                .iter()
-                .any(|(k, v)| k == "transfer-encoding" && v == "chunked"),
+            has_field(&fields, "transfer-encoding", "chunked"),
             "{mode:?}: expected chunked framing, got {fields:?}"
         );
         c.read_body_until(b"data: one\n\n", T)
@@ -819,32 +854,12 @@ fn sapi_flush_streams_head_and_chunks_incrementally() {
             .expect("chunked terminator");
 
         // Keep-alive reuse after a streamed response.
-        c.send(b"GET /?probe=echo-then-flush HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n")
-            .expect("send second request");
-        let started = Instant::now();
-        let Head { status, fields } = c.read_head(T).expect("second flushed head");
-        assert_eq!(status, 200, "{mode:?}");
-        assert!(
-            fields
-                .iter()
-                .any(|(k, v)| k == "transfer-encoding" && v == "chunked"),
-            "{mode:?}: expected chunked framing, got {fields:?}"
-        );
-        c.read_body_until(b"part1:", T).expect("first chunk");
-        assert!(
-            started.elapsed() < Duration::from_millis(350),
-            "{mode:?}: first chunk must beat the 400ms sleep (took {:?})",
-            started.elapsed()
-        );
-        let rest = c.read_remaining(T).expect("second chunk and terminator");
-        assert!(
-            String::from_utf8_lossy(&rest).contains("part2"),
-            "{mode:?}: second chunk must arrive: {:?}",
-            String::from_utf8_lossy(&rest)
-        );
-        assert!(
-            rest.ends_with(b"0\r\n\r\n"),
-            "{mode:?}: chunked terminator expected"
+        assert_chunked_incremental(
+            &mut c,
+            b"GET /?probe=echo-then-flush HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
+            b"part1:",
+            "part2",
+            &format!("{mode:?}/echo-then-flush"),
         );
     }
 }
@@ -918,39 +933,17 @@ fn assert_sapi_flush_headers_callbacks_and_ob(mode: Mode) {
 
     for case in OB_CASES {
         let mut c = Conn::open(srv.addr, T).expect("connect");
-        c.send(
-            format!(
-                "GET /?probe={} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
-                case.probe
-            )
-            .as_bytes(),
-        )
-        .expect("send");
-        let started = Instant::now();
-        let Head { status, fields } = c.read_head(T).expect("head");
-        assert_eq!(status, 200, "{mode:?}/{}", case.probe);
-        assert!(
-            fields
-                .iter()
-                .any(|(k, v)| k == "transfer-encoding" && v == "chunked"),
-            "{mode:?}/{}: {fields:?}",
+        let request = format!(
+            "GET /?probe={} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
             case.probe
         );
-        c.read_body_until(case.first, T).expect("first chunk");
-        assert!(
-            started.elapsed() < Duration::from_millis(350),
-            "{mode:?}/{}: first chunk must beat 400ms sleep (took {:?})",
-            case.probe,
-            started.elapsed()
+        assert_chunked_incremental(
+            &mut c,
+            request.as_bytes(),
+            case.first,
+            case.second,
+            &format!("{mode:?}/{}", case.probe),
         );
-        let rest = c.read_remaining(T).expect("rest");
-        assert!(
-            String::from_utf8_lossy(&rest).contains(case.second),
-            "{mode:?}/{}: second chunk missing: {:?}",
-            case.probe,
-            String::from_utf8_lossy(&rest)
-        );
-        assert!(rest.ends_with(b"0\r\n\r\n"), "{mode:?}/{}", case.probe);
     }
 
     let probe = drain_resp(submit(srv.addr, req("/")).expect("probe"));
@@ -1000,9 +993,7 @@ fn assert_sapi_flush_declared_content_length(mode: Mode) {
     let Head { status, fields } = c.read_head(T).expect("head");
     assert_eq!(status, 200, "{mode:?}");
     assert!(
-        fields
-            .iter()
-            .any(|(k, v)| k == "content-length" && v == "10"),
+        has_field(&fields, "content-length", "10"),
         "{mode:?}: expected content-length: 10, got {fields:?}"
     );
     assert!(
@@ -1024,9 +1015,7 @@ fn assert_sapi_flush_declared_content_length(mode: Mode) {
         let Head { status, fields } = c.read_head(T).expect("head");
         assert_eq!(status, 200, "{mode:?}/{}", case.probe);
         assert!(
-            fields
-                .iter()
-                .any(|(k, v)| k == "content-length" && v == case.want_cl),
+            has_field(&fields, "content-length", case.want_cl),
             "{mode:?}/{}: {fields:?}",
             case.probe
         );
@@ -1089,34 +1078,28 @@ fn sapi_flush_errors_and_finish_request() {
 fn assert_sapi_flush_errors_and_finish(mode: Mode) {
     struct ErrorCase {
         probe: &'static str,
-        want_prefix: &'static [u8],
-        forbid_byte: Option<u8>,
+        want_body: &'static str,
     }
     const ERROR_CASES: &[ErrorCase] = &[
         ErrorCase {
             probe: "throw-after-flush",
-            want_prefix: b"before",
-            forbid_byte: None,
+            want_body: "before",
         },
         ErrorCase {
             probe: "throw-after-head-flush",
-            want_prefix: b"",
-            forbid_byte: None,
+            want_body: "",
         },
         ErrorCase {
             probe: "fatal-after-flush",
-            want_prefix: b"before",
-            forbid_byte: None,
+            want_body: "before",
         },
         ErrorCase {
             probe: "shutdown-throw-after-flush",
-            want_prefix: b"before",
-            forbid_byte: None,
+            want_body: "before",
         },
         ErrorCase {
             probe: "throw-after-flush-ob",
-            want_prefix: b"before",
-            forbid_byte: Some(b'X'),
+            want_body: "before",
         },
     ];
 
@@ -1125,38 +1108,19 @@ fn assert_sapi_flush_errors_and_finish(mode: Mode) {
         .spawn();
 
     for case in ERROR_CASES {
-        let mut c = Conn::open(srv.addr, T).expect("connect");
-        c.send(format!("GET /?probe={} HTTP/1.1\r\nHost: e2e\r\n\r\n", case.probe).as_bytes())
-            .expect("send");
-        let Head { status, fields } = c.read_head(T).expect("head");
-        assert_eq!(status, 200, "{mode:?}/{}", case.probe);
-        assert!(
-            fields
-                .iter()
-                .any(|(k, v)| k == "transfer-encoding" && v == "chunked"),
-            "{mode:?}/{}: {fields:?}",
+        let resp =
+            drain_resp(submit(srv.addr, req(&format!("/?probe={}", case.probe))).expect("submit"));
+        assert_eq!(resp.status(), 200, "{mode:?}/{}", case.probe);
+        assert_eq!(resp.content_length, None, "{mode:?}/{}", case.probe);
+        assert_eq!(
+            resp.body_string(),
+            case.want_body,
+            "{mode:?}/{}",
             case.probe
         );
-        let rest = c.read_remaining(T).expect("broken connection");
-        if !case.want_prefix.is_empty() {
-            assert!(
-                rest.windows(case.want_prefix.len())
-                    .any(|w| w == case.want_prefix),
-                "{mode:?}/{}: missing flushed prefix in {:?}",
-                case.probe,
-                String::from_utf8_lossy(&rest)
-            );
-        }
-        if let Some(byte) = case.forbid_byte {
-            assert!(
-                !rest.contains(&byte),
-                "{mode:?}/{}: teardown buffer leaked into failed stream",
-                case.probe
-            );
-        }
         assert!(
-            !rest.ends_with(b"0\r\n\r\n"),
-            "{mode:?}/{}: error after flush must not emit chunked terminator",
+            resp.truncated,
+            "{mode:?}/{}: error after flush must abort stream",
             case.probe
         );
     }
@@ -1362,36 +1326,34 @@ fn assert_sapi_flush_bodiless_http10_and_compression(mode: Mode) {
         "second chunk ".repeat(200)
     );
     for encoding in ENCODINGS {
-        let mut c = Conn::open(srv.addr, T).expect("connect");
-        c.send(
-            format!(
-                "GET /?probe=compress HTTP/1.1\r\nHost: e2e\r\nAccept-Encoding: {encoding}\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .expect("send");
-        let started = Instant::now();
-        let Head { status, fields } = c.read_head(T).expect("head");
-        assert_eq!(status, 200, "{mode:?}/{encoding}");
-        assert!(
-            fields
-                .iter()
-                .any(|(k, v)| k == "content-encoding" && v == encoding),
-            "{mode:?}/{encoding}: {fields:?}"
-        );
-        assert_eq!(c.read_n(1, T).expect("first compressed byte").len(), 1);
-        assert!(
-            started.elapsed() < Duration::from_millis(350),
-            "{mode:?}/{encoding}: compressed chunk must beat 400ms sleep (took {:?})",
-            started.elapsed()
-        );
-        let _ = c.read_remaining(T).expect("drain");
-
         let mut r = req("/?probe=compress");
         r.headers_mut()
             .insert(ACCEPT_ENCODING, HeaderValue::from_static(encoding));
-        let resp = drain_resp(submit(srv.addr, r).expect("submit"));
+        let started = Instant::now();
+        let mut rx = submit(srv.addr, r).expect("submit");
+        let mut resp = Resp::default();
+        let mut first_chunk_at = None;
+        while let Some(frame) = rx.blocking_recv() {
+            let is_chunk = matches!(&frame, Frame::Chunk(b) if !b.is_empty());
+            let done = resp.fold(frame);
+            if is_chunk && first_chunk_at.is_none() {
+                first_chunk_at = Some(started.elapsed());
+            }
+            if done {
+                break;
+            }
+        }
         assert_eq!(resp.status(), 200, "{mode:?}/{encoding}");
+        assert_eq!(
+            resp.header("content-encoding").as_deref(),
+            Some(*encoding),
+            "{mode:?}/{encoding}"
+        );
+        let elapsed = first_chunk_at.expect("first compressed chunk");
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "{mode:?}/{encoding}: compressed chunk must beat 400ms sleep (took {elapsed:?})"
+        );
         assert!(!resp.truncated, "{mode:?}/{encoding}");
         let decoded = if *encoding == "gzip" {
             let mut out = Vec::new();

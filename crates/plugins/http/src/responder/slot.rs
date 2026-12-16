@@ -512,22 +512,17 @@ impl CgiResponder for HttpResponder {
             known_len: declared_cl,
             ..ResponseHead::new(head.status)
         };
-        if bodiless {
-            self.bodiless = true;
+        if bodiless || declared_cl.is_some_and(|cl| (body.len() as u64) >= cl) {
+            self.bodiless |= bodiless;
+            let bytes = if bodiless {
+                Bytes::new()
+            } else {
+                Bytes::from(body)
+            };
             return self
                 .send_start(Start::Complete {
                     head,
-                    body: Bytes::new(),
-                    truncated: false,
-                    needs_hop_strip: true,
-                })
-                .is_ok();
-        }
-        if declared_cl.is_some_and(|cl| (body.len() as u64) >= cl) {
-            return self
-                .send_start(Start::Complete {
-                    head,
-                    body: Bytes::from(body),
+                    body: bytes,
                     truncated: false,
                     needs_hop_strip: true,
                 })
@@ -538,18 +533,19 @@ impl CgiResponder for HttpResponder {
             // The new channel has capacity STREAM_CHANNEL_CAP, so try_send enqueues before waking the IO shard.
             let _ = chunk_tx.try_send(Chunk::Data(Bytes::from(body)));
         }
-        self.stream = Some(chunk_tx);
-        let ok = self
+        if self
             .send_start(Start::Stream {
                 head,
                 rx: chunk_rx,
                 needs_hop_strip: true,
             })
-            .is_ok();
-        if !ok {
-            self.stream = None;
+            .is_ok()
+        {
+            self.stream = Some(chunk_tx);
+            true
+        } else {
+            false
         }
-        ok
     }
 
     fn write_chunk(&mut self, chunk: &[u8]) -> bool {
