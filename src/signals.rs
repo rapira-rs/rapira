@@ -11,14 +11,22 @@ const HOST: [libc::c_int; 6] = [
     libc::SIGUSR2,
 ];
 
+/// Opaque POSIX thread handle for the dedicated signal thread.
+struct SignalThread(libc::pthread_t);
+
+// SAFETY: `libc::pthread_t` is an opaque thread ID (`*mut c_void` on musl). Rust never dereferences it, and `libc::pthread_kill` accepts it from any thread while `rapira-sig` stays alive.
+unsafe impl Send for SignalThread {}
+// SAFETY: `SignalThread` has no interior mutability. Callers only copy its inner `libc::pthread_t` by value into `libc::pthread_kill`.
+unsafe impl Sync for SignalThread {}
+
 /// The dedicated signal thread accepts the host signals through POSIX `sigwait`.
-static SIGNAL_THREAD: OnceLock<libc::pthread_t> = OnceLock::new();
+static SIGNAL_THREAD: OnceLock<SignalThread> = OnceLock::new();
 
 /// A PHP thread blocks no signal, so a host signal can arrive there. The handler passes the signal to the signal thread. `pthread_kill` is async-signal-safe. https://man7.org/linux/man-pages/man7/signal-safety.7.html
 extern "C" fn forward(sig: libc::c_int) {
     if let Some(target) = SIGNAL_THREAD.get() {
         // SAFETY: the signal thread lives until the process exits.
-        unsafe { libc::pthread_kill(*target, sig) };
+        unsafe { libc::pthread_kill(target.0, sig) };
     }
 }
 
@@ -61,7 +69,7 @@ impl Signals {
             .name("rapira-sig".into())
             .spawn(move || {
                 // SAFETY: `pthread_self` returns the thread ID of this long-lived signal thread.
-                let _ = SIGNAL_THREAD.set(unsafe { libc::pthread_self() });
+                let _ = SIGNAL_THREAD.set(SignalThread(unsafe { libc::pthread_self() }));
                 let _ = ready_tx.send(());
                 loop {
                     let mut sig = 0;
