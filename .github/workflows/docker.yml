@@ -13,7 +13,7 @@ on:
                 type: string
                 required: true
             alias:
-                description: "Extra moving alias prefix for the merged tags, such as nightly"
+                description: "Extra moving alias prefix for the merged tags, for example nightly"
                 type: string
                 default: ""
             php:
@@ -48,11 +48,11 @@ on:
                 options: ["auto", "required", "off"]
                 default: "auto"
 
-permissions:
-    contents: read
+permissions: {}
 
 env:
     IMAGE: ghcr.io/${{ github.repository }}
+    DEFAULT_PHP: "8.6"
 
 jobs:
     resolve:
@@ -60,28 +60,29 @@ jobs:
         timeout-minutes: 10
         permissions:
             contents: read
-            packages: read
         outputs:
+            has_bake: ${{ steps.base.outputs.has_bake }}
+            source_date_epoch: ${{ steps.base.outputs.source_date_epoch }}
             matrix: ${{ steps.base.outputs.matrix }}
             php: ${{ steps.base.outputs.php }}
             distroless_name: ${{ steps.base.outputs.distroless_name }}
             distroless_digest: ${{ steps.base.outputs.distroless_digest }}
             rust_name: ${{ steps.base.outputs.rust_name }}
             rust_digest: ${{ steps.base.outputs.rust_digest }}
+            rust_alpine_name: ${{ steps.base.outputs.rust_alpine_name }}
+            rust_alpine_digest: ${{ steps.base.outputs.rust_alpine_digest }}
             rustc_vv: ${{ steps.base.outputs.rustc_vv }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   ref: ${{ inputs.ref }}
                   persist-credentials: false
-                  sparse-checkout: Dockerfile
+                  sparse-checkout: |
+                      Dockerfile
+                      alpine.Dockerfile
+                      docker-bake.hcl
                   sparse-checkout-cone-mode: false
             - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-            - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-              with:
-                  registry: ghcr.io
-                  username: ${{ github.actor }}
-                  password: ${{ secrets.GITHUB_TOKEN }}
             - id: base
               shell: bash
               env:
@@ -89,6 +90,17 @@ jobs:
                   PGO_MODE: ${{ inputs.pgo }}
               run: |
                   set -euo pipefail
+                  set -f
+                  HAS_BAKE=false
+                  if [ -f docker-bake.hcl ] && [ -f alpine.Dockerfile ]; then
+                      HAS_BAKE=true
+                  fi
+                  SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+                  {
+                      echo "has_bake=$HAS_BAKE"
+                      echo "source_date_epoch=$SOURCE_DATE_EPOCH"
+                  } >> "$GITHUB_OUTPUT"
+
                   BASE=$(sed -n 's/^ARG PHP_IMAGE=//p' Dockerfile)
                   if [ -z "$BASE" ]; then
                       echo "::error::The requested Dockerfile must set PHP_IMAGE."
@@ -96,7 +108,26 @@ jobs:
                   fi
                   REPO=${BASE%:*}
                   TAG=${BASE##*:}
+
+                  ALPINE_REPO=""
+                  ALPINE_TAG=""
+                  if [ "$HAS_BAKE" = "true" ]; then
+                      ALPINE_BASE=$(sed -n 's/^ARG PHP_IMAGE=//p' alpine.Dockerfile)
+                      if [ -z "$ALPINE_BASE" ]; then
+                          echo "::error::alpine.Dockerfile must set PHP_IMAGE."
+                          exit 1
+                      fi
+                      ALPINE_REPO=${ALPINE_BASE%:*}
+                      ALPINE_TAG=${ALPINE_BASE##*:}
+                  fi
+
+                  COUNT=0
                   for MINOR in $MINORS; do
+                      if [[ ! "$MINOR" =~ ^[0-9]+\.[0-9]+$ ]]; then
+                          echo "::error::invalid PHP minor '$MINOR'"
+                          exit 1
+                      fi
+                      COUNT=$((COUNT + 1))
                       # The official PHP 8.4 and 8.5 CLI images use NTS. https://hub.docker.com/_/php
                       case "$REPO:$MINOR" in
                           docker.io/library/php:8.[45]) VARIANT=zts-trixie ;;
@@ -104,14 +135,36 @@ jobs:
                       esac
                       NAME="$REPO:$MINOR-$VARIANT"
                       DIGEST=$(docker buildx imagetools inspect "$NAME" --format '{{json .Manifest}}' | jq -er .digest)
-                      jq -cn --arg php "$MINOR" --arg name "$NAME" --arg digest "$DIGEST" \
-                          '{php: $php, name: $name, digest: $digest}' >> images.json
+
+                      ALPINE_NAME=""
+                      ALPINE_DIGEST=""
+                      if [ "$HAS_BAKE" = "true" ]; then
+                          case "$ALPINE_REPO:$MINOR" in
+                              docker.io/library/php:8.[45]) ALPINE_VARIANT=zts-alpine ;;
+                              *) ALPINE_VARIANT=${ALPINE_TAG#*-} ;;
+                          esac
+                          ALPINE_NAME="$ALPINE_REPO:$MINOR-$ALPINE_VARIANT"
+                          ALPINE_DIGEST=$(docker buildx imagetools inspect "$ALPINE_NAME" --format '{{json .Manifest}}' | jq -er .digest)
+                      fi
+
+                      jq -cn \
+                          --arg php "$MINOR" \
+                          --arg name "$NAME" \
+                          --arg digest "$DIGEST" \
+                          --arg alpine_name "$ALPINE_NAME" \
+                          --arg alpine_digest "$ALPINE_DIGEST" \
+                          '{php: $php, name: $name, digest: $digest, alpine_name: $alpine_name, alpine_digest: $alpine_digest}' >> images.json
                   done
+                  if [ "$COUNT" -eq 0 ]; then
+                      echo "::error::php input must list at least one PHP minor."
+                      exit 1
+                  fi
                   cat images.json
                   {
                       echo "matrix=$(jq -cs . images.json)"
                       echo "php=$(jq -rs 'map(.php) | join(" ")' images.json)"
                   } >> "$GITHUB_OUTPUT"
+
                   DISTROLESS=$(sed -n 's/^ARG DISTROLESS_IMAGE=//p' Dockerfile)
                   if [ -n "$DISTROLESS" ] && grep -q '^FROM .* AS runtime-distroless$' Dockerfile; then
                       DISTROLESS_DIGEST=$(docker buildx imagetools inspect "$DISTROLESS" --format '{{json .Manifest}}' | jq -er .digest)
@@ -121,20 +174,22 @@ jobs:
                           echo "distroless_digest=$DISTROLESS_DIGEST"
                       } >> "$GITHUB_OUTPUT"
                   fi
+
                   RUST=$(sed -n 's/^ARG RUST_IMAGE=//p' Dockerfile)
-                  if [ -n "$RUST" ] && grep -q '^FROM scratch AS pgo$' Dockerfile; then
+                  if [ -n "$RUST" ]; then
                       RUST_DIGEST=$(docker buildx imagetools inspect "$RUST" --format '{{json .Manifest}}' | jq -er .digest)
                       echo "rust: $RUST@$RUST_DIGEST"
                       {
                           echo "rust_name=$RUST"
                           echo "rust_digest=$RUST_DIGEST"
                       } >> "$GITHUB_OUTPUT"
-                      if [ "$PGO_MODE" != "off" ]; then
+                      if [ "$PGO_MODE" != "off" ] && grep -q '^FROM scratch AS pgo$' Dockerfile; then
                           if RUSTC_VV=$(docker run --rm "$RUST@$RUST_DIGEST" rustc -vV) && [ -n "$RUSTC_VV" ]; then
+                              EOF_MARKER="RUSTC_VV_$(openssl rand -hex 8)"
                               {
-                                  echo "rustc_vv<<RUSTC_VV_EOF"
+                                  echo "rustc_vv<<$EOF_MARKER"
                                   printf '%s\n' "$RUSTC_VV"
-                                  echo "RUSTC_VV_EOF"
+                                  echo "$EOF_MARKER"
                               } >> "$GITHUB_OUTPUT"
                           elif [ "$PGO_MODE" = "required" ]; then
                               echo "::error::failed to read rustc -vV from $RUST@$RUST_DIGEST"
@@ -145,10 +200,24 @@ jobs:
                       fi
                   fi
 
+                  if [ "$HAS_BAKE" = "true" ]; then
+                      RUST_ALPINE=$(sed -n 's/^ARG RUST_IMAGE=//p' alpine.Dockerfile)
+                      if [ -z "$RUST_ALPINE" ]; then
+                          echo "::error::alpine.Dockerfile must set RUST_IMAGE."
+                          exit 1
+                      fi
+                      RUST_ALPINE_DIGEST=$(docker buildx imagetools inspect "$RUST_ALPINE" --format '{{json .Manifest}}' | jq -er .digest)
+                      echo "rust-alpine: $RUST_ALPINE@$RUST_ALPINE_DIGEST"
+                      {
+                          echo "rust_alpine_name=$RUST_ALPINE"
+                          echo "rust_alpine_digest=$RUST_ALPINE_DIGEST"
+                      } >> "$GITHUB_OUTPUT"
+                  fi
+
     build:
         needs: resolve
         runs-on: ${{ matrix.runner }}
-        timeout-minutes: 45
+        timeout-minutes: 60
         permissions:
             contents: read
             packages: write
@@ -160,6 +229,16 @@ jobs:
                 include:
                     - { arch: amd64, runner: ubuntu-26.04, rust_target: x86_64-unknown-linux-gnu }
                     - { arch: arm64, runner: ubuntu-26.04-arm, rust_target: aarch64-unknown-linux-gnu }
+        env:
+            DOCKER_BUILD_RECORD_UPLOAD: "false"
+            VERSION: ${{ inputs.version }}
+            PHP_MINOR: ${{ matrix.image.php }}
+            PHP_TRIXIE_IMAGE: ${{ matrix.image.name }}@${{ matrix.image.digest }}
+            PHP_ALPINE_IMAGE: ${{ matrix.image.alpine_digest != '' && format('{0}@{1}', matrix.image.alpine_name, matrix.image.alpine_digest) || '' }}
+            DISTROLESS_IMAGE: ${{ needs.resolve.outputs.distroless_digest != '' && format('{0}@{1}', needs.resolve.outputs.distroless_name, needs.resolve.outputs.distroless_digest) || '' }}
+            RUST_TRIXIE_IMAGE: ${{ needs.resolve.outputs.rust_digest != '' && format('{0}@{1}', needs.resolve.outputs.rust_name, needs.resolve.outputs.rust_digest) || '' }}
+            RUST_ALPINE_IMAGE: ${{ needs.resolve.outputs.rust_alpine_digest != '' && format('{0}@{1}', needs.resolve.outputs.rust_alpine_name, needs.resolve.outputs.rust_alpine_digest) || '' }}
+            SOURCE_DATE_EPOCH: ${{ needs.resolve.outputs.source_date_epoch }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -204,7 +283,147 @@ jobs:
                     --out-root "$RUNNER_TEMP/pgo" \
                     --rustc-vv-file - \
                     --github-output "$GITHUB_OUTPUT"
+
+            - name: Build and push Trixie (digest)
+              id: bake_trixie
+              if: needs.resolve.outputs.has_bake == 'true'
+              uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+              env:
+                  PGO_DIR: ${{ steps.pgo.outputs.enabled == 'true' && steps.pgo.outputs.dir || '' }}
+                  PUSH_BY_DIGEST: "true"
+              with:
+                  source: .
+                  files: docker-bake.hcl
+                  targets: trixie
+                  provenance: false
+                  set: |
+                      trixie.cache-from=type=gha,scope=trixie-${{ matrix.image.php }}-${{ matrix.arch }}
+                      trixie.cache-to=type=gha,mode=max,scope=trixie-${{ matrix.image.php }}-${{ matrix.arch }}
+
+            - name: Build Distroless for test
+              if: needs.resolve.outputs.has_bake == 'true' && needs.resolve.outputs.distroless_digest != ''
+              uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+              env:
+                  PGO_DIR: ${{ steps.pgo.outputs.enabled == 'true' && steps.pgo.outputs.dir || '' }}
+                  PUSH_BY_DIGEST: "false"
+              with:
+                  source: .
+                  files: docker-bake.hcl
+                  targets: distroless
+                  load: true
+                  provenance: false
+                  set: |
+                      distroless.tags=rapira-distroless-test:php${{ matrix.image.php }}
+                      distroless.cache-from=type=gha,scope=trixie-${{ matrix.image.php }}-${{ matrix.arch }}
+
+            - name: Test Distroless image
+              if: needs.resolve.outputs.has_bake == 'true' && needs.resolve.outputs.distroless_digest != ''
+              shell: bash
+              run: sh .github/test-distroless.sh "rapira-distroless-test:php${PHP_MINOR}" "$PHP_MINOR"
+
+            - name: Push Distroless (digest)
+              id: bake_distroless
+              if: needs.resolve.outputs.has_bake == 'true' && needs.resolve.outputs.distroless_digest != ''
+              uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+              env:
+                  PGO_DIR: ${{ steps.pgo.outputs.enabled == 'true' && steps.pgo.outputs.dir || '' }}
+                  PUSH_BY_DIGEST: "true"
+              with:
+                  source: .
+                  files: docker-bake.hcl
+                  targets: distroless
+                  provenance: false
+
+            - name: Build Alpine for test
+              if: needs.resolve.outputs.has_bake == 'true'
+              uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+              env:
+                  PUSH_BY_DIGEST: "false"
+              with:
+                  source: .
+                  files: docker-bake.hcl
+                  targets: alpine
+                  load: true
+                  provenance: false
+                  set: |
+                      alpine.tags=rapira-alpine-test:php${{ matrix.image.php }}
+                      alpine.cache-from=type=gha,scope=alpine-${{ matrix.image.php }}-${{ matrix.arch }}
+                      alpine.cache-to=type=gha,mode=max,scope=alpine-${{ matrix.image.php }}-${{ matrix.arch }}
+
+            - name: Test Alpine image
+              if: needs.resolve.outputs.has_bake == 'true'
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  docker run --rm "rapira-alpine-test:php${PHP_MINOR}" rapira --version
+                  docker run --rm "rapira-alpine-test:php${PHP_MINOR}" php -d opcache.enable_cli=1 -r '
+                      $required = ["bcmath", "intl", "mbstring", "pdo_pgsql", "pgsql", "sodium", "Zend OPcache"];
+                      if (PHP_VERSION_ID < 80600) {
+                          $required[] = "igbinary";
+                      }
+                      $missing = array_values(array_filter($required, static fn (string $ext): bool => !extension_loaded($ext)));
+                      if (!PHP_ZTS || $missing !== []) {
+                          fwrite(STDERR, "Alpine check failed: zts=" . (int) PHP_ZTS . " missing=" . implode(",", $missing) . "\n");
+                          exit(1);
+                      }
+                  '
+
+            - name: Push Alpine (digest)
+              id: bake_alpine
+              if: needs.resolve.outputs.has_bake == 'true'
+              uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+              env:
+                  PUSH_BY_DIGEST: "true"
+              with:
+                  source: .
+                  files: docker-bake.hcl
+                  targets: alpine
+                  provenance: false
+
+            - name: Save digest manifest
+              if: needs.resolve.outputs.has_bake == 'true'
+              shell: bash
+              env:
+                  ARCH: ${{ matrix.arch }}
+                  TRIXIE_META: ${{ steps.bake_trixie.outputs.metadata }}
+                  DISTROLESS_META: ${{ steps.bake_distroless.outputs.metadata }}
+                  ALPINE_META: ${{ steps.bake_alpine.outputs.metadata }}
+              run: |
+                  set -euo pipefail
+                  TRIXIE_DIGEST=$(jq -er '.trixie["containerimage.digest"]' <<< "$TRIXIE_META")
+                  ALPINE_DIGEST=$(jq -er '.alpine["containerimage.digest"]' <<< "$ALPINE_META")
+                  DIGESTS=("$TRIXIE_DIGEST" "$ALPINE_DIGEST")
+                  DISTROLESS_DIGEST=""
+                  if [ -n "$DISTROLESS_IMAGE" ]; then
+                      DISTROLESS_DIGEST=$(jq -er '.distroless["containerimage.digest"]' <<< "$DISTROLESS_META")
+                      DIGESTS+=("$DISTROLESS_DIGEST")
+                  fi
+                  for D in "${DIGESTS[@]}"; do
+                      if [[ ! "$D" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                          echo "::error::unexpected digest '$D'"
+                          exit 1
+                      fi
+                  done
+                  mkdir -p digests
+                  jq -cn \
+                      --arg trixie "$TRIXIE_DIGEST" \
+                      --arg distroless "$DISTROLESS_DIGEST" \
+                      --arg alpine "$ALPINE_DIGEST" \
+                      '{trixie: $trixie, distroless: $distroless, alpine: $alpine}' > "digests/php${PHP_MINOR}-${ARCH}.json"
+                  cat "digests/php${PHP_MINOR}-${ARCH}.json"
+
+            - name: Upload digest manifest
+              if: needs.resolve.outputs.has_bake == 'true'
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: digest-php${{ matrix.image.php }}-${{ matrix.arch }}
+                  path: digests/*.json
+                  if-no-files-found: error
+                  retention-days: 1
+
+            # Legacy build-push-action path for pre-Bake releases (for example v0.11.0 in php-rebuild.yml).
             - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+              if: needs.resolve.outputs.has_bake != 'true'
               with:
                   context: .
                   target: runtime
@@ -217,7 +436,7 @@ jobs:
                   cache-from: type=gha,scope=${{ matrix.image.php }}-${{ matrix.arch }}
                   cache-to: type=gha,mode=max,scope=${{ matrix.image.php }}-${{ matrix.arch }}
             - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-              if: needs.resolve.outputs.distroless_digest != ''
+              if: needs.resolve.outputs.has_bake != 'true' && needs.resolve.outputs.distroless_digest != ''
               with:
                   context: .
                   target: runtime-distroless
@@ -230,12 +449,12 @@ jobs:
                   push: false
                   tags: rapira-distroless-test:php${{ matrix.image.php }}
                   cache-from: type=gha,scope=${{ matrix.image.php }}-${{ matrix.arch }}
-            - name: Test Distroless image
-              if: needs.resolve.outputs.distroless_digest != ''
+            - name: Test Distroless image (legacy)
+              if: needs.resolve.outputs.has_bake != 'true' && needs.resolve.outputs.distroless_digest != ''
               shell: bash
-              run: sh .github/test-distroless.sh "rapira-distroless-test:php${{ matrix.image.php }}" "${{ matrix.image.php }}"
+              run: sh .github/test-distroless.sh "rapira-distroless-test:php${PHP_MINOR}" "$PHP_MINOR"
             - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-              if: needs.resolve.outputs.distroless_digest != ''
+              if: needs.resolve.outputs.has_bake != 'true' && needs.resolve.outputs.distroless_digest != ''
               with:
                   context: .
                   target: runtime-distroless
@@ -255,6 +474,9 @@ jobs:
         permissions:
             contents: read
             packages: write
+            id-token: write
+            attestations: write
+            artifact-metadata: write
         strategy:
             fail-fast: false
             matrix:
@@ -266,32 +488,114 @@ jobs:
                   registry: ghcr.io
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
-            - shell: bash
+            - name: Download digest manifests
+              if: needs.resolve.outputs.has_bake == 'true'
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  path: digests
+                  pattern: digest-php${{ matrix.image.php }}-*
+                  merge-multiple: true
+            - name: Create multi-arch manifests
+              id: merge
+              shell: bash
               env:
+                  HAS_BAKE: ${{ needs.resolve.outputs.has_bake }}
                   PHP: ${{ matrix.image.php }}
                   BASE_NAME: ${{ matrix.image.name }}
                   BASE_DIGEST: ${{ matrix.image.digest }}
+                  ALPINE_NAME: ${{ matrix.image.alpine_name }}
+                  ALPINE_DIGEST: ${{ matrix.image.alpine_digest }}
                   DISTROLESS_NAME: ${{ needs.resolve.outputs.distroless_name }}
                   DISTROLESS_DIGEST: ${{ needs.resolve.outputs.distroless_digest }}
                   V: ${{ inputs.version }}
                   ALIAS: ${{ inputs.alias }}
               run: |
                   set -euo pipefail
-                  TAGS=(-t "$IMAGE:$V-php$PHP")
-                  [ -z "$ALIAS" ] || TAGS+=(-t "$IMAGE:$ALIAS-php$PHP")
-                  # php-rebuild.yml compares the base digest with the current PHP image.
-                  docker buildx imagetools create "${TAGS[@]}" \
-                    --annotation "index:org.opencontainers.image.base.name=$BASE_NAME" \
-                    --annotation "index:org.opencontainers.image.base.digest=$BASE_DIGEST" \
-                    "$IMAGE:$V-php$PHP-amd64" "$IMAGE:$V-php$PHP-arm64"
-                  if [ -n "$DISTROLESS_DIGEST" ]; then
-                      DTAGS=(-t "$IMAGE:$V-php$PHP-distroless")
-                      [ -z "$ALIAS" ] || DTAGS+=(-t "$IMAGE:$ALIAS-php$PHP-distroless")
-                      # php-rebuild.yml compares both the Distroless base digest and the PHP base digest.
-                      docker buildx imagetools create "${DTAGS[@]}" \
-                        --annotation "index:org.opencontainers.image.base.name=$DISTROLESS_NAME" \
-                        --annotation "index:org.opencontainers.image.base.digest=$DISTROLESS_DIGEST" \
-                        --annotation "index:rs.rapira.php.base.name=$BASE_NAME" \
-                        --annotation "index:rs.rapira.php.base.digest=$BASE_DIGEST" \
-                        "$IMAGE:$V-php$PHP-distroless-amd64" "$IMAGE:$V-php$PHP-distroless-arm64"
+                  if [ "$HAS_BAKE" = "true" ]; then
+                      AMD64_FILE="digests/php${PHP}-amd64.json"
+                      ARM64_FILE="digests/php${PHP}-arm64.json"
+
+                      merge_suite() {
+                          local suite="$1" base_name="$2" base_digest="$3"
+                          shift 3
+                          local amd64 arm64 meta index_digest tags=()
+                          amd64=$(jq -er --arg s "$suite" '.[$s]' "$AMD64_FILE")
+                          arm64=$(jq -er --arg s "$suite" '.[$s]' "$ARM64_FILE")
+                          tags=(-t "$IMAGE:$V-php$PHP-$suite")
+                          [ "$suite" != "trixie" ] || tags+=(-t "$IMAGE:$V-php$PHP")
+                          if [ -n "$ALIAS" ]; then
+                              tags+=(-t "$IMAGE:$ALIAS-php$PHP-$suite")
+                              [ "$suite" != "trixie" ] || tags+=(-t "$IMAGE:$ALIAS-php$PHP")
+                              if [ "$PHP" = "$DEFAULT_PHP" ]; then
+                                  tags+=(-t "$IMAGE:$ALIAS-$suite")
+                                  [ "$suite" != "trixie" ] || tags+=(-t "$IMAGE:$ALIAS")
+                              fi
+                          elif [ "$PHP" = "$DEFAULT_PHP" ]; then
+                              tags+=(-t "$IMAGE:$V-$suite")
+                              [ "$suite" != "trixie" ] || tags+=(-t "$IMAGE:$V")
+                          fi
+                          meta="$RUNNER_TEMP/merge-${suite}.json"
+                          docker buildx imagetools create "${tags[@]}" \
+                            --metadata-file "$meta" \
+                            --annotation "index:org.opencontainers.image.base.name=$base_name" \
+                            --annotation "index:org.opencontainers.image.base.digest=$base_digest" \
+                            "$@" \
+                            "$IMAGE@$amd64" "$IMAGE@$arm64"
+                          index_digest=$(jq -er '.["containerimage.descriptor"].digest' "$meta")
+                          if [[ ! "$index_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                              echo "::error::unexpected $suite index digest '$index_digest'"
+                              exit 1
+                          fi
+                          echo "${suite}_digest=$index_digest" >> "$GITHUB_OUTPUT"
+                      }
+
+                      # php-rebuild.yml compares the base digest with the current PHP image.
+                      merge_suite trixie "$BASE_NAME" "$BASE_DIGEST"
+                      if [ -n "$DISTROLESS_DIGEST" ]; then
+                          # php-rebuild.yml compares both the Distroless base digest and the PHP base digest.
+                          merge_suite distroless "$DISTROLESS_NAME" "$DISTROLESS_DIGEST" \
+                            --annotation "index:rs.rapira.php.base.name=$BASE_NAME" \
+                            --annotation "index:rs.rapira.php.base.digest=$BASE_DIGEST"
+                      fi
+                      merge_suite alpine "$ALPINE_NAME" "$ALPINE_DIGEST"
+                  else
+                      TAGS=(-t "$IMAGE:$V-php$PHP")
+                      [ -z "$ALIAS" ] || TAGS+=(-t "$IMAGE:$ALIAS-php$PHP")
+                      # php-rebuild.yml compares the base digest with the current PHP image.
+                      docker buildx imagetools create "${TAGS[@]}" \
+                        --annotation "index:org.opencontainers.image.base.name=$BASE_NAME" \
+                        --annotation "index:org.opencontainers.image.base.digest=$BASE_DIGEST" \
+                        "$IMAGE:$V-php$PHP-amd64" "$IMAGE:$V-php$PHP-arm64"
+                      if [ -n "$DISTROLESS_DIGEST" ]; then
+                          DTAGS=(-t "$IMAGE:$V-php$PHP-distroless")
+                          [ -z "$ALIAS" ] || DTAGS+=(-t "$IMAGE:$ALIAS-php$PHP-distroless")
+                          # php-rebuild.yml compares both the Distroless base digest and the PHP base digest.
+                          docker buildx imagetools create "${DTAGS[@]}" \
+                            --annotation "index:org.opencontainers.image.base.name=$DISTROLESS_NAME" \
+                            --annotation "index:org.opencontainers.image.base.digest=$DISTROLESS_DIGEST" \
+                            --annotation "index:rs.rapira.php.base.name=$BASE_NAME" \
+                            --annotation "index:rs.rapira.php.base.digest=$BASE_DIGEST" \
+                            "$IMAGE:$V-php$PHP-distroless-amd64" "$IMAGE:$V-php$PHP-distroless-arm64"
+                      fi
                   fi
+            - name: Attest Trixie image
+              if: steps.merge.outputs.trixie_digest != ''
+              uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+              with:
+                  subject-name: ${{ env.IMAGE }}
+                  subject-digest: ${{ steps.merge.outputs.trixie_digest }}
+                  push-to-registry: true
+            - name: Attest Distroless image
+              if: steps.merge.outputs.distroless_digest != ''
+              uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+              with:
+                  subject-name: ${{ env.IMAGE }}
+                  subject-digest: ${{ steps.merge.outputs.distroless_digest }}
+                  push-to-registry: true
+            - name: Attest Alpine image
+              if: steps.merge.outputs.alpine_digest != ''
+              uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+              with:
+                  subject-name: ${{ env.IMAGE }}
+                  subject-digest: ${{ steps.merge.outputs.alpine_digest }}
+                  push-to-registry: true

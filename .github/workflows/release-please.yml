@@ -4,8 +4,7 @@ on:
         branches: [main]
     workflow_dispatch:
 
-permissions:
-    contents: read
+permissions: {}
 
 concurrency:
     group: release-please
@@ -45,6 +44,9 @@ jobs:
         permissions:
             contents: read
             packages: write
+            id-token: write
+            attestations: write
+            artifact-metadata: write
         uses: ./.github/workflows/docker.yml
         with:
             ref: ${{ needs.release-please.outputs.tag_name }}
