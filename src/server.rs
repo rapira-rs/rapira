@@ -152,7 +152,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     );
     STARTING.store(std::process::id(), Ordering::Relaxed);
     let engine = rapira_sapi::Engine::start(
-        crate::PLUGIN_REGISTERS,
+        crate::PLUGIN_HOOKS,
         plugins.iter().map(|(_, pool)| pool),
         php_ini,
     );
@@ -184,7 +184,6 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         engine.set_otel_sink(otel.sink());
     }
     let (stop, _) = watch::channel(false);
-    #[cfg(feature = "temporal")]
     engine.init_runtime_context(rt.handle().clone(), stop.subscribe());
     let grace = settings.server.drain_grace();
     let mut services = Vec::new();
@@ -296,6 +295,9 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     }
     drop(engine);
     let deadline = deadline.expect("the server set a deadline when it started the drain");
+    if let Some(ctx) = rapira_sapi::runtime_context() {
+        rt.block_on(ctx.drain_futures(deadline.saturating_duration_since(Instant::now())));
+    }
     if let Some(otel) = otel {
         otel.shutdown(deadline.saturating_duration_since(Instant::now()));
     }

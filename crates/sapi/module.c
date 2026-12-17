@@ -1533,6 +1533,11 @@ int rapira_request_shutdown(void) {
     // The putenv() writes end with the PHP request, after every RSHUTDOWN.
     rapira_rs_env_clear();
     rapira_dispatcher_forget();
+    for (size_t i = 0; i < rapira_plugin_count; i++) {
+        if (rapira_plugins[i].forget != NULL) {
+            rapira_plugins[i].forget();
+        }
+    }
 #if PHP_VERSION_ID >= 80500
     // fast shutdown skips the backtrace release (zend_execute_API.c:282,309)
     // and the arena free reclaimed it; drop the stale zval without a dtor

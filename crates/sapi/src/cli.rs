@@ -71,7 +71,7 @@ impl Engine {
     /// Starts TSRM and PHP in CLI mode (`PHP_SAPI === "cli"`).
     pub fn start_cli(ini: CliIniConfig) -> anyhow::Result<Self> {
         Self::start_inner(EngineStartConfig {
-            register: &[],
+            plugins: &[],
             expected_threads: 2,
             opcache_workers: 1,
             disable_timeouts: false,

@@ -1,5 +1,5 @@
 /* This is a generated file, edit rapira.stub.php instead.
- * Stub hash: 57eee1e265efb18ab1d100f4f6a7476d3d46672f */
+ * Stub hash: 30fe593d0d67be969e79cc0db1f4b7fb44dcfe5f */
 
 #include "zend_enum.h"
 
@@ -57,6 +57,12 @@ ZEND_END_ARG_INFO()
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Rapira_Dispatcher_getInfo, 0, 0, Rapira\\DispatcherInfo, 0)
 ZEND_END_ARG_INFO()
 
+#define arginfo_class_Rapira_Future_isComplete arginfo_rapira_finish_request
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Rapira_Future_await, 0, 0, IS_MIXED, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, timeout, IS_LONG, 0, "-1")
+ZEND_END_ARG_INFO()
+
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Rapira_InetAddress___construct, 0, 0, 2)
 	ZEND_ARG_TYPE_INFO(0, ip, IS_STRING, 0)
 	ZEND_ARG_TYPE_INFO(0, port, IS_LONG, 0)
@@ -76,6 +82,13 @@ ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Rapira_Tls___construct, 0, 0, 7)
 	ZEND_ARG_TYPE_INFO(0, certFingerprint, IS_STRING, 1)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Rapira_Internal_Future___construct, 0, 0, 0)
+ZEND_END_ARG_INFO()
+
+#define arginfo_class_Rapira_Internal_Future_isComplete arginfo_rapira_finish_request
+
+#define arginfo_class_Rapira_Internal_Future_await arginfo_class_Rapira_Future_await
+
 ZEND_FUNCTION(rapira_finish_request);
 ZEND_FUNCTION(Rapira_get_mode);
 ZEND_FUNCTION(Rapira_get_dispatcher);
@@ -88,6 +101,9 @@ ZEND_FUNCTION(Rapira_OpenTelemetry_export_span);
 ZEND_METHOD(Rapira_InetAddress, __construct);
 ZEND_METHOD(Rapira_UnixAddress, __construct);
 ZEND_METHOD(Rapira_Tls, __construct);
+ZEND_FUNCTION(rapira_sapi_host_created);
+ZEND_METHOD(Rapira_Internal_Future, isComplete);
+ZEND_METHOD(Rapira_Internal_Future, await);
 
 static const zend_function_entry ext_functions[] = {
 	ZEND_FE(rapira_finish_request, arginfo_rapira_finish_request)
@@ -122,6 +138,12 @@ static const zend_function_entry class_Rapira_Dispatcher_methods[] = {
 	ZEND_FE_END
 };
 
+static const zend_function_entry class_Rapira_Future_methods[] = {
+	ZEND_RAW_FENTRY("isComplete", NULL, arginfo_class_Rapira_Future_isComplete, ZEND_ACC_PUBLIC|ZEND_ACC_ABSTRACT, NULL, NULL)
+	ZEND_RAW_FENTRY("await", NULL, arginfo_class_Rapira_Future_await, ZEND_ACC_PUBLIC|ZEND_ACC_ABSTRACT, NULL, NULL)
+	ZEND_FE_END
+};
+
 static const zend_function_entry class_Rapira_InetAddress_methods[] = {
 	ZEND_ME(Rapira_InetAddress, __construct, arginfo_class_Rapira_InetAddress___construct, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
@@ -134,6 +156,13 @@ static const zend_function_entry class_Rapira_UnixAddress_methods[] = {
 
 static const zend_function_entry class_Rapira_Tls_methods[] = {
 	ZEND_ME(Rapira_Tls, __construct, arginfo_class_Rapira_Tls___construct, ZEND_ACC_PUBLIC)
+	ZEND_FE_END
+};
+
+static const zend_function_entry class_Rapira_Internal_Future_methods[] = {
+	ZEND_RAW_FENTRY("__construct", zif_rapira_sapi_host_created, arginfo_class_Rapira_Internal_Future___construct, ZEND_ACC_PRIVATE, NULL, NULL)
+	ZEND_ME(Rapira_Internal_Future, isComplete, arginfo_class_Rapira_Internal_Future_isComplete, ZEND_ACC_PUBLIC)
+	ZEND_ME(Rapira_Internal_Future, await, arginfo_class_Rapira_Internal_Future_await, ZEND_ACC_PUBLIC)
 	ZEND_FE_END
 };
 
@@ -192,6 +221,16 @@ static zend_class_entry *register_class_Rapira_Dispatcher(void)
 	zend_class_entry ce, *class_entry;
 
 	INIT_NS_CLASS_ENTRY(ce, "Rapira", "Dispatcher", class_Rapira_Dispatcher_methods);
+	class_entry = zend_register_internal_interface(&ce);
+
+	return class_entry;
+}
+
+static zend_class_entry *register_class_Rapira_Future(void)
+{
+	zend_class_entry ce, *class_entry;
+
+	INIT_NS_CLASS_ENTRY(ce, "Rapira", "Future", class_Rapira_Future_methods);
 	class_entry = zend_register_internal_interface(&ce);
 
 	return class_entry;
@@ -279,6 +318,17 @@ static zend_class_entry *register_class_Rapira_Tls(void)
 	zend_string *property_certFingerprint_name = zend_string_init("certFingerprint", sizeof("certFingerprint") - 1, true);
 	zend_declare_typed_property(class_entry, property_certFingerprint_name, &property_certFingerprint_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING|MAY_BE_NULL));
 	zend_string_release_ex(property_certFingerprint_name, true);
+
+	return class_entry;
+}
+
+static zend_class_entry *register_class_Rapira_Internal_Future(zend_class_entry *class_entry_Rapira_Future)
+{
+	zend_class_entry ce, *class_entry;
+
+	INIT_NS_CLASS_ENTRY(ce, "Rapira\\Internal", "Future", class_Rapira_Internal_Future_methods);
+	class_entry = zend_register_internal_class_with_flags(&ce, NULL, ZEND_ACC_FINAL|ZEND_ACC_NO_DYNAMIC_PROPERTIES|ZEND_ACC_NOT_SERIALIZABLE);
+	zend_class_implements(class_entry, 1, class_entry_Rapira_Future);
 
 	return class_entry;
 }

@@ -143,9 +143,19 @@ int rapira_current_mode(void);
 // record. It gives the shared handlers to the Dispatcher and DispatcherInfo
 // classes.
 void rapira_plugin_wire(const rapira_plugin *plugin);
-// The engine sets these functions before MINIT registers the plugin classes.
-extern void (*const *rapira_plugin_registers)(void);
-extern size_t rapira_plugin_register_count;
+// Plugin lifecycle hooks installed by the engine before MINIT. Any callback may
+// be NULL. rshutdown runs from PHP_RSHUTDOWN to release ZEND_TLS memos; forget
+// runs from rapira_request_shutdown after a bailout to clear memos without a
+// dtor.
+typedef struct {
+    void (*register_classes)(void);
+    void (*rshutdown)(void);
+    void (*forget)(void);
+} rapira_plugin_hooks;
+
+// The engine sets these hooks before MINIT registers the plugin classes.
+extern const rapira_plugin_hooks *rapira_plugins;
+extern size_t rapira_plugin_count;
 
 // Return values of rapira_rs_handle_request (worker.rs);
 // rapira_dispatcher.c reads them.
@@ -231,6 +241,53 @@ typedef struct {
     zend_object std;
 } rapira_dispatcher_info_obj;
 
+// Outcome state of a host-created Rapira\Internal\Future object.
+enum {
+    RAPIRA_FUTURE_PENDING = 0,
+    RAPIRA_FUTURE_RESOLVED = 1,
+    RAPIRA_FUTURE_REJECTED = 2,
+};
+
+// Return codes of rapira_rs_future_await (future.rs).
+enum {
+    RAPIRA_FUTURE_AWAIT_RESOLVED = 0,
+    RAPIRA_FUTURE_AWAIT_REJECTED = 1,
+    RAPIRA_FUTURE_AWAIT_TIMEOUT = 2,
+    RAPIRA_FUTURE_AWAIT_INTERRUPTED = 3,
+};
+
+// Fat-pointer slot mirroring Rust FuturePtr(Option<NonNull<dyn ErasedFuture>>).
+// zend_object_alloc zeroes the prefix, so a fresh object holds None.
+typedef struct {
+    void *words[2];
+} rapira_future_handle;
+
+typedef struct {
+    rapira_future_handle handle;
+    zval memo;
+    uint8_t state;
+    zend_object std;
+} rapira_future_obj;
+
+static zend_always_inline rapira_future_obj *
+rapira_future_from(zend_object *obj) {
+    return (rapira_future_obj *)((char *)obj -
+                                 offsetof(rapira_future_obj, std));
+}
+
+// Initializes rv as a pending Rapira\Internal\Future and returns its handle
+// slot for Rust to write the Arc fat pointer into.
+rapira_future_handle *rapira_future_init_pending(zval *rv);
+// Initializes rv as an already-resolved Rapira\Internal\Future and returns its
+// memo zval for the caller to populate.
+zval *rapira_future_init_resolved(zval *rv);
+
+extern bool rapira_rs_future_is_complete(const rapira_future_handle *handle);
+extern int rapira_rs_future_await(rapira_future_handle *handle,
+                                  int64_t timeout_us, zval *memo,
+                                  zend_class_entry **ex_ce);
+extern void rapira_rs_future_drop(rapira_future_handle *handle);
+
 // Class entries of the base stubs; rapira_register_classes assigns them in
 // MINIT, before the plugin classes register and before any object of these
 // classes can exist. Rust binds the entries it reads as static muts
@@ -239,6 +296,8 @@ extern zend_class_entry *rapira_ce_throwable;
 extern zend_class_entry *rapira_ce_work;
 extern zend_class_entry *rapira_ce_dispatcher;
 extern zend_class_entry *rapira_ce_dispatcher_info;
+extern zend_class_entry *rapira_ce_future;
+extern zend_class_entry *rapira_ce_internal_future;
 extern zend_class_entry *rapira_ce_log_level;
 extern zend_class_entry *rapira_ce_mode;
 extern zend_class_entry *rapira_ce_closed_exception;
@@ -247,6 +306,7 @@ extern zend_class_entry *rapira_ce_work_discarded_exception;
 extern zend_class_entry *rapira_ce_no_dispatcher_error;
 extern zend_class_entry *rapira_ce_not_in_worker_mode_error;
 extern zend_class_entry *rapira_ce_already_finalized_error;
+extern zend_class_entry *rapira_ce_no_client_error;
 extern zend_class_entry *rapira_ce_tls;
 extern zend_class_entry *rapira_ce_inet_address;
 extern zend_class_entry *rapira_ce_unix_address;
@@ -264,6 +324,7 @@ zend_object *rapira_object_create(zend_class_entry *ce);
 
 // called from PHP_MINIT_FUNCTION
 void rapira_register_classes(void);
+void rapira_register_future_classes(void);
 void rapira_register_otel_classes(void);
 extern void rapira_rs_otel_export_span(zend_object *span);
 // Checks the Rapira\InetAddress|Rapira\UnixAddress union that arginfo cannot

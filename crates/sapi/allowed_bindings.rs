@@ -12,7 +12,13 @@
     // MINIT-written class-entry globals the Rust builder reads (static mut)
     "rapira_ce_inet_address",
     "rapira_ce_unix_address", "rapira_ce_already_finalized_error",
+    "rapira_ce_no_client_error",
     "rapira_ce_timeout_exception", "rapira_ce_closed_exception",
+    "rapira_ce_future", "rapira_ce_internal_future",
+    "RAPIRA_FUTURE_PENDING", "RAPIRA_FUTURE_RESOLVED", "RAPIRA_FUTURE_REJECTED",
+    "RAPIRA_FUTURE_AWAIT_RESOLVED", "RAPIRA_FUTURE_AWAIT_REJECTED",
+    "RAPIRA_FUTURE_AWAIT_TIMEOUT", "RAPIRA_FUTURE_AWAIT_INTERRUPTED",
+    "rapira_future_handle", "rapira_future_init_pending", "rapira_future_init_resolved",
     "zend_argument_type_error",
     "rapira_ce_work_discarded_exception",
     "rapira_ce_otel_scope",
@@ -25,9 +31,9 @@
     "rapira_has_execution_timers", "rapira_thread_start", "rapira_thread_end",
     "rapira_sapi_getenv", "rapira_flush_failed",
     "rapira_vfs_set_cwd_from_script", "rapira_vfs_get_stat",
-    // Each worker reads its dispatcher record. The engine writes the register functions before MINIT.
-    "rapira_plugin",
-    "rapira_plugin_registers", "rapira_plugin_register_count",
+    // Each worker reads its dispatcher record. The engine writes the plugin hooks before MINIT.
+    "rapira_plugin", "rapira_plugin_hooks",
+    "rapira_plugins", "rapira_plugin_count",
     // the FOREACH macros are header-only, so the array walk uses the exported position API
     "zend_hash_internal_pointer_reset_ex", "zend_hash_get_current_key_ex",
     "zend_hash_get_current_data_ex", "zend_hash_move_forward_ex", "HashPosition",
