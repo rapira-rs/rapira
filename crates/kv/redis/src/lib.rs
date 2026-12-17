@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use bytes::{Bytes, BytesMut};
 use futures_util::future::try_join_all;
 use rapira_kv_driver::{
-    KvDriver, KvDriverFactory, KvEntry, KvError, KvStep, PreparedStorage, StorageLimits,
+    KV_KEY_INLINE_CAP, KvBytes, KvDriver, KvDriverFactory, KvEntry, KvError, KvKey, KvStep,
+    PreparedStorage, StorageLimits,
 };
 use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
 use redis::cluster::ClusterClientBuilder;
@@ -32,6 +32,7 @@ pub use config::{Section, Settings, Topology};
 const SCAN_COUNT: usize = 500;
 const CLUSTER_SLOTS: usize = 16_384;
 const SENTINEL_REFRESH_COOLDOWN: Duration = Duration::from_millis(500);
+const STACK_KEY_CAP: usize = 256;
 
 /// Factory for `driver = "redis"`.
 pub struct RedisDriverFactory;
@@ -397,14 +398,41 @@ pub(crate) fn ttl_to_px_ms(ttl: Duration) -> u64 {
     u64::try_from(ms).unwrap_or(u64::MAX)
 }
 
-pub(crate) fn prefix_key(prefix: &[u8], key: &Bytes) -> Bytes {
+/// Passes `prefix + key` to `f`, using a stack buffer up to `STACK_KEY_CAP` bytes to avoid heap allocation.
+fn with_prefixed_key<R>(prefix: &[u8], key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+    if prefix.is_empty() {
+        return f(key);
+    }
+    let total = prefix.len() + key.len();
+    if total <= STACK_KEY_CAP {
+        let mut buf = [0u8; STACK_KEY_CAP];
+        buf[..prefix.len()].copy_from_slice(prefix);
+        buf[prefix.len()..total].copy_from_slice(key);
+        f(&buf[..total])
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(prefix);
+        buf.extend_from_slice(key);
+        f(&buf)
+    }
+}
+
+pub(crate) fn prefix_key(prefix: &[u8], key: &KvKey) -> KvKey {
     if prefix.is_empty() {
         return key.clone();
     }
-    let mut buf = BytesMut::with_capacity(prefix.len() + key.len());
-    buf.extend_from_slice(prefix);
-    buf.extend_from_slice(key);
-    buf.freeze()
+    let total = prefix.len() + key.len();
+    if total <= KV_KEY_INLINE_CAP {
+        let mut buf = [0u8; KV_KEY_INLINE_CAP];
+        buf[..prefix.len()].copy_from_slice(prefix);
+        buf[prefix.len()..total].copy_from_slice(key.as_slice());
+        KvKey::copy_from_slice(&buf[..total])
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(prefix);
+        buf.extend_from_slice(key.as_slice());
+        KvKey::from(buf)
+    }
 }
 
 /// Escapes Redis `SCAN MATCH` glob metacharacters (`\`, `*`, `?`, `[`, `]`) in `prefix` and appends `*`.
@@ -763,36 +791,37 @@ impl KvDriver for RedisDriver {
         self.limits
     }
 
-    fn get(&self, key: Bytes) -> KvStep<Option<Bytes>> {
+    fn get(&self, key: &[u8]) -> KvStep<Option<KvBytes>> {
         let backend = self.backend.clone();
-        let pk = prefix_key(&self.prefix, &key);
+        let mut cmd = redis::cmd("GET");
+        with_prefixed_key(&self.prefix, key, |pk| {
+            cmd.arg(pk);
+        });
         self.run(async move {
-            let mut cmd = redis::cmd("GET");
-            cmd.arg(pk.as_ref());
             let val: Option<Vec<u8>> = exec_cmd(&backend, cmd).await?;
-            Ok(val.map(Bytes::from))
+            Ok(val.map(KvBytes::from))
         })
     }
 
-    fn get_many(&self, keys: Vec<Bytes>) -> KvStep<Vec<KvEntry>> {
+    fn get_many(&self, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>> {
         if keys.is_empty() {
             return KvStep::Ready(Ok(Vec::new()));
         }
         let backend = self.backend.clone();
-        let prefix = Arc::clone(&self.prefix);
+        let mut cmd = redis::cmd("MGET");
+        for key in &keys {
+            with_prefixed_key(&self.prefix, key.as_slice(), |pk| {
+                cmd.arg(pk);
+            });
+        }
         self.run(async move {
-            let mut cmd = redis::cmd("MGET");
-            for key in &keys {
-                let pk = prefix_key(&prefix, key);
-                cmd.arg(pk.as_ref());
-            }
             let values: Vec<Option<Vec<u8>>> = exec_cmd(&backend, cmd).await?;
             let mut out = Vec::with_capacity(values.len());
             for (key, maybe_val) in keys.into_iter().zip(values) {
                 if let Some(val) = maybe_val {
                     out.push(KvEntry {
                         key,
-                        value: Bytes::from(val),
+                        value: KvBytes::from(val),
                     });
                 }
             }
@@ -800,26 +829,29 @@ impl KvDriver for RedisDriver {
         })
     }
 
-    fn has(&self, key: Bytes) -> KvStep<bool> {
+    fn has(&self, key: &[u8]) -> KvStep<bool> {
         let backend = self.backend.clone();
-        let pk = prefix_key(&self.prefix, &key);
+        let mut cmd = redis::cmd("EXISTS");
+        with_prefixed_key(&self.prefix, key, |pk| {
+            cmd.arg(pk);
+        });
         self.run(async move {
-            let mut cmd = redis::cmd("EXISTS");
-            cmd.arg(pk.as_ref());
             let count: i64 = exec_cmd(&backend, cmd).await?;
             Ok(count > 0)
         })
     }
 
-    fn set(&self, key: Bytes, value: Bytes, ttl: Option<Duration>) -> KvStep<()> {
+    fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> KvStep<()> {
         let backend = self.backend.clone();
-        let pk = prefix_key(&self.prefix, &key);
+        let mut cmd = redis::cmd("SET");
+        with_prefixed_key(&self.prefix, key, |pk| {
+            cmd.arg(pk);
+        });
+        cmd.arg(value);
+        if let Some(ttl) = ttl {
+            cmd.arg("PX").arg(ttl_to_px_ms(ttl));
+        }
         self.run(async move {
-            let mut cmd = redis::cmd("SET");
-            cmd.arg(pk.as_ref()).arg(value.as_ref());
-            if let Some(ttl) = ttl {
-                cmd.arg("PX").arg(ttl_to_px_ms(ttl));
-            }
             let _: () = exec_cmd(&backend, cmd).await?;
             Ok(())
         })
@@ -830,36 +862,44 @@ impl KvDriver for RedisDriver {
             return KvStep::Ready(Ok(()));
         }
         let backend = self.backend.clone();
-        let prefix = Arc::clone(&self.prefix);
-        self.run(async move {
-            match &backend {
-                RedisBackend::Standalone(_) | RedisBackend::Sentinel(_) => match ttl {
-                    None => {
-                        let mut cmd = redis::cmd("MSET");
-                        for entry in &entries {
-                            let pk = prefix_key(&prefix, &entry.key);
-                            cmd.arg(pk.as_ref()).arg(entry.value.as_ref());
-                        }
+        match &backend {
+            RedisBackend::Standalone(_) | RedisBackend::Sentinel(_) => match ttl {
+                None => {
+                    let mut cmd = redis::cmd("MSET");
+                    for entry in &entries {
+                        with_prefixed_key(&self.prefix, entry.key.as_slice(), |pk| {
+                            cmd.arg(pk);
+                        });
+                        cmd.arg(entry.value.as_slice());
+                    }
+                    self.run(async move {
                         let _: () = exec_cmd(&backend, cmd).await?;
                         Ok(())
-                    }
-                    Some(ttl) => {
-                        let ms = ttl_to_px_ms(ttl);
-                        let mut pipe = redis::pipe();
-                        for entry in &entries {
-                            let pk = prefix_key(&prefix, &entry.key);
+                    })
+                }
+                Some(ttl) => {
+                    let ms = ttl_to_px_ms(ttl);
+                    let mut pipe = redis::pipe();
+                    for entry in &entries {
+                        with_prefixed_key(&self.prefix, entry.key.as_slice(), |pk| {
                             pipe.cmd("SET")
-                                .arg(pk.as_ref())
-                                .arg(entry.value.as_ref())
+                                .arg(pk)
+                                .arg(entry.value.as_slice())
                                 .arg("PX")
                                 .arg(ms)
                                 .ignore();
-                        }
+                        });
+                    }
+                    self.run(async move {
                         let _: () = exec_pipeline(&backend, pipe).await?;
                         Ok(())
-                    }
-                },
-                RedisBackend::Cluster(cluster) => {
+                    })
+                }
+            },
+            RedisBackend::Cluster(cluster) => {
+                let cluster = cluster.clone();
+                let prefix = Arc::clone(&self.prefix);
+                self.run(async move {
                     let prefixed: Vec<KvEntry> = entries
                         .into_iter()
                         .map(|entry| KvEntry {
@@ -876,7 +916,7 @@ impl KvDriver for RedisDriver {
                                 None => {
                                     let mut cmd = redis::cmd("MSET");
                                     for entry in &batch {
-                                        cmd.arg(entry.key.as_ref()).arg(entry.value.as_ref());
+                                        cmd.arg(entry.key.as_slice()).arg(entry.value.as_slice());
                                     }
                                     let _: () = cmd
                                         .query_async(&mut conn)
@@ -887,8 +927,8 @@ impl KvDriver for RedisDriver {
                                     let mut pipe = redis::pipe();
                                     for entry in &batch {
                                         pipe.cmd("SET")
-                                            .arg(entry.key.as_ref())
-                                            .arg(entry.value.as_ref())
+                                            .arg(entry.key.as_slice())
+                                            .arg(entry.value.as_slice())
                                             .arg("PX")
                                             .arg(ms)
                                             .ignore();
@@ -904,76 +944,83 @@ impl KvDriver for RedisDriver {
                     });
                     try_join_all(futs).await?;
                     Ok(())
-                }
+                })
             }
-        })
+        }
     }
 
-    fn delete(&self, key: Bytes) -> KvStep<()> {
+    fn delete(&self, key: &[u8]) -> KvStep<()> {
         let backend = self.backend.clone();
-        let pk = prefix_key(&self.prefix, &key);
+        let mut cmd = redis::cmd("UNLINK");
+        with_prefixed_key(&self.prefix, key, |pk| {
+            cmd.arg(pk);
+        });
         self.run(async move {
-            let mut cmd = redis::cmd("UNLINK");
-            cmd.arg(pk.as_ref());
             let _: i64 = exec_cmd(&backend, cmd).await?;
             Ok(())
         })
     }
 
-    fn delete_many(&self, keys: Vec<Bytes>) -> KvStep<()> {
+    fn delete_many(&self, keys: Vec<KvKey>) -> KvStep<()> {
         if keys.is_empty() {
             return KvStep::Ready(Ok(()));
         }
         let backend = self.backend.clone();
-        let prefix = Arc::clone(&self.prefix);
-        self.run(async move {
-            match &backend {
-                RedisBackend::Standalone(_) | RedisBackend::Sentinel(_) => {
-                    let mut cmd = redis::cmd("UNLINK");
-                    for key in &keys {
-                        let pk = prefix_key(&prefix, key);
-                        cmd.arg(pk.as_ref());
-                    }
+        match &backend {
+            RedisBackend::Standalone(_) | RedisBackend::Sentinel(_) => {
+                let mut cmd = redis::cmd("UNLINK");
+                for key in &keys {
+                    with_prefixed_key(&self.prefix, key.as_slice(), |pk| {
+                        cmd.arg(pk);
+                    });
+                }
+                self.run(async move {
                     let _: i64 = exec_cmd(&backend, cmd).await?;
                     Ok(())
-                }
-                RedisBackend::Cluster(cluster) => {
-                    let prefixed: Vec<Bytes> =
+                })
+            }
+            RedisBackend::Cluster(cluster) => {
+                let cluster = cluster.clone();
+                let prefix = Arc::clone(&self.prefix);
+                self.run(async move {
+                    let prefixed: Vec<KvKey> =
                         keys.iter().map(|k| prefix_key(&prefix, k)).collect();
-                    unlink_cluster_keys(cluster, prefixed)
+                    unlink_cluster_keys(&cluster, prefixed)
                         .await
                         .map_err(map_redis_error)?;
                     Ok(())
-                }
+                })
             }
-        })
+        }
     }
 
-    fn set_ttl(&self, key: Bytes, ttl: Option<Duration>) -> KvStep<bool> {
+    fn set_ttl(&self, key: &[u8], ttl: Option<Duration>) -> KvStep<bool> {
         let backend = self.backend.clone();
-        let pk = prefix_key(&self.prefix, &key);
-        self.run(async move {
-            match ttl {
-                Some(ttl) => {
-                    let mut cmd = redis::cmd("PEXPIRE");
-                    cmd.arg(pk.as_ref()).arg(ttl_to_px_ms(ttl));
+        match ttl {
+            Some(ttl) => {
+                let mut cmd = redis::cmd("PEXPIRE");
+                with_prefixed_key(&self.prefix, key, |pk| {
+                    cmd.arg(pk);
+                });
+                cmd.arg(ttl_to_px_ms(ttl));
+                self.run(async move {
                     let updated: i64 = exec_cmd(&backend, cmd).await?;
                     Ok(updated == 1)
-                }
-                None => {
-                    // PERSIST alone returns 0 both for missing keys and persistent keys.
-                    // A single-key MULTI/EXEC checks existence atomically in 1 RTT (Cluster-safe).
-                    let mut pipe = redis::pipe();
-                    pipe.atomic()
-                        .cmd("EXISTS")
-                        .arg(pk.as_ref())
-                        .cmd("PERSIST")
-                        .arg(pk.as_ref());
+                })
+            }
+            None => {
+                // PERSIST alone returns 0 both for missing keys and persistent keys.
+                // A single-key MULTI/EXEC checks existence atomically in 1 RTT (Cluster-safe).
+                let mut pipe = redis::pipe();
+                with_prefixed_key(&self.prefix, key, |pk| {
+                    pipe.atomic().cmd("EXISTS").arg(pk).cmd("PERSIST").arg(pk);
+                });
+                self.run(async move {
                     let (exists, _persisted): (i64, i64) = exec_pipeline(&backend, pipe).await?;
                     Ok(exists > 0)
-                }
+                })
             }
-        })
+        }
     }
 
     fn clear(&self) -> KvStep<()> {
@@ -1087,16 +1134,16 @@ mod tests {
     fn group_by_slot_keeps_hash_tagged_keys_in_one_slot() {
         let entries = vec![
             KvEntry {
-                key: Bytes::from_static(b"{tenant}:a"),
-                value: Bytes::from_static(b"1"),
+                key: KvKey::copy_from_slice(b"{tenant}:a"),
+                value: KvBytes::copy_from_slice(b"1"),
             },
             KvEntry {
-                key: Bytes::from_static(b"{tenant}:b"),
-                value: Bytes::from_static(b"2"),
+                key: KvKey::copy_from_slice(b"{tenant}:b"),
+                value: KvBytes::copy_from_slice(b"2"),
             },
             KvEntry {
-                key: Bytes::from_static(b"{other}:c"),
-                value: Bytes::from_static(b"3"),
+                key: KvKey::copy_from_slice(b"{other}:c"),
+                value: KvBytes::copy_from_slice(b"3"),
             },
         ];
         let groups = group_by_slot(entries);
@@ -1106,9 +1153,9 @@ mod tests {
         assert_eq!(total, 3);
 
         let key_groups = group_keys_by_slot(vec![
-            Bytes::from_static(b"{tenant}:a"),
-            Bytes::from_static(b"{tenant}:b"),
-            Bytes::from_static(b"{other}:c"),
+            KvKey::copy_from_slice(b"{tenant}:a"),
+            KvKey::copy_from_slice(b"{tenant}:b"),
+            KvKey::copy_from_slice(b"{other}:c"),
         ]);
         assert_eq!(key_groups[&tenant_slot].len(), 2);
     }

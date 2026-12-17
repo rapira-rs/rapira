@@ -2572,7 +2572,6 @@ name = "rapira_kv"
 version = "0.11.0"
 dependencies = [
  "anyhow",
- "bytes",
  "rapira_kv_driver",
  "rapira_kv_memory",
  "rapira_php_build",
@@ -2598,7 +2597,6 @@ name = "rapira_kv_memory"
 version = "0.11.0"
 dependencies = [
  "anyhow",
- "bytes",
  "quick_cache",
  "rapira_config",
  "rapira_kv_driver",
@@ -2613,7 +2611,6 @@ name = "rapira_kv_redis"
 version = "0.11.0"
 dependencies = [
  "anyhow",
- "bytes",
  "futures-util",
  "rapira_kv_driver",
  "redis",

@@ -11,8 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
-use bytes::Bytes;
-use rapira_kv_driver::{KvDriver, KvEntry, KvError, KvStep, StorageLimits};
+use rapira_kv_driver::{KvBytes, KvDriver, KvEntry, KvError, KvKey, KvStep, StorageLimits};
 use rapira_sapi::callbacks::guard;
 use rapira_sapi::future::{
     FutureError, FutureOutput, alloc_pending, attach_rejected, attach_spawned, return_resolved,
@@ -113,14 +112,14 @@ fn assoc_key_ptr(key: &[u8]) -> *const c_char {
     }
 }
 
-struct KvOptionBytes(Option<Bytes>);
+struct KvOptionBytes(Option<KvBytes>);
 
 impl FutureOutput for KvOptionBytes {
     unsafe fn write_zval(&self, rv: *mut zval) {
         unsafe {
             match &self.0 {
                 None => (*rv).u1.type_info = IS_NULL,
-                Some(bytes) => rapira_zval_stringl(rv, ptr_or_empty(bytes), bytes.len()),
+                Some(bytes) => rapira_zval_stringl(rv, ptr_or_empty(bytes.as_slice()), bytes.len()),
             }
         }
     }
@@ -134,8 +133,17 @@ impl FutureOutput for KvPairs {
             rapira_array_init(rv, u32::try_from(self.0.len()).unwrap_or(u32::MAX));
             for entry in &self.0 {
                 let mut val: zval = std::mem::zeroed();
-                rapira_zval_stringl(&mut val, ptr_or_empty(&entry.value), entry.value.len());
-                add_assoc_zval_ex(rv, assoc_key_ptr(&entry.key), entry.key.len(), &mut val);
+                rapira_zval_stringl(
+                    &mut val,
+                    ptr_or_empty(entry.value.as_slice()),
+                    entry.value.len(),
+                );
+                add_assoc_zval_ex(
+                    rv,
+                    assoc_key_ptr(entry.key.as_slice()),
+                    entry.key.len(),
+                    &mut val,
+                );
             }
         }
     }
@@ -150,8 +158,8 @@ enum Scratch {
     Pairs(KvPairs),
     Error(FutureError),
     Message(CString),
-    PendingOptionBytes(PendingFuture<KvOptionBytes>),
-    PendingPairs(PendingFuture<KvPairs>),
+    PendingOptionBytes(PendingFuture<Option<KvBytes>>),
+    PendingPairs(PendingFuture<Vec<KvEntry>>),
     PendingBool(PendingFuture<bool>),
     PendingUnit(PendingFuture<()>),
 }
@@ -229,21 +237,28 @@ fn ttl_from_us(ttl_us: i64) -> Option<Duration> {
 }
 
 trait KvDispatch: FutureOutput + Sized {
+    type Raw: Send + 'static;
+
+    fn wrap(raw: Self::Raw) -> Self;
     unsafe fn return_ready(self, rv: *mut zval);
-    fn stash_pending(fut: PendingFuture<Self>);
-    fn take_pending(scratch: Scratch) -> PendingFuture<Self>;
+    fn stash_pending(fut: PendingFuture<Self::Raw>);
+    fn take_pending(scratch: Scratch) -> PendingFuture<Self::Raw>;
 }
 
 impl KvDispatch for () {
+    type Raw = ();
+
+    fn wrap(_: ()) {}
+
     unsafe fn return_ready(self, rv: *mut zval) {
         unsafe { return_resolved(&self, rv) };
     }
 
-    fn stash_pending(fut: PendingFuture<Self>) {
+    fn stash_pending(fut: PendingFuture<()>) {
         stash_scratch(Scratch::PendingUnit(fut));
     }
 
-    fn take_pending(scratch: Scratch) -> PendingFuture<Self> {
+    fn take_pending(scratch: Scratch) -> PendingFuture<()> {
         match scratch {
             Scratch::PendingUnit(fut) => fut,
             _ => unreachable!(),
@@ -252,15 +267,21 @@ impl KvDispatch for () {
 }
 
 impl KvDispatch for bool {
+    type Raw = bool;
+
+    fn wrap(raw: bool) -> bool {
+        raw
+    }
+
     unsafe fn return_ready(self, rv: *mut zval) {
         unsafe { return_resolved(&self, rv) };
     }
 
-    fn stash_pending(fut: PendingFuture<Self>) {
+    fn stash_pending(fut: PendingFuture<bool>) {
         stash_scratch(Scratch::PendingBool(fut));
     }
 
-    fn take_pending(scratch: Scratch) -> PendingFuture<Self> {
+    fn take_pending(scratch: Scratch) -> PendingFuture<bool> {
         match scratch {
             Scratch::PendingBool(fut) => fut,
             _ => unreachable!(),
@@ -269,7 +290,18 @@ impl KvDispatch for bool {
 }
 
 impl KvDispatch for KvOptionBytes {
+    type Raw = Option<KvBytes>;
+
+    fn wrap(raw: Option<KvBytes>) -> Self {
+        Self(raw)
+    }
+
     unsafe fn return_ready(self, rv: *mut zval) {
+        if self.0.as_ref().is_none_or(KvBytes::is_inline) {
+            // None and inline KvBytes own no heap allocation, so a PHP OOM bailout cannot leak them.
+            unsafe { return_resolved(&self, rv) };
+            return;
+        }
         stash_scratch(Scratch::OptionBytes(self));
         // SAFETY: only this thread reads SCRATCH, no RefCell borrow spans the Zend call, and bailout clears SCRATCH.
         let val = match unsafe { &*SCRATCH.with(RefCell::as_ptr) } {
@@ -280,11 +312,11 @@ impl KvDispatch for KvOptionBytes {
         take_scratch();
     }
 
-    fn stash_pending(fut: PendingFuture<Self>) {
+    fn stash_pending(fut: PendingFuture<Option<KvBytes>>) {
         stash_scratch(Scratch::PendingOptionBytes(fut));
     }
 
-    fn take_pending(scratch: Scratch) -> PendingFuture<Self> {
+    fn take_pending(scratch: Scratch) -> PendingFuture<Option<KvBytes>> {
         match scratch {
             Scratch::PendingOptionBytes(fut) => fut,
             _ => unreachable!(),
@@ -293,6 +325,12 @@ impl KvDispatch for KvOptionBytes {
 }
 
 impl KvDispatch for KvPairs {
+    type Raw = Vec<KvEntry>;
+
+    fn wrap(raw: Vec<KvEntry>) -> Self {
+        Self(raw)
+    }
+
     unsafe fn return_ready(self, rv: *mut zval) {
         stash_scratch(Scratch::Pairs(self));
         // SAFETY: only this thread reads SCRATCH, no RefCell borrow spans the Zend call, and bailout clears SCRATCH.
@@ -304,11 +342,11 @@ impl KvDispatch for KvPairs {
         take_scratch();
     }
 
-    fn stash_pending(fut: PendingFuture<Self>) {
+    fn stash_pending(fut: PendingFuture<Vec<KvEntry>>) {
         stash_scratch(Scratch::PendingPairs(fut));
     }
 
-    fn take_pending(scratch: Scratch) -> PendingFuture<Self> {
+    fn take_pending(scratch: Scratch) -> PendingFuture<Vec<KvEntry>> {
         match scratch {
             Scratch::PendingPairs(fut) => fut,
             _ => unreachable!(),
@@ -316,10 +354,10 @@ impl KvDispatch for KvPairs {
     }
 }
 
-unsafe fn dispatch_step<T: KvDispatch>(step: KvStep<T>, rv: *mut zval) -> bool {
+unsafe fn dispatch_step<T: KvDispatch>(step: KvStep<T::Raw>, rv: *mut zval) -> bool {
     match step {
-        KvStep::Ready(Ok(val)) => {
-            unsafe { val.return_ready(rv) };
+        KvStep::Ready(Ok(raw)) => {
+            unsafe { T::wrap(raw).return_ready(rv) };
             true
         }
         KvStep::Ready(Err(err)) => {
@@ -342,11 +380,9 @@ unsafe fn dispatch_step<T: KvDispatch>(step: KvStep<T>, rv: *mut zval) -> bool {
             let handle = unsafe { alloc_pending(rv) };
             let fut = T::take_pending(take_scratch().expect("pending future stashed"));
             unsafe {
-                attach_spawned(
-                    handle,
-                    ctx,
-                    async move { fut.await.map_err(kv_future_error) },
-                );
+                attach_spawned(handle, ctx, async move {
+                    fut.await.map(T::wrap).map_err(kv_future_error)
+                });
             }
             true
         }
@@ -430,16 +466,9 @@ pub unsafe extern "C" fn rapira_kv_rs_get(
         if let Err(msg) = check_key_len(key_len, entry.limits) {
             return unsafe { fail_value_error(msg) };
         }
-        let bytes = Bytes::copy_from_slice(unsafe {
-            std::slice::from_raw_parts(key.cast::<u8>(), key_len)
-        });
-        let step = match entry.driver.get(bytes) {
-            KvStep::Ready(res) => KvStep::Ready(res.map(KvOptionBytes)),
-            KvStep::Pending(fut) => {
-                KvStep::Pending(Box::pin(async move { fut.await.map(KvOptionBytes) }))
-            }
-        };
-        unsafe { dispatch_step(step, rv) }
+        let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
+        let step = entry.driver.get(key_slice);
+        unsafe { dispatch_step::<KvOptionBytes>(step, rv) }
     })
 }
 
@@ -462,8 +491,8 @@ unsafe fn throw_arg_error(err: ArgError) -> bool {
     }
 }
 
-unsafe fn read_key_list(ht: *mut HashTable, limits: StorageLimits) -> Result<Vec<Bytes>, ArgError> {
-    let mut keys = Vec::new();
+unsafe fn read_key_list(ht: *mut HashTable, limits: StorageLimits) -> Result<Vec<KvKey>, ArgError> {
+    let mut keys = Vec::with_capacity(unsafe { (*ht).nNumOfElements as usize });
     for item in unsafe { entries(ht) } {
         if unsafe { zval_type(item.val) } != IS_STRING {
             return Err(ArgError::Type {
@@ -473,24 +502,24 @@ unsafe fn read_key_list(ht: *mut HashTable, limits: StorageLimits) -> Result<Vec
         }
         let slice = unsafe { zstr_bytes((*item.val).value.str_) };
         check_key_len(slice.len(), limits).map_err(ArgError::Value)?;
-        keys.push(Bytes::copy_from_slice(slice));
+        keys.push(KvKey::copy_from_slice(slice));
     }
     Ok(keys)
 }
 
 unsafe fn read_kv_map(ht: *mut HashTable, limits: StorageLimits) -> Result<Vec<KvEntry>, ArgError> {
-    let mut pairs = Vec::new();
+    let mut pairs = Vec::with_capacity(unsafe { (*ht).nNumOfElements as usize });
     for item in unsafe { entries(ht) } {
         let key = match item.key {
             Key::Str(s) => {
                 let slice = unsafe { zstr_bytes(s) };
                 check_key_len(slice.len(), limits).map_err(ArgError::Value)?;
-                Bytes::copy_from_slice(slice)
+                KvKey::copy_from_slice(slice)
             }
             Key::Index(h) => {
                 let s = (h as i64).to_string();
                 check_key_len(s.len(), limits).map_err(ArgError::Value)?;
-                Bytes::from(s)
+                KvKey::copy_from_slice(s.as_bytes())
             }
         };
         if unsafe { zval_type(item.val) } != IS_STRING {
@@ -501,7 +530,7 @@ unsafe fn read_kv_map(ht: *mut HashTable, limits: StorageLimits) -> Result<Vec<K
         }
         let val_slice = unsafe { zstr_bytes((*item.val).value.str_) };
         check_value_len(val_slice.len(), limits).map_err(ArgError::Value)?;
-        let value = Bytes::copy_from_slice(val_slice);
+        let value = KvBytes::copy_from_slice(val_slice);
         pairs.push(KvEntry { key, value });
     }
     Ok(pairs)
@@ -528,13 +557,8 @@ pub unsafe extern "C" fn rapira_kv_rs_get_many(
             unsafe { return_resolved(&KvPairs(Vec::new()), rv) };
             return true;
         }
-        let step = match entry.driver.get_many(keys) {
-            KvStep::Ready(res) => KvStep::Ready(res.map(KvPairs)),
-            KvStep::Pending(fut) => {
-                KvStep::Pending(Box::pin(async move { fut.await.map(KvPairs) }))
-            }
-        };
-        unsafe { dispatch_step(step, rv) }
+        let step = entry.driver.get_many(keys);
+        unsafe { dispatch_step::<KvPairs>(step, rv) }
     })
 }
 
@@ -554,11 +578,9 @@ pub unsafe extern "C" fn rapira_kv_rs_has(
         if let Err(msg) = check_key_len(key_len, entry.limits) {
             return unsafe { fail_value_error(msg) };
         }
-        let bytes = Bytes::copy_from_slice(unsafe {
-            std::slice::from_raw_parts(key.cast::<u8>(), key_len)
-        });
-        let step = entry.driver.has(bytes);
-        unsafe { dispatch_step(step, rv) }
+        let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
+        let step = entry.driver.has(key_slice);
+        unsafe { dispatch_step::<bool>(step, rv) }
     })
 }
 
@@ -584,14 +606,10 @@ pub unsafe extern "C" fn rapira_kv_rs_set(
         if let Err(msg) = check_value_len(val_len, entry.limits) {
             return unsafe { fail_value_error(msg) };
         }
-        let key_bytes = Bytes::copy_from_slice(unsafe {
-            std::slice::from_raw_parts(key.cast::<u8>(), key_len)
-        });
-        let val_bytes = Bytes::copy_from_slice(unsafe {
-            std::slice::from_raw_parts(val.cast::<u8>(), val_len)
-        });
-        let step = entry.driver.set(key_bytes, val_bytes, ttl_from_us(ttl_us));
-        unsafe { dispatch_step(step, rv) }
+        let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
+        let val_slice = unsafe { std::slice::from_raw_parts(val.cast::<u8>(), val_len) };
+        let step = entry.driver.set(key_slice, val_slice, ttl_from_us(ttl_us));
+        unsafe { dispatch_step::<()>(step, rv) }
     })
 }
 
@@ -618,7 +636,7 @@ pub unsafe extern "C" fn rapira_kv_rs_set_many(
             return true;
         }
         let step = entry.driver.set_many(pairs, ttl_from_us(ttl_us));
-        unsafe { dispatch_step(step, rv) }
+        unsafe { dispatch_step::<()>(step, rv) }
     })
 }
 
@@ -638,11 +656,9 @@ pub unsafe extern "C" fn rapira_kv_rs_delete(
         if let Err(msg) = check_key_len(key_len, entry.limits) {
             return unsafe { fail_value_error(msg) };
         }
-        let bytes = Bytes::copy_from_slice(unsafe {
-            std::slice::from_raw_parts(key.cast::<u8>(), key_len)
-        });
-        let step = entry.driver.delete(bytes);
-        unsafe { dispatch_step(step, rv) }
+        let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
+        let step = entry.driver.delete(key_slice);
+        unsafe { dispatch_step::<()>(step, rv) }
     })
 }
 
@@ -668,7 +684,7 @@ pub unsafe extern "C" fn rapira_kv_rs_delete_many(
             return true;
         }
         let step = entry.driver.delete_many(keys);
-        unsafe { dispatch_step(step, rv) }
+        unsafe { dispatch_step::<()>(step, rv) }
     })
 }
 
@@ -689,11 +705,9 @@ pub unsafe extern "C" fn rapira_kv_rs_set_ttl(
         if let Err(msg) = check_key_len(key_len, entry.limits) {
             return unsafe { fail_value_error(msg) };
         }
-        let bytes = Bytes::copy_from_slice(unsafe {
-            std::slice::from_raw_parts(key.cast::<u8>(), key_len)
-        });
-        let step = entry.driver.set_ttl(bytes, ttl_from_us(ttl_us));
-        unsafe { dispatch_step(step, rv) }
+        let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
+        let step = entry.driver.set_ttl(key_slice, ttl_from_us(ttl_us));
+        unsafe { dispatch_step::<bool>(step, rv) }
     })
 }
 
@@ -706,6 +720,6 @@ pub unsafe extern "C" fn rapira_kv_rs_clear(idx: u32, rv: *mut zval) -> bool {
             return false;
         };
         let step = entry.driver.clear();
-        unsafe { dispatch_step(step, rv) }
+        unsafe { dispatch_step::<()>(step, rv) }
     })
 }

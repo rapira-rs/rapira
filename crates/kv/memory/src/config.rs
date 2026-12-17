@@ -67,7 +67,8 @@ pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
     let mut shards = std::thread::available_parallelism()
         .map(NonZero::get)
         .unwrap_or(1)
-        .clamp(1, 16)
+        .saturating_mul(4)
+        .clamp(16, 128)
         .next_power_of_two();
 
     let key_and_overhead = ENTRY_OVERHEAD
