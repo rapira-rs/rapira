@@ -346,8 +346,8 @@ mod tests {
             "test",
             Section {
                 memory_limit_mb: Some(std::num::NonZero::new(memory_limit_mb).unwrap()),
-                max_key_bytes: None,
-                max_value_mb: None,
+                key_limit_bytes: None,
+                value_limit_mb: None,
                 sweep_interval_sec: Some(0),
             },
         )

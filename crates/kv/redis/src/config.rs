@@ -12,8 +12,8 @@ use serde::Deserialize;
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 2_000;
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
-const DEFAULT_MAX_KEY_BYTES: usize = 512 * 1024;
-const REDIS_MAX_VALUE_MB: usize = 512;
+const DEFAULT_KEY_LIMIT_BYTES: usize = 512 * 1024;
+const REDIS_VALUE_LIMIT_MB: usize = 512;
 const MIB: usize = 1024 * 1024;
 
 /// Driver-specific keys of a `[kv.<name>]` table with `driver = "redis"`.
@@ -31,8 +31,8 @@ pub struct Section {
     pub timeout_ms: Option<NonZero<u64>>,
     pub connect_timeout_ms: Option<NonZero<u64>>,
     pub resp3: Option<bool>,
-    pub max_key_bytes: Option<NonZero<usize>>,
-    pub max_value_mb: Option<NonZero<usize>>,
+    pub key_limit_bytes: Option<NonZero<usize>>,
+    pub value_limit_mb: Option<NonZero<usize>>,
 }
 
 #[derive(Clone)]
@@ -192,18 +192,18 @@ pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
     )?;
 
     let max_key_len = section
-        .max_key_bytes
-        .map_or(DEFAULT_MAX_KEY_BYTES, NonZero::get);
-    let max_value_mb = section
-        .max_value_mb
-        .map_or(REDIS_MAX_VALUE_MB, NonZero::get);
+        .key_limit_bytes
+        .map_or(DEFAULT_KEY_LIMIT_BYTES, NonZero::get);
+    let value_limit_mb = section
+        .value_limit_mb
+        .map_or(REDIS_VALUE_LIMIT_MB, NonZero::get);
     ensure!(
-        max_value_mb <= REDIS_MAX_VALUE_MB,
-        "{table}.max_value_mb {max_value_mb} exceeds Redis string limit ({REDIS_MAX_VALUE_MB})"
+        value_limit_mb <= REDIS_VALUE_LIMIT_MB,
+        "{table}.value_limit_mb {value_limit_mb} exceeds Redis string limit ({REDIS_VALUE_LIMIT_MB})"
     );
-    let max_value_len = max_value_mb
+    let max_value_len = value_limit_mb
         .checked_mul(MIB)
-        .ok_or_else(|| anyhow!("{table}.max_value_mb {max_value_mb} is too large"))?;
+        .ok_or_else(|| anyhow!("{table}.value_limit_mb {value_limit_mb} is too large"))?;
 
     let topology = if let Some(url) = section.url {
         ensure!(
@@ -359,9 +359,9 @@ mod tests {
                 want_err: Some("kv.sessions.db must be greater than or equal to 0"),
             },
             Case {
-                name: "max_value_mb above 512 rejected",
-                toml: "url = \"redis://127.0.0.1:6379\"\nmax_value_mb = 513\n",
-                want_err: Some("kv.sessions.max_value_mb 513 exceeds Redis string limit (512)"),
+                name: "value_limit_mb above 512 rejected",
+                toml: "url = \"redis://127.0.0.1:6379\"\nvalue_limit_mb = 513\n",
+                want_err: Some("kv.sessions.value_limit_mb 513 exceeds Redis string limit (512)"),
             },
             Case {
                 name: "unknown key rejected",
