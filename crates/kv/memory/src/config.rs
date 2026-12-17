@@ -137,6 +137,8 @@ mod tests {
             want_err: Option<&'static str>,
             want_limit_mb: u64,
             want_sweep: Option<Duration>,
+            want_key_len: usize,
+            want_value_len: Option<usize>,
         }
         let cases = [
             Case {
@@ -145,6 +147,8 @@ mod tests {
                 want_err: None,
                 want_limit_mb: 64,
                 want_sweep: Some(Duration::from_secs(60)),
+                want_key_len: DEFAULT_KEY_LIMIT_BYTES,
+                want_value_len: None,
             },
             Case {
                 name: "explicit memory limit and disabled sweep",
@@ -152,6 +156,17 @@ mod tests {
                 want_err: None,
                 want_limit_mb: 16,
                 want_sweep: None,
+                want_key_len: DEFAULT_KEY_LIMIT_BYTES,
+                want_value_len: None,
+            },
+            Case {
+                name: "explicit key and value limits",
+                toml: "memory_limit_mb = 16\nkey_limit_bytes = 512\nvalue_limit_mb = 2\nsweep_interval_sec = 0\n",
+                want_err: None,
+                want_limit_mb: 16,
+                want_sweep: None,
+                want_key_len: 512,
+                want_value_len: Some(2 * MIB as usize),
             },
             Case {
                 name: "zero memory_limit_mb rejected",
@@ -159,6 +174,8 @@ mod tests {
                 want_err: Some("expected a nonzero usize"),
                 want_limit_mb: 0,
                 want_sweep: None,
+                want_key_len: 0,
+                want_value_len: None,
             },
             Case {
                 name: "value_limit_mb larger than memory_limit_mb rejected",
@@ -166,6 +183,19 @@ mod tests {
                 want_err: Some("kv.cache.value_limit_mb exceeds the per-entry capacity"),
                 want_limit_mb: 0,
                 want_sweep: None,
+                want_key_len: 0,
+                want_value_len: None,
+            },
+            Case {
+                name: "key_limit_bytes larger than shard capacity rejected",
+                toml: "memory_limit_mb = 1\nkey_limit_bytes = 1048576\n",
+                want_err: Some(
+                    "kv.cache.key_limit_bytes (1048576) exceeds the per-entry capacity for memory_limit_mb = 1",
+                ),
+                want_limit_mb: 0,
+                want_sweep: None,
+                want_key_len: 0,
+                want_value_len: None,
             },
             Case {
                 name: "sweep_interval_sec above cap rejected",
@@ -173,6 +203,8 @@ mod tests {
                 want_err: Some("kv.cache.sweep_interval_sec 86401 is too large (max 86400)"),
                 want_limit_mb: 0,
                 want_sweep: None,
+                want_key_len: 0,
+                want_value_len: None,
             },
             Case {
                 name: "unknown key rejected",
@@ -180,6 +212,8 @@ mod tests {
                 want_err: Some("unknown field `timeout_ms`"),
                 want_limit_mb: 0,
                 want_sweep: None,
+                want_key_len: 0,
+                want_value_len: None,
             },
         ];
 
@@ -196,7 +230,12 @@ mod tests {
                         case.name
                     );
                     assert_eq!(got.sweep_interval, case.want_sweep, "{}", case.name);
-                    assert!(got.limits.max_value_len > 0, "{}", case.name);
+                    assert_eq!(got.limits.max_key_len, case.want_key_len, "{}", case.name);
+                    if let Some(want_value_len) = case.want_value_len {
+                        assert_eq!(got.limits.max_value_len, want_value_len, "{}", case.name);
+                    } else {
+                        assert!(got.limits.max_value_len > 0, "{}", case.name);
+                    }
                 }
                 (Err(err), Some(want)) => {
                     let text = err.to_string();

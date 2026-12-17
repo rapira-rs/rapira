@@ -4,7 +4,7 @@ use std::fmt;
 use std::num::NonZero;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rapira_kv_driver::StorageLimits;
 use redis::{ConnectionAddr, ConnectionInfo, IntoConnectionInfo, ProtocolVersion, TlsMode};
 use serde::Deserialize;
@@ -201,9 +201,7 @@ pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
         value_limit_mb <= REDIS_VALUE_LIMIT_MB,
         "{table}.value_limit_mb {value_limit_mb} exceeds Redis string limit ({REDIS_VALUE_LIMIT_MB})"
     );
-    let max_value_len = value_limit_mb
-        .checked_mul(MIB)
-        .ok_or_else(|| anyhow!("{table}.value_limit_mb {value_limit_mb} is too large"))?;
+    let max_value_len = value_limit_mb * MIB;
 
     let topology = if let Some(url) = section.url {
         ensure!(
@@ -284,52 +282,74 @@ mod tests {
             name: &'static str,
             toml: &'static str,
             want_err: Option<&'static str>,
+            want_limits: Option<StorageLimits>,
         }
         let cases = [
             Case {
                 name: "standalone url with defaults",
                 toml: "url = \"redis://127.0.0.1:6379/1\"\nprefix = \"sess:\"\n",
                 want_err: None,
+                want_limits: Some(StorageLimits {
+                    max_key_len: DEFAULT_KEY_LIMIT_BYTES,
+                    max_value_len: REDIS_VALUE_LIMIT_MB * MIB,
+                }),
+            },
+            Case {
+                name: "explicit key and value limits",
+                toml: "url = \"redis://127.0.0.1:6379\"\nkey_limit_bytes = 256\nvalue_limit_mb = 4\n",
+                want_err: None,
+                want_limits: Some(StorageLimits {
+                    max_key_len: 256,
+                    max_value_len: 4 * MIB,
+                }),
             },
             Case {
                 name: "tls url with resp3 and overrides",
                 toml: "url = \"rediss://cache.example.com:6379\"\nusername = \"app\"\npassword = \"pw\"\ndb = 2\nresp3 = true\ntimeout_ms = 2000\n",
                 want_err: None,
+                want_limits: None,
             },
             Case {
                 name: "unix socket url",
                 toml: "url = \"redis+unix:///run/redis.sock\"\n",
                 want_err: None,
+                want_limits: None,
             },
             Case {
                 name: "cluster mode",
                 toml: "cluster = [\"redis://127.0.0.1:7001\", \"redis://127.0.0.1:7002\"]\nprefix = \"cat:\"\n",
                 want_err: None,
+                want_limits: None,
             },
             Case {
                 name: "sentinel mode",
                 toml: "sentinel = [\"redis://127.0.0.1:26379\"]\nservice_name = \"mymaster\"\ndb = 3\n",
                 want_err: None,
+                want_limits: None,
             },
             Case {
                 name: "sentinel tls mode",
                 toml: "sentinel = [\"rediss://s1:26379\", \"rediss://s2:26379\"]\nservice_name = \"mymaster\"\n",
                 want_err: None,
+                want_limits: None,
             },
             Case {
                 name: "sentinel rejects mixed tls and plain urls",
                 toml: "sentinel = [\"rediss://s1:26379\", \"redis://s2:26379\"]\nservice_name = \"mymaster\"\n",
                 want_err: Some("kv.sessions.sentinel URLs must use the same TLS mode"),
+                want_limits: None,
             },
             Case {
                 name: "sentinel rejects mixed secure and insecure tls urls",
                 toml: "sentinel = [\"rediss://s1:26379\", \"rediss://s2:26379/#insecure\"]\nservice_name = \"mymaster\"\n",
                 want_err: Some("kv.sessions.sentinel URLs must use the same TLS mode"),
+                want_limits: None,
             },
             Case {
                 name: "missing topology",
                 toml: "prefix = \"a:\"\n",
                 want_err: Some("kv.sessions requires one of `url`, `cluster`, or `sentinel`"),
+                want_limits: None,
             },
             Case {
                 name: "conflicting topologies",
@@ -337,36 +357,43 @@ mod tests {
                 want_err: Some(
                     "kv.sessions must configure only one of `url`, `cluster`, or `sentinel`",
                 ),
+                want_limits: None,
             },
             Case {
                 name: "cluster rejects db",
                 toml: "cluster = [\"redis://127.0.0.1:7001\"]\ndb = 1\n",
                 want_err: Some("kv.sessions.db is not supported in cluster mode"),
+                want_limits: None,
             },
             Case {
                 name: "sentinel requires service_name",
                 toml: "sentinel = [\"redis://127.0.0.1:26379\"]\n",
                 want_err: Some("kv.sessions.service_name is required in sentinel mode"),
+                want_limits: None,
             },
             Case {
                 name: "standalone rejects service_name",
                 toml: "url = \"redis://127.0.0.1:6379\"\nservice_name = \"mymaster\"\n",
                 want_err: Some("kv.sessions.service_name applies to sentinel mode only"),
+                want_limits: None,
             },
             Case {
                 name: "negative db rejected",
                 toml: "url = \"redis://127.0.0.1:6379\"\ndb = -1\n",
                 want_err: Some("kv.sessions.db must be greater than or equal to 0"),
+                want_limits: None,
             },
             Case {
                 name: "value_limit_mb above 512 rejected",
                 toml: "url = \"redis://127.0.0.1:6379\"\nvalue_limit_mb = 513\n",
                 want_err: Some("kv.sessions.value_limit_mb 513 exceeds Redis string limit (512)"),
+                want_limits: None,
             },
             Case {
                 name: "unknown key rejected",
                 toml: "url = \"redis://127.0.0.1:6379\"\nbogus = 1\n",
                 want_err: Some("unknown field `bogus`"),
+                want_limits: None,
             },
         ];
 
@@ -375,7 +402,11 @@ mod tests {
                 .map_err(anyhow::Error::from)
                 .and_then(|s| resolve("sessions", s));
             match (res, case.want_err) {
-                (Ok(_), None) => {}
+                (Ok(got), None) => {
+                    if let Some(want) = case.want_limits {
+                        assert_eq!(got.limits, want, "{}", case.name);
+                    }
+                }
                 (Err(err), Some(want)) => {
                     let text = format!("{err:#}");
                     assert!(text.contains(want), "{}: {text}", case.name);
