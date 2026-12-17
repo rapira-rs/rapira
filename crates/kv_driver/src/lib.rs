@@ -5,7 +5,6 @@
 //! inline without touching Tokio while async network (`redis`) and blocking disk drivers run on
 //! the host runtime.
 
-use std::any::Any;
 use std::fmt;
 use std::future::Future;
 use std::path::Path;
@@ -66,9 +65,6 @@ pub trait KvDriver: Send + Sync + 'static {
     fn shutdown(&self) -> KvStep<()> {
         KvStep::Ready(Ok(()))
     }
-
-    /// Downcast hook for driver-specific subinterfaces or future capability axes.
-    fn as_any(&self) -> &dyn Any;
 }
 
 /// Validated storage configuration ready to start once the Tokio IO runtime is built.

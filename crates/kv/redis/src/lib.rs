@@ -2,7 +2,6 @@
 
 mod config;
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
@@ -685,10 +684,6 @@ impl KvDriver for RedisDriver {
                 }
             }
         })
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 

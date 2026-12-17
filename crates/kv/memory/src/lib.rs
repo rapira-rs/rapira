@@ -2,7 +2,6 @@
 
 mod config;
 
-use std::any::Any;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -91,16 +90,19 @@ impl PreparedStorage for PreparedMemory {
         io: &Handle,
         stop: watch::Receiver<bool>,
     ) -> anyhow::Result<Arc<dyn KvDriver>> {
+        let memory_limit_bytes = self.settings.memory_limit_bytes;
+        let shards = self.settings.shards;
+        let sweep_interval = self.settings.sweep_interval;
         let driver = MemoryDriver::new(self.settings);
-        if let Some(interval) = driver.sweep_interval {
+        if let Some(interval) = sweep_interval {
             spawn_sweeper(Arc::downgrade(&driver.cache), interval, io, stop);
         }
         tracing::info!(
             target: "kv",
             storage = %self.storage_name,
             driver = "memory",
-            memory_limit_bytes = driver.memory_limit_bytes,
-            shards = driver.shards,
+            memory_limit_bytes,
+            shards,
             max_value_len = driver.limits.max_value_len,
             "started memory KV storage"
         );
@@ -142,9 +144,6 @@ fn spawn_sweeper(
 pub struct MemoryDriver {
     cache: Arc<InnerCache>,
     limits: StorageLimits,
-    memory_limit_bytes: u64,
-    shards: usize,
-    sweep_interval: Option<Duration>,
 }
 
 impl MemoryDriver {
@@ -164,9 +163,6 @@ impl MemoryDriver {
         Self {
             cache: Arc::new(cache),
             limits: settings.limits,
-            memory_limit_bytes: settings.memory_limit_bytes,
-            shards: settings.shards,
-            sweep_interval: settings.sweep_interval,
         }
     }
 
@@ -269,10 +265,6 @@ impl KvDriver for MemoryDriver {
     fn clear(&self) -> KvStep<()> {
         self.cache.clear();
         KvStep::Ready(Ok(()))
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 

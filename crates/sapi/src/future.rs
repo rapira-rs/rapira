@@ -68,7 +68,7 @@ unsafe impl Sync for FutureError {}
 
 /// Tracks in-flight background futures spawned on the shared IO runtime so shutdown can drain them.
 #[derive(Default)]
-pub struct InFlight {
+pub(crate) struct InFlight {
     count: AtomicUsize,
     zero: Notify,
 }
@@ -118,16 +118,10 @@ enum ParkOutcome {
 
 /// Shared settlement cell owned by both the spawned Tokio task and the PHP `Future` object.
 /// Whichever drops last runs `Drop`: if an error was never consumed by `await()`, it logs to the host log.
-pub struct FutureSlot<T> {
+pub(crate) struct FutureSlot<T> {
     done: AtomicBool,
     state: Mutex<Option<Result<T, FutureError>>>,
     notify: Notify,
-}
-
-impl<T> Default for FutureSlot<T> {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl<T> FutureSlot<T> {

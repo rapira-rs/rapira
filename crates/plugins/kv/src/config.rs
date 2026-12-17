@@ -36,11 +36,6 @@ impl Settings {
     pub fn needs_io_runtime(&self) -> bool {
         self.needs_io_runtime
     }
-
-    /// Configured storage names in TOML order.
-    pub fn storage_names(&self) -> Vec<&str> {
-        self.storages.iter().map(|s| s.name.as_str()).collect()
-    }
 }
 
 /// Validates `[kv]` against `drivers` in TOML configuration order.
@@ -163,7 +158,8 @@ mod tests {
             let res = resolve(section, Path::new("/w"), &factories);
             match (res, case.want_names, case.want_err) {
                 (Ok(got), Some(want), None) => {
-                    assert_eq!(got.storage_names(), want, "{}", case.name);
+                    let names: Vec<&str> = got.storages.iter().map(|s| s.name.as_str()).collect();
+                    assert_eq!(names, want, "{}", case.name);
                     assert!(!got.needs_io_runtime(), "{}", case.name);
                 }
                 (Err(err), None, Some(want)) => {
