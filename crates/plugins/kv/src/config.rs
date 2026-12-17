@@ -8,7 +8,10 @@ use serde::Deserialize;
 
 /// The `[kv]` table: each entry maps a storage name to its driver subtable, preserving TOML order.
 #[derive(Debug, Deserialize)]
-pub struct Section(pub toml::Table);
+#[serde(transparent)]
+pub struct Section {
+    pub storages: toml::Table,
+}
 
 /// Validated `[kv]` storages ready to start once the Tokio IO runtime is built.
 pub struct Settings {
@@ -45,14 +48,14 @@ pub fn resolve(
     drivers: &[&dyn KvDriverFactory],
 ) -> Result<Settings> {
     ensure!(
-        !section.0.is_empty(),
+        !section.storages.is_empty(),
         "kv configures no storages: add at least one [kv.<name>] table or remove [kv]"
     );
 
-    let mut storages = Vec::with_capacity(section.0.len());
+    let mut storages = Vec::with_capacity(section.storages.len());
     let mut needs_io_runtime = false;
 
-    for (name, value) in section.0 {
+    for (name, value) in section.storages {
         ensure!(!name.is_empty(), "kv storage name must not be empty");
         let toml::Value::Table(mut table) = value else {
             bail!("kv.{name} must be a table");
