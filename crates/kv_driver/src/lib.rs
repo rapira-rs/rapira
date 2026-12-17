@@ -23,6 +23,13 @@ pub struct StorageLimits {
     pub max_value_len: usize,
 }
 
+/// One key-value pair passed to or returned by batch KV operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KvEntry {
+    pub key: Bytes,
+    pub value: Bytes,
+}
+
 /// Immediate result or background future returned by a `KvDriver` operation.
 pub enum KvStep<T> {
     Ready(Result<T, KvError>),
@@ -52,10 +59,10 @@ pub trait KvDriver: Send + Sync + 'static {
     fn limits(&self) -> StorageLimits;
 
     fn get(&self, key: Bytes) -> KvStep<Option<Bytes>>;
-    fn get_many(&self, keys: Vec<Bytes>) -> KvStep<Vec<(Bytes, Bytes)>>;
+    fn get_many(&self, keys: Vec<Bytes>) -> KvStep<Vec<KvEntry>>;
     fn has(&self, key: Bytes) -> KvStep<bool>;
     fn set(&self, key: Bytes, value: Bytes, ttl: Option<Duration>) -> KvStep<()>;
-    fn set_many(&self, entries: Vec<(Bytes, Bytes)>, ttl: Option<Duration>) -> KvStep<()>;
+    fn set_many(&self, entries: Vec<KvEntry>, ttl: Option<Duration>) -> KvStep<()>;
     fn delete(&self, key: Bytes) -> KvStep<()>;
     fn delete_many(&self, keys: Vec<Bytes>) -> KvStep<()>;
     fn set_ttl(&self, key: Bytes, ttl: Option<Duration>) -> KvStep<bool>;

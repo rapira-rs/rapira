@@ -37,7 +37,8 @@ impl RuntimeContext {
     }
 
     /// Waits for all in-flight spawned client futures to finish within `timeout`.
-    pub async fn drain_futures(&self, timeout: Duration) -> bool {
+    /// Returns the number of futures still unfinished when `timeout` elapsed.
+    pub async fn drain_futures(&self, timeout: Duration) -> usize {
         self.in_flight.wait_idle(timeout).await
     }
 

@@ -5,7 +5,7 @@ use std::future::{Future, pending};
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
@@ -21,15 +21,18 @@ use crate::{
 };
 
 /// A Rust result that can be materialized into a PHP `zval` on `Future::await()`.
-pub trait FutureOutput: Send + 'static {
+///
+/// Implementations borrow `self` without taking ownership so host-owned storage can reclaim
+/// buffers cleanly if a Zend allocation triggers a PHP OOM `zend_bailout()`.
+pub trait FutureOutput: Send + Sync + 'static {
     /// Writes the PHP return value into `rv` (which starts as `IS_UNDEF`).
     /// # Safety
     /// The PHP engine is active on this thread and `rv` points to an uninitialized `zval` slot.
-    unsafe fn write_zval(self, rv: *mut zval);
+    unsafe fn write_zval(&self, rv: *mut zval);
 }
 
 impl FutureOutput for () {
-    unsafe fn write_zval(self, rv: *mut zval) {
+    unsafe fn write_zval(&self, rv: *mut zval) {
         // SAFETY: `rv` is a valid writable zval slot; `IS_NULL` needs no engine allocation.
         unsafe {
             (*rv).u1.type_info = crate::IS_NULL;
@@ -38,10 +41,10 @@ impl FutureOutput for () {
 }
 
 impl FutureOutput for bool {
-    unsafe fn write_zval(self, rv: *mut zval) {
+    unsafe fn write_zval(&self, rv: *mut zval) {
         // SAFETY: `rv` is a valid writable zval slot; boolean tags need no engine allocation.
         unsafe {
-            (*rv).u1.type_info = if self {
+            (*rv).u1.type_info = if *self {
                 crate::IS_TRUE
             } else {
                 crate::IS_FALSE
@@ -57,7 +60,7 @@ pub struct FutureError {
     pub target: &'static str,
     /// MINIT-registered PHP exception class entry thrown by `Future::await()`.
     pub ce: *mut zend_class_entry,
-    /// Human-readable error message.
+    /// Human-readable error message (sanitized of NUL bytes before passing to Zend).
     pub message: String,
 }
 
@@ -65,6 +68,15 @@ pub struct FutureError {
 unsafe impl Send for FutureError {}
 // SAFETY: same immutable MINIT lifetime guarantee as `Send`.
 unsafe impl Sync for FutureError {}
+
+impl FutureError {
+    fn sanitize(mut self) -> Self {
+        if self.message.contains('\0') {
+            self.message = self.message.replace('\0', "\u{FFFD}");
+        }
+        self
+    }
+}
 
 /// Tracks in-flight background futures spawned on the shared IO runtime so shutdown can drain them.
 #[derive(Default)]
@@ -93,19 +105,17 @@ impl InFlight {
         }
     }
 
-    /// Waits until all in-flight tasks finish or `timeout` elapses. Returns true when idle.
-    pub async fn wait_idle(&self, timeout: Duration) -> bool {
+    /// Waits until all in-flight tasks finish or `timeout` elapses. Returns the unfinished count.
+    pub async fn wait_idle(&self, timeout: Duration) -> usize {
         let notified = self.zero.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if self.count.load(Ordering::Acquire) == 0 {
-            return true;
+        let current = self.count.load(Ordering::Acquire);
+        if current == 0 || timeout.is_zero() {
+            return current;
         }
-        if timeout.is_zero() {
-            return false;
-        }
-        tokio::time::timeout(timeout, notified).await.is_ok()
-            || self.count.load(Ordering::Acquire) == 0
+        let _ = tokio::time::timeout(timeout, notified).await;
+        self.count.load(Ordering::Acquire)
     }
 }
 
@@ -117,10 +127,11 @@ enum ParkOutcome {
 }
 
 /// Shared settlement cell owned by both the spawned Tokio task and the PHP `Future` object.
-/// Whichever drops last runs `Drop`: if an error was never consumed by `await()`, it logs to the host log.
+/// Whichever drops last runs `Drop`: if an error was never awaited, it logs to the host log.
 pub(crate) struct FutureSlot<T> {
     done: AtomicBool,
-    state: Mutex<Option<Result<T, FutureError>>>,
+    consumed: AtomicBool,
+    outcome: OnceLock<Result<T, FutureError>>,
     notify: Notify,
 }
 
@@ -128,13 +139,15 @@ impl<T> FutureSlot<T> {
     pub fn new() -> Self {
         Self {
             done: AtomicBool::new(false),
-            state: Mutex::new(None),
+            consumed: AtomicBool::new(false),
+            outcome: OnceLock::new(),
             notify: Notify::new(),
         }
     }
 
     pub fn complete(&self, outcome: Result<T, FutureError>) {
-        *self.state.lock().unwrap() = Some(outcome);
+        let outcome = outcome.map_err(FutureError::sanitize);
+        let _ = self.outcome.set(outcome);
         self.done.store(true, Ordering::Release);
         self.notify.notify_waiters();
     }
@@ -142,15 +155,13 @@ impl<T> FutureSlot<T> {
     pub fn is_complete(&self) -> bool {
         self.done.load(Ordering::Acquire)
     }
-
-    pub fn take(&self) -> Option<Result<T, FutureError>> {
-        self.state.lock().unwrap().take()
-    }
 }
 
 impl<T> Drop for FutureSlot<T> {
     fn drop(&mut self) {
-        if let Some(Err(err)) = self.state.get_mut().unwrap().take() {
+        if !*self.consumed.get_mut()
+            && let Some(Err(err)) = self.outcome.get()
+        {
             tracing::error!(
                 target: "rapira",
                 plugin = err.target,
@@ -161,14 +172,29 @@ impl<T> Drop for FutureSlot<T> {
     }
 }
 
+struct PanicGuard<T> {
+    slot: Arc<FutureSlot<T>>,
+}
+
+impl<T> Drop for PanicGuard<T> {
+    fn drop(&mut self) {
+        if !self.slot.is_complete() {
+            self.slot.complete(Err(FutureError {
+                target: "rapira",
+                ce: std::ptr::null_mut(),
+                message: "background future aborted".to_owned(),
+            }));
+        }
+    }
+}
+
 trait ErasedFuture: Send + Sync + 'static {
     fn is_complete(&self) -> bool;
     fn wait(&self, timeout_us: i64) -> ParkOutcome;
-    /// Consumes the settled outcome and writes either the PHP value into `memo` or the sanitized
-    /// error message string into `memo` with `*ex_ce` set.
+    /// Borrows the settled outcome without taking ownership or holding a lock across Zend calls.
     /// # Safety
     /// The PHP engine is active on this thread, `memo` is writable (`IS_UNDEF`), and `ex_ce` is valid.
-    unsafe fn take_into_zval(&self, memo: *mut zval, ex_ce: *mut *mut zend_class_entry) -> c_int;
+    unsafe fn write_into_zval(&self, memo: *mut zval, ex_ce: *mut *mut zend_class_entry) -> c_int;
 }
 
 impl<T: FutureOutput> ErasedFuture for FutureSlot<T> {
@@ -180,10 +206,12 @@ impl<T: FutureOutput> ErasedFuture for FutureSlot<T> {
         wait_interruptible(&self.done, &self.notify, timeout_us)
     }
 
-    unsafe fn take_into_zval(&self, memo: *mut zval, ex_ce: *mut *mut zend_class_entry) -> c_int {
-        let Some(outcome) = self.take() else {
+    unsafe fn write_into_zval(&self, memo: *mut zval, ex_ce: *mut *mut zend_class_entry) -> c_int {
+        let Some(outcome) = self.outcome.get() else {
             return -1;
         };
+        // Mark awaited before Zend allocation so an OOM bailout does not emit a spurious unawaited log.
+        self.consumed.store(true, Ordering::Relaxed);
         match outcome {
             Ok(val) => {
                 // SAFETY: caller guarantees active PHP thread and writable `memo`.
@@ -191,27 +219,18 @@ impl<T: FutureOutput> ErasedFuture for FutureSlot<T> {
                 RAPIRA_FUTURE_AWAIT_RESOLVED as c_int
             }
             Err(err) => {
-                let sanitized = sanitize_c_message(&err.message);
-                // SAFETY: caller guarantees active PHP thread, valid `memo` and `ex_ce`.
+                // SAFETY: `err.message` was sanitized in `complete()`; caller guarantees valid pointers.
                 unsafe {
                     crate::rapira_zval_stringl(
                         memo,
-                        crate::zend::ptr_or_empty(sanitized.as_bytes()),
-                        sanitized.len(),
+                        crate::zend::ptr_or_empty(err.message.as_bytes()),
+                        err.message.len(),
                     );
                     *ex_ce = err.ce;
                 }
                 RAPIRA_FUTURE_AWAIT_REJECTED as c_int
             }
         }
-    }
-}
-
-fn sanitize_c_message(msg: &str) -> std::borrow::Cow<'_, str> {
-    if msg.contains('\0') {
-        std::borrow::Cow::Owned(msg.replace('\0', "\u{FFFD}"))
-    } else {
-        std::borrow::Cow::Borrowed(msg)
     }
 }
 
@@ -230,10 +249,11 @@ const _: () = assert!(
         .is_none()
 );
 
-/// Initializes `rv` as an already-resolved `Rapira\Internal\Future` with zero Tokio or Arc allocation.
+/// Initializes `rv` as an already-resolved `Rapira\Internal\Future` from a borrowed output.
 /// # Safety
-/// The PHP engine is active on this thread and `rv` points to the return value slot.
-pub unsafe fn return_resolved<T: FutureOutput>(val: T, rv: *mut zval) {
+/// The PHP engine is active on this thread, `rv` is writable, and the caller keeps `val` in
+/// host-owned storage if `T` owns heap allocations so a Zend OOM bailout cannot leak it.
+pub unsafe fn return_resolved<T: FutureOutput>(val: &T, rv: *mut zval) {
     // SAFETY: `rapira_future_init_resolved` returns the object's uninitialized `memo` slot.
     unsafe {
         let memo = crate::rapira_future_init_resolved(rv);
@@ -241,41 +261,49 @@ pub unsafe fn return_resolved<T: FutureOutput>(val: T, rv: *mut zval) {
     }
 }
 
-/// Initializes `rv` as an already-failed `Rapira\Internal\Future`.
-/// Keeps the error in a settled `FutureSlot` so an unawaited failure still logs on drop.
+/// Allocates a pending `Rapira\Internal\Future` in `rv` and returns its handle slot.
+/// Call this before pulling owned futures or errors onto the stack so an OOM bailout leaks nothing.
 /// # Safety
 /// The PHP engine is active on this thread and `rv` points to the return value slot.
-pub unsafe fn return_rejected(err: FutureError, rv: *mut zval) {
-    // SAFETY: allocate the PHP object before writing the raw Arc pointer into its handle slot.
+pub unsafe fn alloc_pending(rv: *mut zval) -> *mut FuturePtr {
+    unsafe { crate::rapira_future_init_pending(rv).cast::<FuturePtr>() }
+}
+
+/// Attaches an already-failed `FutureError` to a pre-allocated pending handle slot.
+/// Keeps the error in a settled `FutureSlot` so an unawaited failure still logs on drop.
+/// # Safety
+/// `handle` was returned by `alloc_pending` and holds `None`.
+pub unsafe fn attach_rejected(handle: *mut FuturePtr, err: FutureError) {
+    let slot = Arc::new(FutureSlot::<()>::new());
+    slot.complete(Err(err));
+    let erased: Arc<dyn ErasedFuture> = slot;
+    // SAFETY: `handle` points into a freshly initialized `rapira_future_obj` prefix.
     unsafe {
-        let handle = crate::rapira_future_init_pending(rv).cast::<FuturePtr>();
-        let slot = Arc::new(FutureSlot::<()>::new());
-        slot.complete(Err(err));
-        let erased: Arc<dyn ErasedFuture> = slot;
         (*handle).0 = NonNull::new(Arc::into_raw(erased).cast_mut());
     }
 }
 
-/// Spawns `fut` onto the shared Tokio IO runtime and writes a pending `Rapira\Internal\Future` into `rv`.
+/// Spawns `fut` onto the shared Tokio IO runtime and attaches its slot to a pre-allocated handle.
+/// A `PanicGuard` completes the slot with an error if the spawned task panics or aborts.
 /// # Safety
-/// The PHP engine is active on this thread and `rv` points to the return value slot.
-pub unsafe fn spawn<T, F>(ctx: &RuntimeContext, fut: F, rv: *mut zval)
+/// `handle` was returned by `alloc_pending` and holds `None`.
+pub unsafe fn attach_spawned<T, F>(handle: *mut FuturePtr, ctx: &RuntimeContext, fut: F)
 where
     T: FutureOutput,
     F: Future<Output = Result<T, FutureError>> + Send + 'static,
 {
-    // SAFETY: allocate the PHP object before spawning the background task or writing the Arc pointer.
-    let handle = unsafe { crate::rapira_future_init_pending(rv).cast::<FuturePtr>() };
     let slot = Arc::new(FutureSlot::<T>::new());
-    let task_slot = Arc::clone(&slot);
+    let guard = PanicGuard {
+        slot: Arc::clone(&slot),
+    };
     let erased: Arc<dyn ErasedFuture> = slot;
     let in_flight = ctx.in_flight().enter();
     ctx.io().spawn(async move {
         let _in_flight = in_flight;
         let outcome = fut.await;
-        task_slot.complete(outcome);
+        guard.slot.complete(outcome);
     });
-    // SAFETY: `handle` points into the freshly initialized `rapira_future_obj` prefix.
+    // SAFETY: `handle` points into a freshly initialized `rapira_future_obj` prefix.
     unsafe {
         (*handle).0 = NonNull::new(Arc::into_raw(erased).cast_mut());
     }
@@ -451,9 +479,13 @@ pub unsafe extern "C" fn rapira_rs_future_await(
             ParkOutcome::Interrupted => RAPIRA_FUTURE_AWAIT_INTERRUPTED as c_int,
             ParkOutcome::Timeout => RAPIRA_FUTURE_AWAIT_TIMEOUT as c_int,
             ParkOutcome::Ready => {
-                let ptr = (*handle).0.take().expect("handle stayed populated");
-                let arc = Arc::from_raw(ptr.as_ptr());
-                arc.take_into_zval(memo, ex_ce)
+                // Keep (*handle).0 populated while write_into_zval allocates in PHP so a PHP OOM
+                // zend_bailout() still reclaims the Arc through rapira_future_free.
+                let status = ptr.as_ref().write_into_zval(memo, ex_ce);
+                if let Some(ptr) = (*handle).0.take() {
+                    drop(Arc::from_raw(ptr.as_ptr()));
+                }
+                status
             }
         }
     })
@@ -476,21 +508,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn future_slot_transitions_and_consumes_once() {
+    fn future_slot_transitions_and_sanitizes_nul_errors() {
         let slot = FutureSlot::<u32>::new();
         assert!(!slot.is_complete());
-        assert!(slot.take().is_none());
+        assert!(slot.outcome.get().is_none());
 
         slot.complete(Ok(42));
         assert!(slot.is_complete());
-        assert_eq!(slot.take().unwrap().unwrap(), 42);
-        assert!(slot.take().is_none());
+        assert_eq!(slot.outcome.get().unwrap().as_ref().unwrap(), &42);
+
+        let err_slot = FutureSlot::<()>::new();
+        err_slot.complete(Err(FutureError {
+            target: "kv",
+            ce: std::ptr::null_mut(),
+            message: "a\0b\0c".to_owned(),
+        }));
+        err_slot.consumed.store(true, Ordering::Relaxed);
+        let err = err_slot.outcome.get().unwrap().as_ref().unwrap_err();
+        assert_eq!(err.message, "a\u{FFFD}b\u{FFFD}c");
     }
 
     #[test]
-    fn sanitize_c_message_replaces_nul_bytes_only() {
-        assert_eq!(sanitize_c_message("plain error"), "plain error");
-        assert_eq!(sanitize_c_message("a\0b\0c"), "a\u{FFFD}b\u{FFFD}c");
+    fn panic_guard_completes_abandoned_slot_with_error() {
+        let slot = Arc::new(FutureSlot::<()>::new());
+        {
+            let _guard = PanicGuard {
+                slot: Arc::clone(&slot),
+            };
+        }
+        assert!(slot.is_complete());
+        slot.consumed.store(true, Ordering::Relaxed);
+        let err = slot.outcome.get().unwrap().as_ref().unwrap_err();
+        assert_eq!(err.message, "background future aborted");
     }
 
     #[tokio::test(start_paused = true)]
@@ -560,19 +609,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn in_flight_wait_idle_waits_for_guards_and_honors_timeout() {
+    async fn in_flight_wait_idle_waits_for_guards_and_reports_remaining() {
         let tracker = Arc::new(InFlight::default());
-        assert!(tracker.wait_idle(Duration::from_millis(1)).await);
+        assert_eq!(tracker.wait_idle(Duration::from_millis(1)).await, 0);
 
         let guard = tracker.enter();
-        assert!(!tracker.wait_idle(Duration::ZERO).await);
-        assert!(!tracker.wait_idle(Duration::from_millis(5)).await);
+        assert_eq!(tracker.wait_idle(Duration::ZERO).await, 1);
+        assert_eq!(tracker.wait_idle(Duration::from_millis(5)).await, 1);
 
         let done = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(10)).await;
             drop(guard);
         });
-        assert!(tracker.wait_idle(Duration::from_secs(1)).await);
+        assert_eq!(tracker.wait_idle(Duration::from_secs(1)).await, 0);
         done.await.unwrap();
     }
 }

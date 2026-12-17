@@ -45,6 +45,7 @@ extern bool rapira_kv_rs_delete_many(uint32_t idx, HashTable *keys, zval *rv);
 extern bool rapira_kv_rs_set_ttl(uint32_t idx, const char *key, size_t key_len,
                                  int64_t ttl_us, zval *rv);
 extern bool rapira_kv_rs_clear(uint32_t idx, zval *rv);
+extern void rapira_kv_rs_clear_scratch(void);
 
 static zend_class_entry *kv_ce_client_iface;
 static zend_class_entry *kv_ce_storage_iface;
@@ -113,11 +114,15 @@ void rapira_kv_register_classes(void) {
 }
 
 void rapira_kv_rshutdown(void) {
+    rapira_kv_rs_clear_scratch();
     zval_ptr_dtor(&rapira_kv_client_memo);
     ZVAL_UNDEF(&rapira_kv_client_memo);
 }
 
-void rapira_kv_forget(void) { ZVAL_UNDEF(&rapira_kv_client_memo); }
+void rapira_kv_forget(void) {
+    rapira_kv_rs_clear_scratch();
+    ZVAL_UNDEF(&rapira_kv_client_memo);
+}
 
 ZEND_FUNCTION(Rapira_Kv_get_client) {
     ZEND_PARSE_PARAMETERS_NONE();

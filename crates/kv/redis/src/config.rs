@@ -1,12 +1,12 @@
 //! Configuration resolution for `driver = "redis"`.
 
+use std::fmt;
 use std::num::NonZero;
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rapira_kv_driver::StorageLimits;
-use redis::{ConnectionAddr, ConnectionInfo, IntoConnectionInfo, ProtocolVersion};
+use redis::{ConnectionAddr, ConnectionInfo, IntoConnectionInfo, ProtocolVersion, TlsMode};
 use serde::Deserialize;
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
@@ -35,7 +35,7 @@ pub struct Section {
     pub max_value_mb: Option<NonZero<usize>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Topology {
     Standalone(ConnectionInfo),
     Cluster {
@@ -51,7 +51,46 @@ pub enum Topology {
         password: Option<String>,
         db: i64,
         resp3: bool,
+        tls_mode: Option<TlsMode>,
     },
+}
+
+impl fmt::Debug for Topology {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Standalone(info) => f.debug_tuple("Standalone").field(info).finish(),
+            Self::Cluster {
+                nodes,
+                username,
+                password,
+                resp3,
+            } => f
+                .debug_struct("Cluster")
+                .field("nodes", nodes)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "<redacted>"))
+                .field("resp3", resp3)
+                .finish(),
+            Self::Sentinel {
+                sentinels,
+                service_name,
+                username,
+                password,
+                db,
+                resp3,
+                tls_mode,
+            } => f
+                .debug_struct("Sentinel")
+                .field("sentinels", sentinels)
+                .field("service_name", service_name)
+                .field("username", username)
+                .field("password", &password.as_ref().map(|_| "<redacted>"))
+                .field("db", db)
+                .field("resp3", resp3)
+                .field("tls_mode", tls_mode)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -72,19 +111,33 @@ fn parse_ms(table: &str, key: &str, value: Option<NonZero<u64>>, default: u64) -
     Ok(Duration::from_millis(ms))
 }
 
-fn parse_url(table: &str, key: &str, raw: &str, config_dir: &Path) -> Result<ConnectionInfo> {
+fn parse_url(table: &str, key: &str, raw: &str) -> Result<ConnectionInfo> {
     ensure!(!raw.is_empty(), "{table}.{key} must not be empty");
-    let mut info = raw
-        .into_connection_info()
-        .with_context(|| format!("invalid {table}.{key} `{raw}`"))?;
-    if let ConnectionAddr::Unix(path) = info.addr()
-        && path.is_relative()
-    {
-        let abs = std::path::absolute(config_dir.join(path))
-            .with_context(|| format!("resolving {table}.{key} path"))?;
-        info = info.set_addr(ConnectionAddr::Unix(abs));
+    raw.into_connection_info()
+        .with_context(|| format!("invalid {table}.{key}"))
+}
+
+fn addr_tls_mode(addr: &ConnectionAddr) -> Option<TlsMode> {
+    match addr {
+        ConnectionAddr::TcpTls { insecure: true, .. } => Some(TlsMode::Insecure),
+        ConnectionAddr::TcpTls {
+            insecure: false, ..
+        } => Some(TlsMode::Secure),
+        _ => None,
     }
-    Ok(info)
+}
+
+fn sentinel_tls_mode(table: &str, sentinels: &[ConnectionInfo]) -> Result<Option<TlsMode>> {
+    let first = sentinels
+        .first()
+        .and_then(|info| addr_tls_mode(info.addr()));
+    for info in sentinels.iter().skip(1) {
+        ensure!(
+            addr_tls_mode(info.addr()) == first,
+            "{table}.sentinel URLs must use the same TLS mode"
+        );
+    }
+    Ok(first)
 }
 
 fn apply_redis_overrides(
@@ -104,14 +157,16 @@ fn apply_redis_overrides(
     if let Some(db) = db {
         redis = redis.set_db(db);
     }
-    if let Some(true) = resp3 {
-        redis = redis.set_protocol(ProtocolVersion::RESP3);
+    match resp3 {
+        Some(true) => redis = redis.set_protocol(ProtocolVersion::RESP3),
+        Some(false) => redis = redis.set_protocol(ProtocolVersion::RESP2),
+        None => {}
     }
     info = info.set_redis_settings(redis);
     info
 }
 
-pub fn resolve(storage_name: &str, section: Section, config_dir: &Path) -> Result<Settings> {
+pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
     let table = format!("kv.{storage_name}");
 
     let mode_count = usize::from(section.url.is_some())
@@ -155,7 +210,7 @@ pub fn resolve(storage_name: &str, section: Section, config_dir: &Path) -> Resul
             section.service_name.is_none(),
             "{table}.service_name applies to sentinel mode only"
         );
-        let info = parse_url(&table, "url", &url, config_dir)?;
+        let info = parse_url(&table, "url", &url)?;
         let info = apply_redis_overrides(
             info,
             section.username.as_deref(),
@@ -175,8 +230,8 @@ pub fn resolve(storage_name: &str, section: Section, config_dir: &Path) -> Resul
         );
         ensure!(!cluster.is_empty(), "{table}.cluster must not be empty");
         let mut nodes = Vec::with_capacity(cluster.len());
-        for raw in &cluster {
-            nodes.push(parse_url(&table, "cluster", raw, config_dir)?);
+        for (idx, raw) in cluster.iter().enumerate() {
+            nodes.push(parse_url(&table, &format!("cluster[{idx}]"), raw)?);
         }
         Topology::Cluster {
             nodes,
@@ -192,9 +247,10 @@ pub fn resolve(storage_name: &str, section: Section, config_dir: &Path) -> Resul
             _ => bail!("{table}.service_name is required in sentinel mode"),
         };
         let mut sentinels = Vec::with_capacity(sentinel.len());
-        for raw in &sentinel {
-            sentinels.push(parse_url(&table, "sentinel", raw, config_dir)?);
+        for (idx, raw) in sentinel.iter().enumerate() {
+            sentinels.push(parse_url(&table, &format!("sentinel[{idx}]"), raw)?);
         }
+        let tls_mode = sentinel_tls_mode(&table, &sentinels)?;
         Topology::Sentinel {
             sentinels,
             service_name,
@@ -202,6 +258,7 @@ pub fn resolve(storage_name: &str, section: Section, config_dir: &Path) -> Resul
             password: section.password,
             db: section.db.unwrap_or(0),
             resp3: section.resp3.unwrap_or(false),
+            tls_mode,
         }
     };
 
@@ -255,6 +312,21 @@ mod tests {
                 want_err: None,
             },
             Case {
+                name: "sentinel tls mode",
+                toml: "sentinel = [\"rediss://s1:26379\", \"rediss://s2:26379\"]\nservice_name = \"mymaster\"\n",
+                want_err: None,
+            },
+            Case {
+                name: "sentinel rejects mixed tls and plain urls",
+                toml: "sentinel = [\"rediss://s1:26379\", \"redis://s2:26379\"]\nservice_name = \"mymaster\"\n",
+                want_err: Some("kv.sessions.sentinel URLs must use the same TLS mode"),
+            },
+            Case {
+                name: "sentinel rejects mixed secure and insecure tls urls",
+                toml: "sentinel = [\"rediss://s1:26379\", \"rediss://s2:26379/#insecure\"]\nservice_name = \"mymaster\"\n",
+                want_err: Some("kv.sessions.sentinel URLs must use the same TLS mode"),
+            },
+            Case {
                 name: "missing topology",
                 toml: "prefix = \"a:\"\n",
                 want_err: Some("kv.sessions requires one of `url`, `cluster`, or `sentinel`"),
@@ -301,7 +373,7 @@ mod tests {
         for case in cases {
             let res = toml::from_str::<Section>(case.toml)
                 .map_err(anyhow::Error::from)
-                .and_then(|s| resolve("sessions", s, Path::new("/w")));
+                .and_then(|s| resolve("sessions", s));
             match (res, case.want_err) {
                 (Ok(_), None) => {}
                 (Err(err), Some(want)) => {
@@ -310,6 +382,102 @@ mod tests {
                 }
                 (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
             }
+        }
+    }
+
+    #[test]
+    fn sentinel_derives_tls_mode_and_resp3_false_overrides_url() {
+        let secure: Section = toml::from_str(
+            "sentinel = [\"rediss://s1:26379\", \"rediss://s2:26379\"]\nservice_name = \"m\"\n",
+        )
+        .unwrap();
+        let secure_settings = resolve("sessions", secure).unwrap();
+        assert!(matches!(
+            secure_settings.topology,
+            Topology::Sentinel {
+                tls_mode: Some(TlsMode::Secure),
+                ..
+            }
+        ));
+
+        let insecure: Section =
+            toml::from_str("sentinel = [\"rediss://s1:26379/#insecure\"]\nservice_name = \"m\"\n")
+                .unwrap();
+        let insecure_settings = resolve("sessions", insecure).unwrap();
+        assert!(matches!(
+            insecure_settings.topology,
+            Topology::Sentinel {
+                tls_mode: Some(TlsMode::Insecure),
+                ..
+            }
+        ));
+
+        let plain: Section =
+            toml::from_str("sentinel = [\"redis://s1:26379\"]\nservice_name = \"m\"\n").unwrap();
+        let plain_settings = resolve("sessions", plain).unwrap();
+        assert!(matches!(
+            plain_settings.topology,
+            Topology::Sentinel { tls_mode: None, .. }
+        ));
+
+        let resp2_override: Section =
+            toml::from_str("url = \"redis://127.0.0.1:6379/?protocol=resp3\"\nresp3 = false\n")
+                .unwrap();
+        let resp2_settings = resolve("sessions", resp2_override).unwrap();
+        match resp2_settings.topology {
+            Topology::Standalone(info) => {
+                assert_eq!(info.redis_settings().protocol(), ProtocolVersion::RESP2);
+            }
+            other => panic!("expected standalone topology, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn redis_errors_and_debug_never_expose_passwords() {
+        let secret = "super-secret-kv-pass";
+        let bad_cases = [
+            (
+                format!("url = \"redis://app:{secret}@127.0.0.1:6379/notadb\"\n"),
+                "invalid kv.sessions.url",
+            ),
+            (
+                format!(
+                    "cluster = [\"redis://127.0.0.1:7001\", \"redis://app:{secret}@127.0.0.1:7002/bad\"]\n"
+                ),
+                "invalid kv.sessions.cluster[1]",
+            ),
+            (
+                format!(
+                    "sentinel = [\"redis://127.0.0.1:26379\", \"redis://app:{secret}@127.0.0.1:26380/bad\"]\nservice_name = \"m\"\n"
+                ),
+                "invalid kv.sessions.sentinel[1]",
+            ),
+        ];
+        for (raw, want) in bad_cases {
+            let section: Section = toml::from_str(&raw).unwrap();
+            let err = resolve("sessions", section).unwrap_err();
+            let display = format!("{err:#}");
+            let debug = format!("{err:?}");
+            assert!(display.contains(want), "display: {display}");
+            assert!(
+                !display.contains(secret),
+                "leaked secret in display: {display}"
+            );
+            assert!(!debug.contains(secret), "leaked secret in debug: {debug}");
+        }
+
+        let topologies = [
+            format!("url = \"redis://app:{secret}@127.0.0.1:6379\"\n"),
+            format!("cluster = [\"redis://127.0.0.1:7001\"]\npassword = \"{secret}\"\n"),
+            format!(
+                "sentinel = [\"redis://127.0.0.1:26379\"]\nservice_name = \"m\"\npassword = \"{secret}\"\n"
+            ),
+        ];
+        for raw in topologies {
+            let section: Section = toml::from_str(&raw).unwrap();
+            let settings = resolve("sessions", section).unwrap();
+            let debug = format!("{settings:?}");
+            assert!(!debug.contains(secret), "leaked secret in Debug: {debug}");
         }
     }
 }

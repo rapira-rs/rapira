@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use quick_cache::sync::{Cache, DefaultLifecycle, EntryAction, EntryResult};
 use quick_cache::{DefaultHashBuilder, OptionsBuilder, Weighter};
-use rapira_kv_driver::{KvDriver, KvDriverFactory, KvStep, PreparedStorage, StorageLimits};
+use rapira_kv_driver::{
+    KvDriver, KvDriverFactory, KvEntry, KvStep, PreparedStorage, StorageLimits,
+};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
@@ -132,8 +134,11 @@ fn spawn_sweeper(
                     let Some(cache) = cache.upgrade() else {
                         break;
                     };
-                    let now = Instant::now();
-                    cache.retain(|_, v| !v.is_expired(now));
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let now = Instant::now();
+                        cache.retain(|_, v| !v.is_expired(now));
+                    })
+                    .await;
                 }
             }
         }
@@ -187,13 +192,6 @@ impl MemoryDriver {
     }
 
     fn set_ttl_at(&self, key: &Bytes, ttl: Option<Duration>, now: Instant) -> bool {
-        let Some(entry) = self.cache.peek(key) else {
-            return false;
-        };
-        if entry.is_expired(now) {
-            self.cache.remove_if(key, |v| v.is_expired(now));
-            return false;
-        }
         matches!(
             self.cache.entry(key, None, |_k, entry| {
                 if entry.is_expired(now) {
@@ -217,12 +215,12 @@ impl KvDriver for MemoryDriver {
         KvStep::Ready(Ok(self.get_at(&key, Instant::now())))
     }
 
-    fn get_many(&self, keys: Vec<Bytes>) -> KvStep<Vec<(Bytes, Bytes)>> {
+    fn get_many(&self, keys: Vec<Bytes>) -> KvStep<Vec<KvEntry>> {
         let now = Instant::now();
         let mut found = Vec::with_capacity(keys.len());
         for key in keys {
             if let Some(value) = self.get_at(&key, now) {
-                found.push((key, value));
+                found.push(KvEntry { key, value });
             }
         }
         KvStep::Ready(Ok(found))
@@ -238,10 +236,16 @@ impl KvDriver for MemoryDriver {
         KvStep::Ready(Ok(()))
     }
 
-    fn set_many(&self, entries: Vec<(Bytes, Bytes)>, ttl: Option<Duration>) -> KvStep<()> {
+    fn set_many(&self, entries: Vec<KvEntry>, ttl: Option<Duration>) -> KvStep<()> {
         let expires_at = ttl.and_then(|d| Instant::now().checked_add(d));
-        for (key, value) in entries {
-            self.cache.insert(key, MemoryEntry { value, expires_at });
+        for entry in entries {
+            self.cache.insert(
+                entry.key,
+                MemoryEntry {
+                    value: entry.value,
+                    expires_at,
+                },
+            );
         }
         KvStep::Ready(Ok(()))
     }
@@ -310,9 +314,18 @@ mod tests {
 
         unwrap_ready(drv.set_many(
             vec![
-                (Bytes::from_static(b"k1"), Bytes::from_static(b"v1")),
-                (Bytes::from_static(b"k2"), Bytes::from_static(b"v2")),
-                (Bytes::from_static(b"k3"), Bytes::from_static(b"v3")),
+                KvEntry {
+                    key: Bytes::from_static(b"k1"),
+                    value: Bytes::from_static(b"v1"),
+                },
+                KvEntry {
+                    key: Bytes::from_static(b"k2"),
+                    value: Bytes::from_static(b"v2"),
+                },
+                KvEntry {
+                    key: Bytes::from_static(b"k3"),
+                    value: Bytes::from_static(b"v3"),
+                },
             ],
             None,
         ));
@@ -323,8 +336,14 @@ mod tests {
                 Bytes::from_static(b"k1"),
             ])),
             vec![
-                (Bytes::from_static(b"k3"), Bytes::from_static(b"v3")),
-                (Bytes::from_static(b"k1"), Bytes::from_static(b"v1")),
+                KvEntry {
+                    key: Bytes::from_static(b"k3"),
+                    value: Bytes::from_static(b"v3"),
+                },
+                KvEntry {
+                    key: Bytes::from_static(b"k1"),
+                    value: Bytes::from_static(b"v1"),
+                },
             ]
         );
 
@@ -388,13 +407,29 @@ mod tests {
             Some(Duration::from_secs(2)),
             t0 + Duration::from_secs(1_000)
         ));
-        assert!(!drv.has_at(&key, t0 + Duration::from_secs(1_002)));
+        // Call set_ttl_at first on the fresh expired entry before any get/has lazily evicts it.
         assert!(!drv.set_ttl_at(
             &key,
             Some(Duration::from_secs(10)),
             t0 + Duration::from_secs(1_002)
         ));
+        assert!(!drv.has_at(&key, t0 + Duration::from_secs(1_002)));
         assert_eq!(drv.get_at(&key, t0 + Duration::from_secs(1_002)), None);
+
+        // Separate fresh expired entry verifies has_at evicts on expiry boundary too.
+        let expired_for_has = Bytes::from_static(b"expired-has");
+        drv.cache.insert(
+            expired_for_has.clone(),
+            MemoryEntry {
+                value: Bytes::from_static(b"v"),
+                expires_at: Some(t0 + Duration::from_secs(1)),
+            },
+        );
+        assert!(!drv.has_at(&expired_for_has, t0 + Duration::from_secs(1)));
+        assert_eq!(
+            drv.get_at(&expired_for_has, t0 + Duration::from_secs(1)),
+            None
+        );
     }
 
     #[test]

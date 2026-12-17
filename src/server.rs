@@ -39,6 +39,7 @@ struct Supervisor {
     plugins_done: bool,
     obs_done: bool,
     workers_done: bool,
+    force_exit_on_signal: bool,
 }
 
 impl Supervisor {
@@ -50,6 +51,7 @@ impl Supervisor {
             plugins_done: false,
             obs_done: !has_observability,
             workers_done: false,
+            force_exit_on_signal: false,
         }
     }
 
@@ -131,6 +133,10 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         signals
             .start(move |sig| {
                 let mut state = wake.0.lock().unwrap();
+                if state.force_exit_on_signal && matches!(sig, libc::SIGTERM | libc::SIGINT) {
+                    drop(state);
+                    rapira_sapi::exit::exit(130);
+                }
                 state.signals.push_back(sig);
                 wake.1.notify_one();
             })
@@ -302,13 +308,33 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
             Action::ForceExit(code) => rapira_sapi::exit::exit(code),
         }
     };
+    {
+        let mut state = wake.0.lock().unwrap();
+        if state
+            .signals
+            .iter()
+            .any(|&sig| matches!(sig, libc::SIGTERM | libc::SIGINT))
+        {
+            drop(state);
+            rapira_sapi::exit::exit(130);
+        }
+        state.force_exit_on_signal = true;
+    }
     if let Some(thread) = obs {
         thread.join().expect("observability caught its panic");
     }
     drop(engine);
     let deadline = deadline.expect("the server set a deadline when it started the drain");
     if let Some(ctx) = rapira_sapi::runtime_context() {
-        rt.block_on(ctx.drain_futures(deadline.saturating_duration_since(Instant::now())));
+        let unfinished =
+            rt.block_on(ctx.drain_futures(deadline.saturating_duration_since(Instant::now())));
+        if unfinished > 0 {
+            tracing::warn!(
+                target: "rapira",
+                unfinished,
+                "stop deadline reached with unfinished background futures"
+            );
+        }
     }
     if let Some(kv) = kv {
         rt.block_on(kv.shutdown(deadline.saturating_duration_since(Instant::now())));
