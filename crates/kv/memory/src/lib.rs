@@ -123,6 +123,9 @@ fn spawn_sweeper(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
+            // Simple fixed-interval sweeper: scans every shard on each tick.
+            // Future optimization: track the earliest entry expiry deadline, compute the delta
+            // to the sweep tick, and skip the cycle when no entry can expire before that tick.
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
