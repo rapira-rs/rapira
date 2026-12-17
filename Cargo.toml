@@ -26,6 +26,7 @@ members = [
     "crates/http_middleware",
     "crates/kv_driver",
     "crates/kv/memory",
+    "crates/kv/redis",
     "crates/tests",
     "crates/observability",
     "crates/php_build",
@@ -53,6 +54,7 @@ rapira_config = { path = "crates/config" }
 rapira_http_middleware = { path = "crates/http_middleware" }
 rapira_kv_driver = { path = "crates/kv_driver" }
 rapira_kv_memory = { path = "crates/kv/memory" }
+rapira_kv_redis = { path = "crates/kv/redis" }
 rapira_compress = { path = "crates/middleware/compress" }
 rapira_static_files = { path = "crates/middleware/static_files" }
 rapira_grpc_auth = { path = "crates/interceptors/auth" }
@@ -66,6 +68,7 @@ rapira_observability = { path = "crates/observability" }
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1.1", features = ["preserve_order"] }
 quick_cache = "0.8"
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "cluster-async", "sentinel", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
 tokio = { version = "1", features = ["sync", "io-uring"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
@@ -116,6 +119,7 @@ rapira_grpc = { workspace = true }
 rapira_kv = { workspace = true }
 rapira_kv_driver = { workspace = true }
 rapira_kv_memory = { workspace = true }
+rapira_kv_redis = { workspace = true }
 rapira_temporal = { workspace = true, optional = true }
 rapira_otel = { workspace = true }
 rapira_observability = { workspace = true }

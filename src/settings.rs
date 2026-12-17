@@ -4,8 +4,10 @@ use serde::Deserialize;
 use std::path::Path;
 
 /// Bundled KV drivers registered with `[kv]`.
-const KV_DRIVERS: &[&dyn rapira_kv_driver::KvDriverFactory] =
-    &[&rapira_kv_memory::MemoryDriverFactory];
+const KV_DRIVERS: &[&dyn rapira_kv_driver::KvDriverFactory] = &[
+    &rapira_kv_memory::MemoryDriverFactory,
+    &rapira_kv_redis::RedisDriverFactory,
+];
 
 /// The shape of `rapira.toml`: one table per plugin and the shared tables.
 #[derive(Debug, Deserialize)]
