@@ -1,0 +1,177 @@
+//! Configuration resolution and driver dispatch for `[kv]`.
+
+use std::path::Path;
+
+use anyhow::{Result, bail, ensure};
+use rapira_kv_driver::{KvDriverFactory, PreparedStorage};
+use serde::Deserialize;
+
+/// The `[kv]` table: each entry maps a storage name to its driver subtable, preserving TOML order.
+#[derive(Debug, Deserialize)]
+pub struct Section(pub toml::Table);
+
+/// Validated `[kv]` storages ready to start once the Tokio IO runtime is built.
+pub struct Settings {
+    pub(crate) storages: Vec<PreparedEntry>,
+    needs_io_runtime: bool,
+}
+
+pub(crate) struct PreparedEntry {
+    pub(crate) name: String,
+    pub(crate) storage: Box<dyn PreparedStorage>,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.storages.iter().map(|s| s.name.as_str()).collect();
+        f.debug_struct("Settings")
+            .field("storages", &names)
+            .field("needs_io_runtime", &self.needs_io_runtime)
+            .finish()
+    }
+}
+
+impl Settings {
+    /// Returns true when any configured KV storage needs a multi-thread Tokio IO runtime.
+    pub fn needs_io_runtime(&self) -> bool {
+        self.needs_io_runtime
+    }
+
+    /// Configured storage names in TOML order.
+    pub fn storage_names(&self) -> Vec<&str> {
+        self.storages.iter().map(|s| s.name.as_str()).collect()
+    }
+}
+
+/// Validates `[kv]` against `drivers` in TOML configuration order.
+pub fn resolve(
+    section: Section,
+    config_dir: &Path,
+    drivers: &[&dyn KvDriverFactory],
+) -> Result<Settings> {
+    ensure!(
+        !section.0.is_empty(),
+        "kv configures no storages: add at least one [kv.<name>] table or remove [kv]"
+    );
+
+    let mut storages = Vec::with_capacity(section.0.len());
+    let mut needs_io_runtime = false;
+
+    for (name, value) in section.0 {
+        ensure!(!name.is_empty(), "kv storage name must not be empty");
+        let toml::Value::Table(mut table) = value else {
+            bail!("kv.{name} must be a table");
+        };
+        let driver_name = match table.remove("driver") {
+            Some(toml::Value::String(s)) if !s.is_empty() => s,
+            Some(toml::Value::String(_)) | None => {
+                bail!("kv.{name}.driver is required");
+            }
+            Some(_) => {
+                bail!("kv.{name}.driver must be a string");
+            }
+        };
+
+        let Some(factory) = drivers
+            .iter()
+            .copied()
+            .find(|f| f.driver_name() == driver_name)
+        else {
+            let known: Vec<String> = drivers
+                .iter()
+                .map(|f| format!("\"{}\"", f.driver_name()))
+                .collect();
+            bail!(
+                "kv.{name}.driver \"{driver_name}\" is unknown; known drivers: {}",
+                known.join(", ")
+            );
+        };
+
+        needs_io_runtime |= factory.needs_io_runtime();
+        let storage = factory.resolve(&name, table, config_dir)?;
+        storages.push(PreparedEntry { name, storage });
+    }
+
+    Ok(Settings {
+        storages,
+        needs_io_runtime,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rapira_kv_memory::MemoryDriverFactory;
+
+    #[test]
+    fn kv_config_preserves_order_and_validates_drivers() {
+        let factories: [&dyn KvDriverFactory; 1] = [&MemoryDriverFactory];
+
+        struct Case {
+            name: &'static str,
+            toml: &'static str,
+            want_names: Option<&'static [&'static str]>,
+            want_err: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "preserves non-alphabetical TOML order",
+                toml: "[zebra]\ndriver = \"memory\"\n[alpha]\ndriver = \"memory\"\nmemory_limit_mb = 8\n[middle]\ndriver = \"memory\"\n",
+                want_names: Some(&["zebra", "alpha", "middle"]),
+                want_err: None,
+            },
+            Case {
+                name: "empty kv table rejected",
+                toml: "",
+                want_names: None,
+                want_err: Some("kv configures no storages"),
+            },
+            Case {
+                name: "non-table top-level key rejected",
+                toml: "default_timeout_ms = 1000\n",
+                want_names: None,
+                want_err: Some("kv.default_timeout_ms must be a table"),
+            },
+            Case {
+                name: "missing driver rejected",
+                toml: "[cache]\nmemory_limit_mb = 16\n",
+                want_names: None,
+                want_err: Some("kv.cache.driver is required"),
+            },
+            Case {
+                name: "empty driver rejected",
+                toml: "[cache]\ndriver = \"\"\n",
+                want_names: None,
+                want_err: Some("kv.cache.driver is required"),
+            },
+            Case {
+                name: "unknown driver lists known drivers",
+                toml: "[cache]\ndriver = \"bogus\"\n",
+                want_names: None,
+                want_err: Some("kv.cache.driver \"bogus\" is unknown; known drivers: \"memory\""),
+            },
+            Case {
+                name: "unknown driver-specific key forwarded and rejected",
+                toml: "[cache]\ndriver = \"memory\"\nnope = 1\n",
+                want_names: None,
+                want_err: Some("kv.cache: unknown field `nope`"),
+            },
+        ];
+
+        for case in cases {
+            let section: Section = toml::from_str(case.toml).expect(case.name);
+            let res = resolve(section, Path::new("/w"), &factories);
+            match (res, case.want_names, case.want_err) {
+                (Ok(got), Some(want), None) => {
+                    assert_eq!(got.storage_names(), want, "{}", case.name);
+                    assert!(!got.needs_io_runtime(), "{}", case.name);
+                }
+                (Err(err), None, Some(want)) => {
+                    let text = err.to_string();
+                    assert!(text.contains(want), "{}: {text}", case.name);
+                }
+                (got, _, _) => panic!("{}: unexpected {got:?}", case.name),
+            }
+        }
+    }
+}

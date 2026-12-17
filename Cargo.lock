@@ -1423,6 +1423,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1815,8 +1824,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -1827,7 +1846,19 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
 ]
@@ -2176,6 +2207,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick_cache"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61a4aa7efb13601e9a34f75e34003ebd96843e69c7bd0c6c82a2177b67a2eef5"
+dependencies = [
+ "equivalent",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.2",
+ "parking_lot 0.13.0",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2364,6 +2407,9 @@ dependencies = [
  "rapira_config",
  "rapira_grpc",
  "rapira_http",
+ "rapira_kv",
+ "rapira_kv_driver",
+ "rapira_kv_memory",
  "rapira_observability",
  "rapira_otel",
  "rapira_php_build",
@@ -2456,6 +2502,47 @@ dependencies = [
  "bytes",
  "http",
  "rapira_net",
+]
+
+[[package]]
+name = "rapira_kv"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "rapira_kv_driver",
+ "rapira_kv_memory",
+ "rapira_php_build",
+ "rapira_sapi",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "rapira_kv_driver"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "rapira_kv_memory"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "quick_cache",
+ "rapira_config",
+ "rapira_kv_driver",
+ "serde",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]
@@ -2569,6 +2656,15 @@ name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags",
 ]
@@ -3111,7 +3207,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "parking_lot",
+ "parking_lot 0.12.5",
  "rand 0.10.4",
  "rustls",
  "serde_json",
@@ -3140,7 +3236,7 @@ dependencies = [
  "erased-serde",
  "futures",
  "futures-channel",
- "parking_lot",
+ "parking_lot 0.12.5",
  "prost",
  "prost-types",
  "ringbuf",
@@ -3170,7 +3266,7 @@ dependencies = [
  "derive_more",
  "erased-serde",
  "futures",
- "parking_lot",
+ "parking_lot 0.12.5",
  "prost",
  "prost-wkt-types",
  "serde",
@@ -3237,7 +3333,7 @@ dependencies = [
  "itertools 0.14.0",
  "lru",
  "mockall",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pid",
  "pin-project",
  "prost",
@@ -3347,7 +3443,7 @@ dependencies = [
  "io-uring",
  "libc",
  "mio",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "slab",
@@ -3627,7 +3723,7 @@ dependencies = [
  "matchers",
  "nu-ansi-term",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "regex-automata",
  "serde",
  "serde_json",

@@ -24,6 +24,8 @@ members = [
     "crates/bundle",
     "crates/config",
     "crates/http_middleware",
+    "crates/kv_driver",
+    "crates/kv/memory",
     "crates/tests",
     "crates/observability",
     "crates/php_build",
@@ -35,6 +37,7 @@ members = [
     "crates/otel",
     "crates/plugins/http",
     "crates/plugins/grpc",
+    "crates/plugins/kv",
     "crates/plugins/temporal",
 ]
 
@@ -48,17 +51,21 @@ rapira_sapi = { path = "crates/sapi" }
 rapira_php_build = { path = "crates/php_build" }
 rapira_config = { path = "crates/config" }
 rapira_http_middleware = { path = "crates/http_middleware" }
+rapira_kv_driver = { path = "crates/kv_driver" }
+rapira_kv_memory = { path = "crates/kv/memory" }
 rapira_compress = { path = "crates/middleware/compress" }
 rapira_static_files = { path = "crates/middleware/static_files" }
 rapira_grpc_auth = { path = "crates/interceptors/auth" }
 rapira_http = { path = "crates/plugins/http" }
 rapira_grpc = { path = "crates/plugins/grpc" }
+rapira_kv = { path = "crates/plugins/kv" }
 rapira_temporal = { path = "crates/plugins/temporal" }
 rapira_net = { path = "crates/net" }
 rapira_otel = { path = "crates/otel" }
 rapira_observability = { path = "crates/observability" }
 serde = { version = "1", features = ["derive"] }
-toml = "1.1"
+toml = { version = "1.1", features = ["preserve_order"] }
+quick_cache = "0.8"
 tokio = { version = "1", features = ["sync", "io-uring"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
@@ -106,6 +113,9 @@ rapira_sapi = { workspace = true }
 rapira_config = { workspace = true }
 rapira_http = { workspace = true }
 rapira_grpc = { workspace = true }
+rapira_kv = { workspace = true }
+rapira_kv_driver = { workspace = true }
+rapira_kv_memory = { workspace = true }
 rapira_temporal = { workspace = true, optional = true }
 rapira_otel = { workspace = true }
 rapira_observability = { workspace = true }

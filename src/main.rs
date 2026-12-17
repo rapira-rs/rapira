@@ -18,6 +18,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 pub(crate) const PLUGIN_HOOKS: &[rapira_sapi::PluginHooks] = &[
     rapira_sapi::PluginHooks::classes(rapira_http::rapira_http_register_classes),
     rapira_sapi::PluginHooks::classes(rapira_grpc::rapira_grpc_register_classes),
+    rapira_sapi::PluginHooks {
+        register_classes: Some(rapira_kv::rapira_kv_register_classes),
+        rshutdown: Some(rapira_kv::rapira_kv_rshutdown),
+        forget: Some(rapira_kv::rapira_kv_forget),
+    },
     #[cfg(feature = "temporal")]
     rapira_sapi::PluginHooks::classes(rapira_temporal::rapira_temporal_register_classes),
 ];

@@ -1,0 +1,24 @@
+[package]
+name = "rapira_kv_memory"
+version = "0.11.0"
+edition.workspace = true
+publish = false
+license = "MIT"
+description = "In-memory KV storage driver for Rapira"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+bytes = { workspace = true }
+quick_cache = { workspace = true }
+rapira_config = { workspace = true }
+rapira_kv_driver = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
