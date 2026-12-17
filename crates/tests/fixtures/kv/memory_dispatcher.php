@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 $d = \Rapira\get_dispatcher();
+$worker = bin2hex(random_bytes(8));
 $client = \Rapira\Kv\get_client();
 $sameClient = \Rapira\Kv\get_client();
 $zeta = $client->getStorage('zeta');
@@ -48,11 +49,11 @@ while (true) {
         $zeta->set($binKey, $binVal)->await();
         $checks['bin_roundtrip'] = ($zeta->get($binKey)->await() === $binVal);
 
-        // setMany + getMany order + canonical integer key conversion + empty batches.
-        $zeta->setMany(['42' => 'answer', 'first' => '1', 'second' => '2'])->await();
-        $gotMany = $zeta->getMany(['second', 'absent', '42', 'first'])->await();
+        // setMany + getMany order + canonical integer key conversion + 1-byte '-' key + empty batches.
+        $zeta->setMany(['-' => 'dash', '42' => 'answer', 'first' => '1', 'second' => '2'])->await();
+        $gotMany = $zeta->getMany(['-', 'second', 'absent', '42', 'first'])->await();
         $checks['many_keys'] = array_keys($gotMany);
-        $checks['many_key_42_is_int'] = (array_keys($gotMany)[1] === 42);
+        $checks['many_key_42_is_int'] = (array_keys($gotMany)[2] === 42);
         $checks['many_vals'] = array_values($gotMany);
         $checks['empty_get_many'] = $zeta->getMany([])->await();
         $checks['empty_set_many'] = $zeta->setMany([])->await();
@@ -68,15 +69,18 @@ while (true) {
             $zeta->has('42')->await(),
         ];
 
-        // TTL expiry + setTtl transitions.
+        // TTL expiry + setTtl transitions (separate fresh expired keys for get, has, and setTtl).
         $checks['set_ttl_missing'] = $zeta->setTtl('no-such-key', 500_000)->await();
-        $zeta->set('temp', 'v', 30_000)->await();
-        $checks['set_ttl_clear'] = $zeta->setTtl('temp', null)->await();
-        $checks['set_ttl_short'] = $zeta->setTtl('temp', 20_000)->await();
+        $zeta->set('temp_get', 'v', 30_000)->await();
+        $checks['set_ttl_clear'] = $zeta->setTtl('temp_get', null)->await();
+        $checks['set_ttl_short'] = $zeta->setTtl('temp_get', 20_000)->await();
+        $zeta->set('temp_has', 'v', 20_000)->await();
+        $zeta->set('temp_ttl', 'v', 20_000)->await();
         usleep(35_000);
-        $checks['expired_get'] = $zeta->get('temp')->await();
-        $checks['expired_has'] = $zeta->has('temp')->await();
-        $checks['expired_set_ttl'] = $zeta->setTtl('temp', 500_000)->await();
+        $checks['expired_get'] = $zeta->get('temp_get')->await();
+        $checks['expired_has'] = $zeta->has('temp_has')->await();
+        $checks['expired_set_ttl'] = $zeta->setTtl('temp_ttl', 500_000)->await();
+        $checks['expired_set_ttl_absent'] = $zeta->get('temp_ttl')->await();
 
         // clear() is immediate and scoped to zeta only (alpha stays intact).
         $alpha->set('keep', 'alive')->await();
@@ -139,17 +143,23 @@ while (true) {
         continue;
     }
 
-    if ($target === '/write') {
-        $alpha->set('shared', 'from-worker')->await();
+    if (str_starts_with($target, '/write-hold?')) {
+        parse_str(substr($target, strlen('/write-hold?')), $q);
+        $alpha->set('shared', 'from:' . $worker)->await();
+        file_put_contents($q['ready'], '1');
+        $deadline = microtime(true) + 5.0;
+        while (!file_exists($q['release']) && microtime(true) < $deadline) {
+            usleep(5_000);
+        }
         $ex->writeHead(200);
-        $ex->writeBody('ok', true);
+        $ex->writeBody($worker, true);
         continue;
     }
 
     if ($target === '/read') {
         $val = $alpha->get('shared')->await() ?? 'missing';
-        $ex->writeHead(200);
-        $ex->writeBody($val, true);
+        $ex->writeHead(200, ['content-type' => ['application/json']]);
+        $ex->writeBody(json_encode(['worker' => $worker, 'val' => $val], JSON_THROW_ON_ERROR), true);
         continue;
     }
 

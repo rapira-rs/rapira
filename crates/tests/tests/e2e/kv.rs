@@ -4,14 +4,14 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rapira_config::Mode;
 use serde_json::Value;
 use tests::wire::submit;
 use tests::{StatusBody, drain, fixture, poll, req, server_log};
 
-use crate::harness::{Spawn, rapira_bin, scratch_dir};
+use crate::harness::{Spawn, assert_exit_code, rapira_bin, scratch_dir, signal};
 
 /// CLI `rapira php` stays classic PHP only and never registers KV classes or functions.
 #[test]
@@ -91,10 +91,13 @@ fn memory_kv_contract_and_shared_state_in_dispatcher_mode() -> anyhow::Result<()
     assert_eq!(json["bin_roundtrip"], true);
     assert_eq!(
         json["many_keys"],
-        serde_json::json!(["second", 42, "first"])
+        serde_json::json!(["-", "second", 42, "first"])
     );
     assert_eq!(json["many_key_42_is_int"], true);
-    assert_eq!(json["many_vals"], serde_json::json!(["2", "answer", "1"]));
+    assert_eq!(
+        json["many_vals"],
+        serde_json::json!(["dash", "2", "answer", "1"])
+    );
     assert_eq!(json["empty_get_many"], serde_json::json!([]));
     assert_eq!(json["empty_set_many"], Value::Null);
     assert_eq!(json["empty_del_many"], Value::Null);
@@ -105,6 +108,7 @@ fn memory_kv_contract_and_shared_state_in_dispatcher_mode() -> anyhow::Result<()
     assert_eq!(json["expired_get"], Value::Null);
     assert_eq!(json["expired_has"], false);
     assert_eq!(json["expired_set_ttl"], false);
+    assert_eq!(json["expired_set_ttl_absent"], Value::Null);
     assert_eq!(json["after_clear_zeta"], Value::Null);
     assert_eq!(json["after_clear_alpha"], "alive");
     assert_eq!(json["clone_blocked"], 3);
@@ -116,14 +120,33 @@ fn memory_kv_contract_and_shared_state_in_dispatcher_mode() -> anyhow::Result<()
         assert_eq!(val, "TypeError", "expected TypeError for {label}");
     }
 
-    // State written on one worker is readable from every other ZTS worker in the pool.
-    let w = drain(submit(srv.addr, req("/write"))?);
-    assert_eq!(w.status, 200);
-    for _ in 0..8 {
-        let r = drain(submit(srv.addr, req("/read"))?);
-        assert_eq!(r.status, 200);
-        assert_eq!(r.body, "from-worker");
-    }
+    // Hold the writer worker busy while a second worker reads so LIFO wakeup cannot reuse one worker.
+    let ready = srv.dir.join("disp_ready");
+    let release = srv.dir.join("disp_release");
+    let addr = srv.addr;
+    let write_path = format!(
+        "/write-hold?ready={}&release={}",
+        ready.display(),
+        release.display()
+    );
+    let writer =
+        thread::spawn(move || drain(submit(addr, req(&write_path)).expect("submit write")));
+    assert!(
+        poll(Duration::from_secs(5), || ready.exists().then_some(())).is_some(),
+        "writer did not signal ready"
+    );
+    let read = drain(submit(srv.addr, req("/read"))?);
+    std::fs::write(&release, [])?;
+    let written = writer.join().expect("join writer");
+    assert_eq!(written.status, 200, "body: {:?}", written.body);
+    assert_eq!(read.status, 200, "body: {:?}", read.body);
+    let read_json: Value = serde_json::from_str(&read.body).expect("parse read json");
+    assert_ne!(
+        read_json["worker"].as_str(),
+        Some(written.body.as_str()),
+        "reader must run on a second ZTS worker while writer is held"
+    );
+    assert_eq!(read_json["val"], format!("from:{}", written.body));
     Ok(())
 }
 
@@ -143,13 +166,38 @@ fn memory_kv_works_in_classic_and_worker_modes() -> anyhow::Result<()> {
         .workers(2)
         .toml("[kv.cache]\ndriver = \"memory\"\nmemory_limit_mb = 4\nsweep_interval_sec = 0\n")
         .spawn();
-    assert_eq!(drain(submit(worker.addr, req("/put"))?).body, "stored");
-    for _ in 0..6 {
-        assert_eq!(
-            drain(submit(worker.addr, req("/get"))?).body,
-            "same:shared-worker-val"
-        );
-    }
+    let ready = worker.dir.join("worker_ready");
+    let release = worker.dir.join("worker_release");
+    let addr = worker.addr;
+    let put_path = format!(
+        "/put-hold?ready={}&release={}",
+        ready.display(),
+        release.display()
+    );
+    let writer = thread::spawn(move || drain(submit(addr, req(&put_path)).expect("submit put")));
+    assert!(
+        poll(Duration::from_secs(5), || ready.exists().then_some(())).is_some(),
+        "worker writer did not signal ready"
+    );
+    let read = drain(submit(worker.addr, req("/get"))?);
+    std::fs::write(&release, [])?;
+    let written = writer.join().expect("join worker writer");
+    let writer_token = written
+        .body
+        .strip_prefix("stored:")
+        .unwrap_or_else(|| panic!("unexpected writer body: {:?}", written.body));
+    let reader_rest = read
+        .body
+        .strip_prefix("same:")
+        .unwrap_or_else(|| panic!("unexpected reader body: {:?}", read.body));
+    let (reader_token, val) = reader_rest
+        .split_once(':')
+        .unwrap_or_else(|| panic!("malformed reader body: {:?}", read.body));
+    assert_ne!(
+        reader_token, writer_token,
+        "reader must run on a second worker while writer is held"
+    );
+    assert_eq!(val, format!("from:{writer_token}"));
     Ok(())
 }
 
@@ -257,6 +305,12 @@ fn handle_resp_conn(stream: std::net::TcpStream, stop: Arc<AtomicBool>) {
                     thread::sleep(Duration::from_millis(30));
                     b"-ERR unawaited boom\r\n"
                 }
+                Some("drain-hang") => {
+                    while !stop.load(Ordering::Relaxed) {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    break;
+                }
                 _ => b"$-1\r\n",
             },
             _ => b"+OK\r\n",
@@ -312,36 +366,157 @@ fn pending_future_timeout_error_identity_and_unawaited_logging() -> anyhow::Resu
     Ok(())
 }
 
+/// Eager Redis startup fails strictly within `connect_timeout_ms` even against a silent peer.
+#[test]
+fn redis_startup_fails_within_connect_timeout_ms() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind blackhole");
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    listener.set_nonblocking(true).unwrap();
+    let accept = thread::spawn(move || {
+        let mut held = Vec::new();
+        while !flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => held.push(stream),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let start = Instant::now();
+    let exited = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{addr}\"\nconnect_timeout_ms = 300\ntimeout_ms = 2000\n"
+        ))
+        .boot_failure();
+    let elapsed = start.elapsed();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = accept.join();
+
+    assert!(!exited.status.success(), "expected startup failure");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "startup took {elapsed:?} despite connect_timeout_ms = 300\n{}",
+        exited.log
+    );
+    assert!(
+        exited.log.contains("connecting Redis KV storage \"mock\"")
+            && exited.log.contains("timed out"),
+        "unexpected startup log:\n{}",
+        exited.log
+    );
+}
+
+/// Shutdown warns when the stop deadline expires during future drain, and a second SIGTERM exits 130.
+#[test]
+fn shutdown_future_drain_warns_on_deadline_and_exits_on_second_sigterm() -> anyhow::Result<()> {
+    let mock = MockRespServer::start();
+
+    // Case 1: stop deadline expires while an unawaited future is still pending -> logs unfinished warning.
+    let mut deadline_srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .json_log()
+        .toml(&format!(
+            "[server]\nstop_timeout_secs = 1\n\
+             [kv.mock]\ndriver = \"redis\"\nurl = \"redis://{}\"\ntimeout_ms = 10000\nconnect_timeout_ms = 1000\n",
+            mock.addr
+        ))
+        .spawn();
+    let res = drain(submit(deadline_srv.addr, req("/unawaited-hang"))?);
+    assert_eq!(res.status, 200);
+    assert_eq!(res.body, "spawned");
+    signal(deadline_srv.pid(), libc::SIGTERM);
+    let status = deadline_srv.wait_exit(Duration::from_secs(10));
+    assert_exit_code(status, 0, &deadline_srv);
+    let warned = server_log::records(&deadline_srv.log_file())
+        .into_iter()
+        .any(|r| {
+            r.message
+                .contains("stop deadline reached with unfinished background futures")
+        });
+    assert!(
+        warned,
+        "expected unfinished background futures warning in log"
+    );
+
+    // Case 2: second SIGTERM during future drain exits immediately with code 130.
+    let mut second_term = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .json_log()
+        .toml(&format!(
+            "[server]\nstop_timeout_secs = 30\n\
+             [kv.mock]\ndriver = \"redis\"\nurl = \"redis://{}\"\ntimeout_ms = 10000\nconnect_timeout_ms = 1000\n",
+            mock.addr
+        ))
+        .spawn();
+    let res = drain(submit(second_term.addr, req("/unawaited-hang"))?);
+    assert_eq!(res.status, 200);
+    assert_eq!(res.body, "spawned");
+    signal(second_term.pid(), libc::SIGTERM);
+    assert!(
+        poll(Duration::from_secs(5), || {
+            server_log::records(&second_term.log_file())
+                .into_iter()
+                .any(|r| r.message.contains("stopping server"))
+                .then_some(())
+        })
+        .is_some(),
+        "server did not start stopping"
+    );
+    // Allow idle PHP workers to finish so the server is blocked in drain_futures before sending second TERM.
+    thread::sleep(Duration::from_millis(200));
+    signal(second_term.pid(), libc::SIGTERM);
+    let status = second_term.wait_exit(Duration::from_secs(5));
+    assert_exit_code(status, 130, &second_term);
+
+    Ok(())
+}
+
 /// Real Redis/Valkey end-to-end test. Runs when `RAPIRA_TEST_REDIS_URL` is set (for example `redis://127.0.0.1:6379`).
+/// Set `RAPIRA_TEST_REDIS_ALLOW_FLUSHDB=1` to also exercise unprefixed `clear()` (`FLUSHDB ASYNC`) on DB 2.
 #[test]
 fn redis_kv_end_to_end_when_configured() -> anyhow::Result<()> {
     let Ok(base_url) = std::env::var("RAPIRA_TEST_REDIS_URL") else {
         return Ok(());
     };
-    let base_url = base_url.trim_end_matches('/');
+    let allow_flushdb = std::env::var("RAPIRA_TEST_REDIS_ALLOW_FLUSHDB").as_deref() == Ok("1");
+    let pid = std::process::id();
+    let mut toml = format!(
+        "[kv.s1]\ndriver = \"redis\"\nurl = \"{base_url}\"\ndb = 1\nprefix = \"rapira_test_{pid}_s1:\"\ntimeout_ms = 2000\n\
+         [kv.s2]\ndriver = \"redis\"\nurl = \"{base_url}\"\ndb = 1\nprefix = \"rapira_test_{pid}_s2:\"\ntimeout_ms = 2000\n"
+    );
+    if allow_flushdb {
+        toml.push_str(&format!(
+            "[kv.raw]\ndriver = \"redis\"\nurl = \"{base_url}\"\ndb = 2\ntimeout_ms = 2000\n"
+        ));
+    }
 
     let srv = Spawn::http(Mode::Worker, fixture("kv/redis_full.php"))
-        .toml(&format!(
-            "[kv.s1]\ndriver = \"redis\"\nurl = \"{base_url}/1\"\nprefix = \"rapira_test_s1:\"\ntimeout_ms = 2000\n\
-             [kv.s2]\ndriver = \"redis\"\nurl = \"{base_url}/1\"\nprefix = \"rapira_test_s2:\"\ntimeout_ms = 2000\n\
-             [kv.raw]\ndriver = \"redis\"\nurl = \"{base_url}/2\"\ntimeout_ms = 2000\n"
-        ))
+        .toml(&toml)
         .spawn();
 
     let StatusBody { status, body } = drain(submit(srv.addr, req("/"))?);
     assert_eq!(status, 200, "body: {body:?}");
     let json: Value = serde_json::from_str(&body).expect("parse json");
-    assert_eq!(json["names"], serde_json::json!(["s1", "s2", "raw"]));
+    let want_names = if allow_flushdb {
+        serde_json::json!(["s1", "s2", "raw"])
+    } else {
+        serde_json::json!(["s1", "s2"])
+    };
+    assert_eq!(json["names"], want_names);
     assert_eq!(
         json["overlap"],
         serde_json::json!(["v1", "v2", "", Value::Null])
     );
     assert_eq!(json["has"], serde_json::json!([true, false]));
-    assert_eq!(json["many_keys"], serde_json::json!(["b", 42, "a"]));
+    assert_eq!(json["many_keys"], serde_json::json!(["-", "b", 42, "a"]));
     assert_eq!(json["many_42_int"], true);
     assert_eq!(
         json["many_vals"],
-        serde_json::json!(["B", "forty-two", "A"])
+        serde_json::json!(["dash", "B", "forty-two", "A"])
     );
     assert_eq!(json["ttl_set_many"], "x");
     assert_eq!(json["ttl_expired"], Value::Null);
@@ -352,6 +527,8 @@ fn redis_kv_end_to_end_when_configured() -> anyhow::Result<()> {
     assert_eq!(json["after_del"], serde_json::json!([false, false, true]));
     assert_eq!(json["s1_cleared"], Value::Null);
     assert_eq!(json["s2_preserved"], "v2");
-    assert_eq!(json["raw_cleared"], Value::Null);
+    if allow_flushdb {
+        assert_eq!(json["raw_cleared"], Value::Null);
+    }
     Ok(())
 }

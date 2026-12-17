@@ -59,6 +59,13 @@ while (\Rapira\handle_request(static function () use ($store): bool {
         return true;
     }
 
+    if ($uri === '/unawaited-hang') {
+        // Leave an unawaited backend operation pending so server shutdown must drain it.
+        $store->get('drain-hang');
+        echo 'spawned';
+        return true;
+    }
+
     echo 'ok';
     return true;
 })) {
