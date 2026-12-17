@@ -94,13 +94,17 @@ C sources (`*.c`, `*.h` under `crates/`) follow `.clang-format`.
 | `rapira_bundle`          | `crates/bundle`                  | standalone app archive encoding, ELF/Mach-O trailer embedding, ad-hoc Mach-O code signing, content-addressed extraction and in-memory `/app` VFS |
 | `rapira_php_build`       | `crates/php_build`               | build helper: `php-config` discovery and the C compile of the method shells, for `rapira_sapi` and every plugin with a PHP surface                    |
 | `rapira_net`             | `crates/net`                     | listener binding and the async accept loop |
-| `rapira_sapi`            | `crates/sapi`                    | the embed SAPI, PHP engine, worker pools and their counters, intake, watchdog and dispatcher interfaces |
+| `rapira_sapi`            | `crates/sapi`                    | the embed SAPI, PHP engine, worker pools and their counters, intake, watchdog, dispatcher interfaces, client plugin hooks and `Rapira\Future` |
 | `rapira_config`          | `crates/config`                  | `[server]`, `[log]`, pool settings, listener addresses and config paths |
 | `rapira_http_middleware` | `crates/http_middleware`         | push-based `Middleware` and `BodyEncoder` traits; `MiddlewareChain`, `RequestCtx` and `ResponseHead` structs |
+| `rapira_kv_driver`       | `crates/kv_driver`               | KV storage driver contract (`KvDriver`, `KvStep`, `PreparedStorage`, `KvDriverFactory`) |
 | `rapira_observability`   | `crates/observability`           | Prometheus metrics and the `/livez` and `/readyz` probes on a separate thread |
 | `rapira_otel`            | `crates/otel`                    | OpenTelemetry tracing runtime, configuration, and PHP span normalization |
 | `rapira_http`            | `crates/plugins/http`            | the http plugin: HTTP/1.1, the `Rapira\Http` classes, the `[http]` table ([README](crates/plugins/http/README.md))                                    |
 | `rapira_grpc`            | `crates/plugins/grpc`            | the grpc plugin: gRPC, gRPC-Web and Connect, the `Rapira\Grpc` classes, the `[grpc]` table ([README](crates/plugins/grpc/README.md))                  |
+| `rapira_kv`              | `crates/plugins/kv`              | the kv client plugin: process-wide storage registry, the `Rapira\Kv` API and the `[kv.<name>]` tables |
+| `rapira_kv_memory`       | `crates/kv/memory`               | the `memory` KV driver implementing `rapira_kv_driver::KvDriver`; each built-in KV driver is one crate under `crates/kv` |
+| `rapira_kv_redis`        | `crates/kv/redis`                | the `redis` KV driver implementing `rapira_kv_driver::KvDriver` for Redis and Valkey (standalone, cluster, sentinel) |
 | `rapira_static_files`    | `crates/middleware/static_files` | the `static` http middleware implementing `rapira_http_middleware::Middleware`; each built-in http middleware is one crate under `crates/middleware` |
 | `rapira_compress`        | `crates/middleware/compress`     | the `compress` http middleware implementing `rapira_http_middleware::Middleware` for gzip and zstd responses |
 | `rapira_grpc_auth`       | `crates/interceptors/auth`       | the `auth` grpc interceptor; each built-in grpc interceptor is one crate under `crates/interceptors`                                                  |
@@ -109,20 +113,21 @@ C sources (`*.c`, `*.h` under `crates/`) follow `.clang-format`.
 ## Plugins
 
 - A dispatcher plugin owns a pool and turns each request into a work unit that PHP pulls with `receive()`: the http plugin makes a `Rapira\Http\Exchange`, the grpc plugin makes a `Rapira\Grpc\UnaryCall`.
-- A plugin without a pool, such as a KV client, has no support, and the contract lists its PHP acquisition path as open.
+- A client plugin has no pool and exposes host-managed resources to PHP workers through a namespaced `get_client()` function (for example `\Rapira\Kv\get_client()`). Async operations return `Rapira\Future` handles backed by `rapira_sapi::future` on the shared Tokio IO runtime.
 - A middleware implements `rapira_http_middleware::Middleware`. The http plugin runs its request hooks outer to inner and its response-head hooks inner to outer in config order. It never touches PHP.
 - An interceptor is a connect-rust `Interceptor` that the grpc plugin registers on its service in config order. It never touches PHP.
+- A KV driver implements `rapira_kv_driver::KvDriver` and `KvDriverFactory` under `crates/kv`. It never touches PHP. Register built-in drivers in `KV_DRIVERS` in `src/settings.rs`.
 
-A plugin is one crate under `crates/plugins` that implements `rapira_sapi::plugin::Plugin`. It owns its config table, its PHP stub, its C method shells, the Rust behind those methods, its work unit and its transport. The two plugin READMEs describe the crate layout.
+Each plugin is one crate under `crates/plugins`. A dispatcher plugin implements `rapira_sapi::plugin::Plugin` and owns its config table, its PHP stub, its C method shells, the Rust behind those methods, its work unit and its transport. A client plugin owns its config table, its PHP stub, its C method shells, the Rust host registry, optional `rshutdown` and `forget` request-cleanup hooks, and its startup and shutdown methods. The HTTP and gRPC plugin READMEs describe the dispatcher crate layout.
 
 To add a plugin:
 
 - Create its crate under `crates/plugins`.
 - In the root `Cargo.toml`, add the crate to the workspace `members`, to `[workspace.dependencies]` and to the `[dependencies]` of `rapira_core`.
 - In `src/settings.rs`, add its table to `FileConfig` and its settings to `Settings`.
-- In `settings` in `src/settings.rs`, call its `resolve`, and add its table to the check that refuses a file with no plugin table.
-- In `serve` in `src/server.rs`, build the plugin with its pool.
-- In `src/main.rs`, add its register function to `PLUGIN_REGISTERS`.
+- In `settings` in `src/settings.rs`, call its `resolve`. For a dispatcher plugin, add its table to the check that refuses a file with no dispatcher plugin table.
+- In `src/main.rs`, add a `PluginHooks` entry to `PLUGIN_HOOKS`. Use `PluginHooks::classes(...)` when the plugin registers classes only, or set `rshutdown` and `forget` when the plugin holds per-request PHP state or bailout scratch storage.
+- In `serve` in `src/server.rs`, start a dispatcher plugin with its pool, or start a client plugin on the shared IO runtime before pools spawn and shut it down after PHP workers stop and `RuntimeContext::drain_futures` finishes.
 
 ## Pull requests
 

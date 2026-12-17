@@ -191,8 +191,21 @@ pub(crate) enum IniConfig {
     Cli(crate::cli::CliIniConfig),
 }
 
+/// Plugin MINIT/RSHUTDOWN/forget hooks passed to `Engine::start`.
+pub type PluginHooks = crate::rapira_plugin_hooks;
+
+impl PluginHooks {
+    pub const fn classes(register_classes: unsafe extern "C" fn()) -> Self {
+        Self {
+            register_classes: Some(register_classes),
+            rshutdown: None,
+            forget: None,
+        }
+    }
+}
+
 pub(crate) struct EngineStartConfig {
-    pub(crate) register: &'static [unsafe extern "C" fn()],
+    pub(crate) plugins: &'static [PluginHooks],
     pub(crate) expected_threads: c_int,
     pub(crate) opcache_workers: usize,
     pub(crate) disable_timeouts: bool,
@@ -211,9 +224,9 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Starts TSRM and PHP for the workers of `pools`. MINIT calls the plugin register functions in order.
+    /// Starts TSRM and PHP for the workers of `pools`. MINIT calls each plugin's `register_classes` hook in order.
     pub fn start<'a>(
-        register: &'static [unsafe extern "C" fn()],
+        plugins: &'static [PluginHooks],
         pools: impl IntoIterator<Item = &'a PoolSettings>,
         php_ini: PhpIni,
     ) -> anyhow::Result<Self> {
@@ -233,7 +246,7 @@ impl Engine {
             tracing::warn!(target: "rapira", "PHP has no per-thread execution timers; using max_execution_time=0 and max_input_time=-1 for {workers} workers");
         }
         Self::start_inner(EngineStartConfig {
-            register,
+            plugins,
             expected_threads,
             opcache_workers: workers,
             disable_timeouts,
@@ -312,14 +325,14 @@ impl Engine {
             INI_ENTRIES.get_or_init(|| c_entries).as_ptr()
         };
 
-        // SAFETY: only this thread starts PHP. The register functions stay valid for the life of the process.
+        // SAFETY: only this thread starts PHP. The plugin hooks stay valid for the life of the process.
         let started = unsafe {
-            rapira_plugin_registers = if cfg.register.is_empty() {
+            rapira_plugins = if cfg.plugins.is_empty() {
                 std::ptr::null()
             } else {
-                cfg.register.as_ptr().cast()
+                cfg.plugins.as_ptr()
             };
-            rapira_plugin_register_count = cfg.register.len();
+            rapira_plugin_count = cfg.plugins.len();
             ensure!(
                 rapira_process_init(cfg.expected_threads, cfg.disable_timeouts),
                 "PHP thread startup failed"

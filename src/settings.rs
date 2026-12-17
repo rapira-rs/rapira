@@ -3,12 +3,19 @@ use rapira_config::{LogSettings, ServerSection, ServerSettings, resolve_log, res
 use serde::Deserialize;
 use std::path::Path;
 
+/// Bundled KV drivers registered with `[kv]`.
+const KV_DRIVERS: &[&dyn rapira_kv_driver::KvDriverFactory] = &[
+    &rapira_kv_memory::MemoryDriverFactory,
+    &rapira_kv_redis::RedisDriverFactory,
+];
+
 /// The shape of `rapira.toml`: one table per plugin and the shared tables.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FileConfig {
     pub(crate) http: Option<rapira_http::config::Section>,
     pub(crate) grpc: Option<rapira_grpc::config::Section>,
+    pub(crate) kv: Option<rapira_kv::config::Section>,
     pub(crate) observability: Option<rapira_observability::config::Section>,
     pub(crate) otel: Option<rapira_otel::config::Section>,
     #[serde(default)]
@@ -27,6 +34,7 @@ impl FileConfig {
 pub struct Settings {
     pub http: Option<rapira_http::config::Settings>,
     pub grpc: Option<rapira_grpc::config::Settings>,
+    pub kv: Option<rapira_kv::config::Settings>,
     pub observability: Option<rapira_observability::config::Settings>,
     pub otel: Option<rapira_otel::config::Settings>,
     pub server: ServerSettings,
@@ -60,6 +68,10 @@ pub(crate) fn settings(file: FileConfig, dir: &Path) -> anyhow::Result<Settings>
         .grpc
         .map(|section| rapira_grpc::config::resolve(section, dir))
         .transpose()?;
+    let kv = file
+        .kv
+        .map(|section| rapira_kv::config::resolve(section, dir, KV_DRIVERS))
+        .transpose()?;
     let observability = file
         .observability
         .map(|section| rapira_observability::config::resolve(section, dir))
@@ -71,6 +83,7 @@ pub(crate) fn settings(file: FileConfig, dir: &Path) -> anyhow::Result<Settings>
     Ok(Settings {
         http,
         grpc,
+        kv,
         observability,
         otel,
         server,
@@ -196,6 +209,10 @@ mod tests {
             Case {
                 name: "otel table only",
                 toml: "[otel]\n",
+            },
+            Case {
+                name: "kv table only",
+                toml: "[kv.cache]\ndriver = \"memory\"\n",
             },
         ];
         for case in cases {

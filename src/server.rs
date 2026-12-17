@@ -39,6 +39,7 @@ struct Supervisor {
     plugins_done: bool,
     obs_done: bool,
     workers_done: bool,
+    force_exit_on_signal: bool,
 }
 
 impl Supervisor {
@@ -50,6 +51,7 @@ impl Supervisor {
             plugins_done: false,
             obs_done: !has_observability,
             workers_done: false,
+            force_exit_on_signal: false,
         }
     }
 
@@ -131,6 +133,10 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         signals
             .start(move |sig| {
                 let mut state = wake.0.lock().unwrap();
+                if state.force_exit_on_signal && matches!(sig, libc::SIGTERM | libc::SIGINT) {
+                    drop(state);
+                    rapira_sapi::exit::exit(130);
+                }
                 state.signals.push_back(sig);
                 wake.1.notify_one();
             })
@@ -152,7 +158,7 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     );
     STARTING.store(std::process::id(), Ordering::Relaxed);
     let engine = rapira_sapi::Engine::start(
-        crate::PLUGIN_REGISTERS,
+        crate::PLUGIN_HOOKS,
         plugins.iter().map(|(_, pool)| pool),
         php_ini,
     );
@@ -161,8 +167,13 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     if let Some(pidfile) = &pidfile {
         pidfile.publish().context("writing pidfile")?;
     }
+    let needs_io = has_grpc
+        || settings
+            .kv
+            .as_ref()
+            .is_some_and(rapira_kv::config::Settings::needs_io_runtime);
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    if has_grpc {
+    if needs_io {
         runtime.thread_name("rapira-io");
     } else {
         // HTTP runs connections on its own threads. One thread can run the listener and timers.
@@ -184,8 +195,14 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         engine.set_otel_sink(otel.sink());
     }
     let (stop, _) = watch::channel(false);
-    #[cfg(feature = "temporal")]
     engine.init_runtime_context(rt.handle().clone(), stop.subscribe());
+    let kv = or_exit(
+        settings
+            .kv
+            .map(|cfg| rapira_kv::KvHost::start(cfg, rt.handle(), stop.subscribe()))
+            .transpose()
+            .context("starting KV plugin"),
+    );
     let grace = settings.server.drain_grace();
     let mut services = Vec::new();
     for (plugin, cfg) in plugins {
@@ -291,11 +308,37 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
             Action::ForceExit(code) => rapira_sapi::exit::exit(code),
         }
     };
+    {
+        let mut state = wake.0.lock().unwrap();
+        if state
+            .signals
+            .iter()
+            .any(|&sig| matches!(sig, libc::SIGTERM | libc::SIGINT))
+        {
+            drop(state);
+            rapira_sapi::exit::exit(130);
+        }
+        state.force_exit_on_signal = true;
+    }
     if let Some(thread) = obs {
         thread.join().expect("observability caught its panic");
     }
     drop(engine);
     let deadline = deadline.expect("the server set a deadline when it started the drain");
+    if let Some(ctx) = rapira_sapi::runtime_context() {
+        let unfinished =
+            rt.block_on(ctx.drain_futures(deadline.saturating_duration_since(Instant::now())));
+        if unfinished > 0 {
+            tracing::warn!(
+                target: "rapira",
+                unfinished,
+                "stop deadline reached with unfinished background futures"
+            );
+        }
+    }
+    if let Some(kv) = kv {
+        rt.block_on(kv.shutdown(deadline.saturating_duration_since(Instant::now())));
+    }
     if let Some(otel) = otel {
         otel.shutdown(deadline.saturating_duration_since(Instant::now()));
     }

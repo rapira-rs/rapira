@@ -16,7 +16,7 @@ namespace Rapira\Exception {
     {
     }
 
-    /** The wait elapsed. Never means the dispatcher is closed. */
+    /** The wait elapsed. Never means the source is closed. */
     class TimeoutException extends \RuntimeException implements RapiraThrowable
     {
     }
@@ -38,6 +38,11 @@ namespace Rapira\Exception {
 
     /** The unit was already finalized by this worker. */
     class AlreadyFinalizedError extends \Error implements RapiraThrowable
+    {
+    }
+
+    /** A client plugin's get_client() was called while the host does not run that plugin. */
+    class NoClientError extends \Error implements RapiraThrowable
     {
     }
 }

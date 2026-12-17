@@ -16,6 +16,7 @@ zend_class_entry *rapira_ce_work_discarded_exception;
 zend_class_entry *rapira_ce_no_dispatcher_error;
 zend_class_entry *rapira_ce_not_in_worker_mode_error;
 zend_class_entry *rapira_ce_already_finalized_error;
+zend_class_entry *rapira_ce_no_client_error;
 
 zend_class_entry *rapira_ce_inet_address;
 zend_class_entry *rapira_ce_unix_address;
@@ -37,8 +38,8 @@ static void rapira_unit_free(zend_object *std) {
     zend_object_std_dtor(std);
 }
 
-void (*const *rapira_plugin_registers)(void);
-size_t rapira_plugin_register_count;
+const rapira_plugin_hooks *rapira_plugins;
+size_t rapira_plugin_count;
 
 // create_object for a class whose default_object_handlers set .offset. The C
 // prefix is before std, and zend_object_alloc zeroes it
@@ -137,12 +138,18 @@ void rapira_register_classes(void) {
     rapira_ce_already_finalized_error =
         register_class_Rapira_Exception_AlreadyFinalizedError(
             zend_ce_error, rapira_ce_throwable);
+    rapira_ce_no_client_error = register_class_Rapira_Exception_NoClientError(
+        zend_ce_error, rapira_ce_throwable);
 
     rapira_ce_log_level = register_class_Rapira_LogLevel();
     rapira_ce_mode = register_class_Rapira_Mode();
     rapira_ce_work = register_class_Rapira_Work();
     rapira_ce_dispatcher_info = register_class_Rapira_DispatcherInfo();
     rapira_ce_dispatcher = register_class_Rapira_Dispatcher();
+    rapira_ce_future = register_class_Rapira_Future();
+    rapira_ce_internal_future =
+        register_class_Rapira_Internal_Future(rapira_ce_future);
+    rapira_register_future_classes();
 
     rapira_ce_inet_address = register_class_Rapira_InetAddress();
     rapira_ce_unix_address = register_class_Rapira_UnixAddress();
@@ -186,8 +193,10 @@ PHP_MINIT_FUNCTION(rapira) {
 #endif
     rapira_lock_timeouts();
     rapira_register_classes();
-    for (size_t i = 0; i < rapira_plugin_register_count; i++) {
-        rapira_plugin_registers[i]();
+    for (size_t i = 0; i < rapira_plugin_count; i++) {
+        if (rapira_plugins[i].register_classes != NULL) {
+            rapira_plugins[i].register_classes();
+        }
     }
     return SUCCESS;
 }
@@ -258,6 +267,11 @@ PHP_RSHUTDOWN_FUNCTION(rapira) {
         rapira_rs_finish_response(false);
     }
     rapira_dispatcher_release();
+    for (size_t i = 0; i < rapira_plugin_count; i++) {
+        if (rapira_plugins[i].rshutdown != NULL) {
+            rapira_plugins[i].rshutdown();
+        }
+    }
     if (CG(unclean_shutdown)) {
         rapira_reclaim_leaked_fibers();
     }

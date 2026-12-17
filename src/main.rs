@@ -14,12 +14,17 @@ mod signals;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// The class registration functions of the linked server plugins. MINIT calls them in this order in `rapira serve`.
-pub(crate) const PLUGIN_REGISTERS: &[unsafe extern "C" fn()] = &[
-    rapira_http::rapira_http_register_classes,
-    rapira_grpc::rapira_grpc_register_classes,
+/// The lifecycle hooks of the linked server plugins. MINIT, RSHUTDOWN, and request teardown call them in this order in `rapira serve`.
+pub(crate) const PLUGIN_HOOKS: &[rapira_sapi::PluginHooks] = &[
+    rapira_sapi::PluginHooks::classes(rapira_http::rapira_http_register_classes),
+    rapira_sapi::PluginHooks::classes(rapira_grpc::rapira_grpc_register_classes),
+    rapira_sapi::PluginHooks {
+        register_classes: Some(rapira_kv::rapira_kv_register_classes),
+        rshutdown: Some(rapira_kv::rapira_kv_rshutdown),
+        forget: Some(rapira_kv::rapira_kv_forget),
+    },
     #[cfg(feature = "temporal")]
-    rapira_temporal::rapira_temporal_register_classes,
+    rapira_sapi::PluginHooks::classes(rapira_temporal::rapira_temporal_register_classes),
 ];
 
 #[derive(Parser)]

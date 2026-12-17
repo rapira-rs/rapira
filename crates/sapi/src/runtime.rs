@@ -1,8 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use crate::engine::{Engine, Workers};
 use crate::env::PoolEnv;
+use crate::future::InFlight;
 
 static CLI_MODE: AtomicBool = AtomicBool::new(false);
 static RUNTIME_CTX: OnceLock<RuntimeContext> = OnceLock::new();
@@ -22,6 +24,7 @@ pub struct RuntimeContext {
     io: tokio::runtime::Handle,
     default_env: Arc<PoolEnv>,
     shutdown: tokio::sync::watch::Receiver<bool>,
+    in_flight: Arc<InFlight>,
 }
 
 impl RuntimeContext {
@@ -31,6 +34,16 @@ impl RuntimeContext {
 
     pub fn shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
         self.shutdown.clone()
+    }
+
+    /// Waits for all in-flight spawned client futures to finish within `timeout`.
+    /// Returns the number of futures still unfinished when `timeout` elapsed.
+    pub async fn drain_futures(&self, timeout: Duration) -> usize {
+        self.in_flight.wait_idle(timeout).await
+    }
+
+    pub(crate) fn in_flight(&self) -> &Arc<InFlight> {
+        &self.in_flight
     }
 
     pub(crate) fn default_env(&self) -> &Arc<PoolEnv> {
@@ -54,6 +67,7 @@ impl Engine {
             io,
             default_env: Arc::new(PoolEnv::new(&std::collections::BTreeMap::new())),
             shutdown,
+            in_flight: Arc::new(InFlight::default()),
         });
     }
 }

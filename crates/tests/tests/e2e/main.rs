@@ -23,6 +23,7 @@ mod harness;
 mod http_values;
 mod imap_tests;
 mod ini;
+mod kv;
 mod lifecycle;
 mod listeners;
 mod logging;

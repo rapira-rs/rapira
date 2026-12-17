@@ -1,5 +1,5 @@
-/* This is a generated file, edit the .stub.php file instead.
- * Stub hash: e42af5aaf5acd25345acdd874b96d61e64a35319 */
+/* This is a generated file, edit rapira_exception.stub.php instead.
+ * Stub hash: 78773f32d98c70ef4f07b66b5eab7647c67e45d9 */
 
 static zend_class_entry *register_class_Rapira_Exception_RapiraThrowable(zend_class_entry *class_entry_Throwable)
 {
@@ -72,6 +72,17 @@ static zend_class_entry *register_class_Rapira_Exception_AlreadyFinalizedError(z
 	zend_class_entry ce, *class_entry;
 
 	INIT_NS_CLASS_ENTRY(ce, "Rapira\\Exception", "AlreadyFinalizedError", NULL);
+	class_entry = zend_register_internal_class_with_flags(&ce, class_entry_Error, 0);
+	zend_class_implements(class_entry, 1, class_entry_Rapira_Exception_RapiraThrowable);
+
+	return class_entry;
+}
+
+static zend_class_entry *register_class_Rapira_Exception_NoClientError(zend_class_entry *class_entry_Error, zend_class_entry *class_entry_Rapira_Exception_RapiraThrowable)
+{
+	zend_class_entry ce, *class_entry;
+
+	INIT_NS_CLASS_ENTRY(ce, "Rapira\\Exception", "NoClientError", NULL);
 	class_entry = zend_register_internal_class_with_flags(&ce, class_entry_Error, 0);
 	zend_class_implements(class_entry, 1, class_entry_Rapira_Exception_RapiraThrowable);
 
