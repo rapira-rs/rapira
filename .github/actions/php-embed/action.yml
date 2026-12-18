@@ -61,11 +61,7 @@ runs:
               cd "$dir"
               curl -fsSL --retry 3 "$URL" -o php.tar.gz
               if [ "$VERSION" != master ]; then
-                  if [ "$RUNNER_OS" = macOS ]; then
-                      echo "$SHA256  php.tar.gz" | shasum -a 256 -c -
-                  else
-                      echo "$SHA256  php.tar.gz" | sha256sum -c -
-                  fi
+                  echo "$SHA256  php.tar.gz" | shasum -a 256 -c -
               fi
               tar -xzf php.tar.gz --strip-components=1
               rm -f php.tar.gz
