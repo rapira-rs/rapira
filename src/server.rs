@@ -10,7 +10,7 @@ use rapira_sapi::plugin::Plugin;
 use rapira_sapi::pool::Pool;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tracing::{error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::pidfile::PidFile;
 use crate::settings::Settings;
@@ -98,10 +98,58 @@ impl Supervisor {
 
 type Wake = Arc<(Mutex<Supervisor>, Condvar)>;
 
+/// Caps automatic soft RLIMIT_NOFILE raises so child close loops do not stall when rlim_max is huge.
+const NOFILE_CAP: libc::rlim_t = 524_288;
+
+const _: () = assert!(NOFILE_CAP < libc::RLIM_INFINITY);
+
+fn target_nofile_limit(limit: libc::rlimit) -> Option<libc::rlim_t> {
+    let ceiling = limit.rlim_max.min(NOFILE_CAP);
+    (limit.rlim_cur < ceiling).then_some(ceiling)
+}
+
+/// Raises soft RLIMIT_NOFILE toward the hard limit so client sockets and PHP workers share enough descriptors.
+/// https://man7.org/linux/man-pages/man2/getrlimit.2.html
+fn raise_nofile_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid writable `libc::rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        let err = std::io::Error::last_os_error();
+        warn!(target: "rapira", "failed to read RLIMIT_NOFILE: {err}");
+        return;
+    }
+    let Some(target) = target_nofile_limit(limit) else {
+        return;
+    };
+    let next = libc::rlimit {
+        rlim_cur: target,
+        rlim_max: limit.rlim_max,
+    };
+    // SAFETY: `next` is a valid `libc::rlimit` with `rlim_cur <= rlim_max`.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const next) } == 0 {
+        debug!(
+            target: "rapira",
+            "raised RLIMIT_NOFILE from {} to {target}",
+            limit.rlim_cur
+        );
+    } else {
+        let err = std::io::Error::last_os_error();
+        warn!(
+            target: "rapira",
+            "failed to raise RLIMIT_NOFILE from {} to {target}: {err}",
+            limit.rlim_cur
+        );
+    }
+}
+
 pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     // Block server and timer signals before spawning any threads so every child thread inherits the mask.
     let signals = Signals::block()?;
     rapira_sapi::block_timer_signal()?;
+    raise_nofile_limit();
     info!(target: "rapira", "rapira_core v{} starting", env!("CARGO_PKG_VERSION"));
 
     let pidfile = settings
@@ -572,6 +620,69 @@ mod tests {
                 "{}",
                 case.name
             );
+        }
+    }
+
+    #[test]
+    fn target_nofile_limit_raises_soft_limit_without_exceeding_hard_or_cap() {
+        struct Case {
+            name: &'static str,
+            cur: libc::rlim_t,
+            max: libc::rlim_t,
+            want: Option<libc::rlim_t>,
+        }
+
+        let cases = [
+            Case {
+                name: "raises soft limit to hard limit when hard is below cap",
+                cur: 1_024,
+                max: 65_536,
+                want: Some(65_536),
+            },
+            Case {
+                name: "clamps raise to cap when hard limit is huge",
+                cur: 1_024,
+                max: 1_073_741_816,
+                want: Some(NOFILE_CAP),
+            },
+            Case {
+                name: "raises to cap when hard limit is unlimited",
+                cur: 256,
+                max: libc::RLIM_INFINITY,
+                want: Some(NOFILE_CAP),
+            },
+            Case {
+                name: "does nothing when soft already equals hard",
+                cur: 1_024,
+                max: 1_024,
+                want: None,
+            },
+            Case {
+                name: "never lowers a soft limit already above cap",
+                cur: 1_048_576,
+                max: 1_048_576,
+                want: None,
+            },
+            Case {
+                name: "never lowers a soft limit between cap and hard",
+                cur: 600_000,
+                max: 1_048_576,
+                want: None,
+            },
+            Case {
+                name: "does nothing when soft limit is unlimited",
+                cur: libc::RLIM_INFINITY,
+                max: libc::RLIM_INFINITY,
+                want: None,
+            },
+        ];
+
+        for case in cases {
+            let limit = libc::rlimit {
+                rlim_cur: case.cur,
+                rlim_max: case.max,
+            };
+            assert_eq!(target_nofile_limit(limit), case.want, "{}", case.name);
         }
     }
 }

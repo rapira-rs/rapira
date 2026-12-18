@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::io::Interest;
@@ -56,6 +56,12 @@ enum RawSocket {
 /// Caps one raw accept burst so the accept loop yields to check `stop` under continuous connection churn.
 const ACCEPT_BATCH_LIMIT: usize = 64;
 
+/// Retries recoverable accept failures after this delay.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Logs sustained EMFILE or ENFILE accept failures at most once per interval.
+const FD_LIMIT_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
 impl PreparedListener {
     /// Accepts nonblocking connections until `stop` is true or its sender closes.
     pub async fn run(self, mut stop: watch::Receiver<bool>, serve: &impl Serve) -> Result<()> {
@@ -88,6 +94,7 @@ impl PreparedListener {
                 }
                 .with_context(|| format!("registering listener on {addr}"))?;
 
+                let mut last_fd_limit_log = None;
                 loop {
                     let step = match &socket {
                         RawSocket::Tcp(l) => {
@@ -108,19 +115,28 @@ impl PreparedListener {
                             .await
                         }
                     };
-                    match step {
-                        Ok(()) => {}
-                        Err(e) if is_fatal_accept(&e) => {
+                    let Err(e) = step else {
+                        last_fd_limit_log = None;
+                        continue;
+                    };
+                    match classify_accept_error(&e) {
+                        AcceptError::Fatal => {
                             return Err(e).with_context(|| format!("listener failed on {addr}"));
                         }
-                        Err(e) if is_skipped_accept(&e) => {
+                        AcceptError::Skipped => {
                             tracing::debug!(target: "net", "accept skipped on {addr}: {e}");
+                            continue;
                         }
-                        Err(e) => {
+                        AcceptError::FdLimit => {
+                            if should_log_fd_limit(&mut last_fd_limit_log, Instant::now()) {
+                                tracing::error!(target: "net", "accept failed on {addr}: {e}");
+                            }
+                        }
+                        AcceptError::Transient => {
                             tracing::warn!(target: "net", "accept failed on {addr}: {e}");
-                            tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     }
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
                 }
             };
             tokio::select! {
@@ -144,7 +160,7 @@ where
     for _ in 0..ACCEPT_BATCH_LIMIT {
         match guard.try_io(|inner| accept_one(inner.get_ref())) {
             Ok(Ok(())) => {}
-            Ok(Err(e)) if is_skipped_accept(&e) => {
+            Ok(Err(e)) if classify_accept_error(&e) == AcceptError::Skipped => {
                 // Readiness stays set on non-WouldBlock errors; yield so `select!` can observe `stop`.
                 drop(guard);
                 tokio::task::yield_now().await;
@@ -219,21 +235,38 @@ fn accept_unix(
     Ok((stream, path))
 }
 
-// Linux accept() also reports network errors from individual connections. https://man7.org/linux/man-pages/man2/accept.2.html
-fn is_fatal_accept(e: &std::io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK)
-    )
+fn should_log_fd_limit(last_logged: &mut Option<Instant>, now: Instant) -> bool {
+    if last_logged.is_some_and(|prev| now.saturating_duration_since(prev) < FD_LIMIT_LOG_INTERVAL) {
+        return false;
+    }
+    *last_logged = Some(now);
+    true
 }
 
-fn is_skipped_accept(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::ConnectionAborted
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::Interrupted
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptError {
+    Fatal,
+    Skipped,
+    FdLimit,
+    Transient,
+}
+
+// Linux accept() also reports network errors from individual connections. https://man7.org/linux/man-pages/man2/accept.2.html
+fn classify_accept_error(e: &std::io::Error) -> AcceptError {
+    match e.raw_os_error() {
+        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK) => AcceptError::Fatal,
+        Some(libc::EMFILE | libc::ENFILE) => AcceptError::FdLimit,
+        _ if matches!(
+            e.kind(),
+            std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::Interrupted
+        ) =>
+        {
+            AcceptError::Skipped
+        }
+        _ => AcceptError::Transient,
+    }
 }
 
 #[cfg(test)]
@@ -243,50 +276,126 @@ mod tests {
     struct Case {
         name: &'static str,
         error: std::io::Error,
-        fatal: bool,
-        skipped: bool,
+        want: AcceptError,
     }
 
-    /// Only an error that proves the listener is unusable ends the accept loop.
+    /// Only an error that proves the listener is unusable ends the accept loop, and FD limits log at error level.
     #[test]
-    fn accept_errors_end_the_loop_only_when_the_listener_is_gone() {
+    fn accept_errors_are_classified_for_loop_control() {
         let cases = [
             Case {
                 name: "EBADF proves the listener descriptor is gone",
                 error: std::io::Error::from_raw_os_error(libc::EBADF),
-                fatal: true,
-                skipped: false,
+                want: AcceptError::Fatal,
             },
             Case {
                 name: "EINVAL means the socket is not listening",
                 error: std::io::Error::from_raw_os_error(libc::EINVAL),
-                fatal: true,
-                skipped: false,
+                want: AcceptError::Fatal,
             },
             Case {
                 name: "ENOTSOCK means the descriptor is not a socket",
                 error: std::io::Error::from_raw_os_error(libc::ENOTSOCK),
-                fatal: true,
-                skipped: false,
+                want: AcceptError::Fatal,
             },
             Case {
-                name: "EMFILE is the file descriptor limit of the process",
+                name: "EMFILE is the open file limit of the process",
                 error: std::io::Error::from_raw_os_error(libc::EMFILE),
-                fatal: false,
-                skipped: false,
+                want: AcceptError::FdLimit,
+            },
+            Case {
+                name: "ENFILE is the open file limit of the system",
+                error: std::io::Error::from_raw_os_error(libc::ENFILE),
+                want: AcceptError::FdLimit,
             },
             Case {
                 name: "ECONNABORTED concerns one connection",
                 error: std::io::Error::from_raw_os_error(libc::ECONNABORTED),
-                fatal: false,
-                skipped: true,
+                want: AcceptError::Skipped,
+            },
+            Case {
+                name: "ECONNRESET concerns one connection",
+                error: std::io::Error::from_raw_os_error(libc::ECONNRESET),
+                want: AcceptError::Skipped,
+            },
+            Case {
+                name: "EINTR retries without sleeping",
+                error: std::io::Error::from_raw_os_error(libc::EINTR),
+                want: AcceptError::Skipped,
+            },
+            Case {
+                name: "ENOMEM is a transient error that warns and backs off",
+                error: std::io::Error::from_raw_os_error(libc::ENOMEM),
+                want: AcceptError::Transient,
             },
         ];
         for case in cases {
-            assert_eq!(is_fatal_accept(&case.error), case.fatal, "{}", case.name);
             assert_eq!(
-                is_skipped_accept(&case.error),
-                case.skipped,
+                classify_accept_error(&case.error),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn fd_limit_error_logs_are_rate_limited_until_interval_or_reset() {
+        struct Case {
+            name: &'static str,
+            offset: Duration,
+            reset: bool,
+            want: bool,
+        }
+
+        let start = Instant::now();
+        let cases = [
+            Case {
+                name: "first hit logs immediately",
+                offset: Duration::ZERO,
+                reset: false,
+                want: true,
+            },
+            Case {
+                name: "hit after one backoff is suppressed",
+                offset: Duration::from_millis(100),
+                reset: false,
+                want: false,
+            },
+            Case {
+                name: "hit just before the interval is suppressed",
+                offset: Duration::from_millis(4_999),
+                reset: false,
+                want: false,
+            },
+            Case {
+                name: "hit at the interval logs again",
+                offset: Duration::from_secs(5),
+                reset: false,
+                want: true,
+            },
+            Case {
+                name: "hit right after the second log is suppressed",
+                offset: Duration::from_millis(5_100),
+                reset: false,
+                want: false,
+            },
+            Case {
+                name: "hit after a clean accept logs immediately",
+                offset: Duration::from_millis(5_200),
+                reset: true,
+                want: true,
+            },
+        ];
+
+        let mut last_logged = None;
+        for case in cases {
+            if case.reset {
+                last_logged = None;
+            }
+            assert_eq!(
+                should_log_fd_limit(&mut last_logged, start + case.offset),
+                case.want,
                 "{}",
                 case.name
             );
@@ -342,7 +451,11 @@ mod tests {
                             Err(std::io::Error::from_raw_os_error(case.errno))
                         })
                         .await;
-                        assert!(step.is_err_and(|e| is_skipped_accept(&e)), "{}", case.name);
+                        assert!(
+                            step.is_err_and(|e| classify_accept_error(&e) == AcceptError::Skipped),
+                            "{}",
+                            case.name
+                        );
                         if calls >= 10 {
                             return "starved";
                         }
