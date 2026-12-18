@@ -839,20 +839,46 @@ fn error_get_last_cleared_between_worker_requests() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// First-call rapira_request_teardown() recycles when a bailout or E_UNWIND fatal error occurs while flushing the boot session.
 #[test]
 fn first_call_teardown_bailout_recycles_instead_of_serving_on_corrupt_state() -> anyhow::Result<()>
 {
-    // The fixture keeps its cycle counter and sentinel in sys_get_temp_dir(), which is TMPDIR, an empty dir for each run.
-    let tmp = scratch_dir();
-    let srv = Spawn::http(Mode::Worker, fixture("basic_tests/h2-boot-bail-worker.php"))
-        .env("TMPDIR", tmp.to_str().expect("utf-8 scratch dir"))
-        .spawn();
-    let body = drain(submit(srv.addr, req("/"))?).body;
-    assert_eq!(
-        body, "2",
-        "first-call teardown bailout must recycle + re-bootstrap, not serve in cycle 1 (got {body:?})"
-    );
-    slot_line(&srv, "state=idle handled=1 errors=0 recycles=1 ");
+    struct Case {
+        name: &'static str,
+        mode: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "zend_bailout (E_USER_ERROR)",
+            mode: "bailout",
+        },
+        Case {
+            name: "E_UNWIND (zend_test_error_unwind)",
+            mode: "unwind",
+        },
+    ];
+    for case in cases {
+        // The fixture keeps its cycle counter in sys_get_temp_dir(), which is TMPDIR, an empty dir for each run.
+        let tmp = scratch_dir();
+        let srv = Spawn::http(Mode::Worker, fixture("basic_tests/h2-boot-bail-worker.php"))
+            .env("TMPDIR", tmp.to_str().expect("utf-8 scratch dir"))
+            .env("RAPIRA_BOOT_FATAL", case.mode)
+            .spawn();
+        let resp = drain(submit(srv.addr, req("/"))?);
+        if resp.status == 200 && resp.body == "skip" {
+            continue;
+        }
+        assert_eq!(
+            resp,
+            StatusBody {
+                status: 200,
+                body: "2".to_owned(),
+            },
+            "{}: first-call teardown fatal must recycle and run bootstrap again",
+            case.name
+        );
+        slot_line(&srv, "state=idle handled=1 errors=0 recycles=1 ");
+    }
     Ok(())
 }
 
@@ -1102,5 +1128,159 @@ fn classic_finish_request() -> anyhow::Result<()> {
     );
     let ran = server_log::app_contexts(&srv.log_file(), "post-finish-ran").len();
     assert_eq!(ran, 1, "the script must keep running after the early flush");
+    Ok(())
+}
+
+/// E_UNWIND fatal errors (PHP 8.7 and later, php/php-src#26200) throw UnwindExit and set CG(unclean_shutdown) without calling zend_bailout(). Worker handler and teardown recycle and clear gc_protect.
+#[test]
+fn worker_recycles_on_unwind_fatal_errors() -> anyhow::Result<()> {
+    struct Case {
+        name: &'static str,
+        mode: &'static str,
+        want_status: u16,
+        want_body: &'static str,
+        want_truncated: bool,
+    }
+    let cases = [
+        Case {
+            name: "E_UNWIND in handler",
+            mode: "handler",
+            want_status: 500,
+            want_body: "",
+            want_truncated: false,
+        },
+        Case {
+            name: "E_UNWIND in shutdown function",
+            mode: "shutdown",
+            want_status: 200,
+            want_body: "part",
+            want_truncated: true,
+        },
+        Case {
+            name: "E_UNWIND in teardown ob_start (buffered)",
+            mode: "teardown-ob",
+            want_status: 500,
+            want_body: "",
+            want_truncated: false,
+        },
+        Case {
+            name: "E_UNWIND in teardown ob_start (streamed)",
+            mode: "teardown-ob-streamed",
+            want_status: 200,
+            want_body: "part",
+            want_truncated: true,
+        },
+        Case {
+            name: "E_UNWIND in teardown header_register_callback",
+            mode: "teardown-header",
+            want_status: 500,
+            want_body: "",
+            want_truncated: false,
+        },
+        Case {
+            name: "E_UNWIND in teardown session save handler",
+            mode: "teardown-session",
+            want_status: 200,
+            want_body: "seeded",
+            want_truncated: true,
+        },
+        Case {
+            name: "E_UNWIND in teardown late destructor",
+            mode: "teardown-late-dtor",
+            want_status: 200,
+            want_body: "ok",
+            want_truncated: false,
+        },
+    ];
+
+    for case in cases {
+        let srv = Spawn::http(Mode::Worker, fixture("basic_tests/unwind-worker.php")).spawn();
+        let baseline = drain(submit(srv.addr, req("/"))?);
+        if baseline.status == 200 && baseline.body == "skip" {
+            return Ok(());
+        }
+        assert_eq!(
+            baseline,
+            StatusBody {
+                status: 200,
+                body: "ok counter=1 gc=0".to_owned(),
+            },
+            "{}",
+            case.name
+        );
+
+        let resp = drain_resp(submit(srv.addr, req(&format!("/?mode={}", case.mode)))?);
+        assert_eq!(
+            resp.status(),
+            case.want_status,
+            "{}: status (body {:?})",
+            case.name,
+            resp.body_string()
+        );
+        assert_eq!(resp.body_string(), case.want_body, "{}: body", case.name);
+        assert!(resp.ended, "{}: response must end", case.name);
+        assert_eq!(
+            resp.truncated, case.want_truncated,
+            "{}: truncated",
+            case.name
+        );
+
+        let next = drain(submit(srv.addr, req("/"))?);
+        assert_eq!(
+            next,
+            StatusBody {
+                status: 200,
+                body: "ok counter=1 gc=0".to_owned(),
+            },
+            "{}: worker must recycle and clear gc_protect",
+            case.name
+        );
+        slot_line(&srv, "state=idle handled=3 errors=1 recycles=1 ");
+    }
+    Ok(())
+}
+
+/// An E_UNWIND fatal error during rapira_request_activate() stops activation, skips the handler and output_handler flush, returns 500, and recycles the worker.
+#[test]
+fn worker_recycles_on_activate_unwind_fatal_error() -> anyhow::Result<()> {
+    let srv = Spawn::http(Mode::Worker, fixture("basic_tests/unwind-worker.php"))
+        .php_ini("display_errors = 1\noutput_handler = ob_activate_probe\n")
+        .spawn();
+    let armed = drain(submit(srv.addr, req("/?mode=arm-activate"))?);
+    if armed.status == 200 && armed.body == "OB:skip" {
+        return Ok(());
+    }
+    assert_eq!(armed.status, 200);
+    assert_eq!(armed.body, "OB:armed");
+
+    // Request 2 deletes $_SESSION in rapira_request_activate(), raising an E_UNWIND fatal error.
+    let failed = drain_resp(submit(srv.addr, req("/"))?);
+    assert_eq!(
+        failed.status(),
+        500,
+        "activate E_UNWIND must seal 500 (body {:?})",
+        failed.body_string()
+    );
+    assert!(
+        failed.body_string().is_empty(),
+        "activate E_UNWIND must not flush output_handler (got {:?})",
+        failed.body_string()
+    );
+    assert!(failed.ended, "activate E_UNWIND response must end");
+    assert!(
+        !failed.truncated,
+        "activate E_UNWIND 500 response must not be truncated"
+    );
+
+    let next = drain(submit(srv.addr, req("/"))?);
+    assert_eq!(
+        next,
+        StatusBody {
+            status: 200,
+            body: "OB:ok counter=1 gc=0".to_owned(),
+        },
+        "worker must recycle after activate E_UNWIND"
+    );
+    slot_line(&srv, "state=idle handled=3 errors=1 recycles=1 ");
     Ok(())
 }
