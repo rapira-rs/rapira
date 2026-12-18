@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::io::Interest;
@@ -56,6 +56,12 @@ enum RawSocket {
 /// Caps one raw accept burst so the accept loop yields to check `stop` under continuous connection churn.
 const ACCEPT_BATCH_LIMIT: usize = 64;
 
+/// Retries recoverable accept failures after this delay.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Logs sustained EMFILE or ENFILE accept failures at most once per interval.
+const FD_LIMIT_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
 impl PreparedListener {
     /// Accepts nonblocking connections until `stop` is true or its sender closes.
     pub async fn run(self, mut stop: watch::Receiver<bool>, serve: &impl Serve) -> Result<()> {
@@ -88,6 +94,7 @@ impl PreparedListener {
                 }
                 .with_context(|| format!("registering listener on {addr}"))?;
 
+                let mut last_fd_limit_log = None;
                 loop {
                     let step = match &socket {
                         RawSocket::Tcp(l) => {
@@ -108,26 +115,28 @@ impl PreparedListener {
                             .await
                         }
                     };
-                    match step {
-                        Ok(()) => {}
-                        Err(e) => match classify_accept_error(&e) {
-                            AcceptError::Fatal => {
-                                return Err(e)
-                                    .with_context(|| format!("listener failed on {addr}"));
-                            }
-                            AcceptError::Skipped => {
-                                tracing::debug!(target: "net", "accept skipped on {addr}: {e}");
-                            }
-                            AcceptError::FdLimit => {
+                    let Err(e) = step else {
+                        last_fd_limit_log = None;
+                        continue;
+                    };
+                    match classify_accept_error(&e) {
+                        AcceptError::Fatal => {
+                            return Err(e).with_context(|| format!("listener failed on {addr}"));
+                        }
+                        AcceptError::Skipped => {
+                            tracing::debug!(target: "net", "accept skipped on {addr}: {e}");
+                            continue;
+                        }
+                        AcceptError::FdLimit => {
+                            if should_log_fd_limit(&mut last_fd_limit_log, Instant::now()) {
                                 tracing::error!(target: "net", "accept failed on {addr}: {e}");
-                                tokio::time::sleep(Duration::from_millis(100)).await;
                             }
-                            AcceptError::Transient => {
-                                tracing::warn!(target: "net", "accept failed on {addr}: {e}");
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
-                        },
+                        }
+                        AcceptError::Transient => {
+                            tracing::warn!(target: "net", "accept failed on {addr}: {e}");
+                        }
                     }
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
                 }
             };
             tokio::select! {
@@ -226,6 +235,14 @@ fn accept_unix(
     Ok((stream, path))
 }
 
+fn should_log_fd_limit(last_logged: &mut Option<Instant>, now: Instant) -> bool {
+    if last_logged.is_some_and(|prev| now.saturating_duration_since(prev) < FD_LIMIT_LOG_INTERVAL) {
+        return false;
+    }
+    *last_logged = Some(now);
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AcceptError {
     Fatal,
@@ -315,6 +332,69 @@ mod tests {
         for case in cases {
             assert_eq!(
                 classify_accept_error(&case.error),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn fd_limit_error_logs_are_rate_limited_until_interval_or_reset() {
+        struct Case {
+            name: &'static str,
+            offset: Duration,
+            reset: bool,
+            want: bool,
+        }
+
+        let start = Instant::now();
+        let cases = [
+            Case {
+                name: "first hit logs immediately",
+                offset: Duration::ZERO,
+                reset: false,
+                want: true,
+            },
+            Case {
+                name: "hit after one backoff is suppressed",
+                offset: Duration::from_millis(100),
+                reset: false,
+                want: false,
+            },
+            Case {
+                name: "hit just before the interval is suppressed",
+                offset: Duration::from_millis(4_999),
+                reset: false,
+                want: false,
+            },
+            Case {
+                name: "hit at the interval logs again",
+                offset: Duration::from_secs(5),
+                reset: false,
+                want: true,
+            },
+            Case {
+                name: "hit right after the second log is suppressed",
+                offset: Duration::from_millis(5_100),
+                reset: false,
+                want: false,
+            },
+            Case {
+                name: "hit after a clean accept logs immediately",
+                offset: Duration::from_millis(5_200),
+                reset: true,
+                want: true,
+            },
+        ];
+
+        let mut last_logged = None;
+        for case in cases {
+            if case.reset {
+                last_logged = None;
+            }
+            assert_eq!(
+                should_log_fd_limit(&mut last_logged, start + case.offset),
                 case.want,
                 "{}",
                 case.name
