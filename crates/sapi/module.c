@@ -480,8 +480,6 @@ static void rapira_request_init(void) {
     // error logging
     PG(in_error_log) = false;
     PG(in_user_include) = false;
-    // init_compiler clears this per cycle (zend_compile.c:461), not per unit
-    CG(unclean_shutdown) = false;
 
     // Reuse the timer signal handler that php_request_startup installed for
     // this cycle.
@@ -665,11 +663,12 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
     RAPIRA_GUARD(
         if (EG(exception)) { zend_clear_exception(); }, outcome, observed_base);
 
-    gc_protect(false); // _zend_bailout can leave it engaged
+    // _zend_bailout and php_error_cb (E_UNWIND) can leave gc_protect set.
+    gc_protect(false);
     rapira_in_handler = false;
 
-    // only _zend_bailout sets it mid-request (zend.c:1264), and
-    // rapira_request_init clears it per unit
+    // _zend_bailout (Zend/zend.c) and php_error_cb for E_UNWIND (main/main.c)
+    // set this mid-request. rapira_request_activate clears it per unit.
     if (CG(unclean_shutdown)) {
         outcome = RAPIRA_BAILOUT;
         rapira_observer_end_to(observed_base);
@@ -680,18 +679,26 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
 int rapira_request_activate(void) {
     int outcome = RAPIRA_OK;
     zend_execute_data *observed_base = EG(current_observed_frame);
+    // init_compiler clears this per cycle (zend_compile.c:461), not per unit.
+    CG(unclean_shutdown) = false;
     RAPIRA_GUARD(
         {
             php_output_activate();
             sapi_activate();
             rapira_modules_request(true);
             rapira_request_init();
-            rapira_reset_super_global();
-            rapira_activate_auto_globals();
+            if (!CG(unclean_shutdown)) {
+                rapira_reset_super_global();
+            }
+            if (!CG(unclean_shutdown)) {
+                rapira_activate_auto_globals();
+            }
         },
         outcome, observed_base);
 
-    if (outcome == RAPIRA_BAILOUT) {
+    if (CG(unclean_shutdown)) {
+        outcome = RAPIRA_BAILOUT;
+        rapira_observer_end_to(observed_base);
         gc_protect(false);
     }
 
@@ -755,7 +762,8 @@ int rapira_request_teardown(void) {
     // lock serves the old session to a request that starts when the response
     // arrives
     RAPIRA_GUARD(rapira_reset_session(), outcome, observed_base);
-    rapira_rs_finish_response(failed || outcome == RAPIRA_BAILOUT);
+    rapira_rs_finish_response(failed || outcome == RAPIRA_BAILOUT ||
+                              CG(unclean_shutdown));
     // the internal frame of handle_request is live, so a throw of the
     // teardown flush or of the save handler stays pending. It gets only the
     // fatal record. The record comes after the seal, so it does not cut a
@@ -792,7 +800,8 @@ int rapira_request_teardown(void) {
             outcome, observed_base);
     }
 
-    // _zend_bailout leaves gc_protect engaged, so GC is off in the next unit
+    // Reset gc_protect because _zend_bailout and php_error_cb (E_UNWIND) leave
+    // it set.
     gc_protect(false);
 
     // unbind_server_context (context.rs) clears the other request_info pointers
@@ -800,6 +809,11 @@ int rapira_request_teardown(void) {
     // (main/SAPI.c). The sapi_deactivate at cycle end would free them again
     SG(request_info).current_user = NULL;
     SG(request_info).content_type_dup = NULL;
+
+    if (CG(unclean_shutdown)) {
+        outcome = RAPIRA_BAILOUT;
+        rapira_observer_end_to(observed_base);
+    }
 
     return outcome;
 }
@@ -904,7 +918,9 @@ bool rapira_process_init(int expected_threads, bool disable_timeouts) {
     if (!php_tsrm_startup_ex(expected_threads)) {
         return false;
     }
+#ifdef ZEND_SIGNALS
     zend_signal_startup();
+#endif
     return true;
 }
 
