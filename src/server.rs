@@ -101,48 +101,11 @@ type Wake = Arc<(Mutex<Supervisor>, Condvar)>;
 /// Caps automatic soft RLIMIT_NOFILE raises so child close loops do not stall when rlim_max is huge.
 const NOFILE_CAP: libc::rlim_t = 524_288;
 
-fn target_nofile_limit(limit: libc::rlimit, cap: libc::rlim_t) -> Option<libc::rlim_t> {
-    if limit.rlim_cur == libc::RLIM_INFINITY {
-        return None;
-    }
-    let ceiling = if limit.rlim_max == libc::RLIM_INFINITY {
-        cap
-    } else {
-        limit.rlim_max.min(cap)
-    };
+const _: () = assert!(NOFILE_CAP < libc::RLIM_INFINITY);
+
+fn target_nofile_limit(limit: libc::rlimit) -> Option<libc::rlim_t> {
+    let ceiling = limit.rlim_max.min(NOFILE_CAP);
     (limit.rlim_cur < ceiling).then_some(ceiling)
-}
-
-#[cfg(target_os = "macos")]
-fn nofile_cap() -> libc::rlim_t {
-    const OPEN_MAX_FALLBACK: libc::rlim_t = 10_240;
-    let mut mib = [libc::CTL_KERN, libc::KERN_MAXFILESPERPROC];
-    let mut max: libc::c_int = 0;
-    let mut size = std::mem::size_of::<libc::c_int>();
-    // SAFETY: `mib` has two valid selectors and `max` is a writable `c_int` matching `size`.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            (&raw mut max).cast(),
-            &raw mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc == 0
-        && size == std::mem::size_of::<libc::c_int>()
-        && let Ok(max) = libc::rlim_t::try_from(max)
-        && max > 0
-    {
-        return max.min(NOFILE_CAP);
-    }
-    OPEN_MAX_FALLBACK
-}
-
-#[cfg(not(target_os = "macos"))]
-fn nofile_cap() -> libc::rlim_t {
-    NOFILE_CAP
 }
 
 /// Raises soft RLIMIT_NOFILE toward the hard limit so client sockets and PHP workers share enough descriptors.
@@ -158,7 +121,7 @@ fn raise_nofile_limit() {
         warn!(target: "rapira", "failed to read RLIMIT_NOFILE: {err}");
         return;
     }
-    let Some(target) = target_nofile_limit(limit, nofile_cap()) else {
+    let Some(target) = target_nofile_limit(limit) else {
         return;
     };
     let next = libc::rlimit {
@@ -666,7 +629,6 @@ mod tests {
             name: &'static str,
             cur: libc::rlim_t,
             max: libc::rlim_t,
-            cap: libc::rlim_t,
             want: Option<libc::rlim_t>,
         }
 
@@ -675,49 +637,42 @@ mod tests {
                 name: "raises soft limit to hard limit when hard is below cap",
                 cur: 1_024,
                 max: 65_536,
-                cap: NOFILE_CAP,
                 want: Some(65_536),
             },
             Case {
                 name: "clamps raise to cap when hard limit is huge",
                 cur: 1_024,
                 max: 1_073_741_816,
-                cap: NOFILE_CAP,
                 want: Some(NOFILE_CAP),
             },
             Case {
                 name: "raises to cap when hard limit is unlimited",
                 cur: 256,
                 max: libc::RLIM_INFINITY,
-                cap: 10_240,
-                want: Some(10_240),
+                want: Some(NOFILE_CAP),
             },
             Case {
                 name: "does nothing when soft already equals hard",
                 cur: 1_024,
                 max: 1_024,
-                cap: NOFILE_CAP,
                 want: None,
             },
             Case {
                 name: "never lowers a soft limit already above cap",
                 cur: 1_048_576,
                 max: 1_048_576,
-                cap: NOFILE_CAP,
                 want: None,
             },
             Case {
                 name: "never lowers a soft limit between cap and hard",
                 cur: 600_000,
                 max: 1_048_576,
-                cap: NOFILE_CAP,
                 want: None,
             },
             Case {
                 name: "does nothing when soft limit is unlimited",
                 cur: libc::RLIM_INFINITY,
                 max: libc::RLIM_INFINITY,
-                cap: NOFILE_CAP,
                 want: None,
             },
         ];
@@ -727,12 +682,7 @@ mod tests {
                 rlim_cur: case.cur,
                 rlim_max: case.max,
             };
-            assert_eq!(
-                target_nofile_limit(limit, case.cap),
-                case.want,
-                "{}",
-                case.name
-            );
+            assert_eq!(target_nofile_limit(limit), case.want, "{}", case.name);
         }
     }
 }
