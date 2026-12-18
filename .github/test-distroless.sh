@@ -47,10 +47,9 @@ root = "public"
 [http.pool]
 entrypoint = "worker.php"
 mode = "dispatcher"
-workers = 1
+workers = 2
 EOF
 
-# Run 1 worker until PHP 8.4.29, 8.5.14, and 8.6.1 ship (https://github.com/rapira-rs/rapira/issues/341).
 cat > "$dir/worker.php" <<'PHP'
 <?php
 use Rapira\Exception\ClosedException;

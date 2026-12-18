@@ -62,7 +62,7 @@ listen = "unix:$dir/http.sock"
 [http.pool]
 entrypoint = "worker.php"
 mode = "worker"
-workers = 1
+workers = 2
 EOF
 
 cat > "$dir/worker.php" <<'PHP'
