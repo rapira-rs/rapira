@@ -1,5 +1,5 @@
 name: Build PHP for tests
-description: Install the embed SAPI from a PHP release branch or debug master
+description: Install the embed SAPI from a released PHP tarball or debug master
 inputs:
     version:
         description: PHP minor or master
@@ -25,25 +25,50 @@ runs:
           env:
               VERSION: ${{ inputs.version }}
           run: |
-              ref=PHP-$VERSION
-              if [ "$VERSION" = master ]; then ref=master; fi
-              sha=$(git ls-remote --exit-code https://github.com/php/php-src.git "refs/heads/$ref" | cut -f1)
-              echo "sha=$sha" >> "$GITHUB_OUTPUT"
+              if [ "$VERSION" = master ]; then
+                  ref=$(git ls-remote --exit-code https://github.com/php/php-src.git refs/heads/master | cut -f1)
+                  [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected php-src master sha: $ref" >&2; exit 1; }
+                  url="https://codeload.github.com/php/php-src/tar.gz/$ref"
+                  sha256=""
+              else
+                  [[ "$VERSION" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "::error::invalid PHP minor: $VERSION" >&2; exit 1; }
+                  meta=$(curl -fsSL --retry 3 "https://www.php.net/releases/index.php?json&version=$VERSION" \
+                      | python3 -c 'import json, sys; d = json.load(sys.stdin); v = d["version"]; print(v, next(x["sha256"] for x in d["source"] if x.get("filename") == f"php-{v}.tar.gz"))')
+                  IFS=' ' read -r ref sha256 <<< "$meta"
+                  [[ "$ref" == "$VERSION".* && "$ref" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected PHP version: $ref" >&2; exit 1; }
+                  [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::unexpected PHP sha256: $sha256" >&2; exit 1; }
+                  url="https://www.php.net/distributions/php-$ref.tar.gz"
+              fi
+              {
+                  echo "ref=$ref"
+                  echo "url=$url"
+                  echo "sha256=$sha256"
+              } >> "$GITHUB_OUTPUT"
         - id: cache
           uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
           with:
               path: ${{ github.workspace }}/.php-embed
-              key: php-zts-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.sha }}-${{ steps.brew.outputs.libs }}-${{ hashFiles('.github/actions/php-embed/action.yml', '.github/build-php.sh', '.github/php-configure-flags.txt') }}
+              key: php-zts-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.ref }}-${{ steps.brew.outputs.libs }}-${{ hashFiles('.github/actions/php-embed/action.yml', '.github/build-php.sh', '.github/php-configure-flags.txt') }}
         - if: steps.cache.outputs.cache-hit != 'true'
           shell: bash
           env:
               VERSION: ${{ inputs.version }}
-              SHA: ${{ steps.source.outputs.sha }}
+              URL: ${{ steps.source.outputs.url }}
+              SHA256: ${{ steps.source.outputs.sha256 }}
               PHP_PREFIX: ${{ github.workspace }}/.php-embed
           run: |
               dir=$(mktemp -d)
               cd "$dir"
-              curl -fsSL --retry 3 "https://codeload.github.com/php/php-src/tar.gz/$SHA" | tar xz --strip-components=1
+              curl -fsSL --retry 3 "$URL" -o php.tar.gz
+              if [ "$VERSION" != master ]; then
+                  if [ "$RUNNER_OS" = macOS ]; then
+                      echo "$SHA256  php.tar.gz" | shasum -a 256 -c -
+                  else
+                      echo "$SHA256  php.tar.gz" | sha256sum -c -
+                  fi
+              fi
+              tar -xzf php.tar.gz --strip-components=1
+              rm -f php.tar.gz
               sh "$GITHUB_WORKSPACE/.github/build-php.sh" "$VERSION"
         - if: steps.cache.outputs.cache-hit != 'true'
           uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
