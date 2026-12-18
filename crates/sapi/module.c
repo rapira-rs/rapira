@@ -685,8 +685,12 @@ int rapira_request_activate(void) {
         {
             php_output_activate();
             sapi_activate();
-            rapira_modules_request(true);
-            rapira_request_init();
+            if (!CG(unclean_shutdown)) {
+                rapira_modules_request(true);
+            }
+            if (!CG(unclean_shutdown)) {
+                rapira_request_init();
+            }
             if (!CG(unclean_shutdown)) {
                 rapira_reset_super_global();
             }
