@@ -166,7 +166,12 @@ enum {
 };
 
 // Return values of the request shims in module.c.
-enum { RAPIRA_OK = 0, RAPIRA_BAILOUT = 1, RAPIRA_THROW = 3 };
+enum {
+    RAPIRA_OK = 0,
+    RAPIRA_BAILOUT = 1,
+    RAPIRA_RECYCLE = 2,
+    RAPIRA_THROW = 3,
+};
 
 // RSHUTDOWN releases the memoized plugin Dispatcher (rapira_dispatcher.c)
 void rapira_dispatcher_release(void);

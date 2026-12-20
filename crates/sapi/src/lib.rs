@@ -50,6 +50,10 @@ unsafe extern "C" {
     pub(crate) fn rapira_request_teardown() -> c_int;
     // Holds the shutdown functions of the boot until the cycle ends (module.c).
     pub(crate) fn rapira_stash_boot_shutdown_functions();
+    // Commits boot INI changes as the per-unit baseline until cycle end (module.c).
+    pub(crate) fn rapira_stash_boot_ini() -> bool;
+    // Restores per-unit INI changes back to the boot baseline (module.c).
+    pub(crate) fn rapira_restore_unit_ini() -> c_int;
     pub(crate) fn rapira_request_activate() -> c_int;
     pub(crate) fn rapira_install_request_hooks();
     pub(crate) fn rapira_request_shutdown() -> c_int;

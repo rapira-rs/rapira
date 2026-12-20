@@ -26,13 +26,14 @@ use crate::types::CgiExchange;
 use crate::work::{Held, HeldPtr};
 use crate::{
     E_CORE, FAILURE, RAPIRA_BAILOUT, RAPIRA_HANDLE_CONTINUE, RAPIRA_HANDLE_RECYCLE,
-    RAPIRA_HANDLE_STOP, RAPIRA_OK, RAPIRA_THROW, SUCCESS, php_request_startup,
+    RAPIRA_HANDLE_STOP, RAPIRA_OK, RAPIRA_RECYCLE, RAPIRA_THROW, SUCCESS, php_request_startup,
     rapira_ce_closed_exception, rapira_ce_timeout_exception, rapira_clear_had_fatal,
     rapira_clear_last_error, rapira_eg, rapira_extend_timeout, rapira_opcache_reset,
     rapira_opcache_state, rapira_pg, rapira_receive_timed, rapira_receive_untimed,
-    rapira_request_activate, rapira_request_shutdown, rapira_request_teardown, rapira_run_handler,
-    rapira_sg, rapira_stash_boot_shutdown_functions, rapira_take_had_fatal, rapira_unit_object,
-    zend, zend_fcall_info, zend_fcall_info_cache, zend_is_auto_global_str, zend_long, zval,
+    rapira_request_activate, rapira_request_shutdown, rapira_request_teardown,
+    rapira_restore_unit_ini, rapira_run_handler, rapira_sg, rapira_stash_boot_ini,
+    rapira_stash_boot_shutdown_functions, rapira_take_had_fatal, rapira_unit_object, zend,
+    zend_fcall_info, zend_fcall_info_cache, zend_is_auto_global_str, zend_long, zval,
 };
 
 /// Maximum unsettled dispatcher units held concurrently by one worker thread.
@@ -679,6 +680,12 @@ impl Worker {
             }
             // Hide boot shutdown functions from the per-unit pass; they run at cycle end.
             unsafe { rapira_stash_boot_shutdown_functions() };
+            // Commit boot INI changes as the per-unit baseline; they restore at cycle end.
+            if !unsafe { rapira_stash_boot_ini() } {
+                error!(target: "rapira", "rapira_stash_boot_ini() failed to allocate; recycling");
+                self.mark_end(End::Recycle);
+                return RAPIRA_HANDLE_RECYCLE;
+            }
         }
         log_and_clear_last_error();
         let ctx = match self.pull_timed() {
@@ -714,19 +721,35 @@ impl Worker {
         let exchange_errored = unsafe { bound.with_mut(|c| c.errored()) };
         drop(bound);
 
-        let bailed = [outcome, teardown].contains(&(RAPIRA_BAILOUT as c_int));
-        let errored =
+        let mut bailed = [outcome, teardown].contains(&(RAPIRA_BAILOUT as c_int));
+        let mut errored =
             exchange_errored || bailed || [outcome, teardown].contains(&(RAPIRA_THROW as c_int));
 
         log_and_clear_last_error();
+        let mut ini_recycle = false;
+        if !bailed {
+            match unsafe { rapira_restore_unit_ini() } as u32 {
+                RAPIRA_OK => {}
+                RAPIRA_THROW => errored = true,
+                RAPIRA_BAILOUT => {
+                    bailed = true;
+                    errored = true;
+                }
+                RAPIRA_RECYCLE => ini_recycle = true,
+                _ => {
+                    bailed = true;
+                    errored = true;
+                }
+            }
+        }
         self.pool
             .record_worker(self.index, Event::Handled { errored });
         self.tick_quota();
-        if !bailed && !failed_flush {
+        if !bailed && !failed_flush && !ini_recycle {
             return RAPIRA_HANDLE_CONTINUE;
         }
         self.mark_end(End::Recycle);
-        // A failed flush has already unwound the handler. Only a bailout needs another longjmp.
+        // A failed flush or unshrinkable memory_limit has no bailout to unwind. Only a bailout needs another longjmp.
         if bailed {
             RAPIRA_HANDLE_RECYCLE
         } else {

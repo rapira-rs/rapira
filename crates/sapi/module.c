@@ -1482,6 +1482,181 @@ void rapira_thread_end(void) {
 // Boot-registered shutdown functions run once, at cycle end.
 ZEND_TLS HashTable *rapira_boot_shutdown_functions = NULL;
 
+typedef struct {
+    zend_ini_entry *entry;
+    zend_string *startup_value;
+    uint8_t startup_modifiable;
+} rapira_boot_ini_entry;
+
+typedef struct {
+    HashTable *modified_table;
+    rapira_boot_ini_entry *entries;
+    size_t count;
+} rapira_boot_ini_state;
+
+// Boot-modified INI entries stay active across worker requests and restore at
+// cycle end.
+ZEND_TLS rapira_boot_ini_state rapira_boot_ini = {0};
+
+#ifdef HAVE_PHP_SESSION
+static void rapira_free_session_user_handler(zval *slot) {
+    if (!Z_ISUNDEF_P(slot)) {
+        // Clear the slot before dtor so a bailout cannot double-free at cycle
+        // end.
+        zval tmp = *slot;
+        ZVAL_UNDEF(slot);
+        zval_ptr_dtor(&tmp);
+    }
+}
+
+static void rapira_free_session_user_handlers(void) {
+    rapira_free_session_user_handler(&PS(mod_user_names).ps_open);
+    rapira_free_session_user_handler(&PS(mod_user_names).ps_close);
+    rapira_free_session_user_handler(&PS(mod_user_names).ps_read);
+    rapira_free_session_user_handler(&PS(mod_user_names).ps_write);
+    rapira_free_session_user_handler(&PS(mod_user_names).ps_destroy);
+    rapira_free_session_user_handler(&PS(mod_user_names).ps_gc);
+    rapira_free_session_user_handler(&PS(mod_user_names).ps_create_sid);
+    rapira_free_session_user_handler(&PS(mod_user_names).ps_validate_sid);
+    rapira_free_session_user_handler(&PS(mod_user_names).ps_update_timestamp);
+}
+#endif
+
+// Moves boot-modified INI entries out of EG(modified_ini_directives) so boot
+// values act as the per-request baseline until rapira_restore_boot_ini() runs.
+bool rapira_stash_boot_ini(void) {
+    HashTable *modified = EG(modified_ini_directives);
+    if (modified == NULL) {
+        return true;
+    }
+    uint32_t n = zend_hash_num_elements(modified);
+    if (n == 0) {
+        zend_hash_destroy(modified);
+        FREE_HASHTABLE(modified);
+        EG(modified_ini_directives) = NULL;
+        return true;
+    }
+    rapira_boot_ini_entry *entries = malloc((size_t)n * sizeof(*entries));
+    if (entries == NULL) {
+        return false;
+    }
+    size_t count = 0;
+    zend_ini_entry *ini_entry = NULL;
+    ZEND_HASH_MAP_FOREACH_PTR(modified, ini_entry) {
+        if (!ini_entry->modified) {
+            continue;
+        }
+        entries[count].entry = ini_entry;
+        entries[count].startup_value = ini_entry->orig_value;
+        entries[count].startup_modifiable = ini_entry->orig_modifiable;
+        count++;
+        ini_entry->orig_value = NULL;
+        ini_entry->orig_modifiable = 0;
+        ini_entry->modified = false;
+    }
+    ZEND_HASH_FOREACH_END();
+    if (count == 0) {
+        free(entries);
+        zend_hash_destroy(modified);
+        FREE_HASHTABLE(modified);
+        EG(modified_ini_directives) = NULL;
+        return true;
+    }
+    rapira_boot_ini.modified_table = modified;
+    rapira_boot_ini.entries = entries;
+    rapira_boot_ini.count = count;
+    EG(modified_ini_directives) = NULL;
+    return true;
+}
+
+static void rapira_deactivate_ini(void) {
+#ifdef HAVE_PHP_SESSION
+    // OnUpdateSaveHandler rejects "user" with E_ERROR when PS(set_handler) is
+    // false during ZEND_INI_STAGE_DEACTIVATE.
+    bool prev_set_handler = PS(set_handler);
+    PS(set_handler) = true;
+#endif
+    zend_ini_deactivate();
+#ifdef HAVE_PHP_SESSION
+    PS(set_handler) = prev_set_handler;
+#endif
+}
+
+// Restores per-request INI changes back to the boot baseline after teardown and
+// error logging complete.
+int rapira_restore_unit_ini(void) {
+    HashTable *modified = EG(modified_ini_directives);
+    if (modified == NULL) {
+        return RAPIRA_OK;
+    }
+    int outcome = RAPIRA_OK;
+    zend_execute_data *observed_base = EG(current_observed_frame);
+    bool memory_limit_modified =
+        zend_hash_str_exists(modified, ZEND_STRL("memory_limit"));
+#ifdef HAVE_PHP_SESSION
+    bool session_handler_modified =
+        zend_hash_str_exists(modified, ZEND_STRL("session.save_handler"));
+#endif
+    // OnUpdateTimeout calls zend_unset_timeout() during
+    // ZEND_INI_STAGE_DEACTIVATE without clearing Rapira's timer cache.
+    rapira_timer_armed = false;
+    rapira_deactivate_ini();
+#ifdef HAVE_PHP_SESSION
+    if (session_handler_modified &&
+        (PS(mod) == NULL || strcmp(PS(mod)->s_name, "user") != 0)) {
+        RAPIRA_GUARD(rapira_free_session_user_handlers(), outcome,
+                     observed_base);
+    }
+#endif
+    if (EG(exception)) {
+        RAPIRA_GUARD(
+            {
+                if (rapira_report_uncaught(false) && outcome == RAPIRA_OK) {
+                    outcome = RAPIRA_THROW;
+                }
+                if (EG(exception)) {
+                    zend_clear_exception();
+                }
+            },
+            outcome, observed_base);
+    }
+    if (CG(unclean_shutdown)) {
+        gc_protect(false);
+        rapira_observer_end_to(observed_base);
+        return RAPIRA_BAILOUT;
+    }
+    if (memory_limit_modified &&
+        zend_set_memory_limit(PG(memory_limit)) == FAILURE) {
+        zend_mm_gc(zend_mm_get_heap());
+        if (zend_set_memory_limit(PG(memory_limit)) == FAILURE) {
+            return RAPIRA_RECYCLE;
+        }
+    }
+    return outcome;
+}
+
+// Reinstalls startup orig_value entries with no Zend MM allocations so
+// php_request_shutdown() restores them cleanly even after OOM.
+static void rapira_restore_boot_ini(void) {
+    if (rapira_boot_ini.modified_table == NULL) {
+        return;
+    }
+    if (EG(modified_ini_directives) != NULL) {
+        rapira_deactivate_ini();
+    }
+    for (size_t i = 0; i < rapira_boot_ini.count; i++) {
+        rapira_boot_ini_entry *b = &rapira_boot_ini.entries[i];
+        b->entry->orig_value = b->startup_value;
+        b->entry->orig_modifiable = b->startup_modifiable;
+        b->entry->modified = true;
+    }
+    EG(modified_ini_directives) = rapira_boot_ini.modified_table;
+    free(rapira_boot_ini.entries);
+    rapira_boot_ini.modified_table = NULL;
+    rapira_boot_ini.entries = NULL;
+    rapira_boot_ini.count = 0;
+}
+
 void rapira_stash_boot_shutdown_functions(void) {
     rapira_boot_shutdown_functions = BG(user_shutdown_function_names);
     BG(user_shutdown_function_names) = NULL;
@@ -1519,6 +1694,9 @@ static void rapira_restore_boot_shutdown_functions(void) {
 // (zend_observer.c:322)
 int rapira_request_shutdown(void) {
     volatile int bailed = RAPIRA_OK;
+    // Restore boot INI tracking before php_request_shutdown() and before
+    // re-arming rapira_unit_timeout, because deactivation unsets timers.
+    rapira_restore_boot_ini();
     // arm the budget again, because a stale 0 disables max_execution_time in
     // the next cycle, and the boot shutdown functions run under the timer until
     // php_request_shutdown disarms it (main/main.c:1993)

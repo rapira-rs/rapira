@@ -5,7 +5,7 @@
     "sapi_startup", "php_module_startup", "php_request_startup",
     "php_execute_script", "zend_error", "zend_stream_init_filename", "zend_destroy_file_handle",
     "RAPIRA_MODE_CLASSIC", "RAPIRA_MODE_WORKER",
-    "RAPIRA_MODE_DISPATCHER", "RAPIRA_OK", "RAPIRA_BAILOUT", "RAPIRA_THROW",
+    "RAPIRA_MODE_DISPATCHER", "RAPIRA_OK", "RAPIRA_BAILOUT", "RAPIRA_RECYCLE", "RAPIRA_THROW",
     "RAPIRA_HANDLE_STOP", "RAPIRA_HANDLE_CONTINUE", "RAPIRA_HANDLE_RECYCLE",
     // the two halves of the linked-libphp version check, and the linked version string
     "PHP_VERSION_ID", "php_version_id", "php_version",
