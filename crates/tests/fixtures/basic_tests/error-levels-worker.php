@@ -1,5 +1,5 @@
 <?php
-// the engine fills PG(last_error_*) for any mask, so only the teardown log can still apply error_reporting(). The boot sets it, because worker mode restores INI per cycle, not per unit
+// Boot sets the worker error_reporting baseline; log_and_clear_last_error() reads the finished unit's mask before INI restore.
 error_reporting(E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);
 
 $handler = static function (): void {

@@ -299,7 +299,7 @@ fn session_cookie_roundtrip_worker() -> anyhow::Result<()> {
     session_roundtrip(Mode::Worker, "ported_tests/session-count-worker.php")
 }
 
-/// A save handler that the app registers during request 1 must still serve request 2.
+/// A save handler that the app registers during request 1 resets before request 2.
 #[test]
 fn session_handler_registered_midstream_worker() -> anyhow::Result<()> {
     let srv = Spawn::http(
@@ -320,18 +320,19 @@ fn session_handler_registered_midstream_worker() -> anyhow::Result<()> {
     } = drain(submit(srv.addr, req("/session-handler-worker.php"))?);
 
     assert_eq!(s1, 200);
+    let c1: usize = b1
+        .strip_prefix("REGISTERED save_handler=user calls=")
+        .unwrap_or_else(|| panic!("unexpected first response: {b1:?}"))
+        .parse()?;
     assert!(
-        b1.contains("REGISTERED save_handler=user"),
-        "handler registration must flip session.save_handler (got: {b1:?})"
+        c1 > 0,
+        "request 1 must call the custom handler (got: {b1:?})"
     );
     assert_eq!(s2, 200);
-    assert!(
-        b2.contains("START=true"),
-        "second request must start a session (got: {b2:?})"
-    );
-    assert!(
-        !b2.contains("ERROR:") && !b2.contains("EXCEPTION:"),
-        "the registered handler must still be usable (got: {b2:?})"
+    let expected_prefix = format!("SAVE_HANDLER=files CALLS={c1} START=true");
+    assert_eq!(
+        b2, expected_prefix,
+        "second request must revert to files without calling the midstream handler (got: {b2:?})"
     );
     Ok(())
 }
