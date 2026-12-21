@@ -18,7 +18,7 @@ use rapira_kv_driver::{
     PreparedStorage, StorageLimits,
 };
 use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
-use redis::cluster::{ClusterClient, ClusterClientBuilder};
+use redis::cluster::ClusterClientBuilder;
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{
     MultipleNodeRoutingInfo, ResponsePolicy, RoutingInfo, SingleNodeRoutingInfo, Slot,
@@ -26,8 +26,8 @@ use redis::cluster_routing::{
 use redis::io::tcp::TcpSettings;
 use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo, SentinelServerType};
 use redis::{
-    AsyncConnectionConfig, Client, Cmd, ConnectionAddr, ConnectionInfo, ErrorKind, ProtocolVersion,
-    RedisConnectionInfo, RedisError, RedisResult, ServerErrorKind, Value,
+    Client, Cmd, ConnectionAddr, ConnectionInfo, ErrorKind, ProtocolVersion, RedisConnectionInfo,
+    RedisError, RedisResult, ServerErrorKind, Value,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -167,7 +167,7 @@ struct ClusterSeedConfig {
     database_id: i64,
     username: Option<String>,
     password: Option<String>,
-    resp3: bool,
+    resp3: Option<bool>,
     connect_timeout: Duration,
 }
 
@@ -245,114 +245,40 @@ fn should_skip_refresh(
         || last_attempt.is_some_and(|at| now.saturating_duration_since(at) < cooldown)
 }
 
-fn resolve_cluster_database_id(nodes: &[ConnectionInfo]) -> Result<i64> {
-    let first = nodes
-        .first()
-        .ok_or_else(|| anyhow!("cluster node list must not be empty"))?;
-    let db = first.redis_settings().db();
-    for node in &nodes[1..] {
-        let node_db = node.redis_settings().db();
-        if node_db != 0 && node_db != db {
-            return Err(anyhow!("Cannot use different database among initial nodes"));
-        }
-    }
-    Ok(db)
-}
-
 impl ClusterSeedConfig {
-    fn build_client(&self, nodes: Vec<ConnectionInfo>) -> Result<ClusterClient> {
+    async fn connect_seed(&self, node: ConnectionInfo) -> Result<ClusterConnection> {
         // Omit response_timeout so RedisDriver::run() enforces the effective deadline without
         // early cutoffs or silent redis-rs retries on longer withTimeout() values. Keepalive
         // and Linux TCP_USER_TIMEOUT detect dead peers during topology recovery.
-        let mut builder = ClusterClientBuilder::new(nodes)
+        let builder = ClusterClientBuilder::new([node])
             .connection_timeout(self.connect_timeout)
             .tcp_settings(redis_tcp_settings(self.connect_timeout))
             .database_id(self.database_id);
-        if let Some(u) = &self.username {
-            builder = builder.username(u);
-        }
-        if let Some(p) = &self.password {
-            builder = builder.password(p);
-        }
-        if self.resp3 {
-            builder = builder.use_protocol(ProtocolVersion::RESP3);
-        }
-        builder.build().context("building Redis Cluster client")
-    }
-
-    async fn probe_seed(&self, idx: usize, node: ConnectionInfo) -> Result<usize> {
-        let mut redis = node.redis_settings().clone().set_db(self.database_id);
-        if let Some(u) = &self.username {
-            redis = redis.set_username(u);
-        }
-        if let Some(p) = &self.password {
-            redis = redis.set_password(p);
-        }
-        if self.resp3 {
-            redis = redis.set_protocol(ProtocolVersion::RESP3);
-        }
-        let info = node
-            .set_redis_settings(redis)
-            .set_tcp_settings(redis_tcp_settings(self.connect_timeout));
-        let client = Client::open(info).context("building Redis Cluster seed probe client")?;
-        let cfg = AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(self.connect_timeout))
-            .set_response_timeout(Some(self.connect_timeout));
-        let mut conn = client
-            .get_multiplexed_async_connection_with_config(&cfg)
-            .await
-            .context("connecting to Redis Cluster seed node")?;
-        let _: Value = redis::cmd("CLUSTER")
-            .arg("SLOTS")
-            .query_async(&mut conn)
-            .await
-            .context("probing Redis Cluster seed with CLUSTER SLOTS")?;
-        Ok(idx)
+        config::apply_cluster_auth_and_protocol(
+            builder,
+            self.username.as_deref(),
+            self.password.as_deref(),
+            self.resp3,
+        )
+        .build()
+        .context("building Redis Cluster client")?
+        .get_async_connection()
+        .await
+        .context("opening Redis Cluster connection")
     }
 
     async fn connect(&self) -> Result<ClusterConnection> {
         if self.nodes.len() == 1 {
-            return self
-                .build_client(self.nodes.clone())?
-                .get_async_connection()
-                .await
-                .context("opening Redis Cluster connection");
+            return self.connect_seed(self.nodes[0].clone()).await;
         }
-        let mut pending: Vec<_> = self
+        let pending: Vec<_> = self
             .nodes
             .iter()
             .cloned()
-            .enumerate()
-            .map(|(idx, node)| Box::pin(self.probe_seed(idx, node)))
+            .map(|node| Box::pin(self.connect_seed(node)))
             .collect();
-        let mut last_err = None;
-        while !pending.is_empty() {
-            match select_ok(pending).await {
-                Ok((idx, remaining)) => {
-                    pending = remaining;
-                    let client = match self.build_client(vec![self.nodes[idx].clone()]) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            last_err = Some(e);
-                            continue;
-                        }
-                    };
-                    match client.get_async_connection().await {
-                        Ok(conn) => return Ok(conn),
-                        Err(e) => {
-                            last_err = Some(
-                                anyhow::Error::from(e).context("opening Redis Cluster connection"),
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    break;
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| anyhow!("all Redis Cluster seed nodes failed")))
+        // Dropping losing futures aborts their background ClusterConnection setup tasks.
+        select_ok(pending).await.map(|(conn, _remaining)| conn)
     }
 }
 
@@ -739,11 +665,11 @@ async fn connect_backend(settings: &Settings, io: Handle) -> Result<RedisBackend
             username,
             password,
             resp3,
+            database_id,
         } => {
-            let database_id = resolve_cluster_database_id(nodes)?;
             let seeds = ClusterSeedConfig {
                 nodes: nodes.clone(),
-                database_id,
+                database_id: *database_id,
                 username: username.clone(),
                 password: password.clone(),
                 resp3: *resp3,
@@ -1862,46 +1788,6 @@ mod tests {
             t0 + CLUSTER_REFRESH_COOLDOWN,
             CLUSTER_REFRESH_COOLDOWN
         ));
-    }
-
-    #[test]
-    fn resolve_cluster_database_id_validates_seed_databases() {
-        use redis::IntoConnectionInfo;
-        struct Case {
-            urls: &'static [&'static str],
-            want: Option<i64>,
-        }
-        let cases = [
-            Case {
-                urls: &["redis://a:7001/0", "redis://b:7002/0"],
-                want: Some(0),
-            },
-            Case {
-                urls: &["redis://a:7001/4", "redis://b:7002"],
-                want: Some(4),
-            },
-            Case {
-                urls: &["redis://a:7001/4", "redis://b:7002/4"],
-                want: Some(4),
-            },
-            Case {
-                urls: &["redis://a:7001", "redis://b:7002/4"],
-                want: None,
-            },
-            Case {
-                urls: &["redis://a:7001/4", "redis://b:7002/5"],
-                want: None,
-            },
-        ];
-        for case in cases {
-            let nodes: Vec<ConnectionInfo> = case
-                .urls
-                .iter()
-                .map(|u| (*u).into_connection_info().unwrap())
-                .collect();
-            let got = resolve_cluster_database_id(&nodes).ok();
-            assert_eq!(got, case.want, "{:?}", case.urls);
-        }
     }
 
     #[test]

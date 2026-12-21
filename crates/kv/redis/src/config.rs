@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use rapira_kv_driver::StorageLimits;
+use redis::cluster::ClusterClientBuilder;
 use redis::{ConnectionAddr, ConnectionInfo, IntoConnectionInfo, ProtocolVersion, TlsMode};
 use serde::Deserialize;
 
@@ -42,7 +43,8 @@ pub enum Topology {
         nodes: Vec<ConnectionInfo>,
         username: Option<String>,
         password: Option<String>,
-        resp3: bool,
+        resp3: Option<bool>,
+        database_id: i64,
     },
     Sentinel {
         sentinels: Vec<ConnectionInfo>,
@@ -64,12 +66,14 @@ impl fmt::Debug for Topology {
                 username,
                 password,
                 resp3,
+                database_id,
             } => f
                 .debug_struct("Cluster")
                 .field("nodes", nodes)
                 .field("username", username)
                 .field("password", &password.as_ref().map(|_| "<redacted>"))
                 .field("resp3", resp3)
+                .field("database_id", database_id)
                 .finish(),
             Self::Sentinel {
                 sentinels,
@@ -138,6 +142,25 @@ fn sentinel_tls_mode(table: &str, sentinels: &[ConnectionInfo]) -> Result<Option
         );
     }
     Ok(first)
+}
+
+pub(crate) fn apply_cluster_auth_and_protocol(
+    mut builder: ClusterClientBuilder,
+    username: Option<&str>,
+    password: Option<&str>,
+    resp3: Option<bool>,
+) -> ClusterClientBuilder {
+    if let Some(u) = username {
+        builder = builder.username(u);
+    }
+    if let Some(p) = password {
+        builder = builder.password(p);
+    }
+    match resp3 {
+        Some(true) => builder.use_protocol(ProtocolVersion::RESP3),
+        Some(false) => builder.use_protocol(ProtocolVersion::RESP2),
+        None => builder,
+    }
 }
 
 fn apply_redis_overrides(
@@ -231,11 +254,39 @@ pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
         for (idx, raw) in cluster.iter().enumerate() {
             nodes.push(parse_url(&table, &format!("cluster[{idx}]"), raw)?);
         }
+        if section.username.is_none() {
+            let first = nodes[0].redis_settings().username();
+            ensure!(
+                nodes[1..]
+                    .iter()
+                    .all(|n| n.redis_settings().username() == first),
+                "invalid {table}.cluster: Cannot use different username among initial nodes"
+            );
+        }
+        if section.password.is_none() {
+            let first = nodes[0].redis_settings().password();
+            ensure!(
+                nodes[1..]
+                    .iter()
+                    .all(|n| n.redis_settings().password() == first),
+                "invalid {table}.cluster: Cannot use different password among initial nodes"
+            );
+        }
+        apply_cluster_auth_and_protocol(
+            ClusterClientBuilder::new(nodes.clone()),
+            section.username.as_deref(),
+            section.password.as_deref(),
+            section.resp3,
+        )
+        .build()
+        .with_context(|| format!("invalid {table}.cluster"))?;
+        let database_id = nodes[0].redis_settings().db();
         Topology::Cluster {
             nodes,
             username: section.username,
             password: section.password,
-            resp3: section.resp3.unwrap_or(false),
+            resp3: section.resp3,
+            database_id,
         }
     } else {
         let sentinel = section.sentinel.expect("checked mode_count == 1");
@@ -319,6 +370,102 @@ mod tests {
                 name: "cluster mode",
                 toml: "cluster = [\"redis://127.0.0.1:7001\", \"redis://127.0.0.1:7002\"]\nprefix = \"cat:\"\n",
                 want_err: None,
+                want_limits: None,
+            },
+            Case {
+                name: "cluster accepts matching tls seeds",
+                toml: "cluster = [\"rediss://127.0.0.1:7001\", \"rediss://127.0.0.1:7002\"]\n",
+                want_err: None,
+                want_limits: None,
+            },
+            Case {
+                name: "cluster accepts matching insecure tls seeds",
+                toml: "cluster = [\"rediss://127.0.0.1:7001/#insecure\", \"rediss://127.0.0.1:7002/#insecure\"]\n",
+                want_err: None,
+                want_limits: None,
+            },
+            Case {
+                name: "cluster accepts matching resp3 seeds",
+                toml: "cluster = [\"redis://127.0.0.1:7001/?protocol=resp3\", \"redis://127.0.0.1:7002/?protocol=resp3\"]\n",
+                want_err: None,
+                want_limits: None,
+            },
+            Case {
+                name: "cluster explicit credentials override mixed url credentials",
+                toml: "cluster = [\"redis://u1:p1@127.0.0.1:7001\", \"redis://u2:p2@127.0.0.1:7002\"]\nusername = \"app\"\npassword = \"pw\"\n",
+                want_err: None,
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects mixed plain and tls seeds",
+                toml: "cluster = [\"redis://127.0.0.1:7001\", \"rediss://127.0.0.1:7002\"]\n",
+                want_err: Some("Cannot use different TLS modes among initial nodes"),
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects mixed secure and insecure tls seeds",
+                toml: "cluster = [\"rediss://127.0.0.1:7001\", \"rediss://127.0.0.1:7002/#insecure\"]\n",
+                want_err: Some("Cannot use different TLS modes among initial nodes"),
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects mixed url protocols when resp3 is unset",
+                toml: "cluster = [\"redis://127.0.0.1:7001/?protocol=resp3\", \"redis://127.0.0.1:7002\"]\n",
+                want_err: Some("Cannot use different protocol among initial nodes"),
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects unix socket seed",
+                toml: "cluster = [\"redis+unix:///run/redis.sock\"]\n",
+                want_err: Some("cannot use unix socket"),
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects mixed usernames when unset",
+                toml: "cluster = [\"redis://u1@127.0.0.1:7001\", \"redis://u2@127.0.0.1:7002\"]\n",
+                want_err: Some("Cannot use different username among initial nodes"),
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects username only on first seed when unset",
+                toml: "cluster = [\"redis://u1@127.0.0.1:7001\", \"redis://127.0.0.1:7002\"]\n",
+                want_err: Some("Cannot use different username among initial nodes"),
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects username only on later seed when unset",
+                toml: "cluster = [\"redis://127.0.0.1:7001\", \"redis://u2@127.0.0.1:7002\"]\n",
+                want_err: Some("Cannot use different username among initial nodes"),
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects mixed passwords when unset",
+                toml: "cluster = [\"redis://app:p1@127.0.0.1:7001\", \"redis://app:p2@127.0.0.1:7002\"]\n",
+                want_err: Some("Cannot use different password among initial nodes"),
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects password only on first seed when unset",
+                toml: "cluster = [\"redis://app:p1@127.0.0.1:7001\", \"redis://app@127.0.0.1:7002\"]\n",
+                want_err: Some("Cannot use different password among initial nodes"),
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects password only on later seed when unset",
+                toml: "cluster = [\"redis://app@127.0.0.1:7001\", \"redis://app:p2@127.0.0.1:7002\"]\n",
+                want_err: Some("Cannot use different password among initial nodes"),
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects db only on later seed",
+                toml: "cluster = [\"redis://a:7001\", \"redis://b:7002/4\"]\n",
+                want_err: Some("Cannot use different database among initial nodes"),
+                want_limits: None,
+            },
+            Case {
+                name: "cluster rejects different seed databases",
+                toml: "cluster = [\"redis://a:7001/4\", \"redis://b:7002/5\"]\n",
+                want_err: Some("Cannot use different database among initial nodes"),
                 want_limits: None,
             },
             Case {
@@ -464,6 +611,49 @@ mod tests {
     }
 
     #[test]
+    fn cluster_derives_database_id_and_resp3_overrides() {
+        struct Case {
+            name: &'static str,
+            toml: &'static str,
+            want_db: i64,
+            want_resp3: Option<bool>,
+        }
+        let cases = [
+            Case {
+                name: "first seed db with default second seed",
+                toml: "cluster = [\"redis://a:7001/4\", \"redis://b:7002\"]\n",
+                want_db: 4,
+                want_resp3: None,
+            },
+            Case {
+                name: "resp3 true overrides mixed url protocols",
+                toml: "cluster = [\"redis://a:7001/?protocol=resp3\", \"redis://b:7002\"]\nresp3 = true\n",
+                want_db: 0,
+                want_resp3: Some(true),
+            },
+            Case {
+                name: "resp3 false overrides mixed url protocols",
+                toml: "cluster = [\"redis://a:7001/?protocol=resp3\", \"redis://b:7002\"]\nresp3 = false\n",
+                want_db: 0,
+                want_resp3: Some(false),
+            },
+        ];
+        for case in cases {
+            let section: Section = toml::from_str(case.toml).unwrap();
+            let settings = resolve("sessions", section).unwrap();
+            match settings.topology {
+                Topology::Cluster {
+                    database_id, resp3, ..
+                } => {
+                    assert_eq!(database_id, case.want_db, "{}", case.name);
+                    assert_eq!(resp3, case.want_resp3, "{}", case.name);
+                }
+                other => panic!("{}: expected cluster topology, got {other:?}", case.name),
+            }
+        }
+    }
+
+    #[test]
     fn redis_errors_and_debug_never_expose_passwords() {
         let secret = "super-secret-kv-pass";
         let bad_cases = [
@@ -476,6 +666,12 @@ mod tests {
                     "cluster = [\"redis://127.0.0.1:7001\", \"redis://app:{secret}@127.0.0.1:7002/bad\"]\n"
                 ),
                 "invalid kv.sessions.cluster[1]",
+            ),
+            (
+                format!(
+                    "cluster = [\"redis://app:{secret}@127.0.0.1:7001\", \"redis://app:other@127.0.0.1:7002\"]\n"
+                ),
+                "Cannot use different password among initial nodes",
             ),
             (
                 format!(

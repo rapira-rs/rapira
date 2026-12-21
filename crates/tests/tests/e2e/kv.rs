@@ -1245,6 +1245,48 @@ fn cluster_recovery_uses_other_seed_after_initial_seed_fails() -> anyhow::Result
     Ok(())
 }
 
+/// Verifies Cluster startup races full seed connections so a seed that answers `CLUSTER SLOTS`
+/// with a stalled shard cannot block another healthy seed.
+#[test]
+fn cluster_startup_bypasses_seed_with_stalled_shard_topology() -> anyhow::Result<()> {
+    let seed_good_delay = Arc::new(AtomicBool::new(true));
+    let delay_clear = Arc::clone(&seed_good_delay);
+    let blackhole = MockTcpServer::start("bind stalled shard", move |_stream, stop| {
+        delay_clear.store(false, Ordering::Release);
+        while !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let bad_slots = Arc::new(std::sync::Mutex::new(format!(
+        "*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n",
+        blackhole.addr.port()
+    )));
+    let seed_bad =
+        start_mock_cluster_node("from-bad", None, Some(bad_slots), None, None, None, None);
+    let seed_good = start_mock_cluster_node(
+        "from-good",
+        None,
+        None,
+        None,
+        None,
+        Some(seed_good_delay),
+        None,
+    );
+
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\ncluster = [\"redis://{}\", \"redis://{}\"]\nconnect_timeout_ms = 1000\ntimeout_ms = 2000\n",
+            seed_bad.addr, seed_good.addr
+        ))
+        .spawn();
+    let res = drain(submit(srv.addr, req("/kv-get?key=k"))?);
+    assert_eq!(res.status, 200, "body: {:?}", res.body);
+    assert_eq!(res.body, "ok:from-good");
+
+    srv.stop();
+    Ok(())
+}
+
 /// Eager Redis startup fails strictly within `connect_timeout_ms` even against a silent peer.
 #[test]
 fn redis_startup_fails_within_connect_timeout_ms() {
