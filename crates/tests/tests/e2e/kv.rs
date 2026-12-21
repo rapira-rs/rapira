@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -111,7 +111,68 @@ fn memory_kv_contract_and_shared_state_in_dispatcher_mode() -> anyhow::Result<()
     assert_eq!(json["expired_set_ttl_absent"], Value::Null);
     assert_eq!(json["after_clear_zeta"], Value::Null);
     assert_eq!(json["after_clear_alpha"], "alive");
-    assert_eq!(json["clone_blocked"], 3);
+    assert_eq!(
+        json["wt_reflection"],
+        serde_json::json!({
+            "iface_param_count": 1,
+            "iface_param_name": "timeout",
+            "iface_param_type": "int",
+            "iface_param_nullable": true,
+            "iface_param_optional": false,
+            "iface_return": "static",
+            "iface_return_nullable": false,
+            "impl_param_count": 1,
+            "impl_param_name": "timeout",
+            "impl_param_type": "int",
+            "impl_param_nullable": true,
+            "impl_param_optional": false,
+            "impl_return": "static",
+            "impl_return_nullable": false,
+        })
+    );
+    assert_eq!(
+        json["wt_immutability"],
+        serde_json::json!({
+            "timed_differs": true,
+            "base_unchanged": true,
+            "timed_name": "alpha",
+            "chained_name": "alpha",
+            "min_name": "alpha",
+            "reset_differs_timed": true,
+            "reset_differs_base": true,
+            "reset_name": "alpha",
+            "max_differs": true,
+        })
+    );
+    assert_eq!(
+        json["wt_crud"],
+        serde_json::json!({
+            "timed_get": "yes",
+            "alpha_get": "yes",
+            "reset_get": "yes",
+            "max_get": "yes",
+            "zeta_isolated": Value::Null,
+            "timed_has": true,
+            "timed_get_many": {"m1": "v1", "m2": "v2"},
+            "timed_set_ttl": true,
+        })
+    );
+    assert_eq!(
+        json["wt_after_del"],
+        serde_json::json!({
+            "alpha_has_deleted": false,
+            "alpha_get_many_deleted": [],
+        })
+    );
+    assert_eq!(
+        json["wt_after_clear"],
+        serde_json::json!({
+            "alpha_cleared": Value::Null,
+            "zeta_preserved": "alive",
+        })
+    );
+    assert_eq!(json["wt_missing_arg"], "ArgumentCountError");
+    assert_eq!(json["clone_blocked"], 4);
 
     for (label, val) in json["value_errors"].as_object().unwrap() {
         assert_eq!(val, "ValueError", "expected ValueError for {label}");
@@ -201,17 +262,18 @@ fn memory_kv_works_in_classic_and_worker_modes() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Minimal RESP2 server for exercising pending `Future` timeouts, repeat `StorageException` identity,
-/// backend timeouts, and unawaited failure host logging without requiring an external Redis daemon.
-struct MockRespServer {
+struct MockTcpServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
-impl MockRespServer {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock resp");
+impl MockTcpServer {
+    fn start(
+        label: &'static str,
+        on_conn: impl Fn(std::net::TcpStream, &AtomicBool) + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect(label);
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -219,11 +281,13 @@ impl MockRespServer {
 
         let handle = thread::spawn(move || {
             let mut conns = Vec::new();
+            let on_conn = Arc::new(on_conn);
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let flag = Arc::clone(&stop_flag);
-                        conns.push(thread::spawn(move || handle_resp_conn(stream, flag)));
+                        let cb = Arc::clone(&on_conn);
+                        conns.push(thread::spawn(move || cb(stream, &flag)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -244,7 +308,7 @@ impl MockRespServer {
     }
 }
 
-impl Drop for MockRespServer {
+impl Drop for MockTcpServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(h) = self.handle.take() {
@@ -253,79 +317,247 @@ impl Drop for MockRespServer {
     }
 }
 
-fn read_resp_command<R: BufRead>(reader: &mut R) -> Option<Vec<String>> {
+enum RespRead {
+    Command(Vec<String>),
+    Timeout,
+    Eof,
+}
+
+fn read_resp_command<R: BufRead>(reader: &mut R) -> RespRead {
     let mut line = String::new();
-    if reader.read_line(&mut line).ok()? == 0 {
-        return None;
+    match reader.read_line(&mut line) {
+        Ok(0) => return RespRead::Eof,
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            return RespRead::Timeout;
+        }
+        Err(_) => return RespRead::Eof,
     }
-    let count: usize = line.trim().strip_prefix('*')?.parse().ok()?;
+    let Some(count) = line
+        .trim()
+        .strip_prefix('*')
+        .and_then(|s| s.parse::<usize>().ok())
+    else {
+        return RespRead::Eof;
+    };
     let mut args = Vec::with_capacity(count);
     for _ in 0..count {
         line.clear();
-        if reader.read_line(&mut line).ok()? == 0 {
-            return None;
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return RespRead::Eof,
+            Ok(_) => {}
         }
-        let len: usize = line.trim().strip_prefix('$')?.parse().ok()?;
+        let Some(len) = line
+            .trim()
+            .strip_prefix('$')
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            return RespRead::Eof;
+        };
         let mut buf = vec![0u8; len + 2];
-        reader.read_exact(&mut buf).ok()?;
+        if reader.read_exact(&mut buf).is_err() {
+            return RespRead::Eof;
+        }
         args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
     }
-    Some(args)
+    RespRead::Command(args)
 }
 
-fn handle_resp_conn(stream: std::net::TcpStream, stop: Arc<AtomicBool>) {
+fn serve_resp_conn(
+    stream: std::net::TcpStream,
+    stop: &AtomicBool,
+    mut handle_cmd: impl FnMut(&str, &[String]) -> Option<Vec<u8>>,
+) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let mut writer = stream.try_clone().expect("clone stream");
     let mut reader = BufReader::new(stream);
     while !stop.load(Ordering::Relaxed) {
-        let Some(args) = read_resp_command(&mut reader) else {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            continue;
+        let args = match read_resp_command(&mut reader) {
+            RespRead::Command(args) => args,
+            RespRead::Timeout => continue,
+            RespRead::Eof => break,
         };
         let cmd = args
             .first()
             .map(|s| s.to_ascii_uppercase())
             .unwrap_or_default();
-        let reply: &[u8] = match cmd.as_str() {
-            "PING" => b"+PONG\r\n",
-            "CLIENT" | "SELECT" | "AUTH" => b"+OK\r\n",
-            "GET" => match args.get(1).map(String::as_str) {
-                Some("slow-err") => {
-                    thread::sleep(Duration::from_millis(80));
-                    b"-ERR simulated backend failure\r\n"
-                }
-                Some("hang") => {
-                    thread::sleep(Duration::from_millis(350));
-                    break;
-                }
-                Some("unawaited-fail") => {
-                    thread::sleep(Duration::from_millis(30));
-                    b"-ERR unawaited boom\r\n"
-                }
-                Some("drain-hang") => {
-                    while !stop.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                    break;
-                }
-                _ => b"$-1\r\n",
-            },
-            _ => b"+OK\r\n",
+        let Some(reply) = handle_cmd(&cmd, &args) else {
+            break;
         };
-        if writer.write_all(reply).is_err() {
+        if writer.write_all(&reply).is_err() {
             break;
         }
     }
+}
+
+/// Minimal RESP2 server for exercising pending `Future` timeouts, repeat `StorageException` identity,
+/// backend timeouts, and unawaited failure host logging without requiring an external Redis daemon.
+fn start_mock_resp_server() -> MockTcpServer {
+    let blackhole = AtomicBool::new(false);
+    MockTcpServer::start("bind mock resp", move |stream, stop| {
+        handle_resp_conn(stream, stop, &blackhole);
+    })
+}
+
+fn has_px_500(args: &[String]) -> bool {
+    args.get(3).is_some_and(|s| s.eq_ignore_ascii_case("PX"))
+        && args.get(4).map(String::as_str) == Some("500")
+}
+
+fn sleep_while(flag: &AtomicBool, stop: &AtomicBool, step: Duration) {
+    while flag.load(Ordering::Acquire) && !stop.load(Ordering::Relaxed) {
+        thread::sleep(step);
+    }
+}
+
+fn crc16_xmodem_slot(key: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &byte in key {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc % 16_384
+}
+
+fn handle_resp_conn(stream: std::net::TcpStream, stop: &AtomicBool, blackhole: &AtomicBool) {
+    if blackhole.load(Ordering::Acquire) {
+        while !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        return;
+    }
+    let mut in_multi = false;
+    let mut saw_slow_persist = false;
+    serve_resp_conn(stream, stop, |cmd, args| match cmd {
+        "MULTI" => {
+            in_multi = true;
+            saw_slow_persist = false;
+            Some(b"+OK\r\n".to_vec())
+        }
+        "EXEC" => {
+            in_multi = false;
+            if saw_slow_persist {
+                thread::sleep(Duration::from_millis(250));
+            }
+            saw_slow_persist = false;
+            Some(b"*2\r\n:1\r\n:1\r\n".to_vec())
+        }
+        _ if in_multi => {
+            if cmd == "PERSIST" && args.get(1).map(String::as_str) == Some("slow-persist") {
+                saw_slow_persist = true;
+            }
+            Some(b"+QUEUED\r\n".to_vec())
+        }
+        "PING" => Some(b"+PONG\r\n".to_vec()),
+        "CLIENT" | "SELECT" | "AUTH" => Some(b"+OK\r\n".to_vec()),
+        "GET" => match args.get(1).map(String::as_str) {
+            Some("sync") => Some(b"$4\r\nsync\r\n".to_vec()),
+            Some("slow-err") => {
+                thread::sleep(Duration::from_millis(80));
+                Some(b"-ERR simulated backend failure\r\n".to_vec())
+            }
+            Some(key) if key.starts_with("slow-") => {
+                thread::sleep(Duration::from_millis(180));
+                let body = format!("reply:{key}");
+                Some(format!("${}\r\n{body}\r\n", body.len()).into_bytes())
+            }
+            Some("drop-and-stall") => {
+                blackhole.store(true, Ordering::Release);
+                None
+            }
+            Some("hang") => {
+                thread::sleep(Duration::from_millis(350));
+                None
+            }
+            Some("unawaited-fail") => {
+                thread::sleep(Duration::from_millis(30));
+                Some(b"-ERR unawaited boom\r\n".to_vec())
+            }
+            Some("drain-hang") => {
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                None
+            }
+            _ => Some(b"$-1\r\n".to_vec()),
+        },
+        "MGET" => {
+            thread::sleep(Duration::from_millis(250));
+            Some(b"*1\r\n$-1\r\n".to_vec())
+        }
+        "EXISTS" => {
+            if args.get(1).map(String::as_str) == Some("slow-has") {
+                thread::sleep(Duration::from_millis(250));
+            }
+            Some(b":0\r\n".to_vec())
+        }
+        "MSET" => {
+            if args.get(1).map(String::as_str) == Some("slow-mset-no-ttl") {
+                thread::sleep(Duration::from_millis(250));
+            }
+            Some(b"+OK\r\n".to_vec())
+        }
+        "SET" => {
+            match args.get(1).map(String::as_str) {
+                Some("slow-mset" | "slow-set") => {
+                    if !has_px_500(args) {
+                        return Some(b"-ERR unexpected ttl\r\n".to_vec());
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+                Some("slow-set-no-ttl") => {
+                    if args.len() != 3 {
+                        return Some(b"-ERR unexpected ttl\r\n".to_vec());
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+                _ => {}
+            }
+            Some(b"+OK\r\n".to_vec())
+        }
+        "UNLINK" => {
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some("slow-del" | "slow-mdel")
+            ) {
+                thread::sleep(Duration::from_millis(250));
+            }
+            Some(b":1\r\n".to_vec())
+        }
+        "PEXPIRE" => {
+            if args.get(1).map(String::as_str) == Some("slow-ttl") {
+                if args.get(2).map(String::as_str) != Some("500") {
+                    return Some(b"-ERR unexpected ttl\r\n".to_vec());
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            Some(b":1\r\n".to_vec())
+        }
+        "FLUSHDB" => {
+            thread::sleep(Duration::from_millis(250));
+            Some(b"+OK\r\n".to_vec())
+        }
+        _ => Some(b"+OK\r\n".to_vec()),
+    });
 }
 
 /// Exercises async pending `Future` semantics (await(0) TimeoutException, repeat StorageException
 /// identity, backend timeout -> StorageException, and unawaited failure host logging) via Redis driver.
 #[test]
 fn pending_future_timeout_error_identity_and_unawaited_logging() -> anyhow::Result<()> {
-    let mock = MockRespServer::start();
+    let mock = start_mock_resp_server();
     let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
         .json_log()
         .toml(&format!(
@@ -361,6 +593,653 @@ fn pending_future_timeout_error_identity_and_unawaited_logging() -> anyhow::Resu
     let timeout = drain(submit(srv.addr, req("/backend-timeout"))?);
     assert_eq!(timeout.status, 200, "body: {:?}", timeout.body);
     assert_eq!(timeout.body, "storage-timeout:yes");
+
+    srv.stop();
+    Ok(())
+}
+
+/// Verifies `KvStorage::withTimeout()` overrides (longer, shorter, sub-ms, null reset, PHP_INT_MAX),
+/// call-time deadline start, `Future::await()` independence, and reconnect bounding.
+#[test]
+fn kv_with_timeout_overrides_call_time_await_and_reconnect() -> anyhow::Result<()> {
+    let mock_long = start_mock_resp_server();
+    let mut srv_long = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{}\"\ntimeout_ms = 80\nconnect_timeout_ms = 1000\n",
+            mock_long.addr
+        ))
+        .spawn();
+    let longer = drain(submit(srv_long.addr, req("/timeout-longer"))?);
+    assert_eq!(longer.status, 200, "body: {:?}", longer.body);
+    let long_json: Value = serde_json::from_str(&longer.body).expect("parse longer json");
+    assert_eq!(long_json["base_timed_out"], true);
+    assert_eq!(long_json["long_val"], "reply:slow-2");
+    assert_eq!(long_json["base_still_timed_out"], true);
+    assert_eq!(long_json["reset_timed_out"], true);
+    assert_eq!(long_json["max_val"], "reply:slow-5");
+    assert_eq!(long_json["await_short_timed_out"], true);
+    assert_eq!(long_json["await_after_short"], "reply:slow-6");
+    assert_eq!(long_json["chained_differs"], true);
+    assert!(
+        long_json["chained_short_msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("60ms")),
+        "unexpected chained_short_msg: {}",
+        long_json["chained_short_msg"]
+    );
+    assert_eq!(long_json["long_after_chained"], "reply:slow-8");
+    srv_long.stop();
+
+    let mock_short = start_mock_resp_server();
+    let mut srv_short = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{}\"\ntimeout_ms = 5000\nconnect_timeout_ms = 2000\n",
+            mock_short.addr
+        ))
+        .spawn();
+    let shorter = drain(submit(srv_short.addr, req("/timeout-shorter"))?);
+    assert_eq!(shorter.status, 200, "body: {:?}", shorter.body);
+    let short_json: Value = serde_json::from_str(&shorter.body).expect("parse shorter json");
+    assert!(
+        short_json["read_msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("60ms")),
+        "unexpected read_msg: {}",
+        short_json["read_msg"]
+    );
+    assert!(
+        short_json["read_ms"].as_f64().unwrap() < 1000.0,
+        "read took {}ms",
+        short_json["read_ms"]
+    );
+    let verbs = short_json["verbs"].as_object().expect("verbs object");
+    assert_eq!(verbs.len(), 11, "expected 11 verbs, got {verbs:?}");
+    for (verb, msg) in verbs {
+        assert!(
+            msg.as_str().is_some_and(|m| m.contains("60ms")),
+            "unexpected {verb} timeout msg: {msg}"
+        );
+    }
+    let sub_ms = short_json["sub_ms_msg"].as_str().unwrap_or("");
+    assert!(
+        sub_ms.contains("500us") && !sub_ms.contains("0ms"),
+        "unexpected sub_ms_msg: {sub_ms}"
+    );
+    assert_eq!(short_json["call_time_complete"], true);
+    assert!(
+        short_json["call_time_await_zero"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("StorageException:")),
+        "unexpected call_time_await_zero: {}",
+        short_json["call_time_await_zero"]
+    );
+    srv_short.stop();
+
+    let mock_reconnect = start_mock_resp_server();
+    let mut srv_reconnect = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{}\"\ntimeout_ms = 5000\nconnect_timeout_ms = 2000\n",
+            mock_reconnect.addr
+        ))
+        .spawn();
+    let reconnect = drain(submit(srv_reconnect.addr, req("/timeout-reconnect"))?);
+    assert_eq!(reconnect.status, 200, "body: {:?}", reconnect.body);
+    let rec_json: Value = serde_json::from_str(&reconnect.body).expect("parse reconnect json");
+    assert_eq!(rec_json["dropped"], true);
+    assert!(
+        rec_json["reconnect_msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("80ms")),
+        "unexpected reconnect_msg: {}",
+        rec_json["reconnect_msg"]
+    );
+    assert!(
+        rec_json["reconnect_ms"].as_f64().unwrap() < 1000.0,
+        "reconnect took {}ms",
+        rec_json["reconnect_ms"]
+    );
+    srv_reconnect.stop();
+
+    Ok(())
+}
+
+/// Minimal mock Redis primary and Sentinel servers for exercising Sentinel primary refresh and
+/// same-address reconnect skipping on short `withTimeout()` overrides.
+struct MockPrimaryServer {
+    server: MockTcpServer,
+    conns: Arc<AtomicUsize>,
+    roles: Arc<AtomicUsize>,
+    delay_role: Arc<AtomicBool>,
+    stall_upto_conn: Arc<AtomicUsize>,
+}
+
+impl MockPrimaryServer {
+    fn start(tag: &'static str) -> Self {
+        let conns = Arc::new(AtomicUsize::new(0));
+        let roles = Arc::new(AtomicUsize::new(0));
+        let delay_role = Arc::new(AtomicBool::new(false));
+        let stall_upto_conn = Arc::new(AtomicUsize::new(0));
+        let conns_flag = Arc::clone(&conns);
+        let roles_flag = Arc::clone(&roles);
+        let delay_role_flag = Arc::clone(&delay_role);
+        let stall_flag = Arc::clone(&stall_upto_conn);
+        let server = MockTcpServer::start("bind mock primary", move |stream, stop| {
+            let conn_id = conns_flag.fetch_add(1, Ordering::AcqRel) + 1;
+            serve_resp_conn(stream, stop, |cmd, args| match cmd {
+                "ROLE" => {
+                    roles_flag.fetch_add(1, Ordering::AcqRel);
+                    sleep_while(&delay_role_flag, stop, Duration::from_millis(10));
+                    Some(b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n".to_vec())
+                }
+                "PING" => {
+                    while conn_id <= stall_flag.load(Ordering::Acquire)
+                        && !stop.load(Ordering::Relaxed)
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Some(b"+PONG\r\n".to_vec())
+                }
+                "CLIENT" | "SELECT" | "AUTH" => Some(b"+OK\r\n".to_vec()),
+                "GET" => {
+                    while conn_id <= stall_flag.load(Ordering::Acquire)
+                        && !stop.load(Ordering::Relaxed)
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    match args.get(1).map(String::as_str) {
+                        Some("slow-same") => {
+                            thread::sleep(Duration::from_millis(220));
+                            Some(b"$4\r\nsame\r\n".to_vec())
+                        }
+                        Some("after-failover") => {
+                            Some(format!("${}\r\n{tag}\r\n", tag.len()).into_bytes())
+                        }
+                        _ => Some(b"$-1\r\n".to_vec()),
+                    }
+                }
+                _ => Some(b"+OK\r\n".to_vec()),
+            });
+        });
+        Self {
+            server,
+            conns,
+            roles,
+            delay_role,
+            stall_upto_conn,
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.server.addr
+    }
+}
+
+struct MockSentinelServer {
+    server: MockTcpServer,
+    queries: Arc<AtomicUsize>,
+    use_second: Arc<AtomicBool>,
+}
+
+impl MockSentinelServer {
+    fn start(first: SocketAddr, second: SocketAddr) -> Self {
+        let queries = Arc::new(AtomicUsize::new(0));
+        let use_second = Arc::new(AtomicBool::new(false));
+        let queries_flag = Arc::clone(&queries);
+        let second_flag = Arc::clone(&use_second);
+        let server = MockTcpServer::start("bind mock sentinel", move |stream, stop| {
+            serve_resp_conn(stream, stop, |cmd, _| match cmd {
+                "ROLE" => Some(b"*2\r\n$8\r\nsentinel\r\n*1\r\n$8\r\nmymaster\r\n".to_vec()),
+                "SENTINEL" => {
+                    queries_flag.fetch_add(1, Ordering::AcqRel);
+                    let target = if second_flag.load(Ordering::Acquire) {
+                        second
+                    } else {
+                        first
+                    };
+                    let port = target.port().to_string();
+                    Some(
+                        format!(
+                            "*1\r\n*8\r\n$4\r\nname\r\n$8\r\nmymaster\r\n\
+                             $2\r\nip\r\n$9\r\n127.0.0.1\r\n\
+                             $4\r\nport\r\n${}\r\n{port}\r\n\
+                             $5\r\nflags\r\n$6\r\nmaster\r\n",
+                            port.len()
+                        )
+                        .into_bytes(),
+                    )
+                }
+                "PING" => Some(b"+PONG\r\n".to_vec()),
+                "CLIENT" => Some(b"+OK\r\n".to_vec()),
+                _ => Some(b"+OK\r\n".to_vec()),
+            });
+        });
+        Self {
+            server,
+            queries,
+            use_second,
+        }
+    }
+
+    fn addr(&self) -> SocketAddr {
+        self.server.addr
+    }
+}
+
+fn start_mock_cluster_node(
+    tag: &'static str,
+    selected_db: Option<Arc<AtomicUsize>>,
+    slots_override: Option<Arc<std::sync::Mutex<String>>>,
+    stall_all: Option<Arc<AtomicBool>>,
+    stall_upto_conn: Option<Arc<AtomicUsize>>,
+    delay_cluster: Option<Arc<AtomicBool>>,
+    conn_counter: Option<Arc<AtomicUsize>>,
+) -> MockTcpServer {
+    MockTcpServer::start("bind mock cluster", move |stream, stop| {
+        let port = stream.local_addr().expect("cluster local addr").port();
+        let conn_id = conn_counter
+            .as_ref()
+            .map_or(0, |c| c.fetch_add(1, Ordering::AcqRel) + 1);
+        let is_stalled = |cmd: &str| {
+            let stalled = stall_all
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+                || (conn_id > 0
+                    && stall_upto_conn
+                        .as_ref()
+                        .is_some_and(|u| conn_id <= u.load(Ordering::Acquire)));
+            stalled && matches!(cmd, "GET" | "PING" | "CLUSTER")
+        };
+        serve_resp_conn(stream, stop, |cmd, args| {
+            while is_stalled(cmd) && !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if cmd == "CLUSTER"
+                && let Some(delay) = &delay_cluster
+            {
+                sleep_while(delay, stop, Duration::from_millis(10));
+            }
+            match cmd {
+                "CLUSTER" => {
+                    let reply = if let Some(ov) = &slots_override {
+                        ov.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    } else {
+                        format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n")
+                    };
+                    Some(reply.into_bytes())
+                }
+                "SELECT" => {
+                    if let (Some(dst), Some(raw)) = (&selected_db, args.get(1))
+                        && let Ok(db) = raw.parse::<usize>()
+                    {
+                        dst.store(db, Ordering::Release);
+                    }
+                    Some(b"+OK\r\n".to_vec())
+                }
+                "PING" => Some(b"+PONG\r\n".to_vec()),
+                "READONLY" | "CLIENT" | "AUTH" => Some(b"+OK\r\n".to_vec()),
+                "GET" => Some(format!("${}\r\n{tag}\r\n", tag.len()).into_bytes()),
+                _ => Some(b"+OK\r\n".to_vec()),
+            }
+        });
+    })
+}
+
+/// Verifies a short `withTimeout()` override triggers Sentinel lookup on timeout, skips rebuilding
+/// `ConnectionManager` when the primary address is unchanged, and switches when Sentinel fails over.
+#[test]
+fn sentinel_with_timeout_refreshes_to_new_primary_and_skips_same_primary_churn()
+-> anyhow::Result<()> {
+    let p1 = MockPrimaryServer::start("from-p1");
+    let p2 = MockPrimaryServer::start("from-p2");
+    let sentinel = MockSentinelServer::start(p1.addr(), p2.addr());
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nsentinel = [\"redis://{}\"]\nservice_name = \"mymaster\"\ntimeout_ms = 5000\nconnect_timeout_ms = 1000\n",
+            sentinel.addr()
+        ))
+        .spawn();
+
+    assert!(
+        poll(Duration::from_secs(5), || {
+            (sentinel.queries.load(Ordering::Acquire) >= 1
+                && p1.roles.load(Ordering::Acquire) >= 1
+                && p1.conns.load(Ordering::Acquire) >= 2)
+                .then_some(())
+        })
+        .is_some(),
+        "expected Sentinel startup to resolve and connect to p1"
+    );
+    let queries_before = sentinel.queries.load(Ordering::Acquire);
+    let p1_conns_before = p1.conns.load(Ordering::Acquire);
+    let p1_roles_before = p1.roles.load(Ordering::Acquire);
+    let same = drain(submit(srv.addr, req("/sentinel-timeout"))?);
+    assert_eq!(same.status, 200, "body: {:?}", same.body);
+    let same_json: Value = serde_json::from_str(&same.body).expect("parse sentinel same json");
+    assert!(
+        same_json["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("60ms")),
+        "unexpected sentinel timeout msg: {}",
+        same_json["msg"]
+    );
+    assert!(
+        poll(Duration::from_secs(2), || {
+            (sentinel.queries.load(Ordering::Acquire) > queries_before).then_some(())
+        })
+        .is_some(),
+        "expected Sentinel lookup after overridden timeout"
+    );
+    // Wait for refresh_primary() to finish verifying ROLE on the unchanged primary address; it
+    // opens exactly 1 ROLE check connection without opening a new ConnectionManager connection.
+    assert!(
+        poll(Duration::from_secs(2), || {
+            (p1.roles.load(Ordering::Acquire) > p1_roles_before).then_some(())
+        })
+        .is_some(),
+        "expected ROLE check on unchanged primary"
+    );
+    let p1_conns_after = p1.conns.load(Ordering::Acquire);
+    assert_eq!(
+        p1_conns_after,
+        p1_conns_before + 1,
+        "expected exactly 1 ROLE check connection on unchanged primary (before={p1_conns_before}, after={p1_conns_after})"
+    );
+    assert_eq!(
+        drain(submit(srv.addr, req("/sentinel-get"))?).body,
+        "from-p1"
+    );
+
+    thread::sleep(Duration::from_millis(550));
+    sentinel.use_second.store(true, Ordering::Release);
+    let fail = drain(submit(srv.addr, req("/sentinel-timeout"))?);
+    assert_eq!(fail.status, 200, "body: {:?}", fail.body);
+    assert!(
+        poll(Duration::from_secs(3), || {
+            (drain(submit(srv.addr, req("/sentinel-get")).ok()?).body == "from-p2").then_some(())
+        })
+        .is_some(),
+        "expected Sentinel refresh to switch to replacement primary"
+    );
+    assert_eq!(
+        p1.conns.load(Ordering::Acquire),
+        p1_conns_before + 1,
+        "expected no extra connections to p1 after failover to p2"
+    );
+
+    srv.stop();
+    Ok(())
+}
+
+/// Verifies Cluster startup succeeds with both sub-second and maximum `connect_timeout_ms` values
+/// so Linux `TCP_KEEPIDLE` clamping prevents `EINVAL` in `setsockopt`.
+#[test]
+fn cluster_startup_accepts_subsecond_and_max_connect_timeout_ms() -> anyhow::Result<()> {
+    let cluster = start_mock_cluster_node("ok", None, None, None, None, None, None);
+    for connect_timeout_ms in [300u64, 86_400_000u64] {
+        let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+            .toml(&format!(
+                "[kv.mock]\ndriver = \"redis\"\ncluster = [\"redis://{}\"]\nconnect_timeout_ms = {connect_timeout_ms}\ntimeout_ms = 2000\n",
+                cluster.addr
+            ))
+            .spawn();
+        let StatusBody { status, body } = drain(submit(srv.addr, req("/cluster-get"))?);
+        assert_eq!(
+            status, 200,
+            "connect_timeout_ms={connect_timeout_ms} body: {body:?}"
+        );
+        assert_eq!(body, "ok", "connect_timeout_ms={connect_timeout_ms}");
+        srv.stop();
+    }
+    Ok(())
+}
+
+/// Verifies a forced Sentinel reconnect queued during an active lookup runs without waiting for
+/// the lookup cooldown, and that repeated short overrides replace a stalled primary data socket.
+#[test]
+fn sentinel_forced_reconnect_during_lookup_cooldown_and_stalled_socket() -> anyhow::Result<()> {
+    let p1 = MockPrimaryServer::start("from-p1");
+    let p2 = MockPrimaryServer::start("from-p2");
+    let sentinel = MockSentinelServer::start(p1.addr(), p2.addr());
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nsentinel = [\"redis://{}\"]\nservice_name = \"mymaster\"\ntimeout_ms = 200\nconnect_timeout_ms = 1000\n",
+            sentinel.addr()
+        ))
+        .spawn();
+
+    assert!(
+        poll(Duration::from_secs(5), || {
+            (sentinel.queries.load(Ordering::Acquire) >= 1
+                && p1.roles.load(Ordering::Acquire) >= 1
+                && p1.conns.load(Ordering::Acquire) >= 2)
+                .then_some(())
+        })
+        .is_some(),
+        "expected Sentinel startup to resolve and connect to p1"
+    );
+
+    let roles_before = p1.roles.load(Ordering::Acquire);
+    let conns_before = p1.conns.load(Ordering::Acquire);
+    p1.delay_role.store(true, Ordering::Release);
+
+    let short = drain(submit(
+        srv.addr,
+        req("/kv-get?key=slow-same&timeout=60000"),
+    )?);
+    assert!(short.body.starts_with("err:"), "body: {:?}", short.body);
+    assert!(
+        poll(Duration::from_secs(2), || {
+            (p1.roles.load(Ordering::Acquire) > roles_before).then_some(())
+        })
+        .is_some(),
+        "expected short override lookup to reach ROLE"
+    );
+
+    let forced = drain(submit(srv.addr, req("/kv-get?key=slow-same"))?);
+    assert!(forced.body.starts_with("err:"), "body: {:?}", forced.body);
+    p1.delay_role.store(false, Ordering::Release);
+
+    assert!(
+        poll(Duration::from_secs(3), || {
+            (p1.conns.load(Ordering::Acquire) >= conns_before + 3).then_some(())
+        })
+        .is_some(),
+        "expected forced reconnect after lookup (before={conns_before}, after={})",
+        p1.conns.load(Ordering::Acquire)
+    );
+
+    // Stall all existing sockets on p1 while leaving fresh sockets healthy.
+    p1.stall_upto_conn
+        .store(p1.conns.load(Ordering::Acquire), Ordering::Release);
+    assert!(
+        poll(Duration::from_secs(4), || {
+            let res =
+                drain(submit(srv.addr, req("/kv-get?key=after-failover&timeout=60000")).ok()?);
+            (res.body == "ok:from-p1").then_some(())
+        })
+        .is_some(),
+        "expected short-only overrides to replace a stalled Sentinel primary socket"
+    );
+
+    srv.stop();
+    Ok(())
+}
+
+/// Verifies Cluster startup bypasses a silent seed while keeping `database_id`, preserves healthy
+/// shards when a rebuild times out, and recovers a stalled shard under short-only timeouts.
+#[test]
+fn cluster_startup_and_recovery_handles_silent_seed_database_id_and_partial_shard_stall()
+-> anyhow::Result<()> {
+    // Part 1: silent seed with /4 + healthy seed without DB path.
+    let blackhole = TcpListener::bind("127.0.0.1:0").expect("bind silent seed");
+    let blackhole_addr = blackhole.local_addr().unwrap();
+    blackhole.set_nonblocking(true).unwrap();
+    let bh_stop = Arc::new(AtomicBool::new(false));
+    let bh_flag = Arc::clone(&bh_stop);
+    let bh_accept = thread::spawn(move || {
+        let mut held = Vec::new();
+        while !bh_flag.load(Ordering::Relaxed) {
+            match blackhole.accept() {
+                Ok((stream, _)) => held.push(stream),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let selected_db = Arc::new(AtomicUsize::new(0));
+    let healthy = start_mock_cluster_node(
+        "ok",
+        Some(Arc::clone(&selected_db)),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let mut srv_seed = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\ncluster = [\"redis://{blackhole_addr}/4\", \"redis://{}\"]\nconnect_timeout_ms = 500\ntimeout_ms = 2000\n",
+            healthy.addr
+        ))
+        .spawn();
+    let res = drain(submit(srv_seed.addr, req("/kv-get?key=k"))?);
+    assert_eq!(res.body, "ok:ok");
+    assert_eq!(selected_db.load(Ordering::Acquire), 4);
+    srv_seed.stop();
+    bh_stop.store(true, Ordering::Relaxed);
+    let _ = bh_accept.join();
+
+    // Part 2: 2-shard cluster with partial stall and short-only recovery.
+    let key_a = (0..)
+        .map(|i| format!("ka{i}"))
+        .find(|k| crc16_xmodem_slot(k.as_bytes()) <= 8191)
+        .unwrap();
+    let key_b = (0..)
+        .map(|i| format!("kb{i}"))
+        .find(|k| crc16_xmodem_slot(k.as_bytes()) >= 8192)
+        .unwrap();
+    assert!(crc16_xmodem_slot(key_a.as_bytes()) <= 8191);
+    assert!(crc16_xmodem_slot(key_b.as_bytes()) >= 8192);
+
+    let slots = Arc::new(std::sync::Mutex::new(String::new()));
+    let shard_a_stall_all = Arc::new(AtomicBool::new(false));
+    let shard_a_stall_upto = Arc::new(AtomicUsize::new(0));
+    let shard_a_conns = Arc::new(AtomicUsize::new(0));
+    let shard_a = start_mock_cluster_node(
+        "from-a",
+        None,
+        Some(Arc::clone(&slots)),
+        Some(Arc::clone(&shard_a_stall_all)),
+        Some(Arc::clone(&shard_a_stall_upto)),
+        None,
+        Some(Arc::clone(&shard_a_conns)),
+    );
+    let shard_b = start_mock_cluster_node(
+        "from-b",
+        None,
+        Some(Arc::clone(&slots)),
+        None,
+        None,
+        None,
+        None,
+    );
+    *slots.lock().unwrap() = format!(
+        "*2\r\n\
+         *3\r\n:0\r\n:8191\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n\
+         *3\r\n:8192\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n",
+        shard_a.addr.port(),
+        shard_b.addr.port()
+    );
+
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\ncluster = [\"redis://{}\", \"redis://{}\"]\nconnect_timeout_ms = 300\ntimeout_ms = 250\n",
+            shard_a.addr, shard_b.addr
+        ))
+        .spawn();
+    assert_eq!(
+        drain(submit(srv.addr, req(&format!("/kv-get?key={key_a}")))?).body,
+        "ok:from-a"
+    );
+    assert_eq!(
+        drain(submit(srv.addr, req(&format!("/kv-get?key={key_b}")))?).body,
+        "ok:from-b"
+    );
+
+    // Stall all shard_a requests so rebuild fails, while shard_b stays healthy.
+    shard_a_stall_all.store(true, Ordering::Release);
+    let fail_a = drain(submit(srv.addr, req(&format!("/kv-get?key={key_a}")))?);
+    assert!(
+        fail_a.body.starts_with("err:") && fail_a.body.contains("250ms"),
+        "unexpected fail_a: {:?}",
+        fail_a.body
+    );
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        drain(submit(srv.addr, req(&format!("/kv-get?key={key_b}")))?).body,
+        "ok:from-b"
+    );
+
+    // Stall only existing shard_a sockets so fresh shard_a connections succeed.
+    let current_a_conns = shard_a_conns.load(Ordering::Acquire);
+    shard_a_stall_upto.store(current_a_conns, Ordering::Release);
+    shard_a_stall_all.store(false, Ordering::Release);
+    assert!(
+        poll(Duration::from_secs(5), || {
+            let b = drain(submit(srv.addr, req(&format!("/kv-get?key={key_b}"))).ok()?);
+            if b.body != "ok:from-b" {
+                return None;
+            }
+            let a =
+                drain(submit(srv.addr, req(&format!("/kv-get?key={key_a}&timeout=60000"))).ok()?);
+            (a.body == "ok:from-a").then_some(())
+        })
+        .is_some(),
+        "expected shard_a recovery despite healthy shard_b traffic"
+    );
+
+    srv.stop();
+    Ok(())
+}
+
+/// Verifies Cluster recovery still consults remaining configured seeds after the startup seed fails.
+#[test]
+fn cluster_recovery_uses_other_seed_after_initial_seed_fails() -> anyhow::Result<()> {
+    let seed1 = start_mock_cluster_node("from-seed1", None, None, None, None, None, None);
+    let seed2_delay = Arc::new(AtomicBool::new(true));
+    let seed2 = start_mock_cluster_node(
+        "from-seed2",
+        None,
+        None,
+        None,
+        None,
+        Some(Arc::clone(&seed2_delay)),
+        None,
+    );
+
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\ncluster = [\"redis://{}\", \"redis://{}\"]\nconnect_timeout_ms = 500\ntimeout_ms = 1000\n",
+            seed1.addr, seed2.addr
+        ))
+        .spawn();
+    assert_eq!(
+        drain(submit(srv.addr, req("/kv-get?key=k"))?).body,
+        "ok:from-seed1"
+    );
+
+    drop(seed1);
+    seed2_delay.store(false, Ordering::Release);
+    assert!(
+        poll(Duration::from_secs(5), || {
+            let res = drain(submit(srv.addr, req("/kv-get?key=k")).ok()?);
+            (res.body == "ok:from-seed2").then_some(())
+        })
+        .is_some(),
+        "expected cluster recovery to switch to seed2 after seed1 stopped"
+    );
 
     srv.stop();
     Ok(())
@@ -415,7 +1294,7 @@ fn redis_startup_fails_within_connect_timeout_ms() {
 /// Shutdown warns when the stop deadline expires during future drain, and a second SIGTERM exits 130.
 #[test]
 fn shutdown_future_drain_warns_on_deadline_and_exits_on_second_sigterm() -> anyhow::Result<()> {
-    let mock = MockRespServer::start();
+    let mock = start_mock_resp_server();
 
     // Case 1: stop deadline expires while an unawaited future is still pending -> logs unfinished warning.
     let mut deadline_srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
@@ -525,6 +1404,8 @@ fn redis_kv_end_to_end_when_configured() -> anyhow::Result<()> {
     assert_eq!(json["set_ttl_null_on_volatile"], true);
     assert_eq!(json["volatile_survived"], "v");
     assert_eq!(json["after_del"], serde_json::json!([false, false, true]));
+    assert_eq!(json["wt_get"], "ok");
+    assert_eq!(json["wt_reset_get"], "ok");
     assert_eq!(json["s1_cleared"], Value::Null);
     assert_eq!(json["s2_preserved"], "v2");
     if allow_flushdb {

@@ -60,6 +60,12 @@ while (\Rapira\handle_request(static function () use ($client, $s1, $s2, $raw): 
     $s1->deleteMany(['b', 'never'])->await();
     $res['after_del'] = [$s1->has('a')->await(), $s1->has('b')->await(), $s1->has('42')->await()];
 
+    // Per-handle withTimeout() and null restore against real Redis.
+    $s1Timed = $s1->withTimeout(1_000_000);
+    $s1Timed->set('wt', 'ok')->await();
+    $res['wt_get'] = $s1Timed->get('wt')->await();
+    $res['wt_reset_get'] = $s1Timed->withTimeout(null)->get('wt')->await();
+
     // Prefix-scoped clear on s1 must NOT touch s2 on the same Redis DB.
     $s1->clear()->await();
     $res['s1_cleared'] = $s1->get('k1')->await();

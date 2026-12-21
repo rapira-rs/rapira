@@ -208,19 +208,43 @@ impl fmt::Display for KvError {
 impl std::error::Error for KvError {}
 
 /// One configured key-value storage backend.
+///
+/// The nine data operations (`get` through `clear`) accept `timeout: Option<Duration>`; `limits()`
+/// and `shutdown()` do not. `Some(d)` replaces the storage's configured timeout for that call,
+/// whether shorter or longer; drivers must not cap it at the configured timeout. `None` uses the
+/// configured timeout.
+///
+/// Waiting drivers start the deadline at method invocation (before the returned `KvStep::Pending`
+/// future is first polled), cover connection wait, reconnect, and the backend reply, and return
+/// `KvError::Timeout` on expiry. Inline `KvStep::Ready` drivers may ignore `timeout`.
+///
+/// A write (`set`, `set_many`, `delete`, `delete_many`, `set_ttl`, `clear`) that fails with
+/// `KvError` leaves an unknown outcome because the backend may have applied it in full or in part.
 pub trait KvDriver: Send + Sync + 'static {
     /// Maximum key and value byte lengths accepted by this storage.
     fn limits(&self) -> StorageLimits;
 
-    fn get(&self, key: &[u8]) -> KvStep<Option<KvBytes>>;
-    fn get_many(&self, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>>;
-    fn has(&self, key: &[u8]) -> KvStep<bool>;
-    fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> KvStep<()>;
-    fn set_many(&self, entries: Vec<KvEntry>, ttl: Option<Duration>) -> KvStep<()>;
-    fn delete(&self, key: &[u8]) -> KvStep<()>;
-    fn delete_many(&self, keys: Vec<KvKey>) -> KvStep<()>;
-    fn set_ttl(&self, key: &[u8], ttl: Option<Duration>) -> KvStep<bool>;
-    fn clear(&self) -> KvStep<()>;
+    fn get(&self, timeout: Option<Duration>, key: &[u8]) -> KvStep<Option<KvBytes>>;
+    fn get_many(&self, timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>>;
+    fn has(&self, timeout: Option<Duration>, key: &[u8]) -> KvStep<bool>;
+    fn set(
+        &self,
+        timeout: Option<Duration>,
+        key: &[u8],
+        value: &[u8],
+        ttl: Option<Duration>,
+    ) -> KvStep<()>;
+    fn set_many(
+        &self,
+        timeout: Option<Duration>,
+        entries: Vec<KvEntry>,
+        ttl: Option<Duration>,
+    ) -> KvStep<()>;
+    fn delete(&self, timeout: Option<Duration>, key: &[u8]) -> KvStep<()>;
+    fn delete_many(&self, timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<()>;
+    fn set_ttl(&self, timeout: Option<Duration>, key: &[u8], ttl: Option<Duration>)
+    -> KvStep<bool>;
+    fn clear(&self, timeout: Option<Duration>) -> KvStep<()>;
 
     /// Optional graceful shutdown hook (for example flushing local disk storage or closing pools).
     fn shutdown(&self) -> KvStep<()> {

@@ -30,6 +30,14 @@ namespace Rapira\Kv {
         /** The storage's name in `rapira.toml`. */
         public function name(): string;
 
+        /**
+         * Return a new handle for this storage bounded by $timeout microseconds.
+         * Passing null restores the configured timeout. The original handle does not change.
+         *
+         * @throws \ValueError $timeout is less than 1.
+         */
+        public function withTimeout(?int $timeout): static;
+
         /** @return \Rapira\Future<string|null> */
         public function get(string $key): \Rapira\Future;
 
@@ -108,6 +116,8 @@ namespace Rapira\Internal\Kv {
         private function __construct() {}
 
         public function name(): string {}
+
+        public function withTimeout(?int $timeout): static {}
 
         public function get(string $key): \Rapira\Future {}
 
