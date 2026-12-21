@@ -23,5 +23,5 @@ base64 = { workspace = true }
 sha2 = { workspace = true }
 tracing = { workspace = true }
 percent-encoding = "2"
-tokio = { workspace = true, features = ["fs", "rt", "io-util"] }
+tokio = { workspace = true, features = ["fs", "rt", "io-util", "io-uring"] }
 tokio-util = { version = "0.7", features = ["io"] }
