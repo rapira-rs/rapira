@@ -2,156 +2,40 @@
 
 ## [0.12.0](https://github.com/rapira-rs/rapira/compare/v0.11.0...v0.12.0) (2026-12-21)
 
+### 🎯 Core
 
-### Features
+- ✨ **Built-in PHP CLI Subcommand (`rapira php`)**: Added `rapira php [-c PATH] [-n] [-d KEY=VAL] <SCRIPT> [ARGS...]` to run standalone CLI scripts in classic mode with `PHP_SAPI === "cli"` and standard CLI INI defaults without exposing server plugins, FR [#374](https://github.com/rapira-rs/rapira/issues/374), [#427](https://github.com/rapira-rs/rapira/pull/427), [#430](https://github.com/rapira-rs/rapira/pull/430).
+- 🐛 **Startup `RLIMIT_NOFILE` Raise and `EMFILE` Logging**: Raised the soft file descriptor limit up to `min(rlim_max, 524288)` on Unix startup without lowering higher limits, and logged accept `EMFILE`/`ENFILE` exhaustion at `error` level with 5-second rate limiting and 100 ms backoff, BUG [#472](https://github.com/rapira-rs/rapira/issues/472) (thanks @klsoft-web), [#473](https://github.com/rapira-rs/rapira/pull/473).
+- 🐛 **Pidfiles, Unix Sockets, SAPI Input Ownership, and Packed VFS**: Claimed pidfiles with locks and serialized Unix socket startup so a second instance cannot unlink an active socket, gave each `php://input` stream its own cursor and SAPI lifetime reference, aligned `/app` VFS path and `glob()` ordering with PHP, avoided `php_strlcat` in VFS `glob()` so Rocky Linux 9 dynamic binaries load on glibc 2.38+ `libphp.so`, and handled PHP 8.7 `E_UNWIND` fatal errors cleanly, [#440](https://github.com/rapira-rs/rapira/pull/440), [#441](https://github.com/rapira-rs/rapira/pull/441), [#444](https://github.com/rapira-rs/rapira/pull/444), [#450](https://github.com/rapira-rs/rapira/pull/450), [#458](https://github.com/rapira-rs/rapira/pull/458), [#470](https://github.com/rapira-rs/rapira/pull/470).
+- ⚡ **Packed Bundle and SAPI Hot Paths**: Reduced packed archive copies and peak memory during `rapira pack`, cached `filter` and `imap` module pointers after PHP startup, and kept worker queue ownership local to each worker, [#451](https://github.com/rapira-rs/rapira/pull/451), [#454](https://github.com/rapira-rs/rapira/pull/454).
 
-* **ci:** add PGO profile fetcher and toolchain validator ([771f6c3](https://github.com/rapira-rs/rapira/commit/771f6c383aeef48c43b33d2435ab3c1545a52e06))
-* **ci:** build Trixie, Alpine, and Distroless images with Bake and attestations ([ee1c18c](https://github.com/rapira-rs/rapira/commit/ee1c18ce695f7915c78d1d08c9c2c1e434e16ec3))
-* **ci:** build Trixie, Alpine, and Distroless images with Bake and attestations ([ee1c18c](https://github.com/rapira-rs/rapira/commit/ee1c18ce695f7915c78d1d08c9c2c1e434e16ec3))
-* **ci:** build Trixie, Alpine, and Distroless images with Bake and attestations ([7ffba54](https://github.com/rapira-rs/rapira/commit/7ffba54788d39163cf967eaa10a2933840fbfedb))
-* **ci:** enable Linux arm64 PGO for binaries and Docker images ([04ced11](https://github.com/rapira-rs/rapira/commit/04ced1199d4a2672dfc5a2764e4df0514da83d05))
-* **ci:** enable Linux arm64 PGO for binaries and Docker images ([04ced11](https://github.com/rapira-rs/rapira/commit/04ced1199d4a2672dfc5a2764e4df0514da83d05))
-* **ci:** enable Linux arm64 PGO for binaries and Docker images ([c66978a](https://github.com/rapira-rs/rapira/commit/c66978a16a7fdf457c3b6baae77405c70aa9937f))
-* **ci:** enable Linux x86_64 PGO for release binaries ([6e3ad2e](https://github.com/rapira-rs/rapira/commit/6e3ad2e27b0d48528ce5464d275f89fb00311b28))
-* **ci:** enable Linux x86_64 PGO for release binaries ([6e3ad2e](https://github.com/rapira-rs/rapira/commit/6e3ad2e27b0d48528ce5464d275f89fb00311b28))
-* **ci:** enable Linux x86_64 PGO in release binaries and guard against instrumentation ([1e897c9](https://github.com/rapira-rs/rapira/commit/1e897c973c6469fc92de1627b451ddb6587fcf4e))
-* **docker:** add Alpine musl Dockerfile and Docker Bake configuration ([cbd7a7a](https://github.com/rapira-rs/rapira/commit/cbd7a7afe3d473f17ad952bf8fc6fcae9a627940))
-* **docker:** add Alpine musl Dockerfile and Docker Bake configuration ([cbd7a7a](https://github.com/rapira-rs/rapira/commit/cbd7a7afe3d473f17ad952bf8fc6fcae9a627940))
-* **docker:** add Alpine musl Dockerfile and Docker Bake configuration ([7ce82ca](https://github.com/rapira-rs/rapira/commit/7ce82ca127405aedd081dac568e5211125d9940b))
-* **docker:** enable Linux amd64 PGO builds ([2d2d71a](https://github.com/rapira-rs/rapira/commit/2d2d71a2e3395088a8371042a8fdcff397fd0765))
-* **docker:** enable Linux amd64 PGO builds ([2d2d71a](https://github.com/rapira-rs/rapira/commit/2d2d71a2e3395088a8371042a8fdcff397fd0765))
-* **docker:** enable Linux amd64 PGO builds ([9ac1d23](https://github.com/rapira-rs/rapira/commit/9ac1d23e96787fb62912d3f959cab15a91d1ad3a))
-* **kv:** add client plugin host support and KV plugin with memory and redis drivers ([10ceb42](https://github.com/rapira-rs/rapira/commit/10ceb425e70666fc9a25bcfad84cc8374fd7e171))
-* **kv:** add client plugin host support and KV plugin with memory and redis drivers ([10ceb42](https://github.com/rapira-rs/rapira/commit/10ceb425e70666fc9a25bcfad84cc8374fd7e171))
-* **kv:** add KV driver contract, KV plugin, and in-memory driver ([419d727](https://github.com/rapira-rs/rapira/commit/419d727e3faee7ee398155cc939b0eec148c3da3))
-* **kv:** add per-handle timeouts via KvStorage::withTimeout() ([76102e1](https://github.com/rapira-rs/rapira/commit/76102e19b25c42cf626900664f545b8b1fab3a21))
-* **kv:** add per-handle timeouts via KvStorage::withTimeout() ([76102e1](https://github.com/rapira-rs/rapira/commit/76102e19b25c42cf626900664f545b8b1fab3a21))
-* **kv:** add Redis KV driver ([1df25d5](https://github.com/rapira-rs/rapira/commit/1df25d54f634be59fcef5e63c699251b1ce69f77))
-* **kv:** expose KvStorage::withTimeout() to PHP ([6d236d8](https://github.com/rapira-rs/rapira/commit/6d236d88dd987a566dca915c151bf52bf4c778ff))
-* **kv:** thread per-operation timeout through KvDriver and drivers ([2af8782](https://github.com/rapira-rs/rapira/commit/2af8782f9a87fae1fe4ad919a83944b10351dc72))
-* **sapi,cli:** add rapira php CLI subcommand ([bdf8ec3](https://github.com/rapira-rs/rapira/commit/bdf8ec3b27d25223ba82fbc9e417791b79bbb4b8))
-* **sapi,cli:** add rapira php CLI subcommand ([aaa586a](https://github.com/rapira-rs/rapira/commit/aaa586a11a5382c5bfce3d8b337756320c7463c0))
-* **sapi,cli:** add server ZTS thread spawner and decouple rapira php ([54049e9](https://github.com/rapira-rs/rapira/commit/54049e9eab1841605a5ce4ee74c5f6395121d40e))
-* **sapi,http:** stream classic and worker responses on flush() ([22f7803](https://github.com/rapira-rs/rapira/commit/22f7803e65b0e08136f70d62c5cbd28c77ba461e))
-* **sapi,http:** stream output on flush() in classic and worker modes ([cb11fa9](https://github.com/rapira-rs/rapira/commit/cb11fa93b7d3093d026191f7e9bf4fa0d8ba308f))
-* **sapi,http:** stream output on flush() in classic and worker modes ([cb11fa9](https://github.com/rapira-rs/rapira/commit/cb11fa93b7d3093d026191f7e9bf4fa0d8ba308f))
-* **sapi:** add Future, NoClientError, and client plugin host hooks ([bf435b9](https://github.com/rapira-rs/rapira/commit/bf435b975d08b278425ec2351e020833cf7012de))
-* **sapi:** add secondary ZTS PHP thread spawner ([3d71ff4](https://github.com/rapira-rs/rapira/commit/3d71ff4eba1851ee42744ca6a6207dbeee9f681b))
-* **sapi:** support server mode, VFS, and untimed execution in spawn_php_thread ([9d3eadc](https://github.com/rapira-rs/rapira/commit/9d3eadc47a391d05e40236897c401c670f283e2e))
-* **temporal:** add feature-gated bridge crate, exceptions, and Runtime ([b6e3c46](https://github.com/rapira-rs/rapira/commit/b6e3c469fda380fb0e1c71e4ab475206a3639aed))
-* **temporal:** add feature-gated bridge crate, exceptions, and Runtime ([086b319](https://github.com/rapira-rs/rapira/commit/086b319708415732edb3f75e461f8176a4abf7ac))
+### 📦 `kv` plugin
 
+- ✨ **Client Plugin Host API, `Rapira\Future`, and KV Plugin**: Added host-backed client plugin support, the shared `\Rapira\Future` handle (`isComplete()` and `await()`), and the `[kv.<name>]` key-value plugin (`\Rapira\Kv\get_client()`) with in-memory (`driver = "memory"`) and Redis/Valkey (`driver = "redis"`, standalone, Cluster, and Sentinel topologies) drivers across Classic, Worker, and Dispatcher modes, FR [#365](https://github.com/rapira-rs/rapira/issues/365), [#467](https://github.com/rapira-rs/rapira/pull/467), [#468](https://github.com/rapira-rs/rapira/pull/468).
+- ✨ **Per-Handle KV Timeouts (`KvStorage::withTimeout()`)**: Added `KvStorage::withTimeout(?int $timeout)` (microseconds; `null` restores the configured timeout) to bound KV operations from invocation across connect, reconnect, and response, with multi-seed Redis Cluster validation and parallel full-seed connection recovery, FR [#477](https://github.com/rapira-rs/rapira/issues/477), [#478](https://github.com/rapira-rs/rapira/pull/478), [#479](https://github.com/rapira-rs/rapira/pull/479).
 
-### Bug Fixes
+### 📦 `http` plugin
 
-* **bundle:** accept localhost in local file URLs ([3a8524c](https://github.com/rapira-rs/rapira/commit/3a8524cef846d092ab43c49f93c15840ef35059f))
-* **ci:** quote pgo choice options in build-binaries workflow ([507a6ac](https://github.com/rapira-rs/rapira/commit/507a6acad4695e5b5f8384952d14faf337fbe3a4))
-* **ci:** quote pgo choice options in build-binaries workflow ([507a6ac](https://github.com/rapira-rs/rapira/commit/507a6acad4695e5b5f8384952d14faf337fbe3a4))
-* **ci:** quote pgo choice options in build-binaries workflow ([f720736](https://github.com/rapira-rs/rapira/commit/f72073629dcef083e21d13dfd7e95acd6144c891))
-* **ci:** skip PGO resolver when off and match immutable archive names ([c5bfc35](https://github.com/rapira-rs/rapira/commit/c5bfc354d88af41d4618dc3a375a423b31c02902))
-* **grpc:** enforce deadlines through reply encoding and stream completion ([2acbbc6](https://github.com/rapira-rs/rapira/commit/2acbbc608655adbf0807601b1228ebf7b4178707))
-* **grpc:** enforce message limits and deadlines through response encoding ([ff50b4d](https://github.com/rapira-rs/rapira/commit/ff50b4ddcb2a23c472951908cc1da696d6f1d10f))
-* **grpc:** enforce message limits and deadlines through response encoding ([ff50b4d](https://github.com/rapira-rs/rapira/commit/ff50b4ddcb2a23c472951908cc1da696d6f1d10f))
-* **grpc:** enforce stream deadlines and reject late metadata ([f66ccf2](https://github.com/rapira-rs/rapira/commit/f66ccf26b92fff6383d0dab69d488208a4f8162a))
-* **grpc:** exclude the envelope from the message limit ([15ea694](https://github.com/rapira-rs/rapira/commit/15ea694320a631da71335238cf82ab4ca6da13d0))
-* **grpc:** preserve metadata keys in PHP exceptions ([426c3c9](https://github.com/rapira-rs/rapira/commit/426c3c913dc8b096f680a5803b89eabe187742ea))
-* **grpc:** read declared error detail slots without a Zend property call ([1ed156e](https://github.com/rapira-rs/rapira/commit/1ed156eb7209d9e75aa63ebcf50864fcd292645b))
-* harden SAPI output, gRPC deadlines, bundle paths, uploads, and listeners ([35af0e3](https://github.com/rapira-rs/rapira/commit/35af0e31c5bffbe8a085aa3ed543f673b0575741))
-* **http:** clear spool directories through the locked file descriptor ([1ada2c5](https://github.com/rapira-rs/rapira/commit/1ada2c5ae1f5553f9d4bc47381b6272203ab7c76))
-* **http:** clear spool directories through the locked file descriptor ([cdcdfac](https://github.com/rapira-rs/rapira/commit/cdcdfac99e4ad0a5e2f5856ad6559d8b5e211ae9))
-* **http:** close IO dispatch senders before scheduling blocking join ([5f174a2](https://github.com/rapira-rs/rapira/commit/5f174a20d9ba8f145b369f76909a752009fcb2ee))
-* **http:** fix 304 HEAD compression, conditional date repeats, and suffix clamping ([e4a0508](https://github.com/rapira-rs/rapira/commit/e4a050802e93ed48431411022991c7d4b7fcfff3))
-* **http:** isolate upload directories and simplify multipart and middleware setup ([762341b](https://github.com/rapira-rs/rapira/commit/762341bd894e0ccf48f3107c1830403e25ec41f7))
-* **http:** keep multipart offsets above four GiB ([f9d9e4b](https://github.com/rapira-rs/rapira/commit/f9d9e4b2c178f2ec5f850bd5330a0e8c13e5c853))
-* **http:** keep uploads until the Dispatcher releases the exchange ([bed48a6](https://github.com/rapira-rs/rapira/commit/bed48a6cc0e0bd70216b69a2cfb334870b54dbed))
-* **http:** keep uploads until the Dispatcher releases the exchange ([bed48a6](https://github.com/rapira-rs/rapira/commit/bed48a6cc0e0bd70216b69a2cfb334870b54dbed))
-* **http:** keep uploads until the Dispatcher releases the exchange ([d99bbad](https://github.com/rapira-rs/rapira/commit/d99bbad60ca41b4b6cf3dbc72ea5f9932c182189))
-* **http:** keep uploads until the Dispatcher releases the exchange ([7eca068](https://github.com/rapira-rs/rapira/commit/7eca0689dc20427a2ed3b31ac8ccf07c5dedbf5e))
-* **http:** reject repeated multipart parameters before dispatch ([d40ff80](https://github.com/rapira-rs/rapira/commit/d40ff8054d407b6dfdc9cff80d8cf16400020d5e))
-* **http:** reject repeated multipart parameters before dispatch ([d40ff80](https://github.com/rapira-rs/rapira/commit/d40ff8054d407b6dfdc9cff80d8cf16400020d5e))
-* **http:** reject repeated multipart parameters before dispatch ([43ce3d9](https://github.com/rapira-rs/rapira/commit/43ce3d9bc3c421fb4422f437e72366d2e7a208bf))
-* **http:** report IO thread exits before joining the other threads ([e9e3d32](https://github.com/rapira-rs/rapira/commit/e9e3d32f30af4ab82f364a93992a002574efb4a5))
-* **http:** report IO thread exits before joining the other threads ([e9e3d32](https://github.com/rapira-rs/rapira/commit/e9e3d32f30af4ab82f364a93992a002574efb4a5))
-* **http:** report IO thread exits before joining the other threads ([aa08160](https://github.com/rapira-rs/rapira/commit/aa08160e3d4f727f72b166f61ded6739d33e6195))
-* **http:** validate multipart parameter tokens, comments, and boundaries ([a960eef](https://github.com/rapira-rs/rapira/commit/a960eef929e04ef69b2ae0e74c2dc325e0f9ae01))
-* **kv:** bound Cluster recovery, skip pre-expired polls, and prevent Sentinel churn ([a4fe40a](https://github.com/rapira-rs/rapira/commit/a4fe40a745e73a726ddce3e0c648e12d0896b825))
-* **kv:** clamp Cluster TCP keepalive, harden Cluster/Sentinel recovery, and simplify run_bounded ([10a0b85](https://github.com/rapira-rs/rapira/commit/10a0b85e7e1aa4a409e2b260a8234df70f602309))
-* **kv:** harden Cluster and Sentinel recovery, keepalive settings, and cooldown handling ([359bdb6](https://github.com/rapira-rs/rapira/commit/359bdb69bd4fa68b622c6d255d8835df367ddbfe))
-* **kv:** harden future bailout, KV FFI, memory sweep, and Redis cluster/sentinel ([f0bbe89](https://github.com/rapira-rs/rapira/commit/f0bbe890ece91c1849bd61236a170bf673dd28e4))
-* **kv:** reject asymmetric cluster seed credentials and simplify helpers ([e94bb80](https://github.com/rapira-rs/rapira/commit/e94bb80ed4f8b8cfbf08813f51881b11730b87f0))
-* **kv:** validate cluster seed configs and race full seed connects ([212eae2](https://github.com/rapira-rs/rapira/commit/212eae2181dd397fb4deb37f6412e007727428df))
-* **kv:** validate cluster seed configs and race full seed connects ([212eae2](https://github.com/rapira-rs/rapira/commit/212eae2181dd397fb4deb37f6412e007727428df))
-* **kv:** validate cluster seed configs and race full seed connects ([f93b597](https://github.com/rapira-rs/rapira/commit/f93b59774b198959d872e67e74a1c1b1b124ebfb))
-* **net:** hold Unix startup lock through listener lifetime ([9afcffb](https://github.com/rapira-rs/rapira/commit/9afcffb7fd89af4cb414944ec7c3d6ea7363ea43))
-* **net:** log EMFILE and ENFILE accept errors at error level ([a6c2f44](https://github.com/rapira-rs/rapira/commit/a6c2f4427162c7126bef7d67b698ca9b2c0060b4))
-* **net:** preserve existing files at Unix listener startup ([d067592](https://github.com/rapira-rs/rapira/commit/d067592e691a1f1b2b79082501a64ff4d4481e5d))
-* **net:** rate-limit FD limit accept error logs and share retry delay ([41c714b](https://github.com/rapira-rs/rapira/commit/41c714bdcd94fc1cc7009460c11f11741e7beba7))
-* **net:** serialize Unix socket startup through listen ([6484b7b](https://github.com/rapira-rs/rapira/commit/6484b7b5e0fc02fe018e75e13ff4a226ccc4e92e))
-* **otel:** finish pending span exports before the server stops ([926d34c](https://github.com/rapira-rs/rapira/commit/926d34c82e58f6a9e9d904af542b4fbf384614ec))
-* **otel:** finish pending span exports before the server stops ([926d34c](https://github.com/rapira-rs/rapira/commit/926d34c82e58f6a9e9d904af542b4fbf384614ec))
-* **otel:** reserve one channel permit for shutdown ([3990550](https://github.com/rapira-rs/rapira/commit/39905509dcd967a24665ebb2adaca58432be0470))
-* **otel:** switch rustls crypto provider from ring to aws-lc-rs ([d26800f](https://github.com/rapira-rs/rapira/commit/d26800fa8a8f27ee5a03c0f9662975484a315283))
-* **otel:** switch rustls crypto provider from ring to aws-lc-rs ([117fec4](https://github.com/rapira-rs/rapira/commit/117fec4599a7a6014cd6700ce96061259913ef48))
-* **otel:** wait for concurrent exports before runtime shutdown ([96ce565](https://github.com/rapira-rs/rapira/commit/96ce56547a520e5aaf28434c4b187d4507ad0ddf))
-* **otel:** wait for queue capacity only on the shutdown thread ([a25fdd3](https://github.com/rapira-rs/rapira/commit/a25fdd33cfcfd5f7835f59359a4cfe33f6ef46fb))
-* **sapi,ci:** handle PHP 8.7 E_UNWIND errors and restore 2-worker runtime checks ([c936954](https://github.com/rapira-rs/rapira/commit/c9369546e99b8ea2fb51d6e9d57324a29b62086f))
-* **sapi,ci:** handle PHP 8.7 E_UNWIND errors and restore 2-worker runtime checks ([c936954](https://github.com/rapira-rs/rapira/commit/c9369546e99b8ea2fb51d6e9d57324a29b62086f))
-* **sapi,tests:** guard full activation and harden E_UNWIND tests ([8996ed7](https://github.com/rapira-rs/rapira/commit/8996ed70764495396bd15db0fb01ae106089224b))
-* **sapi:** apply one stat and realpath policy to PHP and SPL ([5086fdf](https://github.com/rapira-rs/rapira/commit/5086fdf1c3ddba0c74c9fa5a8ee07ca4c3a916d7))
-* **sapi:** clear cached worker module pointers on process shutdown ([742604f](https://github.com/rapira-rs/rapira/commit/742604f25693de3fb07650a8d3b606ac8d004be5))
-* **sapi:** handle PHP 8.7 E_UNWIND fatal errors in worker lifecycle ([859a4a0](https://github.com/rapira-rs/rapira/commit/859a4a0834c1159642b5d6608c3339c131648883))
-* **sapi:** harden drain, shutdown fatal tracking, and shared timer guard ([a0fb9b9](https://github.com/rapira-rs/rapira/commit/a0fb9b97c0f17c1b61d6f696cdbf8e135fdc7d31))
-* **sapi:** harden teardown body release and form reader parity ([3d7f1a3](https://github.com/rapira-rs/rapira/commit/3d7f1a3b1f158617d30920420329f23370de6256))
-* **sapi:** keep Classic error headers unless an output handler bails out ([be30242](https://github.com/rapira-rs/rapira/commit/be3024258bee5c59e7102212958945dcc4eb02ed))
-* **sapi:** keep glob post-filters off the visit budget and translate escaping host paths ([915b502](https://github.com/rapira-rs/rapira/commit/915b5027ac9da85ca5251af4d605cbb4b76f1b8b))
-* **sapi:** keep InputBuffer snapshots free of empty frames and preserve cursor indices ([d1250ed](https://github.com/rapira-rs/rapira/commit/d1250edafe7398810df9df3e9abaa1d4c7d101d4))
-* **sapi:** keep the CLI script handle valid across PHP bailouts ([cb5b698](https://github.com/rapira-rs/rapira/commit/cb5b6989fcc99c54843f899645cc8cc58ece001c))
-* **sapi:** preserve request body stream ownership ([03ddaf8](https://github.com/rapira-rs/rapira/commit/03ddaf86dc5c91a229488feb7a7a8d3203b1f427))
-* **sapi:** preserve request body stream ownership ([03ddaf8](https://github.com/rapira-rs/rapira/commit/03ddaf86dc5c91a229488feb7a7a8d3203b1f427))
-* **sapi:** preserve request body stream ownership ([b03f3e6](https://github.com/rapira-rs/rapira/commit/b03f3e62eddaba6d0136fa1ea44c996bb13b4159))
-* **sapi:** preserve SPL pathnames and include search order ([14576dc](https://github.com/rapira-rs/rapira/commit/14576dc1c4aeb97c491324fb2630ae7a29a46b9c))
-* **sapi:** stop workers cleanly and report PHP output failures ([f6eb5cd](https://github.com/rapira-rs/rapira/commit/f6eb5cd9339e9b9c1eb460c708d33ecc1699288c))
-* **server,net:** raise soft RLIMIT_NOFILE on startup and log EMFILE at error level ([cd04a64](https://github.com/rapira-rs/rapira/commit/cd04a642c884b4d33328e15954f43255d87fa96a))
-* **server,net:** raise soft RLIMIT_NOFILE on startup and log EMFILE at error level ([cd04a64](https://github.com/rapira-rs/rapira/commit/cd04a642c884b4d33328e15954f43255d87fa96a))
-* **server:** claim pidfiles and serialize Unix socket startup ([f0cfc19](https://github.com/rapira-rs/rapira/commit/f0cfc1958a2f2774ef1c73f8a2f7e27a9f013a44))
-* **server:** claim pidfiles and serialize Unix socket startup ([f0cfc19](https://github.com/rapira-rs/rapira/commit/f0cfc1958a2f2774ef1c73f8a2f7e27a9f013a44))
-* **server:** claim the pidfile before PHP starts ([396e8c0](https://github.com/rapira-rs/rapira/commit/396e8c0091da18e81aa869f9f45b1a348a31e4de))
-* **server:** harden pidfile claim retry and single-write publish ([7e331bc](https://github.com/rapira-rs/rapira/commit/7e331bc4ca2d8d4c814258f16fd4b6e90fde86ef))
-* **server:** raise soft RLIMIT_NOFILE toward hard limit on startup ([aed4243](https://github.com/rapira-rs/rapira/commit/aed4243708984619695f7a6c7a8356dede455f1c))
-* **signals:** wrap libc::pthread_t for musl compatibility ([eb708cf](https://github.com/rapira-rs/rapira/commit/eb708cf0b5ab2b89cff75b2863efce7d1fc15c5f))
-* **signals:** wrap libc::pthread_t for musl compatibility ([eb708cf](https://github.com/rapira-rs/rapira/commit/eb708cf0b5ab2b89cff75b2863efce7d1fc15c5f))
-* **signals:** wrap libc::pthread_t for musl compatibility ([1f869ce](https://github.com/rapira-rs/rapira/commit/1f869cef8431866664cba98a3d68f56684b6d30e))
-* **static:** account for the stored path when replacing cache entries ([abb3076](https://github.com/rapira-rs/rapira/commit/abb30762709a226166380cc04d06028a63e901d1))
-* **static:** check for file growth before sending the last chunk ([400fdd8](https://github.com/rapira-rs/rapira/commit/400fdd836f20d49e12d07b93d07a80cb4eba5baf))
-* **static:** check the selected response before serving a file ([1ffcdaa](https://github.com/rapira-rs/rapira/commit/1ffcdaa90f6bfa59642cf5afb97a9496a1a402a6))
-* **static:** check the selected response before serving a file ([1ffcdaa](https://github.com/rapira-rs/rapira/commit/1ffcdaa90f6bfa59642cf5afb97a9496a1a402a6))
-* **static:** enforce RFC 9110 multi-range and singleton If-Range rules ([add0680](https://github.com/rapira-rs/rapira/commit/add06809d3305ab8b46ec66b5edce3327f707716))
-* **static:** select validators and ranges for the negotiated response ([6e4d52b](https://github.com/rapira-rs/rapira/commit/6e4d52bd9808af5ef7e6003cb1205e07239d5767))
-* **temporal:** reject Runtime init before server IO context and simplify FFI ([5107708](https://github.com/rapira-rs/rapira/commit/51077080d8c21bdadbbe1e523c709280b97e4d76))
-* **vfs:** avoid php_strlcat symbol in glob parent lookup ([6ed112a](https://github.com/rapira-rs/rapira/commit/6ed112ab4715b20908b3c43ddd21ecbf5e74a481))
-* **vfs:** avoid php_strlcat symbol in glob parent lookup ([6ed112a](https://github.com/rapira-rs/rapira/commit/6ed112ab4715b20908b3c43ddd21ecbf5e74a481))
-* **vfs:** avoid php_strlcat symbol in glob parent lookup ([5ac2017](https://github.com/rapira-rs/rapira/commit/5ac2017cd730a4c909efd39f6ad707cba8f1c2e6))
-* **vfs:** bound brace bracket scans, handle raw non-UTF-8 schemes, and avoid host glob alloc ([39c35cc](https://github.com/rapira-rs/rapira/commit/39c35cc3915a346085e21a9a30de23299b1a3e4e))
-* **vfs:** match and sort each packed glob alternative with PHP rules ([c370c78](https://github.com/rapira-rs/rapira/commit/c370c78e1874dcd9b28a19c2961746fdfc94c579))
-* **vfs:** match PHP path and glob results in packed applications ([0e4b788](https://github.com/rapira-rs/rapira/commit/0e4b7883420103e1ade0ab89fdf75e6d6b9f7a9f))
-* **vfs:** match PHP path and glob results in packed applications ([0e4b788](https://github.com/rapira-rs/rapira/commit/0e4b7883420103e1ade0ab89fdf75e6d6b9f7a9f))
+- ✨ **Streaming Output on `flush()`**: Streamed HTTP responses chunk by chunk on `\flush()` in Classic and Worker modes with 64 KiB write coalescing, `Content-Length` enforcement, and client-disconnect abort handling while keeping the zero-copy fast path for non-flushed responses, FR [#428](https://github.com/rapira-rs/rapira/issues/428) (thanks @roxblnfk), [#465](https://github.com/rapira-rs/rapira/pull/465).
+- 🐛 **Uploads, Multipart Validation, and I/O Thread Failures**: Kept upload spool files alive until Dispatcher finalizes the exchange, rejected repeated multipart parameters before dispatch, supported multipart offsets above 4 GiB, and reported HTTP I/O thread exits before joining peer threads, [#440](https://github.com/rapira-rs/rapira/pull/440), [#442](https://github.com/rapira-rs/rapira/pull/442), [#445](https://github.com/rapira-rs/rapira/pull/445), [#447](https://github.com/rapira-rs/rapira/pull/447).
+- ⚡ **Multipart Batching and Request State Sharing**: Batched multipart frame parsing and file operations (`+274%` batched multipart throughput in benchmarks), simplified HTTP I/O drain tracking and span allocation, and shared request state from middleware to PHP, [#438](https://github.com/rapira-rs/rapira/pull/438), [#452](https://github.com/rapira-rs/rapira/pull/452), [#454](https://github.com/rapira-rs/rapira/pull/454).
 
+### 📦 `static_files` middleware
 
-### Performance Improvements
+- ⚡ **Direct RFC 9110 Serving and Content-Hashed ETags**: Replaced `tower-http::ServeDir` with direct RFC 9110 static file handling, content-hashed strong ETags, reusable byte-range buffers, and response selection checks before serving compressed or conditional files, [#439](https://github.com/rapira-rs/rapira/pull/439), [#446](https://github.com/rapira-rs/rapira/pull/446), [#454](https://github.com/rapira-rs/rapira/pull/454).
 
-* **bundle:** look up canonical packed paths in the manifest index ([6b7bd59](https://github.com/rapira-rs/rapira/commit/6b7bd594c25d9bb07cf4b0d797a8fd7f6bdb5d39))
-* **bundle:** read files into the payload and compress into the archive ([d15526a](https://github.com/rapira-rs/rapira/commit/d15526af79ff85a477be8fd845044e2bba1bc635))
-* **core:** reduce archive copies and multipart file operations ([8199b56](https://github.com/rapira-rs/rapira/commit/8199b564f267c8e1da5b94074b41cdf760b13080))
-* **core:** reduce archive copies and multipart file operations ([8199b56](https://github.com/rapira-rs/rapira/commit/8199b564f267c8e1da5b94074b41cdf760b13080))
-* **grpc:** move the boxed unary state into the dispatch future ([9385a01](https://github.com/rapira-rs/rapira/commit/9385a01e48bebecad9215ba277f0caf802c39dc3))
-* **grpc:** skip the message lookup for heads without a status ([a9975b0](https://github.com/rapira-rs/rapira/commit/a9975b00321a9d8978f20c597d68f0e211d353d4))
-* **http:** parse multipart frames in batches and preserve error order ([b9f7068](https://github.com/rapira-rs/rapira/commit/b9f7068d9736c66678e846374bd62746f5f539c9))
-* **http:** serve static files directly with content ETags and fix validator rules ([9ca263d](https://github.com/rapira-rs/rapira/commit/9ca263d72a53fd9735243af31490f36d4f7feda4))
-* **http:** serve static files directly with content ETags and fix validator rules ([59135de](https://github.com/rapira-rs/rapira/commit/59135dee249bdcd30927b72b952f12f441d6dbc4))
-* **kv:** inline small keys and values, borrow single-key args, and reduce memory contention ([0d663be](https://github.com/rapira-rs/rapira/commit/0d663be3c75a4fc1d51680d29214ffb475d6ba6b))
-* **otel:** keep the shutdown future off the span submission stack ([103d92a](https://github.com/rapira-rs/rapira/commit/103d92ade24946c3a107eb798ab39ce13f15d6d3))
-* **sapi:** cache filter and imap module pointers after PHP startup ([7d7dc3e](https://github.com/rapira-rs/rapira/commit/7d7dc3e6f21e06e873fe7fd3d2c13b27d7e4549b))
-* **static:** reuse range buffers and skip dates when mtime is unknown ([75cacdc](https://github.com/rapira-rs/rapira/commit/75cacdc01783d0dfd146386e6fdea78ae3c13f70))
+### 📦 `grpc` plugin
+
+- 🐛 **Message Limits and Response Deadlines**: Allowed the 5-byte gRPC frame prefix while keeping the 4 MiB decompressed message limit, enforced deadlines through response encoding, and hardened gRPC call handling, [#440](https://github.com/rapira-rs/rapira/pull/440), [#448](https://github.com/rapira-rs/rapira/pull/448).
+
+### 📊 Observability
+
+- 🐛 **Span Export Shutdown Flush and `aws-lc-rs` TLS**: Finished pending OpenTelemetry span exports within the stop deadline before server shutdown and switched `rustls` TLS from `ring` to `aws-lc-rs`, [#424](https://github.com/rapira-rs/rapira/pull/424), [#449](https://github.com/rapira-rs/rapira/pull/449).
+
+### 📦 Packages and Docker Images
+
+- ⚡ **Linux PGO Release Binaries and Docker Images**: Built Linux `x86_64` and `arm64` release binaries (dynamic and static) and Debian Trixie/Distroless Docker images with native Profile-Guided Optimization (`+1.3%` to `+7.2%` throughput and `-4.4%` binary size on Linux `x86_64` benchmarks), [#426](https://github.com/rapira-rs/rapira/issues/426), [#457](https://github.com/rapira-rs/rapira/pull/457), [#459](https://github.com/rapira-rs/rapira/pull/459), [#460](https://github.com/rapira-rs/rapira/pull/460), [#461](https://github.com/rapira-rs/rapira/pull/461).
+- ✨ **Alpine musl Images, Docker Bake, and SLSA Provenance**: Added multi-arch (`amd64` and `arm64`) Alpine musl Docker images (`php8.4-alpine`, `php8.5-alpine`, `php8.6-alpine`) alongside Debian Trixie and Distroless via Docker Bake, with signed SLSA v1.0 provenance attestations pushed to GHCR, FR [#456](https://github.com/rapira-rs/rapira/issues/456), [#462](https://github.com/rapira-rs/rapira/pull/462), [#463](https://github.com/rapira-rs/rapira/pull/463), [#464](https://github.com/rapira-rs/rapira/pull/464).
 
 ## [0.11.0](https://github.com/rapira-rs/rapira/compare/v0.10.0...v0.11.0) (2026-12-07)
 
