@@ -89,6 +89,50 @@ while (true) {
         $checks['after_clear_zeta'] = $zeta->get('drop_me')->await();
         $checks['after_clear_alpha'] = $alpha->get('keep')->await();
 
+        // withTimeout(): reflection signature, immutability, chaining, PHP_INT_MAX, and CRUD.
+        $ifaceRef = new \ReflectionMethod(\Rapira\Kv\KvStorage::class, 'withTimeout');
+        $implRef = new \ReflectionMethod($zeta, 'withTimeout');
+        $ifaceRet = $ifaceRef->getReturnType();
+        $implRet = $implRef->getReturnType();
+        $ifaceParam = $ifaceRef->getParameters()[0];
+        $implParam = $implRef->getParameters()[0];
+        $checks['wt_reflection'] = [
+            'iface_param_count' => $ifaceRef->getNumberOfParameters(),
+            'iface_param_name' => $ifaceParam->getName(),
+            'iface_param_type' => $ifaceParam->getType()?->getName(),
+            'iface_param_nullable' => $ifaceParam->allowsNull(),
+            'iface_param_optional' => $ifaceParam->isOptional(),
+            'iface_return' => $ifaceRet?->getName(),
+            'iface_return_nullable' => $ifaceRet?->allowsNull(),
+            'impl_param_count' => $implRef->getNumberOfParameters(),
+            'impl_param_name' => $implParam->getName(),
+            'impl_param_type' => $implParam->getType()?->getName(),
+            'impl_param_nullable' => $implParam->allowsNull(),
+            'impl_param_optional' => $implParam->isOptional(),
+            'impl_return' => $implRet?->getName(),
+            'impl_return_nullable' => $implRet?->allowsNull(),
+        ];
+
+        $timed = $zeta->withTimeout(50_000);
+        $reset = $timed->withTimeout(null);
+        $maxTimeout = $zeta->withTimeout(PHP_INT_MAX);
+        $checks['wt_immutability'] = [
+            'timed_differs' => ($timed !== $zeta),
+            'base_unchanged' => ($zeta === $client->getStorage('zeta')),
+            'timed_name' => $timed->name(),
+            'reset_differs_timed' => ($reset !== $timed),
+            'reset_differs_base' => ($reset !== $zeta),
+            'reset_name' => $reset->name(),
+            'max_differs' => ($maxTimeout !== $zeta),
+        ];
+        $timed->set('wt_k', 'v_timed')->await();
+        $checks['wt_crud'] = [
+            'timed_get' => $timed->get('wt_k')->await(),
+            'reset_get' => $reset->get('wt_k')->await(),
+            'max_get' => $maxTimeout->get('wt_k')->await(),
+        ];
+        $timed->delete('wt_k')->await();
+
         // Synchronous argument validation throws immediately without sending.
         $valErrors = [];
         foreach ([
@@ -102,6 +146,9 @@ while (true) {
             'empty_set_many_key' => static fn() => $zeta->setMany(['' => 'v']),
             'bad_await_timeout' => static fn() => $fSet->await(-2),
             'oversized_value' => static fn() => $zeta->set('big', str_repeat('a', 2 * 1024 * 1024)),
+            'wt_zero' => static fn() => $zeta->withTimeout(0),
+            'wt_neg' => static fn() => $zeta->withTimeout(-1),
+            'wt_int_min' => static fn() => $zeta->withTimeout(PHP_INT_MIN),
         ] as $label => $fn) {
             try {
                 $fn();
@@ -117,6 +164,7 @@ while (true) {
             'get_many_int' => static fn() => $zeta->getMany([123]),
             'set_many_int_val' => static fn() => $zeta->setMany(['k' => 123]),
             'del_many_null' => static fn() => $zeta->deleteMany([null]),
+            'wt_string' => static fn() => $zeta->withTimeout('100'),
         ] as $label => $fn) {
             try {
                 $fn();
@@ -127,9 +175,16 @@ while (true) {
         }
         $checks['type_errors'] = $typeErrors;
 
-        // Clone hardening on client, storage, and future.
+        try {
+            $zeta->withTimeout(...[]);
+            $checks['wt_missing_arg'] = 'none';
+        } catch (\ArgumentCountError) {
+            $checks['wt_missing_arg'] = 'ArgumentCountError';
+        }
+
+        // Clone hardening on client, storage, derived storage, and future.
         $cloneBlocked = 0;
-        foreach ([$client, $zeta, $fSet] as $obj) {
+        foreach ([$client, $zeta, $timed, $fSet] as $obj) {
             try {
                 clone $obj;
             } catch (\Error) {

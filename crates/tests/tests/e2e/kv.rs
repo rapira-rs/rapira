@@ -111,7 +111,47 @@ fn memory_kv_contract_and_shared_state_in_dispatcher_mode() -> anyhow::Result<()
     assert_eq!(json["expired_set_ttl_absent"], Value::Null);
     assert_eq!(json["after_clear_zeta"], Value::Null);
     assert_eq!(json["after_clear_alpha"], "alive");
-    assert_eq!(json["clone_blocked"], 3);
+    assert_eq!(
+        json["wt_reflection"],
+        serde_json::json!({
+            "iface_param_count": 1,
+            "iface_param_name": "timeout",
+            "iface_param_type": "int",
+            "iface_param_nullable": true,
+            "iface_param_optional": false,
+            "iface_return": "static",
+            "iface_return_nullable": false,
+            "impl_param_count": 1,
+            "impl_param_name": "timeout",
+            "impl_param_type": "int",
+            "impl_param_nullable": true,
+            "impl_param_optional": false,
+            "impl_return": "static",
+            "impl_return_nullable": false,
+        })
+    );
+    assert_eq!(
+        json["wt_immutability"],
+        serde_json::json!({
+            "timed_differs": true,
+            "base_unchanged": true,
+            "timed_name": "zeta",
+            "reset_differs_timed": true,
+            "reset_differs_base": true,
+            "reset_name": "zeta",
+            "max_differs": true,
+        })
+    );
+    assert_eq!(
+        json["wt_crud"],
+        serde_json::json!({
+            "timed_get": "v_timed",
+            "reset_get": "v_timed",
+            "max_get": "v_timed",
+        })
+    );
+    assert_eq!(json["wt_missing_arg"], "ArgumentCountError");
+    assert_eq!(json["clone_blocked"], 4);
 
     for (label, val) in json["value_errors"].as_object().unwrap() {
         assert_eq!(val, "ValueError", "expected ValueError for {label}");
@@ -206,6 +246,7 @@ fn memory_kv_works_in_classic_and_worker_modes() -> anyhow::Result<()> {
 struct MockRespServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    blackhole: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -215,7 +256,9 @@ impl MockRespServer {
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        let blackhole = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let blackhole_flag = Arc::clone(&blackhole);
 
         let handle = thread::spawn(move || {
             let mut conns = Vec::new();
@@ -223,7 +266,8 @@ impl MockRespServer {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let flag = Arc::clone(&stop_flag);
-                        conns.push(thread::spawn(move || handle_resp_conn(stream, flag)));
+                        let bh = Arc::clone(&blackhole_flag);
+                        conns.push(thread::spawn(move || handle_resp_conn(stream, flag, bh)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -239,6 +283,7 @@ impl MockRespServer {
         Self {
             addr,
             stop,
+            blackhole,
             handle: Some(handle),
         }
     }
@@ -273,7 +318,17 @@ fn read_resp_command<R: BufRead>(reader: &mut R) -> Option<Vec<String>> {
     Some(args)
 }
 
-fn handle_resp_conn(stream: std::net::TcpStream, stop: Arc<AtomicBool>) {
+fn handle_resp_conn(
+    stream: std::net::TcpStream,
+    stop: Arc<AtomicBool>,
+    blackhole: Arc<AtomicBool>,
+) {
+    if blackhole.load(Ordering::Acquire) {
+        while !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        return;
+    }
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let mut writer = stream.try_clone().expect("clone stream");
@@ -297,6 +352,14 @@ fn handle_resp_conn(stream: std::net::TcpStream, stop: Arc<AtomicBool>) {
                     thread::sleep(Duration::from_millis(80));
                     b"-ERR simulated backend failure\r\n"
                 }
+                Some("slow-ok") => {
+                    thread::sleep(Duration::from_millis(180));
+                    b"$7\r\nok-slow\r\n"
+                }
+                Some("drop-and-stall") => {
+                    blackhole.store(true, Ordering::Release);
+                    break;
+                }
                 Some("hang") => {
                     thread::sleep(Duration::from_millis(350));
                     break;
@@ -312,6 +375,20 @@ fn handle_resp_conn(stream: std::net::TcpStream, stop: Arc<AtomicBool>) {
                     break;
                 }
                 _ => b"$-1\r\n",
+            },
+            "SET" => match args.get(1).map(String::as_str) {
+                Some("slow-write") => {
+                    thread::sleep(Duration::from_millis(250));
+                    b"+OK\r\n"
+                }
+                _ => b"+OK\r\n",
+            },
+            "UNLINK" => match args.get(1).map(String::as_str) {
+                Some("slow-del") => {
+                    thread::sleep(Duration::from_millis(250));
+                    b":1\r\n"
+                }
+                _ => b":1\r\n",
             },
             _ => b"+OK\r\n",
         };
@@ -363,6 +440,108 @@ fn pending_future_timeout_error_identity_and_unawaited_logging() -> anyhow::Resu
     assert_eq!(timeout.body, "storage-timeout:yes");
 
     srv.stop();
+    Ok(())
+}
+
+/// Verifies `KvStorage::withTimeout()` overrides (longer, shorter, sub-ms, null reset, PHP_INT_MAX),
+/// call-time deadline start, `Future::await()` independence, and reconnect bounding.
+#[test]
+fn kv_with_timeout_overrides_call_time_await_and_reconnect() -> anyhow::Result<()> {
+    let mock_long = MockRespServer::start();
+    let mut srv_long = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{}\"\ntimeout_ms = 80\nconnect_timeout_ms = 1000\n",
+            mock_long.addr
+        ))
+        .spawn();
+    let longer = drain(submit(srv_long.addr, req("/timeout-longer"))?);
+    assert_eq!(longer.status, 200, "body: {:?}", longer.body);
+    let long_json: Value = serde_json::from_str(&longer.body).expect("parse longer json");
+    assert_eq!(long_json["base_timed_out"], true);
+    assert_eq!(long_json["long_val"], "ok-slow");
+    assert_eq!(long_json["base_still_timed_out"], true);
+    assert_eq!(long_json["reset_timed_out"], true);
+    assert_eq!(long_json["max_val"], "ok-slow");
+    assert_eq!(long_json["await_short_timed_out"], true);
+    assert_eq!(long_json["await_after_short"], "ok-slow");
+    srv_long.stop();
+
+    let mock_short = MockRespServer::start();
+    let mut srv_short = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{}\"\ntimeout_ms = 5000\nconnect_timeout_ms = 2000\n",
+            mock_short.addr
+        ))
+        .spawn();
+    let shorter = drain(submit(srv_short.addr, req("/timeout-shorter"))?);
+    assert_eq!(shorter.status, 200, "body: {:?}", shorter.body);
+    let short_json: Value = serde_json::from_str(&shorter.body).expect("parse shorter json");
+    assert!(
+        short_json["read_msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("60ms")),
+        "unexpected read_msg: {}",
+        short_json["read_msg"]
+    );
+    assert!(
+        short_json["read_ms"].as_f64().unwrap() < 1000.0,
+        "read took {}ms",
+        short_json["read_ms"]
+    );
+    assert!(
+        short_json["set_msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("60ms")),
+        "unexpected set_msg: {}",
+        short_json["set_msg"]
+    );
+    assert!(
+        short_json["del_msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("60ms")),
+        "unexpected del_msg: {}",
+        short_json["del_msg"]
+    );
+    let sub_ms = short_json["sub_ms_msg"].as_str().unwrap_or("");
+    assert!(
+        sub_ms.contains("500us") && !sub_ms.contains("0ms"),
+        "unexpected sub_ms_msg: {sub_ms}"
+    );
+    assert_eq!(short_json["call_time_complete"], true);
+    assert!(
+        short_json["call_time_await_zero"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("StorageException:")),
+        "unexpected call_time_await_zero: {}",
+        short_json["call_time_await_zero"]
+    );
+    srv_short.stop();
+
+    let mock_reconnect = MockRespServer::start();
+    let mut srv_reconnect = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"redis://{}\"\ntimeout_ms = 5000\nconnect_timeout_ms = 2000\n",
+            mock_reconnect.addr
+        ))
+        .spawn();
+    let reconnect = drain(submit(srv_reconnect.addr, req("/timeout-reconnect"))?);
+    assert_eq!(reconnect.status, 200, "body: {:?}", reconnect.body);
+    let rec_json: Value = serde_json::from_str(&reconnect.body).expect("parse reconnect json");
+    assert_eq!(rec_json["dropped"], true);
+    assert!(
+        rec_json["reconnect_msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("80ms")),
+        "unexpected reconnect_msg: {}",
+        rec_json["reconnect_msg"]
+    );
+    assert!(
+        rec_json["reconnect_ms"].as_f64().unwrap() < 1000.0,
+        "reconnect took {}ms",
+        rec_json["reconnect_ms"]
+    );
+    srv_reconnect.stop();
+
     Ok(())
 }
 
@@ -525,6 +704,8 @@ fn redis_kv_end_to_end_when_configured() -> anyhow::Result<()> {
     assert_eq!(json["set_ttl_null_on_volatile"], true);
     assert_eq!(json["volatile_survived"], "v");
     assert_eq!(json["after_del"], serde_json::json!([false, false, true]));
+    assert_eq!(json["wt_get"], "ok");
+    assert_eq!(json["wt_reset_get"], "ok");
     assert_eq!(json["s1_cleared"], Value::Null);
     assert_eq!(json["s2_preserved"], "v2");
     if allow_flushdb {
