@@ -4,6 +4,17 @@ use std::time::Duration;
 use tests::StatusBody;
 
 const REQ: Duration = Duration::from_secs(10);
+const INI_CONFIGURED: &str = "display_errors = On\nerror_reporting = E_ALL\nmax_execution_time = 0\nmax_input_time = -1\nsession.gc_probability = 0\ndefault_mimetype = \"text/plain\"\nprecision = 9\n";
+const BASELINE_BODY: &str = "default_mimetype='text/plain' precision=9";
+const DROPPED_BODY: &str = "default_mimetype='' precision=5";
+const BASELINE_CONTENT_TYPE: Option<&str> = Some("text/plain; charset=UTF-8");
+
+struct IniStep {
+    name: &'static str,
+    path: &'static str,
+    content_type: Option<&'static str>,
+    body: &'static str,
+}
 
 #[test]
 fn php_ini_in_the_working_directory_is_ignored() {
@@ -91,4 +102,146 @@ fn a_process_timer_can_only_run_with_one_worker() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn classic_restores_per_request_ini_and_default_mimetype() {
+    let srv = Spawn::http(Mode::Classic, fixture_path("ini/classic-ini.php"))
+        .php_ini(INI_CONFIGURED)
+        .spawn();
+    let steps = [
+        IniStep {
+            name: "initial configured values",
+            path: "/",
+            content_type: BASELINE_CONTENT_TYPE,
+            body: BASELINE_BODY,
+        },
+        IniStep {
+            name: "changed values inside request",
+            path: "/?drop=1",
+            content_type: None,
+            body: DROPPED_BODY,
+        },
+        IniStep {
+            name: "restored configured values on next request",
+            path: "/",
+            content_type: BASELINE_CONTENT_TYPE,
+            body: BASELINE_BODY,
+        },
+    ];
+    for step in steps {
+        let resp = harness::get(srv.addr, step.path);
+        assert_eq!(
+            resp.status(),
+            200,
+            "{}\n{}",
+            step.name,
+            harness::diagnostics(&srv)
+        );
+        assert_eq!(
+            resp.header("content-type").as_deref(),
+            step.content_type,
+            "{}",
+            step.name
+        );
+        assert_eq!(resp.body_string(), step.body, "{}", step.name);
+    }
+}
+
+#[test]
+fn worker_keeps_ini_changes_until_cycle_end() {
+    // max_requests = 2 is a quota of 3, so request 4 runs in cycle 2.
+    let srv = Spawn::http(Mode::Worker, fixture_path("ini/worker-ini.php"))
+        .php_ini(INI_CONFIGURED)
+        .http_pool("max_requests = 2")
+        .spawn();
+    let steps = [
+        IniStep {
+            name: "initial configured values",
+            path: "/",
+            content_type: BASELINE_CONTENT_TYPE,
+            body: BASELINE_BODY,
+        },
+        IniStep {
+            name: "changed values inside request",
+            path: "/?drop=1",
+            content_type: None,
+            body: DROPPED_BODY,
+        },
+        IniStep {
+            name: "changed values persist in same cycle",
+            path: "/",
+            content_type: None,
+            body: DROPPED_BODY,
+        },
+        IniStep {
+            name: "configured values restore after recycle",
+            path: "/",
+            content_type: BASELINE_CONTENT_TYPE,
+            body: BASELINE_BODY,
+        },
+    ];
+    for step in steps {
+        let resp = harness::get(srv.addr, step.path);
+        assert_eq!(
+            resp.status(),
+            200,
+            "{}\n{}",
+            step.name,
+            harness::diagnostics(&srv)
+        );
+        assert_eq!(
+            resp.header("content-type").as_deref(),
+            step.content_type,
+            "{}",
+            step.name
+        );
+        assert_eq!(resp.body_string(), step.body, "{}", step.name);
+    }
+}
+
+#[test]
+fn dispatcher_keeps_ini_changes_until_cycle_end() {
+    // max_requests = 2 is a quota of 3, so request 4 runs in cycle 2.
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("ini/dispatcher-ini.php"))
+        .php_ini(INI_CONFIGURED)
+        .http_pool("max_requests = 2")
+        .spawn();
+    let steps = [
+        IniStep {
+            name: "initial configured values",
+            path: "/",
+            content_type: None,
+            body: BASELINE_BODY,
+        },
+        IniStep {
+            name: "changed values inside request",
+            path: "/?drop=1",
+            content_type: None,
+            body: DROPPED_BODY,
+        },
+        IniStep {
+            name: "changed values persist in same cycle",
+            path: "/",
+            content_type: None,
+            body: DROPPED_BODY,
+        },
+        IniStep {
+            name: "configured values restore after recycle",
+            path: "/",
+            content_type: None,
+            body: BASELINE_BODY,
+        },
+    ];
+    for step in steps {
+        let resp = harness::get(srv.addr, step.path);
+        assert_eq!(
+            resp.status(),
+            200,
+            "{}\n{}",
+            step.name,
+            harness::diagnostics(&srv)
+        );
+        assert_eq!(resp.body_string(), step.body, "{}", step.name);
+    }
 }
