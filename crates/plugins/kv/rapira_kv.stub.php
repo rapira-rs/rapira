@@ -31,8 +31,10 @@ namespace Rapira\Kv {
         public function name(): string;
 
         /**
-         * Returns the same storage bounded by $timeout microseconds instead of the configured timeout.
-         * Passing null restores the configured timeout. Values below 1 throw \ValueError.
+         * Return a new handle for this storage bounded by $timeout microseconds.
+         * Passing null restores the configured timeout. The original handle does not change.
+         *
+         * @throws \ValueError $timeout is less than 1.
          */
         public function withTimeout(?int $timeout): static;
 

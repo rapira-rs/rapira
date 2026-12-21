@@ -209,8 +209,17 @@ impl std::error::Error for KvError {}
 
 /// One configured key-value storage backend.
 ///
-/// Each operation accepts `timeout`: `Some(d)` overrides the storage's configured timeout for that
-/// call, and `None` uses the configured timeout.
+/// The nine data operations (`get` through `clear`) accept `timeout: Option<Duration>`; `limits()`
+/// and `shutdown()` do not. `Some(d)` replaces the storage's configured timeout for that call,
+/// whether shorter or longer; drivers must not cap it at the configured timeout. `None` uses the
+/// configured timeout.
+///
+/// Waiting drivers start the deadline at method invocation (before the returned `KvStep::Pending`
+/// future is first polled), cover connection wait, reconnect, and the backend reply, and return
+/// `KvError::Timeout` on expiry. Inline `KvStep::Ready` drivers may ignore `timeout`.
+///
+/// A write (`set`, `set_many`, `delete`, `delete_many`, `set_ttl`, `clear`) that fails with
+/// `KvError` leaves an unknown outcome because the backend may have applied it in full or in part.
 pub trait KvDriver: Send + Sync + 'static {
     /// Maximum key and value byte lengths accepted by this storage.
     fn limits(&self) -> StorageLimits;

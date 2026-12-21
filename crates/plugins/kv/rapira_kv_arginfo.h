@@ -1,5 +1,5 @@
 /* This is a generated file, edit rapira_kv.stub.php instead.
- * Stub hash: 75820f02934b9dfc81662c097b2a54ffd484c25a */
+ * Stub hash: 6ec55af160b027d24273ace690838421eaafdd36 */
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Rapira_Kv_get_client, 0, 0, Rapira\\Kv\\KvClient, 0)
 ZEND_END_ARG_INFO()
