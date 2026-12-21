@@ -135,19 +135,33 @@ fn memory_kv_contract_and_shared_state_in_dispatcher_mode() -> anyhow::Result<()
         serde_json::json!({
             "timed_differs": true,
             "base_unchanged": true,
-            "timed_name": "zeta",
+            "timed_name": "alpha",
+            "chained_name": "alpha",
+            "min_name": "alpha",
             "reset_differs_timed": true,
             "reset_differs_base": true,
-            "reset_name": "zeta",
+            "reset_name": "alpha",
             "max_differs": true,
         })
     );
     assert_eq!(
         json["wt_crud"],
         serde_json::json!({
-            "timed_get": "v_timed",
-            "reset_get": "v_timed",
-            "max_get": "v_timed",
+            "timed_get": "yes",
+            "alpha_get": "yes",
+            "reset_get": "yes",
+            "max_get": "yes",
+            "zeta_isolated": Value::Null,
+            "timed_has": true,
+            "timed_get_many": {"m1": "v1", "m2": "v2"},
+            "timed_set_ttl": true,
+        })
+    );
+    assert_eq!(
+        json["wt_after_clear"],
+        serde_json::json!({
+            "alpha_cleared": Value::Null,
+            "zeta_preserved": "alive",
         })
     );
     assert_eq!(json["wt_missing_arg"], "ArgumentCountError");
@@ -246,7 +260,6 @@ fn memory_kv_works_in_classic_and_worker_modes() -> anyhow::Result<()> {
 struct MockRespServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    blackhole: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -258,7 +271,6 @@ impl MockRespServer {
         let stop = Arc::new(AtomicBool::new(false));
         let blackhole = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
-        let blackhole_flag = Arc::clone(&blackhole);
 
         let handle = thread::spawn(move || {
             let mut conns = Vec::new();
@@ -266,7 +278,7 @@ impl MockRespServer {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let flag = Arc::clone(&stop_flag);
-                        let bh = Arc::clone(&blackhole_flag);
+                        let bh = Arc::clone(&blackhole);
                         conns.push(thread::spawn(move || handle_resp_conn(stream, flag, bh)));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -283,7 +295,6 @@ impl MockRespServer {
         Self {
             addr,
             stop,
-            blackhole,
             handle: Some(handle),
         }
     }
@@ -333,6 +344,8 @@ fn handle_resp_conn(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let mut writer = stream.try_clone().expect("clone stream");
     let mut reader = BufReader::new(stream);
+    let mut in_multi = false;
+    let mut saw_slow_persist = false;
     while !stop.load(Ordering::Relaxed) {
         let Some(args) = read_resp_command(&mut reader) else {
             if stop.load(Ordering::Relaxed) {
@@ -344,55 +357,103 @@ fn handle_resp_conn(
             .first()
             .map(|s| s.to_ascii_uppercase())
             .unwrap_or_default();
-        let reply: &[u8] = match cmd.as_str() {
-            "PING" => b"+PONG\r\n",
-            "CLIENT" | "SELECT" | "AUTH" => b"+OK\r\n",
+        let owned_reply: Option<Vec<u8>> = match cmd.as_str() {
+            "MULTI" => {
+                in_multi = true;
+                saw_slow_persist = false;
+                Some(b"+OK\r\n".to_vec())
+            }
+            "EXEC" => {
+                in_multi = false;
+                if saw_slow_persist {
+                    thread::sleep(Duration::from_millis(250));
+                }
+                saw_slow_persist = false;
+                Some(b"*2\r\n:1\r\n:1\r\n".to_vec())
+            }
+            _ if in_multi => {
+                if cmd == "PERSIST" && args.get(1).map(String::as_str) == Some("slow-persist") {
+                    saw_slow_persist = true;
+                }
+                Some(b"+QUEUED\r\n".to_vec())
+            }
+            "PING" => Some(b"+PONG\r\n".to_vec()),
+            "CLIENT" | "SELECT" | "AUTH" => Some(b"+OK\r\n".to_vec()),
             "GET" => match args.get(1).map(String::as_str) {
+                Some("sync") => Some(b"$4\r\nsync\r\n".to_vec()),
                 Some("slow-err") => {
                     thread::sleep(Duration::from_millis(80));
-                    b"-ERR simulated backend failure\r\n"
+                    Some(b"-ERR simulated backend failure\r\n".to_vec())
                 }
-                Some("slow-ok") => {
+                Some(key) if key.starts_with("slow-") => {
                     thread::sleep(Duration::from_millis(180));
-                    b"$7\r\nok-slow\r\n"
+                    let body = format!("reply:{key}");
+                    Some(format!("${}\r\n{body}\r\n", body.len()).into_bytes())
                 }
                 Some("drop-and-stall") => {
                     blackhole.store(true, Ordering::Release);
-                    break;
+                    None
                 }
                 Some("hang") => {
                     thread::sleep(Duration::from_millis(350));
-                    break;
+                    None
                 }
                 Some("unawaited-fail") => {
                     thread::sleep(Duration::from_millis(30));
-                    b"-ERR unawaited boom\r\n"
+                    Some(b"-ERR unawaited boom\r\n".to_vec())
                 }
                 Some("drain-hang") => {
                     while !stop.load(Ordering::Relaxed) {
                         thread::sleep(Duration::from_millis(20));
                     }
-                    break;
+                    None
                 }
-                _ => b"$-1\r\n",
+                _ => Some(b"$-1\r\n".to_vec()),
             },
-            "SET" => match args.get(1).map(String::as_str) {
-                Some("slow-write") => {
+            "MGET" => {
+                thread::sleep(Duration::from_millis(250));
+                Some(b"*1\r\n$-1\r\n".to_vec())
+            }
+            "EXISTS" => {
+                if args.get(1).map(String::as_str) == Some("slow-has") {
                     thread::sleep(Duration::from_millis(250));
-                    b"+OK\r\n"
                 }
-                _ => b"+OK\r\n",
-            },
-            "UNLINK" => match args.get(1).map(String::as_str) {
-                Some("slow-del") => {
+                Some(b":0\r\n".to_vec())
+            }
+            "SET" => {
+                if matches!(
+                    args.get(1).map(String::as_str),
+                    Some("slow-set" | "slow-mset")
+                ) {
                     thread::sleep(Duration::from_millis(250));
-                    b":1\r\n"
                 }
-                _ => b":1\r\n",
-            },
-            _ => b"+OK\r\n",
+                Some(b"+OK\r\n".to_vec())
+            }
+            "UNLINK" => {
+                if matches!(
+                    args.get(1).map(String::as_str),
+                    Some("slow-del" | "slow-mdel")
+                ) {
+                    thread::sleep(Duration::from_millis(250));
+                }
+                Some(b":1\r\n".to_vec())
+            }
+            "PEXPIRE" => {
+                if args.get(1).map(String::as_str) == Some("slow-ttl") {
+                    thread::sleep(Duration::from_millis(250));
+                }
+                Some(b":1\r\n".to_vec())
+            }
+            "FLUSHDB" => {
+                thread::sleep(Duration::from_millis(250));
+                Some(b"+OK\r\n".to_vec())
+            }
+            _ => Some(b"+OK\r\n".to_vec()),
         };
-        if writer.write_all(reply).is_err() {
+        let Some(reply) = owned_reply else {
+            break;
+        };
+        if writer.write_all(&reply).is_err() {
             break;
         }
     }
@@ -458,12 +519,12 @@ fn kv_with_timeout_overrides_call_time_await_and_reconnect() -> anyhow::Result<(
     assert_eq!(longer.status, 200, "body: {:?}", longer.body);
     let long_json: Value = serde_json::from_str(&longer.body).expect("parse longer json");
     assert_eq!(long_json["base_timed_out"], true);
-    assert_eq!(long_json["long_val"], "ok-slow");
+    assert_eq!(long_json["long_val"], "reply:slow-2");
     assert_eq!(long_json["base_still_timed_out"], true);
     assert_eq!(long_json["reset_timed_out"], true);
-    assert_eq!(long_json["max_val"], "ok-slow");
+    assert_eq!(long_json["max_val"], "reply:slow-5");
     assert_eq!(long_json["await_short_timed_out"], true);
-    assert_eq!(long_json["await_after_short"], "ok-slow");
+    assert_eq!(long_json["await_after_short"], "reply:slow-6");
     srv_long.stop();
 
     let mock_short = MockRespServer::start();
@@ -488,20 +549,12 @@ fn kv_with_timeout_overrides_call_time_await_and_reconnect() -> anyhow::Result<(
         "read took {}ms",
         short_json["read_ms"]
     );
-    assert!(
-        short_json["set_msg"]
-            .as_str()
-            .is_some_and(|m| m.contains("60ms")),
-        "unexpected set_msg: {}",
-        short_json["set_msg"]
-    );
-    assert!(
-        short_json["del_msg"]
-            .as_str()
-            .is_some_and(|m| m.contains("60ms")),
-        "unexpected del_msg: {}",
-        short_json["del_msg"]
-    );
+    for (verb, msg) in short_json["verbs"].as_object().expect("verbs object") {
+        assert!(
+            msg.as_str().is_some_and(|m| m.contains("60ms")),
+            "unexpected {verb} timeout msg: {msg}"
+        );
+    }
     let sub_ms = short_json["sub_ms_msg"].as_str().unwrap_or("");
     assert!(
         sub_ms.contains("500us") && !sub_ms.contains("0ms"),
@@ -542,6 +595,263 @@ fn kv_with_timeout_overrides_call_time_await_and_reconnect() -> anyhow::Result<(
     );
     srv_reconnect.stop();
 
+    Ok(())
+}
+
+/// Minimal mock Redis primary and Sentinel servers for exercising Sentinel primary refresh and
+/// same-address reconnect skipping on short `withTimeout()` overrides.
+struct MockPrimaryServer {
+    addr: SocketAddr,
+    conns: Arc<std::sync::atomic::AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockPrimaryServer {
+    fn start(tag: &'static str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock primary");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_flag = Arc::clone(&stop);
+        let conns_flag = Arc::clone(&conns);
+        let handle = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        conns_flag.fetch_add(1, Ordering::AcqRel);
+                        let flag = Arc::clone(&stop_flag);
+                        handlers.push(thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut writer = stream.try_clone().expect("clone stream");
+                            let mut reader = BufReader::new(stream);
+                            while !flag.load(Ordering::Relaxed) {
+                                let Some(args) = read_resp_command(&mut reader) else {
+                                    if flag.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                let cmd = args
+                                    .first()
+                                    .map(|s| s.to_ascii_uppercase())
+                                    .unwrap_or_default();
+                                let reply: Vec<u8> = match cmd.as_str() {
+                                    "ROLE" => b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n".to_vec(),
+                                    "PING" => b"+PONG\r\n".to_vec(),
+                                    "CLIENT" | "SELECT" | "AUTH" => b"+OK\r\n".to_vec(),
+                                    "GET" => match args.get(1).map(String::as_str) {
+                                        Some("slow-same") => {
+                                            thread::sleep(Duration::from_millis(200));
+                                            b"$4\r\nsame\r\n".to_vec()
+                                        }
+                                        Some("after-failover") => {
+                                            format!("${}\r\n{tag}\r\n", tag.len()).into_bytes()
+                                        }
+                                        _ => b"$-1\r\n".to_vec(),
+                                    },
+                                    _ => b"+OK\r\n".to_vec(),
+                                };
+                                if writer.write_all(&reply).is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+        Self {
+            addr,
+            conns,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockPrimaryServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct MockSentinelServer {
+    addr: SocketAddr,
+    queries: Arc<std::sync::atomic::AtomicUsize>,
+    use_second: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockSentinelServer {
+    fn start(first: SocketAddr, second: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock sentinel");
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let use_second = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let queries_flag = Arc::clone(&queries);
+        let second_flag = Arc::clone(&use_second);
+        let handle = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop_flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let flag = Arc::clone(&stop_flag);
+                        let q = Arc::clone(&queries_flag);
+                        let pick_second = Arc::clone(&second_flag);
+                        handlers.push(thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut writer = stream.try_clone().expect("clone stream");
+                            let mut reader = BufReader::new(stream);
+                            while !flag.load(Ordering::Relaxed) {
+                                let Some(args) = read_resp_command(&mut reader) else {
+                                    if flag.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    continue;
+                                };
+                                let cmd = args
+                                    .first()
+                                    .map(|s| s.to_ascii_uppercase())
+                                    .unwrap_or_default();
+                                let reply: Vec<u8> = match cmd.as_str() {
+                                    "ROLE" => {
+                                        b"*2\r\n$8\r\nsentinel\r\n*1\r\n$8\r\nmymaster\r\n".to_vec()
+                                    }
+                                    "SENTINEL" => {
+                                        q.fetch_add(1, Ordering::AcqRel);
+                                        let target = if pick_second.load(Ordering::Acquire) {
+                                            second
+                                        } else {
+                                            first
+                                        };
+                                        let port = target.port().to_string();
+                                        format!(
+                                            "*1\r\n*8\r\n$4\r\nname\r\n$8\r\nmymaster\r\n\
+                                             $2\r\nip\r\n$9\r\n127.0.0.1\r\n\
+                                             $4\r\nport\r\n${}\r\n{port}\r\n\
+                                             $5\r\nflags\r\n$6\r\nmaster\r\n",
+                                            port.len()
+                                        )
+                                        .into_bytes()
+                                    }
+                                    "PING" => b"+PONG\r\n".to_vec(),
+                                    "CLIENT" => b"+OK\r\n".to_vec(),
+                                    _ => b"+OK\r\n".to_vec(),
+                                };
+                                if writer.write_all(&reply).is_err() {
+                                    break;
+                                }
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+        Self {
+            addr,
+            queries,
+            use_second,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MockSentinelServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Verifies a short `withTimeout()` override triggers Sentinel lookup on timeout, skips rebuilding
+/// `ConnectionManager` when the primary address is unchanged, and switches when Sentinel fails over.
+#[test]
+fn sentinel_with_timeout_refreshes_to_new_primary_and_skips_same_primary_churn()
+-> anyhow::Result<()> {
+    let p1 = MockPrimaryServer::start("from-p1");
+    let p2 = MockPrimaryServer::start("from-p2");
+    let sentinel = MockSentinelServer::start(p1.addr, p2.addr);
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nsentinel = [\"redis://{}\"]\nservice_name = \"mymaster\"\ntimeout_ms = 5000\nconnect_timeout_ms = 1000\n",
+            sentinel.addr
+        ))
+        .spawn();
+
+    let queries_before = sentinel.queries.load(Ordering::Acquire);
+    let p1_conns_before = p1.conns.load(Ordering::Acquire);
+    let same = drain(submit(srv.addr, req("/sentinel-timeout"))?);
+    assert_eq!(same.status, 200, "body: {:?}", same.body);
+    let same_json: Value = serde_json::from_str(&same.body).expect("parse sentinel same json");
+    assert!(
+        same_json["msg"]
+            .as_str()
+            .is_some_and(|m| m.contains("60ms")),
+        "unexpected sentinel timeout msg: {}",
+        same_json["msg"]
+    );
+    assert!(
+        poll(Duration::from_secs(2), || {
+            (sentinel.queries.load(Ordering::Acquire) > queries_before).then_some(())
+        })
+        .is_some(),
+        "expected Sentinel lookup after overridden timeout"
+    );
+    // Allow refresh_primary() to finish verifying the unchanged primary address; it checks ROLE on
+    // p1 once inside async_get_client() without opening an extra ConnectionManager connection.
+    thread::sleep(Duration::from_millis(100));
+    let p1_conns_after = p1.conns.load(Ordering::Acquire);
+    assert!(
+        p1_conns_after <= p1_conns_before + 1,
+        "expected at most 1 ROLE check connection on unchanged primary (before={p1_conns_before}, after={p1_conns_after})"
+    );
+    assert_eq!(
+        drain(submit(srv.addr, req("/sentinel-get"))?).body,
+        "from-p1"
+    );
+
+    thread::sleep(Duration::from_millis(550));
+    sentinel.use_second.store(true, Ordering::Release);
+    let fail = drain(submit(srv.addr, req("/sentinel-timeout"))?);
+    assert_eq!(fail.status, 200, "body: {:?}", fail.body);
+    assert!(
+        poll(Duration::from_secs(3), || {
+            (drain(submit(srv.addr, req("/sentinel-get")).ok()?).body == "from-p2").then_some(())
+        })
+        .is_some(),
+        "expected Sentinel refresh to switch to replacement primary"
+    );
+
+    srv.stop();
     Ok(())
 }
 

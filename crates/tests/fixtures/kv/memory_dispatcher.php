@@ -113,25 +113,44 @@ while (true) {
             'impl_return_nullable' => $implRet?->allowsNull(),
         ];
 
-        $timed = $zeta->withTimeout(50_000);
+        $timed = $alpha->withTimeout(50_000);
+        $chained = $timed->withTimeout(10_000);
+        $minTimeout = $alpha->withTimeout(1);
         $reset = $timed->withTimeout(null);
-        $maxTimeout = $zeta->withTimeout(PHP_INT_MAX);
+        $maxTimeout = $alpha->withTimeout(PHP_INT_MAX);
         $checks['wt_immutability'] = [
-            'timed_differs' => ($timed !== $zeta),
-            'base_unchanged' => ($zeta === $client->getStorage('zeta')),
+            'timed_differs' => ($timed !== $alpha),
+            'base_unchanged' => ($alpha === $client->getStorage('alpha')),
             'timed_name' => $timed->name(),
+            'chained_name' => $chained->name(),
+            'min_name' => $minTimeout->name(),
             'reset_differs_timed' => ($reset !== $timed),
-            'reset_differs_base' => ($reset !== $zeta),
+            'reset_differs_base' => ($reset !== $alpha),
             'reset_name' => $reset->name(),
-            'max_differs' => ($maxTimeout !== $zeta),
+            'max_differs' => ($maxTimeout !== $alpha),
         ];
-        $timed->set('wt_k', 'v_timed')->await();
+        $timed->set('only_alpha', 'yes')->await();
+        $timed->setMany(['m1' => 'v1', 'm2' => 'v2'], 500_000)->await();
         $checks['wt_crud'] = [
-            'timed_get' => $timed->get('wt_k')->await(),
-            'reset_get' => $reset->get('wt_k')->await(),
-            'max_get' => $maxTimeout->get('wt_k')->await(),
+            'timed_get' => $timed->get('only_alpha')->await(),
+            'alpha_get' => $alpha->get('only_alpha')->await(),
+            'reset_get' => $reset->get('only_alpha')->await(),
+            'max_get' => $maxTimeout->get('only_alpha')->await(),
+            'zeta_isolated' => $zeta->get('only_alpha')->await(),
+            'timed_has' => $timed->has('m1')->await(),
+            'timed_get_many' => $timed->getMany(['m1', 'm2'])->await(),
+            'timed_set_ttl' => $timed->setTtl('m1', 500_000)->await(),
         ];
-        $timed->delete('wt_k')->await();
+        $timed->delete('only_alpha')->await();
+        $timed->deleteMany(['m1', 'm2'])->await();
+        $timed->set('clear_me', 'gone')->await();
+        $zeta->set('keep', 'alive')->await();
+        $chained->clear()->await();
+        $checks['wt_after_clear'] = [
+            'alpha_cleared' => $alpha->get('clear_me')->await(),
+            'zeta_preserved' => $zeta->get('keep')->await(),
+        ];
+        $zeta->delete('keep')->await();
 
         // Synchronous argument validation throws immediately without sending.
         $valErrors = [];

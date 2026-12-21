@@ -69,32 +69,32 @@ while (\Rapira\handle_request(static function () use ($store): bool {
     if ($uri === '/timeout-longer') {
         $res = [];
         try {
-            $store->get('slow-ok')->await();
+            $store->get('slow-1')->await();
             $res['base_timed_out'] = false;
         } catch (\Rapira\Kv\Exception\StorageException $e) {
             $res['base_timed_out'] = str_contains($e->getMessage(), 'timed out');
         }
 
         $long = $store->withTimeout(1_000_000);
-        $res['long_val'] = $long->get('slow-ok')->await();
+        $res['long_val'] = $long->get('slow-2')->await();
 
         try {
-            $store->get('slow-ok')->await();
+            $store->get('slow-3')->await();
             $res['base_still_timed_out'] = false;
         } catch (\Rapira\Kv\Exception\StorageException $e) {
             $res['base_still_timed_out'] = str_contains($e->getMessage(), 'timed out');
         }
 
         try {
-            $long->withTimeout(null)->get('slow-ok')->await();
+            $long->withTimeout(null)->get('slow-4')->await();
             $res['reset_timed_out'] = false;
         } catch (\Rapira\Kv\Exception\StorageException $e) {
             $res['reset_timed_out'] = str_contains($e->getMessage(), 'timed out');
         }
 
-        $res['max_val'] = $store->withTimeout(PHP_INT_MAX)->get('slow-ok')->await();
+        $res['max_val'] = $store->withTimeout(PHP_INT_MAX)->get('slow-5')->await();
 
-        $f = $long->get('slow-ok');
+        $f = $long->get('slow-6');
         try {
             $f->await(20_000);
             $res['await_short_timed_out'] = false;
@@ -110,38 +110,52 @@ while (\Rapira\handle_request(static function () use ($store): bool {
     if ($uri === '/timeout-shorter') {
         $res = [];
         $fast = $store->withTimeout(60_000);
+        $sync = $store->withTimeout(2_000_000);
+        $drain = static function () use ($sync): void {
+            $sync->get('sync')->await();
+        };
 
         $t0 = hrtime(true);
         try {
-            $fast->get('slow-ok')->await();
+            $fast->get('slow-get')->await();
             $res['read_msg'] = 'none';
         } catch (\Rapira\Kv\Exception\StorageException $e) {
             $res['read_msg'] = $e->getMessage();
         }
         $res['read_ms'] = (hrtime(true) - $t0) / 1_000_000;
+        $drain();
 
-        try {
-            $fast->set('slow-write', 'v')->await();
-            $res['set_msg'] = 'none';
-        } catch (\Rapira\Kv\Exception\StorageException $e) {
-            $res['set_msg'] = $e->getMessage();
+        $verbs = [
+            'get_many' => static fn() => $fast->getMany(['slow-mget']),
+            'has' => static fn() => $fast->has('slow-has'),
+            'set' => static fn() => $fast->set('slow-set', 'v'),
+            'set_many' => static fn() => $fast->setMany(['slow-mset' => 'v'], 500_000),
+            'delete' => static fn() => $fast->delete('slow-del'),
+            'delete_many' => static fn() => $fast->deleteMany(['slow-mdel']),
+            'set_ttl' => static fn() => $fast->setTtl('slow-ttl', 500_000),
+            'set_ttl_null' => static fn() => $fast->setTtl('slow-persist', null),
+            'clear' => static fn() => $fast->clear(),
+        ];
+        $res['verbs'] = [];
+        foreach ($verbs as $name => $call) {
+            try {
+                $call()->await();
+                $res['verbs'][$name] = 'none';
+            } catch (\Rapira\Kv\Exception\StorageException $e) {
+                $res['verbs'][$name] = $e->getMessage();
+            }
+            $drain();
         }
 
         try {
-            $fast->delete('slow-del')->await();
-            $res['del_msg'] = 'none';
-        } catch (\Rapira\Kv\Exception\StorageException $e) {
-            $res['del_msg'] = $e->getMessage();
-        }
-
-        try {
-            $store->withTimeout(500)->get('slow-ok')->await();
+            $store->withTimeout(500)->get('slow-sub')->await();
             $res['sub_ms_msg'] = 'none';
         } catch (\Rapira\Kv\Exception\StorageException $e) {
             $res['sub_ms_msg'] = $e->getMessage();
         }
+        $drain();
 
-        $f = $store->withTimeout(60_000)->get('slow-ok');
+        $f = $store->withTimeout(60_000)->get('slow-call');
         usleep(110_000);
         $res['call_time_complete'] = $f->isComplete();
         try {
@@ -154,6 +168,23 @@ while (\Rapira\handle_request(static function () use ($store): bool {
         }
 
         echo json_encode($res, JSON_THROW_ON_ERROR);
+        return true;
+    }
+
+    if ($uri === '/sentinel-timeout') {
+        $res = [];
+        try {
+            $store->withTimeout(60_000)->get('slow-same')->await();
+            $res['msg'] = 'none';
+        } catch (\Rapira\Kv\Exception\StorageException $e) {
+            $res['msg'] = $e->getMessage();
+        }
+        echo json_encode($res, JSON_THROW_ON_ERROR);
+        return true;
+    }
+
+    if ($uri === '/sentinel-get') {
+        echo $store->get('after-failover')->await() ?? 'null';
         return true;
     }
 
