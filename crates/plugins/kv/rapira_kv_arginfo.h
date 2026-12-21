@@ -1,5 +1,5 @@
 /* This is a generated file, edit rapira_kv.stub.php instead.
- * Stub hash: 7f6806a95235bc5872677e71e0e7201855432ebc */
+ * Stub hash: 75820f02934b9dfc81662c097b2a54ffd484c25a */
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_Rapira_Kv_get_client, 0, 0, Rapira\\Kv\\KvClient, 0)
 ZEND_END_ARG_INFO()
@@ -12,6 +12,10 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Rapira_Kv_KvClient_getStor
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Rapira_Kv_KvStorage_name, 0, 0, IS_STRING, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_class_Rapira_Kv_KvStorage_withTimeout, 0, 1, IS_STATIC, 0)
+	ZEND_ARG_TYPE_INFO(0, timeout, IS_LONG, 1)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_WITH_RETURN_OBJ_INFO_EX(arginfo_class_Rapira_Kv_KvStorage_get, 0, 1, Rapira\\Future, 0)
@@ -58,6 +62,8 @@ ZEND_END_ARG_INFO()
 
 #define arginfo_class_Rapira_Internal_Kv_KvStorage_name arginfo_class_Rapira_Kv_KvStorage_name
 
+#define arginfo_class_Rapira_Internal_Kv_KvStorage_withTimeout arginfo_class_Rapira_Kv_KvStorage_withTimeout
+
 #define arginfo_class_Rapira_Internal_Kv_KvStorage_get arginfo_class_Rapira_Kv_KvStorage_get
 
 #define arginfo_class_Rapira_Internal_Kv_KvStorage_getMany arginfo_class_Rapira_Kv_KvStorage_getMany
@@ -81,6 +87,7 @@ ZEND_FUNCTION(rapira_sapi_host_created);
 ZEND_METHOD(Rapira_Internal_Kv_KvClient, getStorage);
 ZEND_METHOD(Rapira_Internal_Kv_KvClient, getStorageNames);
 ZEND_METHOD(Rapira_Internal_Kv_KvStorage, name);
+ZEND_METHOD(Rapira_Internal_Kv_KvStorage, withTimeout);
 ZEND_METHOD(Rapira_Internal_Kv_KvStorage, get);
 ZEND_METHOD(Rapira_Internal_Kv_KvStorage, getMany);
 ZEND_METHOD(Rapira_Internal_Kv_KvStorage, has);
@@ -104,6 +111,7 @@ static const zend_function_entry class_Rapira_Kv_KvClient_methods[] = {
 
 static const zend_function_entry class_Rapira_Kv_KvStorage_methods[] = {
 	ZEND_RAW_FENTRY("name", NULL, arginfo_class_Rapira_Kv_KvStorage_name, ZEND_ACC_PUBLIC|ZEND_ACC_ABSTRACT, NULL, NULL)
+	ZEND_RAW_FENTRY("withTimeout", NULL, arginfo_class_Rapira_Kv_KvStorage_withTimeout, ZEND_ACC_PUBLIC|ZEND_ACC_ABSTRACT, NULL, NULL)
 	ZEND_RAW_FENTRY("get", NULL, arginfo_class_Rapira_Kv_KvStorage_get, ZEND_ACC_PUBLIC|ZEND_ACC_ABSTRACT, NULL, NULL)
 	ZEND_RAW_FENTRY("getMany", NULL, arginfo_class_Rapira_Kv_KvStorage_getMany, ZEND_ACC_PUBLIC|ZEND_ACC_ABSTRACT, NULL, NULL)
 	ZEND_RAW_FENTRY("has", NULL, arginfo_class_Rapira_Kv_KvStorage_has, ZEND_ACC_PUBLIC|ZEND_ACC_ABSTRACT, NULL, NULL)
@@ -126,6 +134,7 @@ static const zend_function_entry class_Rapira_Internal_Kv_KvClient_methods[] = {
 static const zend_function_entry class_Rapira_Internal_Kv_KvStorage_methods[] = {
 	ZEND_RAW_FENTRY("__construct", zif_rapira_sapi_host_created, arginfo_class_Rapira_Internal_Kv_KvStorage___construct, ZEND_ACC_PRIVATE, NULL, NULL)
 	ZEND_ME(Rapira_Internal_Kv_KvStorage, name, arginfo_class_Rapira_Internal_Kv_KvStorage_name, ZEND_ACC_PUBLIC)
+	ZEND_ME(Rapira_Internal_Kv_KvStorage, withTimeout, arginfo_class_Rapira_Internal_Kv_KvStorage_withTimeout, ZEND_ACC_PUBLIC)
 	ZEND_ME(Rapira_Internal_Kv_KvStorage, get, arginfo_class_Rapira_Internal_Kv_KvStorage_get, ZEND_ACC_PUBLIC)
 	ZEND_ME(Rapira_Internal_Kv_KvStorage, getMany, arginfo_class_Rapira_Internal_Kv_KvStorage_getMany, ZEND_ACC_PUBLIC)
 	ZEND_ME(Rapira_Internal_Kv_KvStorage, has, arginfo_class_Rapira_Internal_Kv_KvStorage_has, ZEND_ACC_PUBLIC)

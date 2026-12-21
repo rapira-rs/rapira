@@ -9,6 +9,7 @@ typedef struct {
 
 typedef struct {
     uint32_t idx;
+    int64_t timeout_us;
     zend_object std;
 } kv_storage_obj;
 
@@ -29,22 +30,25 @@ extern bool rapira_kv_rs_find_storage(const char *name, size_t len,
                                       uint32_t *out_idx);
 extern bool rapira_kv_rs_storage_name(uint32_t idx, const char **out_ptr,
                                       size_t *out_len);
-extern bool rapira_kv_rs_get(uint32_t idx, const char *key, size_t key_len,
-                             zval *rv);
-extern bool rapira_kv_rs_get_many(uint32_t idx, HashTable *keys, zval *rv);
-extern bool rapira_kv_rs_has(uint32_t idx, const char *key, size_t key_len,
-                             zval *rv);
-extern bool rapira_kv_rs_set(uint32_t idx, const char *key, size_t key_len,
-                             const char *val, size_t val_len, int64_t ttl_us,
-                             zval *rv);
-extern bool rapira_kv_rs_set_many(uint32_t idx, HashTable *values,
-                                  int64_t ttl_us, zval *rv);
-extern bool rapira_kv_rs_delete(uint32_t idx, const char *key, size_t key_len,
-                                zval *rv);
-extern bool rapira_kv_rs_delete_many(uint32_t idx, HashTable *keys, zval *rv);
-extern bool rapira_kv_rs_set_ttl(uint32_t idx, const char *key, size_t key_len,
+extern bool rapira_kv_rs_get(uint32_t idx, int64_t timeout_us, const char *key,
+                             size_t key_len, zval *rv);
+extern bool rapira_kv_rs_get_many(uint32_t idx, int64_t timeout_us,
+                                  HashTable *keys, zval *rv);
+extern bool rapira_kv_rs_has(uint32_t idx, int64_t timeout_us, const char *key,
+                             size_t key_len, zval *rv);
+extern bool rapira_kv_rs_set(uint32_t idx, int64_t timeout_us, const char *key,
+                             size_t key_len, const char *val, size_t val_len,
+                             int64_t ttl_us, zval *rv);
+extern bool rapira_kv_rs_set_many(uint32_t idx, int64_t timeout_us,
+                                  HashTable *values, int64_t ttl_us, zval *rv);
+extern bool rapira_kv_rs_delete(uint32_t idx, int64_t timeout_us,
+                                const char *key, size_t key_len, zval *rv);
+extern bool rapira_kv_rs_delete_many(uint32_t idx, int64_t timeout_us,
+                                     HashTable *keys, zval *rv);
+extern bool rapira_kv_rs_set_ttl(uint32_t idx, int64_t timeout_us,
+                                 const char *key, size_t key_len,
                                  int64_t ttl_us, zval *rv);
-extern bool rapira_kv_rs_clear(uint32_t idx, zval *rv);
+extern bool rapira_kv_rs_clear(uint32_t idx, int64_t timeout_us, zval *rv);
 extern void rapira_kv_rs_clear_scratch(void);
 
 static zend_class_entry *kv_ce_client_iface;
@@ -196,6 +200,24 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, name) {
     RETURN_STRINGL(ptr, len);
 }
 
+ZEND_METHOD(Rapira_Internal_Kv_KvStorage, withTimeout) {
+    zend_long timeout = 0;
+    bool timeout_is_null = true;
+    ZEND_PARSE_PARAMETERS_START(1, 1)
+    Z_PARAM_LONG_OR_NULL(timeout, timeout_is_null)
+    ZEND_PARSE_PARAMETERS_END();
+
+    if (!timeout_is_null && timeout < 1) {
+        zend_argument_value_error(1, "must be greater than or equal to 1");
+        RETURN_THROWS();
+    }
+    kv_storage_obj *src = kv_storage_from(Z_OBJ_P(ZEND_THIS));
+    object_init_ex(return_value, Z_OBJCE_P(ZEND_THIS));
+    kv_storage_obj *dst = kv_storage_from(Z_OBJ_P(return_value));
+    dst->idx = src->idx;
+    dst->timeout_us = timeout_is_null ? 0 : (int64_t)timeout;
+}
+
 ZEND_METHOD(Rapira_Internal_Kv_KvStorage, get) {
     zend_string *key;
     ZEND_PARSE_PARAMETERS_START(1, 1)
@@ -206,9 +228,10 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, get) {
         zend_argument_value_error(1, "must not be empty");
         RETURN_THROWS();
     }
-    uint32_t idx = kv_storage_from(Z_OBJ_P(ZEND_THIS))->idx;
+    kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
     RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_kv_rs_get(idx, ZSTR_VAL(key), ZSTR_LEN(key), return_value),
+        rapira_kv_rs_get(storage->idx, storage->timeout_us, ZSTR_VAL(key),
+                         ZSTR_LEN(key), return_value),
         "get");
 }
 
@@ -218,8 +241,10 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, getMany) {
     Z_PARAM_ARRAY_HT(keys)
     ZEND_PARSE_PARAMETERS_END();
 
-    uint32_t idx = kv_storage_from(Z_OBJ_P(ZEND_THIS))->idx;
-    RAPIRA_RETURN_THROWS_UNLESS(rapira_kv_rs_get_many(idx, keys, return_value),
+    kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
+    RAPIRA_RETURN_THROWS_UNLESS(rapira_kv_rs_get_many(storage->idx,
+                                                      storage->timeout_us, keys,
+                                                      return_value),
                                 "getMany");
 }
 
@@ -233,9 +258,10 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, has) {
         zend_argument_value_error(1, "must not be empty");
         RETURN_THROWS();
     }
-    uint32_t idx = kv_storage_from(Z_OBJ_P(ZEND_THIS))->idx;
+    kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
     RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_kv_rs_has(idx, ZSTR_VAL(key), ZSTR_LEN(key), return_value),
+        rapira_kv_rs_has(storage->idx, storage->timeout_us, ZSTR_VAL(key),
+                         ZSTR_LEN(key), return_value),
         "has");
 }
 
@@ -259,11 +285,12 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, set) {
         zend_argument_value_error(3, "must be greater than or equal to 1");
         RETURN_THROWS();
     }
-    uint32_t idx = kv_storage_from(Z_OBJ_P(ZEND_THIS))->idx;
+    kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
     int64_t ttl_us = ttl_is_null ? 0 : (int64_t)ttl;
     RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_kv_rs_set(idx, ZSTR_VAL(key), ZSTR_LEN(key), ZSTR_VAL(value),
-                         ZSTR_LEN(value), ttl_us, return_value),
+        rapira_kv_rs_set(storage->idx, storage->timeout_us, ZSTR_VAL(key),
+                         ZSTR_LEN(key), ZSTR_VAL(value), ZSTR_LEN(value),
+                         ttl_us, return_value),
         "set");
 }
 
@@ -281,10 +308,12 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, setMany) {
         zend_argument_value_error(2, "must be greater than or equal to 1");
         RETURN_THROWS();
     }
-    uint32_t idx = kv_storage_from(Z_OBJ_P(ZEND_THIS))->idx;
+    kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
     int64_t ttl_us = ttl_is_null ? 0 : (int64_t)ttl;
     RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_kv_rs_set_many(idx, values, ttl_us, return_value), "setMany");
+        rapira_kv_rs_set_many(storage->idx, storage->timeout_us, values, ttl_us,
+                              return_value),
+        "setMany");
 }
 
 ZEND_METHOD(Rapira_Internal_Kv_KvStorage, delete) {
@@ -297,9 +326,10 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, delete) {
         zend_argument_value_error(1, "must not be empty");
         RETURN_THROWS();
     }
-    uint32_t idx = kv_storage_from(Z_OBJ_P(ZEND_THIS))->idx;
+    kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
     RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_kv_rs_delete(idx, ZSTR_VAL(key), ZSTR_LEN(key), return_value),
+        rapira_kv_rs_delete(storage->idx, storage->timeout_us, ZSTR_VAL(key),
+                            ZSTR_LEN(key), return_value),
         "delete");
 }
 
@@ -309,9 +339,11 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, deleteMany) {
     Z_PARAM_ARRAY_HT(keys)
     ZEND_PARSE_PARAMETERS_END();
 
-    uint32_t idx = kv_storage_from(Z_OBJ_P(ZEND_THIS))->idx;
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_kv_rs_delete_many(idx, keys, return_value), "deleteMany");
+    kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
+    RAPIRA_RETURN_THROWS_UNLESS(rapira_kv_rs_delete_many(storage->idx,
+                                                         storage->timeout_us,
+                                                         keys, return_value),
+                                "deleteMany");
 }
 
 ZEND_METHOD(Rapira_Internal_Kv_KvStorage, setTtl) {
@@ -331,16 +363,18 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, setTtl) {
         zend_argument_value_error(2, "must be greater than or equal to 1");
         RETURN_THROWS();
     }
-    uint32_t idx = kv_storage_from(Z_OBJ_P(ZEND_THIS))->idx;
+    kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
     int64_t ttl_us = ttl_is_null ? 0 : (int64_t)ttl;
-    RAPIRA_RETURN_THROWS_UNLESS(rapira_kv_rs_set_ttl(idx, ZSTR_VAL(key),
-                                                     ZSTR_LEN(key), ttl_us,
-                                                     return_value),
-                                "setTtl");
+    RAPIRA_RETURN_THROWS_UNLESS(
+        rapira_kv_rs_set_ttl(storage->idx, storage->timeout_us, ZSTR_VAL(key),
+                             ZSTR_LEN(key), ttl_us, return_value),
+        "setTtl");
 }
 
 ZEND_METHOD(Rapira_Internal_Kv_KvStorage, clear) {
     ZEND_PARSE_PARAMETERS_NONE();
-    uint32_t idx = kv_storage_from(Z_OBJ_P(ZEND_THIS))->idx;
-    RAPIRA_RETURN_THROWS_UNLESS(rapira_kv_rs_clear(idx, return_value), "clear");
+    kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
+    RAPIRA_RETURN_THROWS_UNLESS(
+        rapira_kv_rs_clear(storage->idx, storage->timeout_us, return_value),
+        "clear");
 }
