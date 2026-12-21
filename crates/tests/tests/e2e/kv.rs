@@ -1249,40 +1249,20 @@ fn cluster_recovery_uses_other_seed_after_initial_seed_fails() -> anyhow::Result
 /// with a stalled shard cannot block another healthy seed.
 #[test]
 fn cluster_startup_bypasses_seed_with_stalled_shard_topology() -> anyhow::Result<()> {
-    let blackhole = TcpListener::bind("127.0.0.1:0").expect("bind stalled shard");
-    let blackhole_port = blackhole.local_addr().unwrap().port();
-    blackhole.set_nonblocking(true).unwrap();
-    let bh_stop = Arc::new(AtomicBool::new(false));
-    let bh_flag = Arc::clone(&bh_stop);
-    let bh_accept = thread::spawn(move || {
-        let mut held = Vec::new();
-        while !bh_flag.load(Ordering::Relaxed) {
-            match blackhole.accept() {
-                Ok((stream, _)) => held.push(stream),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let bad_slots = Arc::new(std::sync::Mutex::new(format!(
-        "*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{blackhole_port}\r\n"
-    )));
-    let seed_bad_conns = Arc::new(AtomicUsize::new(0));
-    let seed_bad = start_mock_cluster_node(
-        "from-bad",
-        None,
-        Some(bad_slots),
-        None,
-        None,
-        None,
-        Some(Arc::clone(&seed_bad_conns)),
-    );
-
     let seed_good_delay = Arc::new(AtomicBool::new(true));
     let delay_clear = Arc::clone(&seed_good_delay);
+    let blackhole = MockTcpServer::start("bind stalled shard", move |_stream, stop| {
+        delay_clear.store(false, Ordering::Release);
+        while !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let bad_slots = Arc::new(std::sync::Mutex::new(format!(
+        "*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n",
+        blackhole.addr.port()
+    )));
+    let seed_bad =
+        start_mock_cluster_node("from-bad", None, Some(bad_slots), None, None, None, None);
     let seed_good = start_mock_cluster_node(
         "from-good",
         None,
@@ -1292,16 +1272,6 @@ fn cluster_startup_bypasses_seed_with_stalled_shard_topology() -> anyhow::Result
         Some(seed_good_delay),
         None,
     );
-    let stop_wait = Arc::clone(&bh_stop);
-    let release_good = thread::spawn(move || {
-        while seed_bad_conns.load(Ordering::Acquire) == 0 && !stop_wait.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(5));
-        }
-        if !stop_wait.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(50));
-        }
-        delay_clear.store(false, Ordering::Release);
-    });
 
     let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
         .toml(&format!(
@@ -1314,9 +1284,6 @@ fn cluster_startup_bypasses_seed_with_stalled_shard_topology() -> anyhow::Result
     assert_eq!(res.body, "ok:from-good");
 
     srv.stop();
-    let _ = release_good.join();
-    bh_stop.store(true, Ordering::Relaxed);
-    let _ = bh_accept.join();
     Ok(())
 }
 

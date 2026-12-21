@@ -18,7 +18,7 @@ use rapira_kv_driver::{
     PreparedStorage, StorageLimits,
 };
 use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
-use redis::cluster::{ClusterClient, ClusterClientBuilder};
+use redis::cluster::ClusterClientBuilder;
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{
     MultipleNodeRoutingInfo, ResponsePolicy, RoutingInfo, SingleNodeRoutingInfo, Slot,
@@ -246,11 +246,11 @@ fn should_skip_refresh(
 }
 
 impl ClusterSeedConfig {
-    fn build_client(&self, nodes: Vec<ConnectionInfo>) -> Result<ClusterClient> {
+    async fn connect_seed(&self, node: ConnectionInfo) -> Result<ClusterConnection> {
         // Omit response_timeout so RedisDriver::run() enforces the effective deadline without
         // early cutoffs or silent redis-rs retries on longer withTimeout() values. Keepalive
         // and Linux TCP_USER_TIMEOUT detect dead peers during topology recovery.
-        let builder = ClusterClientBuilder::new(nodes)
+        let builder = ClusterClientBuilder::new([node])
             .connection_timeout(self.connect_timeout)
             .tcp_settings(redis_tcp_settings(self.connect_timeout))
             .database_id(self.database_id);
@@ -261,14 +261,10 @@ impl ClusterSeedConfig {
             self.resp3,
         )
         .build()
-        .context("building Redis Cluster client")
-    }
-
-    async fn connect_seed(&self, node: ConnectionInfo) -> Result<ClusterConnection> {
-        self.build_client(vec![node])?
-            .get_async_connection()
-            .await
-            .context("opening Redis Cluster connection")
+        .context("building Redis Cluster client")?
+        .get_async_connection()
+        .await
+        .context("opening Redis Cluster connection")
     }
 
     async fn connect(&self) -> Result<ClusterConnection> {
