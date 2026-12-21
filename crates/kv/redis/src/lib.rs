@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use futures_util::future::try_join_all;
+use futures_util::future::{select_ok, try_join_all};
 use rapira_kv_driver::{
     KV_KEY_INLINE_CAP, KvBytes, KvDriver, KvDriverFactory, KvEntry, KvError, KvKey, KvStep,
     PreparedStorage, StorageLimits,
@@ -22,8 +22,8 @@ use redis::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo, SingleNodeRou
 use redis::io::tcp::TcpSettings;
 use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo, SentinelServerType};
 use redis::{
-    Client, Cmd, ConnectionAddr, ErrorKind, ProtocolVersion, RedisConnectionInfo, RedisError,
-    RedisResult, ServerErrorKind, Value,
+    Client, Cmd, ConnectionAddr, ConnectionInfo, ErrorKind, ProtocolVersion, RedisConnectionInfo,
+    RedisError, RedisResult, ServerErrorKind, Value,
 };
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -34,6 +34,11 @@ const SCAN_COUNT: usize = 500;
 const CLUSTER_SLOTS: usize = 16_384;
 const SENTINEL_REFRESH_COOLDOWN: Duration = Duration::from_millis(500);
 const CLUSTER_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
+const MIN_TCP_KEEPIDLE_SECS: u64 = 1;
+const MAX_TCP_KEEPIDLE_SECS: u64 = 32_767;
+const TCP_KEEPALIVE_INTERVAL_SECS: u64 = 1;
+#[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+const TCP_KEEPALIVE_PROBES_TOLERATED: u64 = 3;
 const STACK_KEY_CAP: usize = 256;
 
 /// Factory for `driver = "redis"`.
@@ -121,38 +126,40 @@ struct SentinelLease {
 
 struct SentinelRefresh {
     client: SentinelClient,
-    last_attempt: Option<Instant>,
+    last_lookup: Option<Instant>,
+    last_reconnect: Option<Instant>,
 }
 
 struct ClusterState {
-    conn: ClusterConnection,
+    conn: Option<ClusterConnection>,
     generation: u64,
+    stalled_since: Option<Instant>,
 }
 
 struct ClusterConn {
     state: RwLock<ClusterState>,
-    client: ClusterClient,
+    clients: Vec<ClusterClient>,
     last_attempt: Mutex<Option<Instant>>,
     refreshing: AtomicBool,
+    has_timeout: AtomicBool,
     connect_timeout: Duration,
+    configured_timeout: Duration,
     io: Handle,
 }
 
-struct RefreshActiveGuard {
-    active: Arc<AtomicBool>,
-}
+struct RefreshActiveGuard<'a>(&'a AtomicBool);
 
-impl Drop for RefreshActiveGuard {
+impl Drop for RefreshActiveGuard<'_> {
     fn drop(&mut self) {
-        self.active.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
     }
 }
 
-#[derive(Clone)]
 struct SentinelConn {
-    state: Arc<RwLock<SentinelState>>,
-    refresh: Arc<Mutex<SentinelRefresh>>,
-    refreshing: Arc<AtomicBool>,
+    state: RwLock<SentinelState>,
+    refresh: Mutex<SentinelRefresh>,
+    refreshing: AtomicBool,
+    pending_force: AtomicBool,
     config: ConnectionManagerConfig,
     connect_timeout: Duration,
     io: Handle,
@@ -179,12 +186,52 @@ fn should_skip_refresh(
 }
 
 impl ClusterConn {
-    async fn get(&self) -> ClusterConnection {
-        self.state.read().await.conn.clone()
+    async fn get(self: &Arc<Self>) -> Result<ClusterConnection, KvError> {
+        let (conn, generation) = {
+            let state = self.state.read().await;
+            (state.conn.clone(), state.generation)
+        };
+        if let Some(conn) = conn {
+            return Ok(conn);
+        }
+        self.trigger_refresh(generation);
+        Err(KvError::Backend(
+            "Redis cluster connection recovery in progress".to_owned(),
+        ))
     }
 
     async fn generation(&self) -> u64 {
         self.state.read().await.generation
+    }
+
+    async fn record_success(&self, generation: u64) {
+        if !self.has_timeout.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.state.write().await;
+        if state.generation == generation {
+            state.stalled_since = None;
+            self.has_timeout.store(false, Ordering::Release);
+        }
+    }
+
+    async fn on_timeout(self: &Arc<Self>, generation: u64, effective: Duration) {
+        if effective >= self.configured_timeout {
+            self.trigger_refresh(generation);
+            return;
+        }
+        let since = {
+            let mut state = self.state.write().await;
+            if state.generation != generation {
+                return;
+            }
+            let since = *state.stalled_since.get_or_insert_with(Instant::now);
+            self.has_timeout.store(true, Ordering::Release);
+            since
+        };
+        if since.elapsed() >= self.configured_timeout {
+            self.trigger_refresh(generation);
+        }
     }
 
     /// Rebuilds the shared cluster connection outside the caller deadline when a sustained timeout
@@ -199,13 +246,7 @@ impl ClusterConn {
         }
         let this = Arc::clone(self);
         self.io.spawn(async move {
-            struct ClearFlag<'a>(&'a AtomicBool);
-            impl Drop for ClearFlag<'_> {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::Release);
-                }
-            }
-            let _guard = ClearFlag(&this.refreshing);
+            let _guard = RefreshActiveGuard(&this.refreshing);
             this.refresh_connection(failed_gen).await;
         });
     }
@@ -226,15 +267,25 @@ impl ClusterConn {
         *last_attempt = Some(now);
 
         let timeout = self.connect_timeout;
-        let result = tokio::time::timeout(timeout, self.client.get_async_connection()).await;
+        let attempts = self
+            .clients
+            .iter()
+            .map(|client| Box::pin(client.get_async_connection()));
+        let result = tokio::time::timeout(timeout, select_ok(attempts)).await;
         match result {
-            Ok(Ok(fresh)) => {
+            Ok(Ok((fresh, _))) => {
                 let mut state = self.state.write().await;
-                state.conn = fresh;
+                state.conn = Some(fresh);
+                state.stalled_since = None;
                 state.generation = state.generation.wrapping_add(1);
+                self.has_timeout.store(false, Ordering::Release);
             }
             Ok(Err(e)) => {
                 tracing::warn!(target: "kv", "redis cluster connection refresh failed: {e:#}");
+                let mut state = self.state.write().await;
+                if state.generation == failed_gen {
+                    state.conn = None;
+                }
             }
             Err(_) => {
                 tracing::warn!(
@@ -242,6 +293,10 @@ impl ClusterConn {
                     "redis cluster connection refresh timed out after {}",
                     format_timeout_duration(timeout)
                 );
+                let mut state = self.state.write().await;
+                if state.generation == failed_gen {
+                    state.conn = None;
+                }
             }
         }
     }
@@ -260,14 +315,17 @@ impl SentinelConn {
         self.state.read().await.generation
     }
 
-    fn maybe_refresh(&self, failed_gen: u64, err: &RedisError) {
+    fn maybe_refresh(self: &Arc<Self>, failed_gen: u64, err: &RedisError) {
         if is_sentinel_failover_error(err) {
             self.trigger_refresh(failed_gen, true);
         }
     }
 
     /// Spawns at most one background primary lookup outside the caller's command timeout.
-    fn trigger_refresh(&self, failed_gen: u64, force_reconnect: bool) {
+    fn trigger_refresh(self: &Arc<Self>, failed_gen: u64, force_reconnect: bool) {
+        if force_reconnect {
+            self.pending_force.store(true, Ordering::Release);
+        }
         if self
             .refreshing
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -275,12 +333,23 @@ impl SentinelConn {
         {
             return;
         }
-        let this = self.clone();
+        let this = Arc::clone(self);
         self.io.spawn(async move {
-            let _guard = RefreshActiveGuard {
-                active: Arc::clone(&this.refreshing),
-            };
-            this.refresh_primary(failed_gen, force_reconnect).await;
+            let guard = RefreshActiveGuard(&this.refreshing);
+            let queued = this.pending_force.swap(false, Ordering::AcqRel);
+            let mut force = force_reconnect || queued;
+            loop {
+                this.refresh_primary(failed_gen, force).await;
+                let pending = this.pending_force.swap(false, Ordering::AcqRel);
+                if !pending || this.generation().await != failed_gen {
+                    break;
+                }
+                force = true;
+            }
+            drop(guard);
+            if this.pending_force.load(Ordering::Acquire) && this.generation().await == failed_gen {
+                this.trigger_refresh(failed_gen, true);
+            }
         });
     }
 
@@ -290,17 +359,23 @@ impl SentinelConn {
             let state = self.state.read().await;
             (state.generation, state.primary_addr.clone())
         };
+        let last_attempt = if force_reconnect {
+            refresh.last_reconnect
+        } else {
+            refresh.last_lookup
+        };
         let now = Instant::now();
         if should_skip_refresh(
             current_gen,
             failed_gen,
-            refresh.last_attempt,
+            last_attempt,
             now,
             SENTINEL_REFRESH_COOLDOWN,
         ) {
             return;
         }
-        refresh.last_attempt = Some(now);
+        refresh.last_lookup = Some(now);
+        let mut reconnecting = force_reconnect;
 
         let timeout = self.connect_timeout;
         let result = tokio::time::timeout(timeout, async {
@@ -313,12 +388,16 @@ impl SentinelConn {
             if !force_reconnect && addr == current_addr {
                 return Ok(None);
             }
+            reconnecting = true;
             let manager = ConnectionManager::new_with_config(client, self.config.clone())
                 .await
                 .context("connecting to Redis Sentinel primary")?;
             Ok::<_, anyhow::Error>(Some((manager, addr)))
         })
         .await;
+        if reconnecting {
+            refresh.last_reconnect = Some(now);
+        }
 
         match result {
             Ok(Ok(Some((fresh, addr)))) => {
@@ -345,21 +424,56 @@ impl SentinelConn {
 #[derive(Clone)]
 enum RedisBackend {
     Standalone(ConnectionManager),
-    Sentinel(SentinelConn),
+    Sentinel(Arc<SentinelConn>),
     Cluster(Arc<ClusterConn>),
 }
 
+fn cluster_keepalive_idle_secs(connect_timeout: Duration) -> u64 {
+    connect_timeout.as_millis().div_ceil(1_000).clamp(
+        u128::from(MIN_TCP_KEEPIDLE_SECS),
+        u128::from(MAX_TCP_KEEPIDLE_SECS),
+    ) as u64
+}
+
 fn cluster_tcp_settings(connect_timeout: Duration) -> TcpSettings {
+    let idle_secs = cluster_keepalive_idle_secs(connect_timeout);
     let settings = TcpSettings::default();
     #[cfg(not(target_family = "wasm"))]
     let settings = settings.set_keepalive(
         redis::io::tcp::socket2::TcpKeepalive::new()
-            .with_time(connect_timeout)
-            .with_interval(Duration::from_secs(1)),
+            .with_time(Duration::from_secs(idle_secs))
+            .with_interval(Duration::from_secs(TCP_KEEPALIVE_INTERVAL_SECS)),
     );
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-    let settings = settings.set_user_timeout(connect_timeout);
+    let settings = settings.set_user_timeout(Duration::from_secs(
+        idle_secs + TCP_KEEPALIVE_INTERVAL_SECS * TCP_KEEPALIVE_PROBES_TOLERATED,
+    ));
     settings
+}
+
+fn build_cluster_client(
+    nodes: Vec<ConnectionInfo>,
+    username: Option<&str>,
+    password: Option<&str>,
+    resp3: bool,
+    connect_timeout: Duration,
+) -> Result<ClusterClient> {
+    // Omit response_timeout so RedisDriver::run() enforces the effective deadline without
+    // early cutoffs or silent redis-rs retries on longer withTimeout() values. Keepalive
+    // and Linux TCP_USER_TIMEOUT detect dead peers during topology recovery.
+    let mut builder = ClusterClientBuilder::new(nodes)
+        .connection_timeout(connect_timeout)
+        .tcp_settings(cluster_tcp_settings(connect_timeout));
+    if let Some(u) = username {
+        builder = builder.username(u);
+    }
+    if let Some(p) = password {
+        builder = builder.password(p);
+    }
+    if resp3 {
+        builder = builder.use_protocol(ProtocolVersion::RESP3);
+    }
+    builder.build().context("building Redis Cluster client")
 }
 
 fn manager_config(settings: &Settings) -> ConnectionManagerConfig {
@@ -385,35 +499,39 @@ async fn connect_backend(settings: &Settings, io: Handle) -> Result<RedisBackend
             password,
             resp3,
         } => {
-            // Omit response_timeout so RedisDriver::run() enforces the effective deadline without
-            // early cutoffs or silent redis-rs retries on longer withTimeout() values. Keepalive
-            // and Linux TCP_USER_TIMEOUT detect dead peers during topology recovery.
-            let mut builder = ClusterClientBuilder::new(nodes.clone())
-                .connection_timeout(settings.connect_timeout)
-                .tcp_settings(cluster_tcp_settings(settings.connect_timeout));
-            if let Some(u) = username {
-                builder = builder.username(u);
+            let client = build_cluster_client(
+                nodes.clone(),
+                username.as_deref(),
+                password.as_deref(),
+                *resp3,
+                settings.connect_timeout,
+            )?;
+            let mut clients = Vec::with_capacity(nodes.len());
+            for node in nodes {
+                clients.push(build_cluster_client(
+                    vec![node.clone()],
+                    username.as_deref(),
+                    password.as_deref(),
+                    *resp3,
+                    settings.connect_timeout,
+                )?);
             }
-            if let Some(p) = password {
-                builder = builder.password(p);
-            }
-            if *resp3 {
-                builder = builder.use_protocol(ProtocolVersion::RESP3);
-            }
-            let client = builder.build().context("building Redis Cluster client")?;
             let conn = client
                 .get_async_connection()
                 .await
                 .context("opening Redis Cluster connection")?;
             Ok(RedisBackend::Cluster(Arc::new(ClusterConn {
                 state: RwLock::new(ClusterState {
-                    conn,
+                    conn: Some(conn),
                     generation: 0,
+                    stalled_since: None,
                 }),
-                client,
+                clients,
                 last_attempt: Mutex::new(None),
                 refreshing: AtomicBool::new(false),
+                has_timeout: AtomicBool::new(false),
                 connect_timeout: settings.connect_timeout,
+                configured_timeout: settings.timeout,
                 io,
             })))
         }
@@ -457,21 +575,23 @@ async fn connect_backend(settings: &Settings, io: Handle) -> Result<RedisBackend
             let mgr = ConnectionManager::new_with_config(client, cfg.clone())
                 .await
                 .context("connecting to Redis Sentinel primary")?;
-            Ok(RedisBackend::Sentinel(SentinelConn {
-                state: Arc::new(RwLock::new(SentinelState {
+            Ok(RedisBackend::Sentinel(Arc::new(SentinelConn {
+                state: RwLock::new(SentinelState {
                     manager: mgr,
                     primary_addr,
                     generation: 0,
-                })),
-                refresh: Arc::new(Mutex::new(SentinelRefresh {
+                }),
+                refresh: Mutex::new(SentinelRefresh {
                     client: sentinel,
-                    last_attempt: None,
-                })),
-                refreshing: Arc::new(AtomicBool::new(false)),
+                    last_lookup: None,
+                    last_reconnect: None,
+                }),
+                refreshing: AtomicBool::new(false),
+                pending_force: AtomicBool::new(false),
                 config: cfg,
                 connect_timeout: settings.connect_timeout,
                 io,
-            }))
+            })))
         }
     }
 }
@@ -495,7 +615,7 @@ pub(crate) fn format_timeout_duration(timeout: Duration) -> String {
 
 enum RefreshTarget {
     Sentinel {
-        conn: SentinelConn,
+        conn: Arc<SentinelConn>,
         force_reconnect: bool,
     },
     Cluster(Arc<ClusterConn>),
@@ -520,29 +640,40 @@ where
         if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
             return Err(timeout_error(timeout));
         }
-        let start_gen = match &refresh {
-            Some(RefreshTarget::Sentinel { conn, .. }) => Some(conn.generation().await),
-            Some(RefreshTarget::Cluster(conn)) => Some(conn.generation().await),
+        let armed = match refresh {
+            Some(target) => {
+                let generation = match &target {
+                    RefreshTarget::Sentinel { conn, .. } => conn.generation().await,
+                    RefreshTarget::Cluster(conn) => conn.generation().await,
+                };
+                if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                    return Err(timeout_error(timeout));
+                }
+                Some((target, generation))
+            }
             None => None,
         };
-        if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
-            return Err(timeout_error(timeout));
-        }
         let result = match deadline {
             Some(at) => tokio::time::timeout_at(at, fut).await,
             None => Ok(fut.await),
         };
         match result {
-            Ok(res) => res,
+            Ok(res) => {
+                if let Some((RefreshTarget::Cluster(conn), generation)) = armed
+                    && res.is_ok()
+                {
+                    conn.record_success(generation).await;
+                }
+                res
+            }
             Err(_) => {
-                if let Some(generation) = start_gen {
-                    match refresh {
-                        Some(RefreshTarget::Sentinel {
+                if let Some((target, generation)) = armed {
+                    match target {
+                        RefreshTarget::Sentinel {
                             conn,
                             force_reconnect,
-                        }) => conn.trigger_refresh(generation, force_reconnect),
-                        Some(RefreshTarget::Cluster(conn)) => conn.trigger_refresh(generation),
-                        None => {}
+                        } => conn.trigger_refresh(generation, force_reconnect),
+                        RefreshTarget::Cluster(conn) => conn.on_timeout(generation, timeout).await,
                     }
                 }
                 Err(timeout_error(timeout))
@@ -560,13 +691,11 @@ impl RedisDriver {
         let effective = timeout.unwrap_or(self.timeout);
         let refresh = match &self.backend {
             RedisBackend::Sentinel(s) => Some(RefreshTarget::Sentinel {
-                conn: s.clone(),
+                conn: Arc::clone(s),
                 force_reconnect: effective >= self.timeout,
             }),
-            RedisBackend::Cluster(c) if effective >= self.timeout => {
-                Some(RefreshTarget::Cluster(Arc::clone(c)))
-            }
-            _ => None,
+            RedisBackend::Cluster(c) => Some(RefreshTarget::Cluster(Arc::clone(c))),
+            RedisBackend::Standalone(_) => None,
         };
         run_bounded(effective, refresh, fut)
     }
@@ -680,7 +809,7 @@ where
             }
         }
         RedisBackend::Cluster(cluster) => {
-            let mut conn = cluster.get().await;
+            let mut conn = cluster.get().await?;
             cmd.query_async(&mut conn).await.map_err(map_redis_error)
         }
     }
@@ -706,7 +835,7 @@ where
             }
         }
         RedisBackend::Cluster(cluster) => {
-            let mut conn = cluster.get().await;
+            let mut conn = cluster.get().await?;
             pipe.query_async(&mut conn).await.map_err(map_redis_error)
         }
     }
@@ -1096,10 +1225,10 @@ impl KvDriver for RedisDriver {
                 }
             },
             RedisBackend::Cluster(cluster) => {
-                let cluster = cluster.clone();
+                let cluster = Arc::clone(cluster);
                 let prefix = Arc::clone(&self.prefix);
                 self.run(timeout, async move {
-                    let cluster = cluster.get().await;
+                    let cluster = cluster.get().await?;
                     let prefixed: Vec<KvEntry> = entries
                         .into_iter()
                         .map(|entry| KvEntry {
@@ -1180,10 +1309,10 @@ impl KvDriver for RedisDriver {
                 })
             }
             RedisBackend::Cluster(cluster) => {
-                let cluster = cluster.clone();
+                let cluster = Arc::clone(cluster);
                 let prefix = Arc::clone(&self.prefix);
                 self.run(timeout, async move {
-                    let cluster = cluster.get().await;
+                    let cluster = cluster.get().await?;
                     let prefixed: Vec<KvKey> =
                         keys.iter().map(|k| prefix_key(&prefix, k)).collect();
                     unlink_cluster_keys(&cluster, prefixed)
@@ -1266,7 +1395,7 @@ impl KvDriver for RedisDriver {
                     Ok(())
                 }
                 RedisBackend::Cluster(cluster) => {
-                    let mut conn = cluster.get().await;
+                    let mut conn = cluster.get().await?;
                     clear_cluster(&mut conn, &prefix)
                         .await
                         .map_err(map_redis_error)?;
@@ -1495,12 +1624,68 @@ mod tests {
 
     #[test]
     fn cluster_tcp_settings_sets_keepalive_and_linux_user_timeout() {
-        let timeout = Duration::from_secs(3);
-        let settings = cluster_tcp_settings(timeout);
-        #[cfg(not(target_family = "wasm"))]
-        assert!(settings.keepalive().is_some());
-        #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-        assert_eq!(settings.user_timeout(), Some(timeout));
+        struct Case {
+            connect_timeout: Duration,
+            want_idle_secs: u64,
+            #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+            want_user_timeout: Duration,
+        }
+        let cases = [
+            Case {
+                connect_timeout: Duration::from_millis(1),
+                want_idle_secs: 1,
+                #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+                want_user_timeout: Duration::from_secs(4),
+            },
+            Case {
+                connect_timeout: Duration::from_millis(500),
+                want_idle_secs: 1,
+                #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+                want_user_timeout: Duration::from_secs(4),
+            },
+            Case {
+                connect_timeout: Duration::from_secs(1),
+                want_idle_secs: 1,
+                #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+                want_user_timeout: Duration::from_secs(4),
+            },
+            Case {
+                connect_timeout: Duration::from_secs(3),
+                want_idle_secs: 3,
+                #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+                want_user_timeout: Duration::from_secs(6),
+            },
+            Case {
+                connect_timeout: Duration::from_secs(32_767),
+                want_idle_secs: 32_767,
+                #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+                want_user_timeout: Duration::from_secs(32_770),
+            },
+            Case {
+                connect_timeout: Duration::from_secs(86_400),
+                want_idle_secs: 32_767,
+                #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+                want_user_timeout: Duration::from_secs(32_770),
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                cluster_keepalive_idle_secs(case.connect_timeout),
+                case.want_idle_secs,
+                "{:?}",
+                case.connect_timeout
+            );
+            let settings = cluster_tcp_settings(case.connect_timeout);
+            #[cfg(not(target_family = "wasm"))]
+            assert!(settings.keepalive().is_some(), "{:?}", case.connect_timeout);
+            #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+            assert_eq!(
+                settings.user_timeout(),
+                Some(case.want_user_timeout),
+                "{:?}",
+                case.connect_timeout
+            );
+        }
     }
 
     #[test]
@@ -1554,14 +1739,14 @@ mod tests {
         ) else {
             panic!("expected pending step");
         };
-        tokio::time::advance(Duration::from_millis(60)).await;
+        tokio::time::advance(Duration::from_millis(30)).await;
         assert_eq!(
             call_time_fut.await,
             Err(KvError::Timeout(
                 "Redis operation timed out after 50ms".to_owned()
             ))
         );
-        assert_eq!(start.elapsed(), Duration::from_millis(60));
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
 
         let polled = Arc::new(AtomicBool::new(false));
         let polled_flag = Arc::clone(&polled);
