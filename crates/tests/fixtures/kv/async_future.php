@@ -140,7 +140,8 @@ while (\Rapira\handle_request(static function () use ($store): bool {
         $verbs = [
             'get_many' => static fn() => $fast->getMany(['slow-mget']),
             'has' => static fn() => $fast->has('slow-has'),
-            'set' => static fn() => $fast->set('slow-set', 'v'),
+            'set' => static fn() => $fast->set('slow-set', 'v', 500_000),
+            'set_no_ttl' => static fn() => $fast->set('slow-set-no-ttl', 'v'),
             'set_many' => static fn() => $fast->setMany(['slow-mset' => 'v'], 500_000),
             'set_many_no_ttl' => static fn() => $fast->setMany(['slow-mset-no-ttl' => 'v']),
             'delete' => static fn() => $fast->delete('slow-del'),
@@ -203,6 +204,17 @@ while (\Rapira\handle_request(static function () use ($store): bool {
 
     if ($uri === '/cluster-get') {
         echo $store->get('k')->await() ?? 'null';
+        return true;
+    }
+
+    if (str_starts_with($uri, '/kv-get')) {
+        $key = $_GET['key'] ?? 'k';
+        $target = isset($_GET['timeout']) ? $store->withTimeout((int) $_GET['timeout']) : $store;
+        try {
+            echo 'ok:' . ($target->get($key)->await() ?? 'null');
+        } catch (\Rapira\Kv\Exception\StorageException $e) {
+            echo 'err:' . $e->getMessage();
+        }
         return true;
     }
 
