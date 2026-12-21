@@ -143,6 +143,10 @@ while (true) {
         ];
         $timed->delete('only_alpha')->await();
         $timed->deleteMany(['m1', 'm2'])->await();
+        $checks['wt_after_del'] = [
+            'alpha_has_deleted' => $alpha->has('only_alpha')->await(),
+            'alpha_get_many_deleted' => $alpha->getMany(['m1', 'm2'])->await(),
+        ];
         $timed->set('clear_me', 'gone')->await();
         $zeta->set('keep', 'alive')->await();
         $chained->clear()->await();

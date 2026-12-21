@@ -103,6 +103,16 @@ while (\Rapira\handle_request(static function () use ($store): bool {
         }
         $res['await_after_short'] = $f->await();
 
+        $chainedShort = $long->withTimeout(60_000);
+        $res['chained_differs'] = ($chainedShort !== $long);
+        try {
+            $chainedShort->get('slow-7')->await();
+            $res['chained_short_msg'] = 'none';
+        } catch (\Rapira\Kv\Exception\StorageException $e) {
+            $res['chained_short_msg'] = $e->getMessage();
+        }
+        $res['long_after_chained'] = $long->get('slow-8')->await();
+
         echo json_encode($res, JSON_THROW_ON_ERROR);
         return true;
     }
@@ -112,7 +122,9 @@ while (\Rapira\handle_request(static function () use ($store): bool {
         $fast = $store->withTimeout(60_000);
         $sync = $store->withTimeout(2_000_000);
         $drain = static function () use ($sync): void {
-            $sync->get('sync')->await();
+            if ($sync->get('sync')->await() !== 'sync') {
+                throw new \RuntimeException('drain did not return sync sentinel');
+            }
         };
 
         $t0 = hrtime(true);
@@ -130,6 +142,7 @@ while (\Rapira\handle_request(static function () use ($store): bool {
             'has' => static fn() => $fast->has('slow-has'),
             'set' => static fn() => $fast->set('slow-set', 'v'),
             'set_many' => static fn() => $fast->setMany(['slow-mset' => 'v'], 500_000),
+            'set_many_no_ttl' => static fn() => $fast->setMany(['slow-mset-no-ttl' => 'v']),
             'delete' => static fn() => $fast->delete('slow-del'),
             'delete_many' => static fn() => $fast->deleteMany(['slow-mdel']),
             'set_ttl' => static fn() => $fast->setTtl('slow-ttl', 500_000),
@@ -185,6 +198,11 @@ while (\Rapira\handle_request(static function () use ($store): bool {
 
     if ($uri === '/sentinel-get') {
         echo $store->get('after-failover')->await() ?? 'null';
+        return true;
+    }
+
+    if ($uri === '/cluster-get') {
+        echo $store->get('k')->await() ?? 'null';
         return true;
     }
 
