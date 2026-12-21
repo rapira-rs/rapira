@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.12.0](https://github.com/rapira-rs/rapira/compare/v0.11.0...v0.12.0) (2026-12-21)
+
+### 🎯 Core
+
+- ✨ **Built-in PHP CLI Subcommand (`rapira php`)**: Added `rapira php [-c PATH] [-n] [-d KEY=VAL] <SCRIPT> [ARGS...]` to run standalone CLI scripts in classic mode with `PHP_SAPI === "cli"` and standard CLI INI defaults without exposing server plugins, FR [#374](https://github.com/rapira-rs/rapira/issues/374), [#427](https://github.com/rapira-rs/rapira/pull/427), [#430](https://github.com/rapira-rs/rapira/pull/430).
+- 🐛 **Startup `RLIMIT_NOFILE` Raise and `EMFILE` Logging**: Raised the soft file descriptor limit up to `min(rlim_max, 524288)` on Unix startup without lowering higher limits, and logged accept `EMFILE`/`ENFILE` exhaustion at `error` level with 5-second rate limiting and 100 ms backoff, BUG [#472](https://github.com/rapira-rs/rapira/issues/472) (thanks @klsoft-web), [#473](https://github.com/rapira-rs/rapira/pull/473).
+- 🐛 **Pidfiles, Unix Sockets, SAPI Input Ownership, and Packed VFS**: Claimed pidfiles with locks and serialized Unix socket startup so a second instance cannot unlink an active socket, gave each `php://input` stream its own cursor and SAPI lifetime reference, aligned `/app` VFS path and `glob()` ordering with PHP, avoided `php_strlcat` in VFS `glob()` so Rocky Linux 9 dynamic binaries load on glibc 2.38+ `libphp.so`, and handled PHP 8.7 `E_UNWIND` fatal errors cleanly, [#440](https://github.com/rapira-rs/rapira/pull/440), [#441](https://github.com/rapira-rs/rapira/pull/441), [#444](https://github.com/rapira-rs/rapira/pull/444), [#450](https://github.com/rapira-rs/rapira/pull/450), [#458](https://github.com/rapira-rs/rapira/pull/458), [#470](https://github.com/rapira-rs/rapira/pull/470).
+- ⚡ **Packed Bundle and SAPI Hot Paths**: Reduced packed archive copies and peak memory during `rapira pack`, cached `filter` and `imap` module pointers after PHP startup, and kept worker queue ownership local to each worker, [#451](https://github.com/rapira-rs/rapira/pull/451), [#454](https://github.com/rapira-rs/rapira/pull/454).
+
+### 📦 `kv` plugin
+
+- ✨ **Client Plugin Host API, `Rapira\Future`, and KV Plugin**: Added host-backed client plugin support, the shared `\Rapira\Future` handle (`isComplete()` and `await()`), and the `[kv.<name>]` key-value plugin (`\Rapira\Kv\get_client()`) with in-memory (`driver = "memory"`) and Redis/Valkey (`driver = "redis"`, standalone, Cluster, and Sentinel topologies) drivers across Classic, Worker, and Dispatcher modes, FR [#365](https://github.com/rapira-rs/rapira/issues/365), [#467](https://github.com/rapira-rs/rapira/pull/467), [#468](https://github.com/rapira-rs/rapira/pull/468).
+- ✨ **Per-Handle KV Timeouts (`KvStorage::withTimeout()`)**: Added `KvStorage::withTimeout(?int $timeout)` (microseconds; `null` restores the configured timeout) to bound KV operations from invocation across connect, reconnect, and response, with multi-seed Redis Cluster validation and parallel full-seed connection recovery, FR [#477](https://github.com/rapira-rs/rapira/issues/477), [#478](https://github.com/rapira-rs/rapira/pull/478), [#479](https://github.com/rapira-rs/rapira/pull/479).
+
+### 📦 `http` plugin
+
+- ✨ **Streaming Output on `flush()`**: Streamed HTTP responses chunk by chunk on `\flush()` in Classic and Worker modes with 64 KiB write coalescing, `Content-Length` enforcement, and client-disconnect abort handling while keeping the zero-copy fast path for non-flushed responses, FR [#428](https://github.com/rapira-rs/rapira/issues/428) (thanks @roxblnfk), [#465](https://github.com/rapira-rs/rapira/pull/465).
+- 🐛 **Uploads, Multipart Validation, and I/O Thread Failures**: Kept upload spool files alive until Dispatcher finalizes the exchange, rejected repeated multipart parameters before dispatch, supported multipart offsets above 4 GiB, and reported HTTP I/O thread exits before joining peer threads, [#440](https://github.com/rapira-rs/rapira/pull/440), [#442](https://github.com/rapira-rs/rapira/pull/442), [#445](https://github.com/rapira-rs/rapira/pull/445), [#447](https://github.com/rapira-rs/rapira/pull/447).
+- ⚡ **Multipart Batching and Request State Sharing**: Batched multipart frame parsing and file operations (`+274%` batched multipart throughput in benchmarks), simplified HTTP I/O drain tracking and span allocation, and shared request state from middleware to PHP, [#438](https://github.com/rapira-rs/rapira/pull/438), [#452](https://github.com/rapira-rs/rapira/pull/452), [#454](https://github.com/rapira-rs/rapira/pull/454).
+
+### 📦 `static_files` middleware
+
+- ⚡ **Direct RFC 9110 Serving and Content-Hashed ETags**: Replaced `tower-http::ServeDir` with direct RFC 9110 static file handling, content-hashed strong ETags, reusable byte-range buffers, and response selection checks before serving compressed or conditional files, [#439](https://github.com/rapira-rs/rapira/pull/439), [#446](https://github.com/rapira-rs/rapira/pull/446), [#454](https://github.com/rapira-rs/rapira/pull/454).
+
+### 📦 `grpc` plugin
+
+- 🐛 **Message Limits and Response Deadlines**: Allowed the 5-byte gRPC frame prefix while keeping the 4 MiB decompressed message limit, enforced deadlines through response encoding, and hardened gRPC call handling, [#440](https://github.com/rapira-rs/rapira/pull/440), [#448](https://github.com/rapira-rs/rapira/pull/448).
+
+### 📊 Observability
+
+- 🐛 **Span Export Shutdown Flush and `aws-lc-rs` TLS**: Finished pending OpenTelemetry span exports within the stop deadline before server shutdown and switched `rustls` TLS from `ring` to `aws-lc-rs`, [#424](https://github.com/rapira-rs/rapira/pull/424), [#449](https://github.com/rapira-rs/rapira/pull/449).
+
+### 📦 Packages and Docker Images
+
+- ⚡ **Linux PGO Release Binaries and Docker Images**: Built Linux `x86_64` and `arm64` release binaries (dynamic and static) and Debian Trixie/Distroless Docker images with native Profile-Guided Optimization (`+1.3%` to `+7.2%` throughput and `-4.4%` binary size on Linux `x86_64` benchmarks), [#426](https://github.com/rapira-rs/rapira/issues/426), [#457](https://github.com/rapira-rs/rapira/pull/457), [#459](https://github.com/rapira-rs/rapira/pull/459), [#460](https://github.com/rapira-rs/rapira/pull/460), [#461](https://github.com/rapira-rs/rapira/pull/461).
+- ✨ **Alpine musl Images, Docker Bake, and SLSA Provenance**: Added multi-arch (`amd64` and `arm64`) Alpine musl Docker images (`php8.4-alpine`, `php8.5-alpine`, `php8.6-alpine`) alongside Debian Trixie and Distroless via Docker Bake, with signed SLSA v1.0 provenance attestations pushed to GHCR, FR [#456](https://github.com/rapira-rs/rapira/issues/456), [#462](https://github.com/rapira-rs/rapira/pull/462), [#463](https://github.com/rapira-rs/rapira/pull/463), [#464](https://github.com/rapira-rs/rapira/pull/464).
+
 ## [0.11.0](https://github.com/rapira-rs/rapira/compare/v0.10.0...v0.11.0) (2026-12-07)
 
 ### ⚠️ Breaking Changes
