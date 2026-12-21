@@ -259,12 +259,12 @@ impl KvDriver for MemoryDriver {
         self.limits
     }
 
-    fn get(&self, key: &[u8]) -> KvStep<Option<KvBytes>> {
+    fn get(&self, _timeout: Option<Duration>, key: &[u8]) -> KvStep<Option<KvBytes>> {
         let mut now = None;
         KvStep::Ready(Ok(self.get_checked(key, &mut now)))
     }
 
-    fn get_many(&self, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>> {
+    fn get_many(&self, _timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<Vec<KvEntry>> {
         let mut now = None;
         let mut found = Vec::with_capacity(keys.len());
         for key in keys {
@@ -275,12 +275,18 @@ impl KvDriver for MemoryDriver {
         KvStep::Ready(Ok(found))
     }
 
-    fn has(&self, key: &[u8]) -> KvStep<bool> {
+    fn has(&self, _timeout: Option<Duration>, key: &[u8]) -> KvStep<bool> {
         let mut now = None;
         KvStep::Ready(Ok(self.has_checked(key, &mut now)))
     }
 
-    fn set(&self, key: &[u8], value: &[u8], ttl: Option<Duration>) -> KvStep<()> {
+    fn set(
+        &self,
+        _timeout: Option<Duration>,
+        key: &[u8],
+        value: &[u8],
+        ttl: Option<Duration>,
+    ) -> KvStep<()> {
         let expires_at_ns = ttl.map_or(0, |d| deadline_ns(self.epoch, Instant::now(), d));
         self.cache.insert(
             KvKey::copy_from_slice(key),
@@ -292,7 +298,12 @@ impl KvDriver for MemoryDriver {
         KvStep::Ready(Ok(()))
     }
 
-    fn set_many(&self, entries: Vec<KvEntry>, ttl: Option<Duration>) -> KvStep<()> {
+    fn set_many(
+        &self,
+        _timeout: Option<Duration>,
+        entries: Vec<KvEntry>,
+        ttl: Option<Duration>,
+    ) -> KvStep<()> {
         let expires_at_ns = ttl.map_or(0, |d| deadline_ns(self.epoch, Instant::now(), d));
         for entry in entries {
             self.cache.insert(
@@ -306,24 +317,29 @@ impl KvDriver for MemoryDriver {
         KvStep::Ready(Ok(()))
     }
 
-    fn delete(&self, key: &[u8]) -> KvStep<()> {
+    fn delete(&self, _timeout: Option<Duration>, key: &[u8]) -> KvStep<()> {
         self.cache.remove(key);
         KvStep::Ready(Ok(()))
     }
 
-    fn delete_many(&self, keys: Vec<KvKey>) -> KvStep<()> {
+    fn delete_many(&self, _timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<()> {
         for key in keys {
             self.cache.remove(key.as_slice());
         }
         KvStep::Ready(Ok(()))
     }
 
-    fn set_ttl(&self, key: &[u8], ttl: Option<Duration>) -> KvStep<bool> {
+    fn set_ttl(
+        &self,
+        _timeout: Option<Duration>,
+        key: &[u8],
+        ttl: Option<Duration>,
+    ) -> KvStep<bool> {
         let mut now = None;
         KvStep::Ready(Ok(self.set_ttl_checked(key, ttl, &mut now)))
     }
 
-    fn clear(&self) -> KvStep<()> {
+    fn clear(&self, _timeout: Option<Duration>) -> KvStep<()> {
         self.cache.clear();
         KvStep::Ready(Ok(()))
     }
@@ -358,15 +374,19 @@ mod tests {
     #[test]
     fn basic_crud_empty_values_and_immediate_clear() {
         let drv = driver_with_mb(4);
-        assert_eq!(unwrap_ready(drv.get(b"missing")), None);
-        assert!(!unwrap_ready(drv.has(b"missing")));
+        assert_eq!(unwrap_ready(drv.get(None, b"missing")), None);
+        assert!(!unwrap_ready(drv.has(None, b"missing")));
 
         // Empty string is a stored value distinct from absent.
-        unwrap_ready(drv.set(b"empty", b"", None));
-        assert_eq!(unwrap_ready(drv.get(b"empty")), Some(KvBytes::empty()));
-        assert!(unwrap_ready(drv.has(b"empty")));
+        unwrap_ready(drv.set(Some(Duration::from_micros(1)), b"empty", b"", None));
+        assert_eq!(
+            unwrap_ready(drv.get(Some(Duration::from_micros(1)), b"empty")),
+            Some(KvBytes::empty())
+        );
+        assert!(unwrap_ready(drv.has(None, b"empty")));
 
         unwrap_ready(drv.set_many(
+            None,
             vec![
                 KvEntry {
                     key: KvKey::copy_from_slice(b"k1"),
@@ -384,11 +404,14 @@ mod tests {
             None,
         ));
         assert_eq!(
-            unwrap_ready(drv.get_many(vec![
-                KvKey::copy_from_slice(b"k3"),
-                KvKey::copy_from_slice(b"nope"),
-                KvKey::copy_from_slice(b"k1"),
-            ])),
+            unwrap_ready(drv.get_many(
+                None,
+                vec![
+                    KvKey::copy_from_slice(b"k3"),
+                    KvKey::copy_from_slice(b"nope"),
+                    KvKey::copy_from_slice(b"k1"),
+                ]
+            )),
             vec![
                 KvEntry {
                     key: KvKey::copy_from_slice(b"k3"),
@@ -401,23 +424,26 @@ mod tests {
             ]
         );
 
-        unwrap_ready(drv.delete(b"k1"));
-        unwrap_ready(drv.delete(b"never-existed"));
-        assert!(!unwrap_ready(drv.has(b"k1")));
+        unwrap_ready(drv.delete(None, b"k1"));
+        unwrap_ready(drv.delete(None, b"never-existed"));
+        assert!(!unwrap_ready(drv.has(None, b"k1")));
 
-        unwrap_ready(drv.delete_many(vec![
-            KvKey::copy_from_slice(b"k2"),
-            KvKey::copy_from_slice(b"absent"),
-        ]));
-        assert!(!unwrap_ready(drv.has(b"k2")));
-        assert!(unwrap_ready(drv.has(b"k3")));
+        unwrap_ready(drv.delete_many(
+            None,
+            vec![
+                KvKey::copy_from_slice(b"k2"),
+                KvKey::copy_from_slice(b"absent"),
+            ],
+        ));
+        assert!(!unwrap_ready(drv.has(None, b"k2")));
+        assert!(unwrap_ready(drv.has(None, b"k3")));
 
         // Rapid set + clear must be immediately visible.
-        unwrap_ready(drv.set(b"hot", b"1", None));
-        unwrap_ready(drv.clear());
-        assert_eq!(unwrap_ready(drv.get(b"hot")), None);
-        assert_eq!(unwrap_ready(drv.get(b"k3")), None);
-        assert!(!unwrap_ready(drv.has(b"empty")));
+        unwrap_ready(drv.set(None, b"hot", b"1", None));
+        unwrap_ready(drv.clear(None));
+        assert_eq!(unwrap_ready(drv.get(None, b"hot")), None);
+        assert_eq!(unwrap_ready(drv.get(None, b"k3")), None);
+        assert!(!unwrap_ready(drv.has(None, b"empty")));
     }
 
     #[test]
@@ -487,9 +513,9 @@ mod tests {
         let limits = drv.limits();
         // A value right at max_value_len must be admitted without silent rejection.
         let big = vec![b'x'; limits.max_value_len];
-        unwrap_ready(drv.set(b"big", &big, None));
+        unwrap_ready(drv.set(None, b"big", &big, None));
         assert_eq!(
-            unwrap_ready(drv.get(b"big")),
+            unwrap_ready(drv.get(None, b"big")),
             Some(KvBytes::copy_from_slice(&big))
         );
 
@@ -497,12 +523,12 @@ mod tests {
         let chunk = vec![b'a'; 256];
         for i in 0..24u32 {
             let key = format!("k{i}");
-            unwrap_ready(drv.set(key.as_bytes(), &chunk, None));
+            unwrap_ready(drv.set(None, key.as_bytes(), &chunk, None));
         }
         let mut live = 0usize;
         for i in 0..24u32 {
             let key = format!("k{i}");
-            if unwrap_ready(drv.has(key.as_bytes())) {
+            if unwrap_ready(drv.has(None, key.as_bytes())) {
                 live += 1;
             }
         }

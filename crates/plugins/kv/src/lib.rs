@@ -467,7 +467,7 @@ pub unsafe extern "C" fn rapira_kv_rs_get(
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.get(key_slice);
+        let step = entry.driver.get(None, key_slice);
         unsafe { dispatch_step::<KvOptionBytes>(step, rv) }
     })
 }
@@ -557,7 +557,7 @@ pub unsafe extern "C" fn rapira_kv_rs_get_many(
             unsafe { return_resolved(&KvPairs(Vec::new()), rv) };
             return true;
         }
-        let step = entry.driver.get_many(keys);
+        let step = entry.driver.get_many(None, keys);
         unsafe { dispatch_step::<KvPairs>(step, rv) }
     })
 }
@@ -579,7 +579,7 @@ pub unsafe extern "C" fn rapira_kv_rs_has(
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.has(key_slice);
+        let step = entry.driver.has(None, key_slice);
         unsafe { dispatch_step::<bool>(step, rv) }
     })
 }
@@ -608,7 +608,9 @@ pub unsafe extern "C" fn rapira_kv_rs_set(
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
         let val_slice = unsafe { std::slice::from_raw_parts(val.cast::<u8>(), val_len) };
-        let step = entry.driver.set(key_slice, val_slice, ttl_from_us(ttl_us));
+        let step = entry
+            .driver
+            .set(None, key_slice, val_slice, ttl_from_us(ttl_us));
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -635,7 +637,7 @@ pub unsafe extern "C" fn rapira_kv_rs_set_many(
             unsafe { return_resolved(&(), rv) };
             return true;
         }
-        let step = entry.driver.set_many(pairs, ttl_from_us(ttl_us));
+        let step = entry.driver.set_many(None, pairs, ttl_from_us(ttl_us));
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -657,7 +659,7 @@ pub unsafe extern "C" fn rapira_kv_rs_delete(
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.delete(key_slice);
+        let step = entry.driver.delete(None, key_slice);
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -683,7 +685,7 @@ pub unsafe extern "C" fn rapira_kv_rs_delete_many(
             unsafe { return_resolved(&(), rv) };
             return true;
         }
-        let step = entry.driver.delete_many(keys);
+        let step = entry.driver.delete_many(None, keys);
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
@@ -706,7 +708,7 @@ pub unsafe extern "C" fn rapira_kv_rs_set_ttl(
             return unsafe { fail_value_error(msg) };
         }
         let key_slice = unsafe { std::slice::from_raw_parts(key.cast::<u8>(), key_len) };
-        let step = entry.driver.set_ttl(key_slice, ttl_from_us(ttl_us));
+        let step = entry.driver.set_ttl(None, key_slice, ttl_from_us(ttl_us));
         unsafe { dispatch_step::<bool>(step, rv) }
     })
 }
@@ -719,7 +721,7 @@ pub unsafe extern "C" fn rapira_kv_rs_clear(idx: u32, rv: *mut zval) -> bool {
         let Some(entry) = get_storage(idx) else {
             return false;
         };
-        let step = entry.driver.clear();
+        let step = entry.driver.clear(None);
         unsafe { dispatch_step::<()>(step, rv) }
     })
 }
