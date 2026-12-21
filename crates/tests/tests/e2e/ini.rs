@@ -1,7 +1,8 @@
 use crate::harness::{self, Spawn, fixture_path, http_get};
 use rapira_config::Mode;
 use std::time::Duration;
-use tests::StatusBody;
+use tests::wire::submit;
+use tests::{StatusBody, drain_resp, req};
 
 const REQ: Duration = Duration::from_secs(10);
 
@@ -90,5 +91,113 @@ fn a_process_timer_can_only_run_with_one_worker() -> anyhow::Result<()> {
             case.name
         );
     }
+    Ok(())
+}
+
+#[test]
+fn classic_restores_per_request_ini_and_default_mimetype() -> anyhow::Result<()> {
+    let srv = Spawn::http(Mode::Classic, fixture_path("ini/classic-ini.php")).spawn();
+
+    let first = drain_resp(submit(srv.addr, req("/"))?);
+    let second = drain_resp(submit(srv.addr, req("/?drop=1"))?);
+    let third = drain_resp(submit(srv.addr, req("/"))?);
+
+    assert_eq!(first.status(), 200, "{}", harness::diagnostics(&srv));
+    assert_eq!(
+        first.header("content-type").as_deref(),
+        Some("text/html; charset=UTF-8")
+    );
+    assert_eq!(
+        first.body_string(),
+        "default_mimetype='text/html' precision=14"
+    );
+
+    assert_eq!(second.status(), 200, "{}", harness::diagnostics(&srv));
+    assert!(second.header("content-type").is_none());
+    assert_eq!(second.body_string(), "default_mimetype='' precision=5");
+
+    assert_eq!(third.status(), 200, "{}", harness::diagnostics(&srv));
+    assert_eq!(
+        third.header("content-type").as_deref(),
+        Some("text/html; charset=UTF-8")
+    );
+    assert_eq!(
+        third.body_string(),
+        "default_mimetype='text/html' precision=14"
+    );
+    Ok(())
+}
+
+#[test]
+fn worker_keeps_ini_changes_until_cycle_end() -> anyhow::Result<()> {
+    // max_requests = 2 is a quota of 3, so request 4 runs in cycle 2.
+    let srv = Spawn::http(Mode::Worker, fixture_path("ini/worker-ini.php"))
+        .http_pool("max_requests = 2")
+        .spawn();
+
+    let first = drain_resp(submit(srv.addr, req("/"))?);
+    let second = drain_resp(submit(srv.addr, req("/?drop=1"))?);
+    let third = drain_resp(submit(srv.addr, req("/"))?);
+    let fourth = drain_resp(submit(srv.addr, req("/"))?);
+
+    assert_eq!(first.status(), 200, "{}", harness::diagnostics(&srv));
+    assert_eq!(
+        first.header("content-type").as_deref(),
+        Some("text/html; charset=UTF-8")
+    );
+    assert_eq!(
+        first.body_string(),
+        "default_mimetype='text/html' precision=14"
+    );
+
+    assert_eq!(second.status(), 200, "{}", harness::diagnostics(&srv));
+    assert!(second.header("content-type").is_none());
+    assert_eq!(second.body_string(), "default_mimetype='' precision=5");
+
+    assert_eq!(third.status(), 200, "{}", harness::diagnostics(&srv));
+    assert!(third.header("content-type").is_none());
+    assert_eq!(third.body_string(), "default_mimetype='' precision=5");
+
+    assert_eq!(fourth.status(), 200, "{}", harness::diagnostics(&srv));
+    assert_eq!(
+        fourth.header("content-type").as_deref(),
+        Some("text/html; charset=UTF-8")
+    );
+    assert_eq!(
+        fourth.body_string(),
+        "default_mimetype='text/html' precision=14"
+    );
+    Ok(())
+}
+
+#[test]
+fn dispatcher_keeps_ini_changes_until_cycle_end() -> anyhow::Result<()> {
+    // max_requests = 2 is a quota of 3, so request 4 runs in cycle 2.
+    let srv = Spawn::http(Mode::Dispatcher, fixture_path("ini/dispatcher-ini.php"))
+        .http_pool("max_requests = 2")
+        .spawn();
+
+    let first = drain_resp(submit(srv.addr, req("/"))?);
+    let second = drain_resp(submit(srv.addr, req("/?drop=1"))?);
+    let third = drain_resp(submit(srv.addr, req("/"))?);
+    let fourth = drain_resp(submit(srv.addr, req("/"))?);
+
+    assert_eq!(first.status(), 200, "{}", harness::diagnostics(&srv));
+    assert_eq!(
+        first.body_string(),
+        "default_mimetype='text/html' precision=14"
+    );
+
+    assert_eq!(second.status(), 200, "{}", harness::diagnostics(&srv));
+    assert_eq!(second.body_string(), "default_mimetype='' precision=5");
+
+    assert_eq!(third.status(), 200, "{}", harness::diagnostics(&srv));
+    assert_eq!(third.body_string(), "default_mimetype='' precision=5");
+
+    assert_eq!(fourth.status(), 200, "{}", harness::diagnostics(&srv));
+    assert_eq!(
+        fourth.body_string(),
+        "default_mimetype='text/html' precision=14"
+    );
     Ok(())
 }
