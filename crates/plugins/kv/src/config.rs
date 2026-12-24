@@ -194,8 +194,8 @@ mod tests {
             },
             Case {
                 name: "multiple storages preserve order",
-                toml: Some("[cache]\ndriver = \"memory\"\n[sessions]\ndriver = \"memory\"\n"),
-                want: "Settings { storages: [\"cache\", \"sessions\"], needs_io_runtime: false }",
+                toml: Some("[sessions]\ndriver = \"memory\"\n[cache]\ndriver = \"memory\"\n"),
+                want: "Settings { storages: [\"sessions\", \"cache\"], needs_io_runtime: false }",
             },
         ];
 

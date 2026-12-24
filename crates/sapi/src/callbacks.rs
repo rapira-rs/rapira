@@ -744,14 +744,13 @@ mod tests {
         ];
         for case in cases {
             let got = split_header_line(case.input);
-            match (got, case.want) {
-                (Some((name, value)), Some((want_name, want_value))) => {
-                    assert_eq!(name.as_str(), want_name, "{}", case.name);
-                    assert_eq!(value.as_bytes(), want_value, "{}", case.name);
-                }
-                (None, None) => {}
-                (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
-            }
+            assert_eq!(
+                got.as_ref()
+                    .map(|(name, value)| (name.as_str(), value.as_bytes())),
+                case.want,
+                "{}",
+                case.name
+            );
         }
     }
 

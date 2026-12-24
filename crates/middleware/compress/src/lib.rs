@@ -422,7 +422,7 @@ mod tests {
             },
             Case {
                 name: "multiple accept-encoding headers combine",
-                headers: &[b"zstd;q=0.4", b"gzip;q=0.9"],
+                headers: &[b"gzip;q=0.5, zstd;q=0.5", b"zstd;q=0"],
                 want: Some(Encoding::Gzip),
             },
         ];
