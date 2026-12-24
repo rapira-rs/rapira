@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.12.1](https://github.com/rapira-rs/rapira/compare/v0.12.0...v0.12.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* avoid split CLI stderr writes and complete SAFETY comments ([19f6869](https://github.com/rapira-rs/rapira/commit/19f68693eacdfe301c6df05d5f2525fd83de68fb))
+* simplify CLI stderr logging and complete cli SAFETY comment ([7b30bf8](https://github.com/rapira-rs/rapira/commit/7b30bf8a464a9bef1e007b05afed38d247977f12))
+
+
+### Performance Improvements
+
+* limit bundle optimize(size) to offline packing ([1dc79c3](https://github.com/rapira-rs/rapira/commit/1dc79c377caaa206c0e8f9dd4449df98a061ca4c))
+* optimize cold bundle functions for size ([e4e649a](https://github.com/rapira-rs/rapira/commit/e4e649a79069bb685d527d54c28ec9a0fee0e7aa))
+
 ## [0.12.0](https://github.com/rapira-rs/rapira/compare/v0.11.0...v0.12.0) (2026-12-21)
 
 ### 🎯 Core
