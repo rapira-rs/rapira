@@ -28,11 +28,9 @@ fn reserved(name: &str) -> bool {
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     // ResponseMetadata checks raw PHP bytes before it checks the call state.
     for line in data.split(|&b| b == b'\n') {
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
+        let Some((name, value)) = line.split_once(|&b| b == b':') else {
             continue;
         };
-        let name = &line[..colon];
-        let value = &line[colon + 1..];
         let field = http::HeaderName::from_bytes(name).ok().filter(|n| {
             !reserved(n.as_str())
                 && name

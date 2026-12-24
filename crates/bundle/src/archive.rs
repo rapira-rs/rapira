@@ -76,6 +76,7 @@ pub struct ExtractedBundle {
 }
 
 /// Packs `root_dir` into a versioned zstd-compressed bundle with a SHA-256 manifest.
+#[optimize(size)]
 pub fn pack_dir(root_dir: &Path, opts: PackOptions) -> anyhow::Result<Vec<u8>> {
     let root_canon = fs::canonicalize(root_dir)
         .with_context(|| format!("resolving application directory {}", root_dir.display()))?;
@@ -175,6 +176,7 @@ fn append_file(path: &Path, payload: &mut Vec<u8>, growth: &mut usize) -> anyhow
     }
 }
 
+#[optimize(size)]
 fn encode(manifest: &Manifest, payload: &[u8], compression_level: i32) -> anyhow::Result<Vec<u8>> {
     validate_manifest(manifest)?;
     ensure!(
@@ -621,6 +623,7 @@ enum RawKind {
     Symlink(String),
 }
 
+#[optimize(size)]
 fn collect_dir(
     root: &Path,
     prefix: &str,

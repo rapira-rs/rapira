@@ -69,6 +69,7 @@ struct SymtabCmdInfo {
 }
 
 /// Embeds `bundle_bytes` into a copy of `base_binary` and writes the packed executable atomically to `output`.
+#[optimize(size)]
 pub fn embed_into_binary(
     base_binary: &[u8],
     bundle_bytes: &[u8],

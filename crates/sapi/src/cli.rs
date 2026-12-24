@@ -146,6 +146,7 @@ fn run_cli_thread(
             argv_storage.iter().map(|s| s.as_ptr().cast_mut()).collect();
         let argc = c_int::try_from(argv_ptrs.len()).unwrap_or(c_int::MAX);
 
+        // SAFETY: `rapira_thread_start` initialized TSRM on this thread, so `rapira_sg()` and `rapira_eg()` return valid, non-null, thread-local pointers with no active Rust aliases. `script_cstr`, `translated`, `argv_storage`, and `argv_ptrs` stay alive until the `request_info` pointers are cleared, PHP reads those C strings without mutating the buffers passed via `cast_mut()`, and `rapira_cli_execute_script` runs only after `php_request_startup()` returns `SUCCESS`.
         let status = unsafe {
             let sg = rapira_sg();
             (*sg).request_info.argc = argc;
@@ -153,11 +154,7 @@ fn run_cli_thread(
             (*sg).request_info.path_translated = translated.as_ptr().cast_mut();
 
             let started = php_request_startup() == SUCCESS;
-            let opened = if started {
-                rapira_cli_execute_script(script_cstr.as_ptr())
-            } else {
-                false
-            };
+            let opened = started && rapira_cli_execute_script(script_cstr.as_ptr());
             let _ = rapira_request_shutdown();
             let exit_status = (*rapira_eg()).exit_status;
             let code = if (!started || !opened) && exit_status == 0 {

@@ -44,3 +44,6 @@
 "%2F"
 "%2E"
 "/index.php"
+"gzip;q=0"
+"zstd;q=0"
+"zstd;q=0.5, gzip;q=0.9"

@@ -209,10 +209,10 @@ fn negotiate_encoding<'a>(values: impl Iterator<Item = &'a [u8]>) -> Option<Enco
             let mut valid = true;
             for param in parts {
                 let param = param.trim_ascii();
-                if let Some(idx) = param.iter().position(|&b| b == b'=')
-                    && param[..idx].trim_ascii().eq_ignore_ascii_case(b"q")
+                if let Some((key, value)) = param.split_once(|&b| b == b'=')
+                    && key.trim_ascii().eq_ignore_ascii_case(b"q")
                 {
-                    match parse_qvalue(param[idx + 1..].trim_ascii()) {
+                    match parse_qvalue(value.trim_ascii()) {
                         Some(parsed) => q = parsed,
                         None => valid = false,
                     }
@@ -399,6 +399,36 @@ mod tests {
                 name: "all codings rejected by q=0",
                 headers: &[b"gzip;q=0, zstd;q=0, *;q=0"],
                 want: None,
+            },
+            Case {
+                name: "uppercase Q parameter is case-insensitive",
+                headers: &[b"zstd;Q=0.4, gzip;Q=0.8"],
+                want: Some(Encoding::Gzip),
+            },
+            Case {
+                name: "spaces around equals sign in q parameter",
+                headers: &[b"zstd; q = 0.2 , gzip; q = 0.9"],
+                want: Some(Encoding::Gzip),
+            },
+            Case {
+                name: "invalid q value drops item",
+                headers: &[b"zstd;q=abc, gzip;q=0.5"],
+                want: Some(Encoding::Gzip),
+            },
+            Case {
+                name: "invalid q value does not override wildcard weight",
+                headers: &[b"*;q=0.8, zstd;q=abc, gzip;q=0.5"],
+                want: Some(Encoding::Zstd),
+            },
+            Case {
+                name: "ignore non-q parameter",
+                headers: &[b"gzip;foo=bar;q=0.7, zstd;level=3;q=0.3"],
+                want: Some(Encoding::Gzip),
+            },
+            Case {
+                name: "multiple accept-encoding headers combine",
+                headers: &[b"gzip;q=0.5, zstd;q=0.5", b"zstd;q=0"],
+                want: Some(Encoding::Gzip),
             },
         ];
         for case in cases {

@@ -266,12 +266,20 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         || req.headers.contains_key("repr-digest")
     {
         assert!(!encoded);
-    } else if req.headers.get_all(header::ACCEPT_ENCODING).iter().count() == 1
-        && req
-            .headers
-            .get(header::ACCEPT_ENCODING)
-            .is_some_and(|v| v == "gzip" || v == "zstd")
-    {
-        assert!(encoded);
+    } else {
+        let mut accept = req.headers.get_all(header::ACCEPT_ENCODING).iter();
+        if let (Some(accept), None) = (accept.next(), accept.next()) {
+            match accept.as_bytes() {
+                b"gzip" | b"zstd" => assert!(encoded),
+                b"gzip;q=0" | b"zstd;q=0" => assert!(!encoded),
+                b"zstd;q=0.5, gzip;q=0.9" => {
+                    assert_eq!(
+                        get.headers.get(header::CONTENT_ENCODING),
+                        Some(&HeaderValue::from_static("gzip"))
+                    );
+                }
+                _ => {}
+            }
+        }
     }
 });

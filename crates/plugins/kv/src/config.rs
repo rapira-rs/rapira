@@ -26,9 +26,12 @@ pub(crate) struct PreparedEntry {
 
 impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let names: Vec<&str> = self.storages.iter().map(|s| s.name.as_str()).collect();
         f.debug_struct("Settings")
-            .field("storages", &names)
+            .field_with("storages", |f| {
+                f.debug_list()
+                    .entries(self.storages.iter().map(|s| s.name.as_str()))
+                    .finish()
+            })
             .field("needs_io_runtime", &self.needs_io_runtime)
             .finish()
     }
@@ -171,6 +174,43 @@ mod tests {
                 }
                 (got, _, _) => panic!("{}: unexpected {got:?}", case.name),
             }
+        }
+    }
+
+    #[test]
+    fn settings_debug_formats_storage_names_in_order() {
+        let factories: [&dyn KvDriverFactory; 1] = [&MemoryDriverFactory];
+
+        struct Case {
+            name: &'static str,
+            toml: Option<&'static str>,
+            want: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "empty settings",
+                toml: None,
+                want: "Settings { storages: [], needs_io_runtime: false }",
+            },
+            Case {
+                name: "multiple storages preserve order",
+                toml: Some("[sessions]\ndriver = \"memory\"\n[cache]\ndriver = \"memory\"\n"),
+                want: "Settings { storages: [\"sessions\", \"cache\"], needs_io_runtime: false }",
+            },
+        ];
+
+        for case in cases {
+            let settings = match case.toml {
+                None => Settings {
+                    storages: Vec::new(),
+                    needs_io_runtime: false,
+                },
+                Some(raw) => {
+                    let section: Section = toml::from_str(raw).expect(case.name);
+                    resolve(section, Path::new("/w"), &factories).expect(case.name)
+                }
+            };
+            assert_eq!(format!("{settings:?}"), case.want, "{}", case.name);
         }
     }
 }

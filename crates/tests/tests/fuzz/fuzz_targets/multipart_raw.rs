@@ -40,10 +40,7 @@ fn assert_grouped(headers: &[HeaderValues], l: &Limits) {
 }
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    let (content_type, body) = match data.iter().position(|&b| b == b'\n') {
-        Some(i) => (&data[..i], &data[i + 1..]),
-        None => (data, &[][..]),
-    };
+    let (content_type, body) = data.split_once(|&b| b == b'\n').unwrap_or((data, &[]));
     if !is_multipart(content_type) {
         return;
     }

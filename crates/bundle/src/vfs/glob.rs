@@ -823,14 +823,14 @@ fn bracket(mut set: &[u8], ch: u8, flags: u32) -> Option<Bracket<'_>> {
     let mut alnum = false;
     let mut valid = true;
     while !set.is_empty() {
-        if let Some(name) = set.strip_prefix(b"[:")
-            && let Some(end) = name.iter().position(|&b| b == b':')
-            && name.get(end + 1) == Some(&b']')
+        if let Some(rest) = set.strip_prefix(b"[:")
+            && let Some((class, tail)) = rest.split_once(|&b| b == b':')
+            && let Some(after) = tail.strip_prefix(b"]")
         {
-            if let Some(accept) = matches_class(&name[..end], ch) {
+            if let Some(accept) = matches_class(class, ch) {
                 matched |= accept;
-                alnum |= &name[..end] == b"alnum";
-                set = &name[end + 2..];
+                alnum |= class == b"alnum";
+                set = after;
             } else {
                 // With GLOB_NOCHECK, PHP treats the inner '[' as a set member.
                 valid = flags & GLOB_NOCHECK != 0;
@@ -1477,6 +1477,9 @@ mod tests {
             Spec::File("sub/\x01.txt", b""),
             Spec::Link("sub/dir_link", "."),
             Spec::Link("sub/dangling", "missing"),
+            Spec::Dir("brackets"),
+            Spec::File("brackets/[].txt", b""),
+            Spec::File("brackets/[[:alpha", b""),
         ]);
 
         // Scan each unclosed bracket expression once per brace step.
@@ -1641,6 +1644,38 @@ mod tests {
                 flags: GLOB_BRACE | GLOB_NOCHECK,
                 path_max: 4096,
                 want: matches(vec!["".into(), "sub/a.php".into()]),
+            },
+            Case {
+                name: "colon inside class not followed by bracket matches literal bracket",
+                pattern: b"/app/brackets/[[:foo:bar:]].txt",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/brackets/[].txt".into()]),
+            },
+            Case {
+                name: "unknown POSIX class without GLOB_NOCHECK returns no matches",
+                pattern: b"/app/brackets/[[:unknown:]].txt",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec![]),
+            },
+            Case {
+                name: "unknown POSIX class with GLOB_NOCHECK treats inner bracket as literal",
+                pattern: b"/app/brackets/[[:unknown:]].txt",
+                cwd: None,
+                flags: GLOB_NOCHECK,
+                path_max: 4096,
+                want: matches(vec!["/app/brackets/[].txt".into()]),
+            },
+            Case {
+                name: "unclosed POSIX class matches literal file name",
+                pattern: b"/app/brackets/[[:alpha",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/brackets/[[:alpha".into()]),
             },
         ];
         for case in cases {

@@ -120,9 +120,9 @@ pub fn assert_same_parse(
 pub fn header_map(data: &[u8]) -> HeaderMap {
     data.split(|&b| b == b'\n')
         .filter_map(|line| {
-            let colon = line.iter().position(|&b| b == b':')?;
-            let name = HeaderName::from_bytes(&line[..colon]).ok()?;
-            Some((name, HeaderValue::from_bytes(&line[colon + 1..]).ok()?))
+            let (raw_name, raw_value) = line.split_once(|&b| b == b':')?;
+            let name = HeaderName::from_bytes(raw_name).ok()?;
+            Some((name, HeaderValue::from_bytes(raw_value).ok()?))
         })
         .collect()
 }
