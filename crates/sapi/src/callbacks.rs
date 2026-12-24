@@ -646,12 +646,13 @@ pub(crate) unsafe extern "C" fn log_message(message: *const c_char, syslog_type:
             return;
         }
 
-        let s = unsafe { CStr::from_ptr(message).to_string_lossy() };
+        // SAFETY: message is non-null, NUL-terminated, and valid for reads while log_message runs.
+        let s = unsafe { CStr::from_ptr(message) };
         if crate::is_cli_mode() {
-            let _ = writeln!(std::io::stderr().lock(), "{s}");
+            let _ = writeln!(std::io::stderr().lock(), "{}", s.display());
             return;
         }
-        crate::diagnostics::event_at!("php", syslog_to_level(syslog_type), "{s}");
+        crate::diagnostics::event_at!("php", syslog_to_level(syslog_type), "{}", s.display());
     })
 }
 /// php_error_cb records each fatal error before its bailout. A bailout with no such record is a normal end, such as exit(), or a client abort. The record holds only the last diagnostic.
