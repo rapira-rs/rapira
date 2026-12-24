@@ -227,7 +227,6 @@ struct ParsedHeader<'a> {
 }
 
 /// Parses and validates a bundle header and manifest without decompressing the payload.
-#[optimize(size)]
 fn parse_header(data: &[u8]) -> anyhow::Result<ParsedHeader<'_>> {
     let rest = data
         .strip_prefix(MAGIC)
@@ -268,7 +267,6 @@ fn parse_header(data: &[u8]) -> anyhow::Result<ParsedHeader<'_>> {
 }
 
 /// Decompresses and SHA-256 verifies a bundle payload whose manifest was already validated.
-#[optimize(size)]
 fn decode_payload(
     manifest: Manifest,
     manifest_sha256: String,
@@ -312,7 +310,6 @@ pub fn decode(data: &[u8]) -> anyhow::Result<Bundle> {
 /// Extracts an encoded bundle into `<dest>/<hash16>`.
 /// Reuses an existing extraction when the manifest header validates and the config file exists.
 /// On a miss, decodes the payload into a staging directory and publishes it with `rename`.
-#[optimize(size)]
 pub fn extract_to_dir(data: &[u8], dest: &Path) -> anyhow::Result<ExtractedBundle> {
     let header = parse_header(data)?;
     fs::create_dir_all(dest)
@@ -432,7 +429,6 @@ pub fn validate_relative_path(raw: &str) -> anyhow::Result<&str> {
     Ok(raw)
 }
 
-#[optimize(size)]
 fn validate_symlink_target(link_rel_path: &str, target: &str) -> anyhow::Result<()> {
     check_portable_relative(target, &format!("symlink {link_rel_path:?} target"))?;
     let mut stack: Vec<&str> = match link_rel_path.rsplit_once('/') {
@@ -454,7 +450,6 @@ fn validate_symlink_target(link_rel_path: &str, target: &str) -> anyhow::Result<
     Ok(())
 }
 
-#[optimize(size)]
 fn validate_manifest(manifest: &Manifest) -> anyhow::Result<()> {
     ensure!(
         manifest.payload_size <= MAX_PAYLOAD_BYTES,
@@ -524,7 +519,6 @@ fn validate_manifest(manifest: &Manifest) -> anyhow::Result<()> {
 
 /// Resolves `rel` through relative symlinks inside the manifest.
 /// When `require_file` is true, confirms the final entry is a regular file.
-#[optimize(size)]
 fn resolve_manifest_path(
     by_path: &HashMap<&str, &EntryKind>,
     implicit_dirs: &HashSet<&str>,
