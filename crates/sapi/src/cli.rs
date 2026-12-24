@@ -153,11 +153,7 @@ fn run_cli_thread(
             (*sg).request_info.path_translated = translated.as_ptr().cast_mut();
 
             let started = php_request_startup() == SUCCESS;
-            let opened = if started {
-                rapira_cli_execute_script(script_cstr.as_ptr())
-            } else {
-                false
-            };
+            let opened = started && rapira_cli_execute_script(script_cstr.as_ptr());
             let _ = rapira_request_shutdown();
             let exit_status = (*rapira_eg()).exit_status;
             let code = if (!started || !opened) && exit_status == 0 {

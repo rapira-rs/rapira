@@ -382,11 +382,7 @@ impl BodyStream for VecStream {
         mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Bytes>>> {
-        if self.0.is_empty() {
-            Poll::Ready(None)
-        } else {
-            Poll::Ready(Some(self.0.remove(0)))
-        }
+        Poll::Ready(self.0.try_remove(0))
     }
 }
 
