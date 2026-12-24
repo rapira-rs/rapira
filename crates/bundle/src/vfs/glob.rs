@@ -823,14 +823,14 @@ fn bracket(mut set: &[u8], ch: u8, flags: u32) -> Option<Bracket<'_>> {
     let mut alnum = false;
     let mut valid = true;
     while !set.is_empty() {
-        if let Some(name) = set.strip_prefix(b"[:")
-            && let Some(end) = name.iter().position(|&b| b == b':')
-            && name.get(end + 1) == Some(&b']')
+        if let Some(rest) = set.strip_prefix(b"[:")
+            && let Some((class, tail)) = rest.split_once(|&b| b == b':')
+            && let Some(after) = tail.strip_prefix(b"]")
         {
-            if let Some(accept) = matches_class(&name[..end], ch) {
+            if let Some(accept) = matches_class(class, ch) {
                 matched |= accept;
-                alnum |= &name[..end] == b"alnum";
-                set = &name[end + 2..];
+                alnum |= class == b"alnum";
+                set = after;
             } else {
                 // With GLOB_NOCHECK, PHP treats the inner '[' as a set member.
                 valid = flags & GLOB_NOCHECK != 0;
@@ -1641,6 +1641,54 @@ mod tests {
                 flags: GLOB_BRACE | GLOB_NOCHECK,
                 path_max: 4096,
                 want: matches(vec!["".into(), "sub/a.php".into()]),
+            },
+            Case {
+                name: "POSIX alpha class",
+                pattern: b"/app/sub/[[:alpha:]].php",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/a.php".into()]),
+            },
+            Case {
+                name: "POSIX alnum class stops segment scan as in php_glob",
+                pattern: b"/app/sub/a.ph[[:alnum:]]/ignored",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/a.php".into()]),
+            },
+            Case {
+                name: "colon inside class not followed by bracket",
+                pattern: b"/app/sub/[[:foo:bar:]].txt",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec![]),
+            },
+            Case {
+                name: "unknown POSIX class without GLOB_NOCHECK returns no matches",
+                pattern: b"/app/sub/[[:unknown:]].txt",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec![]),
+            },
+            Case {
+                name: "unknown POSIX class with GLOB_NOCHECK returns pattern",
+                pattern: b"/app/sub/[[:unknown:]].txt",
+                cwd: None,
+                flags: GLOB_NOCHECK,
+                path_max: 4096,
+                want: matches(vec!["/app/sub/[[:unknown:]].txt".into()]),
+            },
+            Case {
+                name: "unclosed POSIX class returns no matches",
+                pattern: b"/app/sub/[[:alpha",
+                cwd: None,
+                flags: 0,
+                path_max: 4096,
+                want: matches(vec![]),
             },
         ];
         for case in cases {

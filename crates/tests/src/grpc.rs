@@ -234,10 +234,10 @@ pub fn web_trailers(mut body: &[u8]) -> HeaderMap {
         if body[0] & 0x80 != 0 {
             for line in frame.split(|&b| b == b'\n') {
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
-                if let Some(at) = line.iter().position(|&b| b == b':') {
-                    let name = HeaderName::from_bytes(&line[..at]).expect("trailer name");
-                    let value = HeaderValue::from_bytes(line[at + 1..].trim_ascii())
-                        .expect("trailer value");
+                if let Some((raw_name, raw_value)) = line.split_once(|&b| b == b':') {
+                    let name = HeaderName::from_bytes(raw_name).expect("trailer name");
+                    let value =
+                        HeaderValue::from_bytes(raw_value.trim_ascii()).expect("trailer value");
                     out.append(name, value);
                 }
             }

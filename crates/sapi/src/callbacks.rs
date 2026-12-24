@@ -68,9 +68,9 @@ fn header_field(sh: &sapi_header_struct) -> Option<(HeaderName, HeaderValue)> {
 /// https://www.rfc-editor.org/rfc/rfc9110#section-5.6.2
 /// https://www.rfc-editor.org/rfc/rfc9110#section-5.5
 fn split_header_line(line: &[u8]) -> Option<(HeaderName, HeaderValue)> {
-    let i: usize = line.iter().position(|&b| b == b':')?;
-    let name = HeaderName::from_bytes(line[..i].trim_ascii()).ok()?;
-    let value = HeaderValue::from_bytes(line[i + 1..].trim_ascii()).ok()?;
+    let (raw_name, raw_value) = line.split_once(|&b| b == b':')?;
+    let name = HeaderName::from_bytes(raw_name.trim_ascii()).ok()?;
+    let value = HeaderValue::from_bytes(raw_value.trim_ascii()).ok()?;
     Some((name, value))
 }
 
@@ -696,6 +696,58 @@ mod tests {
             b"\xff\xfe"
         );
         assert_eq!(split_header_line(b"X_Custom: 1").unwrap().0, "x_custom");
+    }
+
+    #[test]
+    fn header_line_split_edges() {
+        struct Case {
+            name: &'static str,
+            input: &'static [u8],
+            want: Option<(&'static str, &'static [u8])>,
+        }
+        let cases = [
+            Case {
+                name: "empty line",
+                input: b"",
+                want: None,
+            },
+            Case {
+                name: "empty value",
+                input: b"X-Empty:",
+                want: Some(("x-empty", b"")),
+            },
+            Case {
+                name: "whitespace only value",
+                input: b"X-Empty:   ",
+                want: Some(("x-empty", b"")),
+            },
+            Case {
+                name: "htab trimming on both halves",
+                input: b"\tX-Tab\t:\tval\t",
+                want: Some(("x-tab", b"val")),
+            },
+            Case {
+                name: "multiple colons keep tail intact",
+                input: b"X-Url: http://a:80",
+                want: Some(("x-url", b"http://a:80")),
+            },
+            Case {
+                name: "non-ascii name rejected",
+                input: b"X-\xff: v",
+                want: None,
+            },
+        ];
+        for case in cases {
+            let got = split_header_line(case.input);
+            match (got, case.want) {
+                (Some((name, value)), Some((want_name, want_value))) => {
+                    assert_eq!(name.as_str(), want_name, "{}", case.name);
+                    assert_eq!(value.as_bytes(), want_value, "{}", case.name);
+                }
+                (None, None) => {}
+                (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
+            }
+        }
     }
 
     fn hdrs(lines: &[(&str, &str)]) -> RequestHeaders {
