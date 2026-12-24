@@ -416,6 +416,11 @@ mod tests {
                 want: Some(Encoding::Gzip),
             },
             Case {
+                name: "invalid q value does not override wildcard weight",
+                headers: &[b"*;q=0.8, zstd;q=abc, gzip;q=0.5"],
+                want: Some(Encoding::Zstd),
+            },
+            Case {
                 name: "ignore non-q parameter",
                 headers: &[b"gzip;foo=bar;q=0.7, zstd;level=3;q=0.3"],
                 want: Some(Encoding::Gzip),
