@@ -107,6 +107,7 @@ temporal = ["dep:rapira_temporal", "rapira_temporal/temporal"]
 [profile.release]
 lto = "thin"
 codegen-units = 1
+trim-paths = "object"
 
 [dependencies]
 anyhow = { workspace = true }
