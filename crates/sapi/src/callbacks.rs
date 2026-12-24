@@ -646,10 +646,14 @@ pub(crate) unsafe extern "C" fn log_message(message: *const c_char, syslog_type:
             return;
         }
 
-        // SAFETY: message is non-null, NUL-terminated, and valid for reads while log_message runs.
+        // SAFETY: PHP calls log_message with a non-null, NUL-terminated C string in one allocation of at most isize::MAX bytes, valid for reads and not mutated until log_message returns.
         let s = unsafe { CStr::from_ptr(message) };
         if crate::is_cli_mode() {
-            let _ = writeln!(std::io::stderr().lock(), "{}", s.display());
+            let mut err = std::io::stderr().lock();
+            let _ = match s.to_str() {
+                Ok(text) => writeln!(err, "{text}"),
+                Err(_) => writeln!(err, "{}", s.to_string_lossy()),
+            };
             return;
         }
         crate::diagnostics::event_at!("php", syslog_to_level(syslog_type), "{}", s.display());

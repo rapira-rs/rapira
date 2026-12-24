@@ -146,6 +146,7 @@ fn run_cli_thread(
             argv_storage.iter().map(|s| s.as_ptr().cast_mut()).collect();
         let argc = c_int::try_from(argv_ptrs.len()).unwrap_or(c_int::MAX);
 
+        // SAFETY: `rapira_thread_start` initialized TSRM on this thread, `script_cstr`, `translated`, and `argv_ptrs` stay alive until the `request_info` pointers are cleared, and `rapira_cli_execute_script` runs only after `php_request_startup()` returns `SUCCESS`.
         let status = unsafe {
             let sg = rapira_sg();
             (*sg).request_info.argc = argc;
