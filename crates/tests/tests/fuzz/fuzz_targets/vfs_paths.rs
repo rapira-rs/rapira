@@ -99,13 +99,17 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         return;
     };
     let vfs = fixture_vfs();
-    let cwd: Option<&str> = match ctrl & 3 {
+    let cwd: Option<&str> = match ctrl & 7 {
         0 => None,
         1 => Some("/app"),
         2 => Some("/app/public"),
-        _ => Some("/tmp"),
+        3 => Some("/tmp"),
+        4 => Some("//"),
+        5 => Some("/tmp/.."),
+        6 => Some("/tmp/."),
+        _ => Some("/"),
     };
-    let cwd_bytes: Option<&[u8]> = if ctrl & 8 != 0 {
+    let cwd_bytes: Option<&[u8]> = if ctrl & 16 != 0 {
         match ctrl & 3 {
             0 => Some(b"/tmp/\xff"),
             1 => Some(b"/app/\xff"),
@@ -115,7 +119,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     } else {
         cwd.map(str::as_bytes)
     };
-    let follow = ctrl & 4 != 0;
+    let follow = ctrl & 8 != 0;
 
     // Exercise raw byte lookups, host-exit offsets, and non-UTF-8 confinement.
     if let VfsResolve::Outside {
@@ -231,7 +235,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     );
 
     let lookup = vfs.lookup(raw, cwd, follow);
-    if ctrl & 8 == 0 {
+    if ctrl & 16 == 0 {
         match (&lookup, &lookup_bytes) {
             (VfsLookup::Outside, VfsLookup::Outside)
             | (VfsLookup::NotFound, VfsLookup::NotFound)
@@ -262,6 +266,15 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         let parent = format!("../app/{local}");
         assert!(matches!(
             vfs.lookup(&parent, Some("/usr"), follow),
+            VfsLookup::Found { canonical: path, .. } if path == canonical
+        ));
+        let plain = format!("app/{local}");
+        assert!(matches!(
+            vfs.lookup(&plain, Some("//"), follow),
+            VfsLookup::Found { canonical: path, .. } if path == canonical
+        ));
+        assert!(matches!(
+            vfs.lookup(&plain, Some("/tmp/.."), follow),
             VfsLookup::Found { canonical: path, .. } if path == canonical
         ));
     }
@@ -328,6 +341,11 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             "open_basedir(/app/public) mismatch for {canonical:?}"
         );
         assert_eq!(
+            vfs.check_open_basedir_resolved(canonical.as_bytes(), b"/app/public", cwd_b),
+            want_public,
+            "check_open_basedir_resolved(/app/public) mismatch for {canonical:?}"
+        );
+        assert_eq!(
             vfs.check_open_basedir_bytes(raw.as_bytes(), b"/app/public", cwd_b),
             want_public,
             "open_basedir(/app/public) raw mismatch for {raw:?} -> {canonical:?}"
@@ -336,6 +354,10 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             vfs.check_open_basedir_bytes(canonical.as_bytes(), canonical.as_bytes(), cwd_b),
             "canonical self open_basedir must allow {canonical:?}"
         );
+        assert!(
+            vfs.check_open_basedir_resolved(canonical.as_bytes(), canonical.as_bytes(), cwd_b),
+            "canonical self check_open_basedir_resolved must allow {canonical:?}"
+        );
         if !raw.contains(':') {
             assert!(
                 vfs.check_open_basedir_bytes(raw.as_bytes(), raw.as_bytes(), cwd_b),
@@ -343,6 +365,24 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             );
         }
     }
+    assert!(matches!(
+        vfs.lookup("app/public/asset.txt", Some("//"), true),
+        VfsLookup::Found {
+            canonical: "/app/public/asset.txt",
+            ..
+        }
+    ));
+    assert!(matches!(
+        vfs.lookup("app/public/asset.txt", Some("/tmp/.."), true),
+        VfsLookup::Found {
+            canonical: "/app/public/asset.txt",
+            ..
+        }
+    ));
+    assert!(
+        !vfs.check_open_basedir_resolved(b"/app/public2/other.php", b"/app/public", cwd_b),
+        "sibling prefix /app/public2 must not match /app/public open_basedir"
+    );
     assert!(
         !vfs.check_open_basedir_bytes(b"/app/public/dangling_out", b"/app/public", cwd_b),
         "dangling symlink escaping open_basedir must be rejected"
@@ -354,5 +394,17 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     assert!(
         !vfs.check_open_basedir_bytes(b"/app/loop_a/x", b"/app/loop_a", cwd_b),
         "symlink loop in open_basedir must be rejected"
+    );
+    assert!(
+        !vfs.check_open_basedir_bytes(b"/app/loop_a/x", b"/app", cwd_b),
+        "symlink loop target must be rejected under valid open_basedir"
+    );
+    assert!(
+        vfs.check_open_basedir_bytes(b"/app/secret/missing", b"/app/public/dangling_out", cwd_b),
+        "dangling symlink basedir entry must resolve to its target"
+    );
+    assert!(
+        !vfs.check_open_basedir_bytes(b"/app/public/asset.txt", b"/app/public/dangling_out", cwd_b),
+        "dangling symlink basedir entry must not allow unrelated paths under link parent"
     );
 });
