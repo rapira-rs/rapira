@@ -69,6 +69,47 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let whole = rapira_fuzz::parse(&[body], &b, l);
     let parts = rapira_fuzz::split(body);
     let uploads = Uploads::prepare(l.clone()).expect("claim spool directory");
+    // Assert fail-fast 413 on an unclosed oversized field during feed() before finish().
+    let mut oversized_field = Vec::with_capacity(b.len() + 48 + l.max_field_size + 1);
+    oversized_field.extend_from_slice(b"--");
+    oversized_field.extend_from_slice(&b);
+    oversized_field.extend_from_slice(b"\r\ncontent-disposition: form-data; name=x\r\n\r\n");
+    oversized_field.resize(oversized_field.len() + l.max_field_size + 1, b'a');
+    let mut fast_field = Parser::new(&b, uploads.clone(), None);
+    assert_eq!(
+        fast_field.feed(&oversized_field),
+        Err(StatusCode::PAYLOAD_TOO_LARGE),
+        "oversized field must fail fast during feed()"
+    );
+    // Assert fail-fast 400 on a bare delimiter directly after part headers during feed().
+    let mut bare = Vec::with_capacity(b.len() * 2 + 52);
+    bare.extend_from_slice(b"--");
+    bare.extend_from_slice(&b);
+    bare.extend_from_slice(b"\r\ncontent-disposition: form-data; name=x\r\n\r\n--");
+    bare.extend_from_slice(&b);
+    bare.extend_from_slice(b"--\r\n");
+    let mut bare_parser = Parser::new(&b, uploads.clone(), None);
+    assert_eq!(
+        bare_parser.feed(&bare),
+        Err(StatusCode::BAD_REQUEST),
+        "bare delimiter must reject with 400 during feed()"
+    );
+    // Assert fail-fast 413 on an unclosed oversized file during feed() periodically to limit disk I/O.
+    if body.len() & 7 == 0 {
+        let mut oversized_file = Vec::with_capacity(b.len() + 64 + l.max_file_size as usize + 1);
+        oversized_file.extend_from_slice(b"--");
+        oversized_file.extend_from_slice(&b);
+        oversized_file.extend_from_slice(
+            b"\r\ncontent-disposition: form-data; name=f; filename=a.bin\r\n\r\n",
+        );
+        oversized_file.resize(oversized_file.len() + l.max_file_size as usize + 1, b'b');
+        let mut fast_file = Parser::new(&b, uploads.clone(), None);
+        assert_eq!(
+            fast_file.feed(&oversized_file),
+            Err(StatusCode::PAYLOAD_TOO_LARGE),
+            "oversized file must fail fast during feed()"
+        );
+    }
     let mut batch = Parser::new(&b, uploads.clone(), None);
     let (first, rest) = parts.split_first().unwrap();
     let frames = rest.iter().cloned().map(Ok).collect();

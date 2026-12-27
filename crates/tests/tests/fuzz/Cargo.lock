@@ -1571,6 +1571,7 @@ dependencies = [
  "buffa-descriptor",
  "bytes",
  "connectrpc",
+ "flate2",
  "http",
  "httparse",
  "httpdate",
@@ -1585,6 +1586,7 @@ dependencies = [
  "rapira_static_files",
  "serde",
  "serde_json",
+ "zstd 0.14.5",
 ]
 
 [[package]]
