@@ -44,35 +44,22 @@ impl fmt::Display for Source {
 }
 
 fn is_https_downgrade(previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
-    next.scheme() == "http" && previous.iter().any(|u| u.scheme() == "https")
+    next.scheme() != "https" && previous.iter().any(|u| u.scheme() == "https")
 }
 
 fn redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if is_https_downgrade(attempt.previous(), attempt.url()) {
-            return attempt.error("refusing redirect from https to http");
+            let scheme = attempt.url().scheme().to_owned();
+            return attempt.error(format!("refusing redirect from https to {scheme}"));
         }
         reqwest::redirect::Policy::default().redirect(attempt)
     })
 }
 
-async fn download_async(url: &str) -> anyhow::Result<Vec<u8>> {
-    let timeout = Duration::from_secs(30);
-    let client = reqwest::Client::builder()
-        .connect_timeout(timeout)
-        .read_timeout(timeout)
-        .redirect(redirect_policy())
-        .build()
-        .map_err(|e| anyhow!("{}", e.without_url()))?;
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| anyhow!("{}", e.without_url()))?;
-    let status = response.status();
-    if !status.is_success() {
-        bail!("http status: {}", status.as_u16());
-    }
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn read_body_bounded(mut response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
     if let Some(len) = response.content_length()
         && len > MAX_DESCRIPTOR_SET_BYTES as u64
     {
@@ -82,17 +69,50 @@ async fn download_async(url: &str) -> anyhow::Result<Vec<u8>> {
         .content_length()
         .map_or(0, |len| (len as usize).min(MAX_DESCRIPTOR_SET_BYTES));
     let mut bytes = Vec::with_capacity(cap);
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| anyhow!("{}", e.without_url()))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > MAX_DESCRIPTOR_SET_BYTES {
-            bail!("response body exceeds 64 MiB limit");
+    tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| anyhow!("{}", e.without_url()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_DESCRIPTOR_SET_BYTES {
+                bail!("response body exceeds 64 MiB limit");
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        bytes.extend_from_slice(&chunk);
-    }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "response body timed out after {} s",
+            DOWNLOAD_TIMEOUT.as_secs()
+        )
+    })??;
     Ok(bytes)
+}
+
+async fn download_async(url: &str) -> anyhow::Result<Vec<u8>> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(DOWNLOAD_TIMEOUT)
+        .read_timeout(DOWNLOAD_TIMEOUT)
+        .redirect(redirect_policy())
+        .build()
+        .map_err(|e| anyhow!("{}", e.without_url()))?;
+    let response = tokio::time::timeout(DOWNLOAD_TIMEOUT, client.get(url).send())
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "response head timed out after {} s",
+                DOWNLOAD_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|e| anyhow!("{}", e.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("http status: {}", status.as_u16());
+    }
+    read_body_bounded(response).await
 }
 
 /// Gets the descriptor set at boot.
@@ -437,6 +457,12 @@ mod tests {
                 want_downgrade: true,
             },
             Case {
+                name: "https to non-https scheme is rejected",
+                previous: &["https://example.com/a.binpb"],
+                next: "ftp://example.com/b.binpb",
+                want_downgrade: true,
+            },
+            Case {
                 name: "http to https to http is rejected",
                 previous: &["http://example.com/a", "https://example.com/b"],
                 next: "http://example.com/c",
@@ -475,6 +501,57 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_body_bounded_times_out_on_trickle_body() {
+        use std::convert::Infallible;
+        use std::future::Future as _;
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use std::task::{Context, Poll};
+
+        use bytes::Bytes;
+        use connectrpc::http_body::{Body, Frame};
+
+        struct TrickleBody {
+            interval: Duration,
+            sleep: Mutex<Pin<Box<tokio::time::Sleep>>>,
+        }
+
+        impl Body for TrickleBody {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                let mut sleep = self.sleep.lock().unwrap();
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(()) => {
+                        *sleep = Box::pin(tokio::time::sleep(self.interval));
+                        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"x")))))
+                    }
+                }
+            }
+        }
+
+        let interval = Duration::from_secs(10);
+        let body = reqwest::Body::wrap(TrickleBody {
+            interval,
+            sleep: Mutex::new(Box::pin(tokio::time::sleep(interval))),
+        });
+        let response = reqwest::Response::from(connectrpc::http::Response::new(body));
+        let err = tokio::time::timeout(Duration::from_secs(45), read_body_bounded(response))
+            .await
+            .expect("trickle body must hit the 30 s body timeout before 45 s")
+            .expect_err("trickle body must fail");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
     }
 
     /// Expected values: IEEE-754 round-to-nearest-even for JSON numbers in proto3 JSON mapping.

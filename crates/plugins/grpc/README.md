@@ -106,7 +106,7 @@ protoc --include_imports --descriptor_set_out=api.binpb -I proto proto/billing/v
 
 `descriptor_set` is a path or a URL. A value that starts with `http://` or `https://` is a URL, as for a Buf image input: https://buf.build/docs/reference/inputs/#image-formats. The server downloads the set with a GET request at boot. A reload does not download it again.
 
-- The download follows up to 10 redirects. It refuses a redirect from an `https://` URL to an `http://` URL. A response status of 400 or above fails the boot.
+- The download follows up to 10 redirects. It refuses a redirect from an `https://` URL to any non-`https` URL. A response status of 400 or above fails the boot.
 - HTTPS trusts the certificate store of the system. On Linux, `SSL_CERT_FILE` and `SSL_CERT_DIR` replace that store. On macOS, the store is the keychain, and the two variables have no effect.
 - The userinfo of the URL (`https://user:password@host/api.binpb`) goes out as HTTP Basic credentials. The log shows the URL without its userinfo and its query.
 - The download uses the proxy that `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY` names. `NO_PROXY` lists the hosts that need no proxy.

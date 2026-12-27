@@ -251,7 +251,7 @@ async fn a_set_loads_from_a_url() {
 
 /// A URL that the server cannot load fails the boot like a local set does. The log shows the URL without its userinfo and its query, because both can hold credentials.
 ///
-/// Expected values: exit 1 as in `load_rejects_a_set_it_cannot_serve`, and the status text of ureq (`http status: 404`).
+/// Expected values: exit 1 as in `load_rejects_a_set_it_cannot_serve`, and the HTTP status text (`http status: 404`).
 #[test]
 fn load_rejects_a_url_it_cannot_load() {
     struct Case {

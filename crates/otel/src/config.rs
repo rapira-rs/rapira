@@ -67,8 +67,12 @@ pub(crate) fn settings_with_env(
         false
     };
 
-    let has_env_endpoint = env_non_empty(&env, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").is_some()
-        || env_non_empty(&env, "OTEL_EXPORTER_OTLP_ENDPOINT").is_some();
+    let has_env_endpoint = pick_env(
+        &env,
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+    )
+    .is_some();
 
     let Some(section) = section else {
         if !exporter_otlp && !has_env_endpoint {
@@ -104,6 +108,11 @@ fn resolve_section(section: Section, env: &impl Fn(&str) -> Option<String>) -> R
     })
 }
 
+struct EnvVar<'a> {
+    name: &'a str,
+    value: String,
+}
+
 fn env_non_empty(env: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
     env(name).filter(|value| !value.trim().is_empty())
 }
@@ -112,23 +121,29 @@ fn pick_env<'a>(
     env: &impl Fn(&str) -> Option<String>,
     signal_var: &'a str,
     generic_var: &'a str,
-) -> Option<(&'a str, String)> {
-    if let Some(val) = env_non_empty(env, signal_var) {
-        return Some((signal_var, val));
+) -> Option<EnvVar<'a>> {
+    if let Some(value) = env_non_empty(env, signal_var) {
+        return Some(EnvVar {
+            name: signal_var,
+            value,
+        });
     }
-    env_non_empty(env, generic_var).map(|val| (generic_var, val))
+    env_non_empty(env, generic_var).map(|value| EnvVar {
+        name: generic_var,
+        value,
+    })
 }
 
 fn resolve_protocol(toml: Option<&str>, env: &impl Fn(&str) -> Option<String>) -> Result<Protocol> {
     if let Some(raw) = toml {
         return parse_protocol("otel.protocol", raw);
     }
-    if let Some((source, raw)) = pick_env(
+    if let Some(found) = pick_env(
         env,
         "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
         "OTEL_EXPORTER_OTLP_PROTOCOL",
     ) {
-        return parse_protocol(source, &raw);
+        return parse_protocol(found.name, &found.value);
     }
     Ok(Protocol::HttpProtobuf)
 }
@@ -191,8 +206,12 @@ fn resolve_grpc_uses_tls(
     if protocol != Protocol::Grpc {
         return false;
     }
-    let env_endpoint = env_non_empty(env, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-        .or_else(|| env_non_empty(env, "OTEL_EXPORTER_OTLP_ENDPOINT"));
+    let env_endpoint = pick_env(
+        env,
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+    )
+    .map(|found| found.value);
     let Some(effective) = toml_endpoint.or(env_endpoint.as_deref()) else {
         return false;
     };
