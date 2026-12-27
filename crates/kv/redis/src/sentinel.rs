@@ -196,7 +196,7 @@ impl SentinelResolver {
             })
             .collect();
 
-        let mut stream = stream::iter(lookups).buffered(MAX_CONCURRENT_SENTINEL_LOOKUPS);
+        let mut stream = stream::iter(lookups).buffer_unordered(MAX_CONCURRENT_SENTINEL_LOOKUPS);
         let mut master_err = None;
         let mut last_err = None;
         while let Some(res) = stream.next().await {
@@ -362,7 +362,10 @@ impl SentinelConn {
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        self.state.read().unwrap_or_else(|e| e.into_inner()).generation
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
     }
 
     pub(crate) fn maybe_refresh(self: &Arc<Self>, failed_gen: u64, err: &RedisError) {

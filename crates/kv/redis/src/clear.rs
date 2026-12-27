@@ -47,10 +47,9 @@ pub(crate) async fn clear_standalone_with_prefix<C: ConnectionLike>(
     let pattern = escape_glob_prefix(prefix);
     let mut cursor = b"0".to_vec();
     loop {
-        let (next_cursor, keys): (Vec<u8>, Vec<Vec<u8>>) =
-            build_scan_cmd(&cursor, Some(&pattern))
-                .query_async(conn)
-                .await?;
+        let (next_cursor, keys): (Vec<u8>, Vec<Vec<u8>>) = build_scan_cmd(&cursor, Some(&pattern))
+            .query_async(conn)
+            .await?;
         if !keys.is_empty() {
             let mut del = redis::cmd("UNLINK");
             for key in &keys {
@@ -291,7 +290,9 @@ pub(crate) async fn clear_cluster(
             )
             .await?;
         let Value::Map(nodes) = reply else {
-            return Err(unexpected_reply("unexpected cluster FLUSHDB response shape"));
+            return Err(unexpected_reply(
+                "unexpected cluster FLUSHDB response shape",
+            ));
         };
         let mut seen = HashSet::with_capacity(nodes.len());
         for (addr_val, resp_val) in nodes {

@@ -218,7 +218,10 @@ impl ClusterConn {
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        self.state.read().unwrap_or_else(|e| e.into_inner()).generation
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
     }
 
     pub(crate) fn maybe_refresh(self: &Arc<Self>, failed_gen: u64, err: &RedisError) {

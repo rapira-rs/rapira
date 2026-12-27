@@ -1406,14 +1406,17 @@ fn shutdown_future_drain_warns_on_deadline_and_exits_on_second_sigterm() -> anyh
 fn redis_insecure_tls_url_does_not_fail_missing_feature() {
     let saw_client_hello = Arc::new(AtomicBool::new(false));
     let saw_flag = Arc::clone(&saw_client_hello);
-    let server = MockTcpServer::start("bind plain tcp for insecure tls", move |mut stream, _stop| {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-        let mut head = [0u8; 1];
-        if std::io::Read::read_exact(&mut stream, &mut head).is_ok() && head[0] == 0x16 {
-            saw_flag.store(true, Ordering::Release);
-        }
-        drop(stream);
-    });
+    let server = MockTcpServer::start(
+        "bind plain tcp for insecure tls",
+        move |mut stream, _stop| {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut head = [0u8; 1];
+            if std::io::Read::read_exact(&mut stream, &mut head).is_ok() && head[0] == 0x16 {
+                saw_flag.store(true, Ordering::Release);
+            }
+            drop(stream);
+        },
+    );
     let exited = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
         .toml(&format!(
             "[kv.mock]\ndriver = \"redis\"\nurl = \"rediss://{}/#insecure\"\nconnect_timeout_ms = 500\ntimeout_ms = 2000\n",
@@ -1465,6 +1468,52 @@ fn sentinel_honors_connect_timeout_above_500ms() -> anyhow::Result<()> {
     let StatusBody { status, body } = drain(submit(srv.addr, req("/sentinel-get"))?);
     assert_eq!(status, 200, "body: {body:?}");
     assert_eq!(body, "from-slow-sentinel");
+    srv.stop();
+    Ok(())
+}
+
+/// Verifies Sentinel boot succeeds quickly when the first configured Sentinel is silent and the second replies immediately.
+#[test]
+fn sentinel_bypasses_silent_first_sentinel_during_boot() -> anyhow::Result<()> {
+    let primary = MockPrimaryServer::start("from-second-sentinel");
+    let primary_addr = primary.addr();
+    let silent_sentinel = MockTcpServer::start("bind silent mock sentinel", |stream, stop| {
+        let _keep = stream;
+        while !stop.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let live_sentinel = MockTcpServer::start("bind live mock sentinel", move |stream, stop| {
+        serve_resp_conn(stream, stop, |cmd, _| match cmd {
+            "ROLE" => Some(b"*2\r\n$8\r\nsentinel\r\n*1\r\n$8\r\nmymaster\r\n".to_vec()),
+            "SENTINEL" => {
+                let port = primary_addr.port().to_string();
+                Some(
+                    format!(
+                        "*1\r\n*8\r\n$4\r\nname\r\n$8\r\nmymaster\r\n\
+                         $2\r\nip\r\n$9\r\n127.0.0.1\r\n\
+                         $4\r\nport\r\n${}\r\n{port}\r\n\
+                         $5\r\nflags\r\n$6\r\nmaster\r\n",
+                        port.len()
+                    )
+                    .into_bytes(),
+                )
+            }
+            "PING" => Some(b"+PONG\r\n".to_vec()),
+            "CLIENT" => Some(b"+OK\r\n".to_vec()),
+            _ => Some(b"+OK\r\n".to_vec()),
+        });
+    });
+
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nsentinel = [\"redis://{}\", \"redis://{}\"]\nservice_name = \"mymaster\"\nconnect_timeout_ms = 500\ntimeout_ms = 2000\n",
+            silent_sentinel.addr, live_sentinel.addr
+        ))
+        .spawn();
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/sentinel-get"))?);
+    assert_eq!(status, 200, "body: {body:?}");
+    assert_eq!(body, "from-second-sentinel");
     srv.stop();
     Ok(())
 }

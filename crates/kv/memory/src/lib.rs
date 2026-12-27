@@ -398,7 +398,10 @@ impl KvDriver for MemoryDriver {
     }
 
     fn clear(&self, _timeout: Option<Duration>) -> KvStep<()> {
-        let _guard = self.reconcile_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let before = self.expiring_entries.load(Ordering::Acquire);
         self.cache.clear();
         if before > 0 {

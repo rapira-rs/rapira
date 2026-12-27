@@ -14,9 +14,7 @@ use std::time::Duration;
 use anyhow::{Context as _, anyhow};
 use rapira_kv_driver::{KvBytes, KvDriver, KvEntry, KvError, KvKey, KvStep, StorageLimits};
 use rapira_sapi::callbacks::guard;
-use rapira_sapi::future::{
-    FutureError, FutureOutput, FuturePtr, attach_rejected, attach_spawned,
-};
+use rapira_sapi::future::{FutureError, FutureOutput, FuturePtr, attach_rejected, attach_spawned};
 use rapira_sapi::zend::{Key, entries, ptr_or_empty, throw_error, zstr_bytes, zval_type};
 use rapira_sapi::{
     HashTable, IS_FALSE, IS_NULL, IS_STRING, IS_TRUE, add_assoc_zval_ex, add_next_index_stringl,
@@ -266,8 +264,14 @@ fn get_storage(idx: u32) -> Option<&'static StorageEntry> {
 #[derive(Clone, Copy)]
 enum ArgError {
     EmptyKey,
-    KeyTooLong { len: usize, max: usize },
-    ValueTooLong { len: usize, max: usize },
+    KeyTooLong {
+        len: usize,
+        max: usize,
+    },
+    ValueTooLong {
+        len: usize,
+        max: usize,
+    },
     Type {
         expected: &'static CStr,
         got: *const c_char,

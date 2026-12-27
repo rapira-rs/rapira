@@ -24,7 +24,9 @@ use redis::{Client, Cmd, RedisError, RedisResult};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use clear::{build_slot_unlink_cmds, clear_cluster, clear_standalone_with_prefix, run_cluster_unlink_cmds};
+use clear::{
+    build_slot_unlink_cmds, clear_cluster, clear_standalone_with_prefix, run_cluster_unlink_cmds,
+};
 use cluster::{ClusterConn, ClusterSeedConfig};
 use config::{Section, Settings, Topology};
 use sentinel::{SentinelConn, SentinelConnectConfig};
@@ -683,7 +685,8 @@ impl KvDriver for RedisDriver {
                     pipe.atomic().cmd("EXISTS").arg(pk).cmd("PERSIST").arg(pk);
                 });
                 self.run(timeout, async move {
-                    let (exists, _persisted): (i64, i64) = exec(&backend, Query::Pipe(pipe)).await?;
+                    let (exists, _persisted): (i64, i64) =
+                        exec(&backend, Query::Pipe(pipe)).await?;
                     Ok(exists > 0)
                 })
             }
