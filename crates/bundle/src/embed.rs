@@ -1,10 +1,10 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::mem::offset_of;
 use std::ops::Range;
 use std::path::Path;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use object::macho::{
     self, LinkeditDataCommand, LoadCommandType, MachHeader64, Section64, SegmentCommand64,
     SymtabCommand,
@@ -43,8 +43,13 @@ const MACHO_SECTION_SIZE: usize = size_of::<Section64<LittleEndian>>();
 const MACHO_SYMTAB_SIZE: usize = size_of::<SymtabCommand<LittleEndian>>();
 const MACHO_LINKEDIT_DATA_SIZE: usize = size_of::<LinkeditDataCommand<LittleEndian>>();
 const MACHO_PAGE_SIZE: u64 = 0x4000;
-#[cfg(any(target_os = "macos", test))]
 const MAX_MACHO_CMDS_SIZE: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum BinaryFormat {
+    Elf64,
+    MachO64,
+}
 
 struct TextSegment {
     fileoff: u64,
@@ -68,15 +73,43 @@ struct SymtabCmdInfo {
     strsize: usize,
 }
 
-/// Embeds `bundle_bytes` into a copy of `base_binary` and writes the packed executable atomically to `output`.
-#[optimize(size)]
-pub fn embed_into_binary(
-    base_binary: &[u8],
-    bundle_bytes: &[u8],
-    output: &Path,
-) -> anyhow::Result<()> {
-    let out_bytes = embed_bytes(base_binary, bundle_bytes)?;
+struct MachoLayout {
+    text_seg: Option<TextSegment>,
+    linkedit: Option<LinkeditSegment>,
+    code_sig: Option<CodeSigCmd>,
+    symtab: Option<SymtabCmdInfo>,
+    min_data_off: usize,
+}
 
+/// Validated base executable without an existing embedded bundle.
+pub struct BaseBinary {
+    bytes: Vec<u8>,
+    format: BinaryFormat,
+}
+
+impl BaseBinary {
+    /// Parses `bytes` as a 64-bit ELF or 64-bit Mach-O executable and rejects already-packed binaries.
+    pub fn parse(bytes: Vec<u8>) -> anyhow::Result<Self> {
+        let format = detect_format(&bytes).ok_or_else(|| {
+            anyhow::anyhow!("unsupported base binary format (expected 64-bit ELF or 64-bit Mach-O)")
+        })?;
+        ensure!(
+            extract_range_with_format(&bytes, format).is_none(),
+            "base binary already contains an embedded bundle; pass a clean rapira executable"
+        );
+        Ok(Self { bytes, format })
+    }
+
+    /// Embeds `bundle_bytes` into a copy of this binary and writes the packed executable atomically to `output`.
+    #[optimize(size)]
+    pub fn embed_into(&self, bundle_bytes: &[u8], output: &Path) -> anyhow::Result<()> {
+        let out_bytes = embed_bytes_with_format(&self.bytes, self.format, bundle_bytes)?;
+        write_executable(&out_bytes, output)
+    }
+}
+
+#[optimize(size)]
+fn write_executable(out_bytes: &[u8], output: &Path) -> anyhow::Result<()> {
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -96,7 +129,7 @@ pub fn embed_into_binary(
                 .context(format!("creating temporary output {}", tmp_path.display()))
         })?;
 
-    file.write_all(&out_bytes)
+    file.write_all(out_bytes)
         .with_context(|| format!("writing packed binary {}", guard.path().display()))?;
     file.sync_all()
         .with_context(|| format!("syncing packed binary {}", guard.path().display()))?;
@@ -110,11 +143,6 @@ pub fn embed_into_binary(
         .with_context(|| format!("moving packed binary to {}", output.display()))?;
     guard.disarm();
     Ok(())
-}
-
-/// Returns `true` when `bytes` already contains an embedded Rapira bundle trailer.
-pub fn binary_has_embedded_bundle(bytes: &[u8]) -> bool {
-    extract_from_bytes(bytes).is_some()
 }
 
 /// Returns `true` when the currently running executable already carries an embedded bundle.
@@ -139,7 +167,25 @@ pub fn find_embedded() -> anyhow::Result<Option<Vec<u8>>> {
     Ok(Some(buf))
 }
 
-fn embed_bytes(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+fn detect_format(bytes: &[u8]) -> Option<BinaryFormat> {
+    if bytes.get(..5) == Some(&[0x7f, b'E', b'L', b'F', 2])
+        && ElfFile64::<Endianness>::parse(bytes).is_ok()
+    {
+        return Some(BinaryFormat::Elf64);
+    }
+    if bytes.get(..4) == Some(&macho::MH_MAGIC_64.to_le_bytes())
+        && MachOFile64::<Endianness>::parse(bytes).is_ok()
+    {
+        return Some(BinaryFormat::MachO64);
+    }
+    None
+}
+
+fn embed_bytes_with_format(
+    base_binary: &[u8],
+    format: BinaryFormat,
+    bundle_bytes: &[u8],
+) -> anyhow::Result<Vec<u8>> {
     ensure!(
         bundle_bytes.starts_with(MAGIC),
         "bundle payload does not start with valid bundle magic"
@@ -148,23 +194,10 @@ fn embed_bytes(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
         (bundle_bytes.len() as u64) <= MAX_EMBEDDED_BYTES,
         "bundle payload exceeds maximum embedded size"
     );
-    if is_elf64(base_binary) {
-        return Ok(embed_elf(base_binary, bundle_bytes));
+    match format {
+        BinaryFormat::Elf64 => Ok(embed_elf(base_binary, bundle_bytes)),
+        BinaryFormat::MachO64 => embed_macho(base_binary, bundle_bytes),
     }
-    if is_macho64_le(base_binary) {
-        return embed_macho(base_binary, bundle_bytes);
-    }
-    bail!("unsupported base binary format (expected 64-bit ELF or 64-bit Mach-O)");
-}
-
-fn is_elf64(bytes: &[u8]) -> bool {
-    bytes.get(..5) == Some(&[0x7f, b'E', b'L', b'F', 2])
-        && ElfFile64::<Endianness>::parse(bytes).is_ok()
-}
-
-fn is_macho64_le(bytes: &[u8]) -> bool {
-    bytes.get(..4) == Some(&macho::MH_MAGIC_64.to_le_bytes())
-        && MachOFile64::<Endianness>::parse(bytes).is_ok()
 }
 
 fn embed_elf(base_binary: &[u8], bundle_bytes: &[u8]) -> Vec<u8> {
@@ -174,6 +207,117 @@ fn embed_elf(base_binary: &[u8], bundle_bytes: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(bundle_bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(TRAILER_MAGIC);
     out
+}
+
+fn scan_macho_cmds(cmds: &[u8], ncmds: u32, file_len: usize) -> anyhow::Result<MachoLayout> {
+    let mut text_seg: Option<TextSegment> = None;
+    let mut linkedit: Option<LinkeditSegment> = None;
+    let mut code_sig: Option<CodeSigCmd> = None;
+    let mut symtab: Option<SymtabCmdInfo> = None;
+    let mut min_data_off = file_len;
+
+    let mut off = 0usize;
+    for _ in 0..ncmds {
+        ensure!(off + 8 <= cmds.len(), "Mach-O load command is truncated");
+        let cmd = LoadCommandType(read_u32_le(cmds, off)?);
+        let cmdsize = read_u32_le(cmds, off + 4)? as usize;
+        ensure!(
+            cmdsize >= 8 && off + cmdsize <= cmds.len(),
+            "Mach-O load command size is invalid"
+        );
+        let cmd_off = MACHO_HEADER_SIZE + off;
+        match cmd {
+            macho::LC_SEGMENT_64 => {
+                ensure!(
+                    cmdsize >= MACHO_SEGMENT_SIZE,
+                    "Mach-O LC_SEGMENT_64 is truncated"
+                );
+                let segname = &cmds[off + 8..off + 24];
+                let fileoff = read_u64_le(
+                    cmds,
+                    off + offset_of!(SegmentCommand64<LittleEndian>, fileoff),
+                )?;
+                let filesize = read_u64_le(
+                    cmds,
+                    off + offset_of!(SegmentCommand64<LittleEndian>, filesize),
+                )?;
+                let nsects = read_u32_le(
+                    cmds,
+                    off + offset_of!(SegmentCommand64<LittleEndian>, nsects),
+                )? as usize;
+                if fileoff > 0 {
+                    min_data_off = min_data_off.min(usize::try_from(fileoff).unwrap_or(usize::MAX));
+                }
+                let sects_size = nsects
+                    .checked_mul(MACHO_SECTION_SIZE)
+                    .ok_or_else(|| anyhow::anyhow!("Mach-O section count overflow"))?;
+                ensure!(
+                    MACHO_SEGMENT_SIZE + sects_size <= cmdsize,
+                    "Mach-O segment sections exceed command size"
+                );
+                for s in 0..nsects {
+                    let sec_off = off + MACHO_SEGMENT_SIZE + s * MACHO_SECTION_SIZE;
+                    let data_off =
+                        read_u32_le(cmds, sec_off + offset_of!(Section64<LittleEndian>, offset))?
+                            as usize;
+                    if data_off > 0 {
+                        min_data_off = min_data_off.min(data_off);
+                    }
+                }
+                if segname_eq(segname, b"__TEXT") {
+                    text_seg = Some(TextSegment { fileoff, filesize });
+                } else if segname_eq(segname, b"__LINKEDIT") {
+                    linkedit = Some(LinkeditSegment { cmd_off, fileoff });
+                }
+            }
+            macho::LC_CODE_SIGNATURE => {
+                ensure!(
+                    cmdsize >= MACHO_LINKEDIT_DATA_SIZE,
+                    "Mach-O LC_CODE_SIGNATURE is truncated"
+                );
+                let dataoff = read_u32_le(
+                    cmds,
+                    off + offset_of!(LinkeditDataCommand<LittleEndian>, dataoff),
+                )? as usize;
+                let datasize = read_u32_le(
+                    cmds,
+                    off + offset_of!(LinkeditDataCommand<LittleEndian>, datasize),
+                )? as usize;
+                code_sig = Some(CodeSigCmd {
+                    cmd_off,
+                    dataoff,
+                    datasize,
+                });
+            }
+            macho::LC_SYMTAB => {
+                ensure!(
+                    cmdsize >= MACHO_SYMTAB_SIZE,
+                    "Mach-O LC_SYMTAB is truncated"
+                );
+                let stroff =
+                    read_u32_le(cmds, off + offset_of!(SymtabCommand<LittleEndian>, stroff))?
+                        as usize;
+                let strsize =
+                    read_u32_le(cmds, off + offset_of!(SymtabCommand<LittleEndian>, strsize))?
+                        as usize;
+                symtab = Some(SymtabCmdInfo {
+                    cmd_off,
+                    stroff,
+                    strsize,
+                });
+            }
+            _ => {}
+        }
+        off += cmdsize;
+    }
+
+    Ok(MachoLayout {
+        text_seg,
+        linkedit,
+        code_sig,
+        symtab,
+        min_data_off,
+    })
 }
 
 /// Appends `[pad][bundle][trailer]` to the tail of `__LINKEDIT` before `LC_CODE_SIGNATURE` and
@@ -194,111 +338,17 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
         .filter(|&end| end <= base_binary.len())
         .ok_or_else(|| anyhow::anyhow!("Mach-O load commands exceed file size"))?;
 
-    let mut text_seg: Option<TextSegment> = None;
-    let mut linkedit: Option<LinkeditSegment> = None;
-    let mut code_sig: Option<CodeSigCmd> = None;
-    let mut symtab: Option<SymtabCmdInfo> = None;
-    let mut min_data_off = base_binary.len();
-
-    let mut off = MACHO_HEADER_SIZE;
-    for _ in 0..ncmds {
-        ensure!(off + 8 <= cmds_end, "Mach-O load command is truncated");
-        let cmd = LoadCommandType(read_u32_le(base_binary, off)?);
-        let cmdsize = read_u32_le(base_binary, off + 4)? as usize;
-        ensure!(
-            cmdsize >= 8 && off + cmdsize <= cmds_end,
-            "Mach-O load command size is invalid"
-        );
-        match cmd {
-            macho::LC_SEGMENT_64 => {
-                ensure!(
-                    cmdsize >= MACHO_SEGMENT_SIZE,
-                    "Mach-O LC_SEGMENT_64 is truncated"
-                );
-                let segname = &base_binary[off + 8..off + 24];
-                let fileoff = read_u64_le(
-                    base_binary,
-                    off + offset_of!(SegmentCommand64<LittleEndian>, fileoff),
-                )?;
-                let filesize = read_u64_le(
-                    base_binary,
-                    off + offset_of!(SegmentCommand64<LittleEndian>, filesize),
-                )?;
-                let nsects = read_u32_le(
-                    base_binary,
-                    off + offset_of!(SegmentCommand64<LittleEndian>, nsects),
-                )? as usize;
-                if fileoff > 0 {
-                    min_data_off = min_data_off.min(usize::try_from(fileoff).unwrap_or(usize::MAX));
-                }
-                let sects_size = nsects
-                    .checked_mul(MACHO_SECTION_SIZE)
-                    .ok_or_else(|| anyhow::anyhow!("Mach-O section count overflow"))?;
-                ensure!(
-                    MACHO_SEGMENT_SIZE + sects_size <= cmdsize,
-                    "Mach-O segment sections exceed command size"
-                );
-                for s in 0..nsects {
-                    let sec_off = off + MACHO_SEGMENT_SIZE + s * MACHO_SECTION_SIZE;
-                    let data_off = read_u32_le(
-                        base_binary,
-                        sec_off + offset_of!(Section64<LittleEndian>, offset),
-                    )? as usize;
-                    if data_off > 0 {
-                        min_data_off = min_data_off.min(data_off);
-                    }
-                }
-                if segname_eq(segname, b"__TEXT") {
-                    text_seg = Some(TextSegment { fileoff, filesize });
-                } else if segname_eq(segname, b"__LINKEDIT") {
-                    linkedit = Some(LinkeditSegment {
-                        cmd_off: off,
-                        fileoff,
-                    });
-                }
-            }
-            macho::LC_CODE_SIGNATURE => {
-                ensure!(
-                    cmdsize >= MACHO_LINKEDIT_DATA_SIZE,
-                    "Mach-O LC_CODE_SIGNATURE is truncated"
-                );
-                let dataoff = read_u32_le(
-                    base_binary,
-                    off + offset_of!(LinkeditDataCommand<LittleEndian>, dataoff),
-                )? as usize;
-                let datasize = read_u32_le(
-                    base_binary,
-                    off + offset_of!(LinkeditDataCommand<LittleEndian>, datasize),
-                )? as usize;
-                code_sig = Some(CodeSigCmd {
-                    cmd_off: off,
-                    dataoff,
-                    datasize,
-                });
-            }
-            macho::LC_SYMTAB => {
-                ensure!(
-                    cmdsize >= MACHO_SYMTAB_SIZE,
-                    "Mach-O LC_SYMTAB is truncated"
-                );
-                let stroff = read_u32_le(
-                    base_binary,
-                    off + offset_of!(SymtabCommand<LittleEndian>, stroff),
-                )? as usize;
-                let strsize = read_u32_le(
-                    base_binary,
-                    off + offset_of!(SymtabCommand<LittleEndian>, strsize),
-                )? as usize;
-                symtab = Some(SymtabCmdInfo {
-                    cmd_off: off,
-                    stroff,
-                    strsize,
-                });
-            }
-            _ => {}
-        }
-        off += cmdsize;
-    }
+    let MachoLayout {
+        text_seg,
+        linkedit,
+        code_sig,
+        symtab,
+        min_data_off,
+    } = scan_macho_cmds(
+        &base_binary[MACHO_HEADER_SIZE..cmds_end],
+        ncmds,
+        base_binary.len(),
+    )?;
 
     let text_seg =
         text_seg.ok_or_else(|| anyhow::anyhow!("Mach-O binary is missing __TEXT segment"))?;
@@ -378,7 +428,7 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
     );
 
     let new_linkedit_filesize = (new_sig_off + sig_size - linkedit_fileoff_usize) as u64;
-    let new_linkedit_vmsize = align_up_u64(new_linkedit_filesize, MACHO_PAGE_SIZE);
+    let new_linkedit_vmsize = new_linkedit_filesize.next_multiple_of(MACHO_PAGE_SIZE);
     write_u64_le(
         &mut out,
         linkedit.cmd_off + offset_of!(SegmentCommand64<LittleEndian>, vmsize),
@@ -450,78 +500,17 @@ fn embed_macho(base_binary: &[u8], bundle_bytes: &[u8]) -> anyhow::Result<Vec<u8
     Ok(out)
 }
 
-fn extract_from_bytes(bytes: &[u8]) -> Option<&[u8]> {
-    let end = if is_elf64(bytes) {
-        bytes.len()
-    } else if is_macho64_le(bytes) {
-        macho_trailer_end_from_slice(bytes)?
-    } else {
-        return None;
+fn extract_range_with_format(bytes: &[u8], format: BinaryFormat) -> Option<Range<usize>> {
+    let mut cursor = Cursor::new(bytes);
+    let file_len = bytes.len() as u64;
+    let end = match format {
+        BinaryFormat::Elf64 => file_len,
+        BinaryFormat::MachO64 => macho_trailer_end_from_reader(&mut cursor, file_len).ok()?,
     };
-    let range = trailer_range(bytes, end)?;
-    Some(&bytes[range])
+    let range = locate_in_reader(&mut cursor, end, file_len).ok()??;
+    Some(usize::try_from(range.start).ok()?..usize::try_from(range.end).ok()?)
 }
 
-fn trailer_range(bytes: &[u8], end: usize) -> Option<Range<usize>> {
-    if end < TRAILER_LEN || end > bytes.len() {
-        return None;
-    }
-    let trailer = &bytes[end - TRAILER_LEN..end];
-    if &trailer[8..] != TRAILER_MAGIC {
-        return None;
-    }
-    let len_u64 = u64::from_le_bytes(trailer[..8].try_into().ok()?);
-    if len_u64 < MAGIC.len() as u64 || len_u64 > MAX_EMBEDDED_BYTES {
-        return None;
-    }
-    let len = usize::try_from(len_u64).ok()?;
-    let start = (end - TRAILER_LEN).checked_sub(len)?;
-    if &bytes[start..start + MAGIC.len()] != MAGIC {
-        return None;
-    }
-    Some(start..start + len)
-}
-
-fn macho_sig_offset_from_cmds(ncmds: u32, cmds: &[u8], file_len: u64) -> Option<u64> {
-    let mut off = 0usize;
-    for _ in 0..ncmds {
-        if off + 8 > cmds.len() {
-            return None;
-        }
-        let cmd = LoadCommandType(read_u32_le(cmds, off).ok()?);
-        let cmdsize = read_u32_le(cmds, off + 4).ok()? as usize;
-        if cmdsize < 8 || off + cmdsize > cmds.len() {
-            return None;
-        }
-        if cmd == macho::LC_CODE_SIGNATURE && cmdsize >= MACHO_LINKEDIT_DATA_SIZE {
-            let dataoff = read_u32_le(
-                cmds,
-                off + offset_of!(LinkeditDataCommand<LittleEndian>, dataoff),
-            )
-            .ok()? as u64;
-            if dataoff > 0 && dataoff <= file_len {
-                return Some(dataoff);
-            }
-        }
-        off += cmdsize;
-    }
-    Some(file_len)
-}
-
-fn macho_trailer_end_from_slice(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < MACHO_HEADER_SIZE {
-        return None;
-    }
-    let ncmds = read_u32_le(bytes, offset_of!(MachHeader64<LittleEndian>, ncmds)).ok()?;
-    let sizeofcmds =
-        read_u32_le(bytes, offset_of!(MachHeader64<LittleEndian>, sizeofcmds)).ok()? as usize;
-    let cmds_end = MACHO_HEADER_SIZE.checked_add(sizeofcmds)?;
-    let cmds = bytes.get(MACHO_HEADER_SIZE..cmds_end)?;
-    let end = macho_sig_offset_from_cmds(ncmds, cmds, bytes.len() as u64)?;
-    usize::try_from(end).ok()
-}
-
-#[cfg(any(target_os = "macos", test))]
 fn macho_trailer_end_from_reader<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
@@ -549,7 +538,18 @@ fn macho_trailer_end_from_reader<R: Read + Seek>(
     reader
         .read_exact(&mut cmds)
         .context("reading Mach-O load commands")?;
-    Ok(macho_sig_offset_from_cmds(ncmds, &cmds, file_len).unwrap_or(0))
+    let Ok(layout) = scan_macho_cmds(
+        &cmds,
+        ncmds,
+        usize::try_from(file_len).unwrap_or(usize::MAX),
+    ) else {
+        return Ok(0);
+    };
+    Ok(layout
+        .code_sig
+        .map(|sig| sig.dataoff as u64)
+        .filter(|&off| off > 0 && off <= file_len)
+        .unwrap_or(file_len))
 }
 
 fn open_current_exe() -> anyhow::Result<File> {
@@ -620,11 +620,6 @@ fn segname_eq(raw: &[u8], expected: &[u8]) -> bool {
         .position(|&b| b == 0)
         .map_or(raw, |idx| &raw[..idx]);
     trimmed == expected
-}
-
-fn align_up_u64(val: u64, align: u64) -> u64 {
-    debug_assert!(align.is_power_of_two());
-    (val + align - 1) & !(align - 1)
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> anyhow::Result<u32> {
@@ -894,15 +889,16 @@ mod tests {
 
         for case in cases {
             let bundle = fake_bundle(&vec![0x5a; case.payload_len]);
-            assert!(!binary_has_embedded_bundle(&case.base), "{}", case.name);
-            let packed = embed_bytes(&case.base, &bundle).expect(case.name);
-            assert!(binary_has_embedded_bundle(&packed), "{}", case.name);
-            assert_eq!(
-                extract_from_bytes(&packed),
-                Some(bundle.as_slice()),
-                "{}",
+            let base = BaseBinary::parse(case.base.clone()).expect(case.name);
+            let packed =
+                embed_bytes_with_format(&base.bytes, base.format, &bundle).expect(case.name);
+            assert!(
+                BaseBinary::parse(packed.clone()).is_err(),
+                "{}: packed binary must be rejected as already embedded",
                 case.name
             );
+            let extracted_range = extract_range_with_format(&packed, base.format).expect(case.name);
+            assert_eq!(&packed[extracted_range], bundle.as_slice(), "{}", case.name);
             if case.is_macho {
                 verify_macho_code_signature(&packed);
                 let mut cursor = std::io::Cursor::new(packed.as_slice());
@@ -939,13 +935,15 @@ mod tests {
 
     #[test]
     fn macho_resign_with_larger_signature_preserves_embedded_bundle() {
-        let base = minimal_macho64(true);
+        let base = BaseBinary::parse(minimal_macho64(true)).unwrap();
         let bundle = fake_bundle(b"developer-id-resign-check");
-        let mut packed = embed_bytes(&base, &bundle).unwrap();
+        let mut packed = embed_bytes_with_format(&base.bytes, base.format, &bundle).unwrap();
 
         // Simulate `codesign --force --sign "Developer ID..."` replacing bytes at dataoff..
         // with a larger CMS signature while keeping dataoff unchanged.
-        let sig_off = macho_trailer_end_from_slice(&packed).unwrap();
+        let mut cursor = Cursor::new(packed.as_slice());
+        let sig_off =
+            macho_trailer_end_from_reader(&mut cursor, packed.len() as u64).unwrap() as usize;
         let larger_sig = vec![0xee; 4096];
         packed.truncate(sig_off);
         packed.extend_from_slice(&larger_sig);
@@ -963,17 +961,18 @@ mod tests {
             {
                 let fileoff = read_u64_le(&packed, off + 40).unwrap();
                 let filesize = new_len as u64 - fileoff;
-                write_u64_le(&mut packed, off + 32, align_up_u64(filesize, 0x4000));
+                write_u64_le(&mut packed, off + 32, filesize.next_multiple_of(0x4000));
                 write_u64_le(&mut packed, off + 48, filesize);
             }
             off += cmdsize;
         }
 
-        assert_eq!(extract_from_bytes(&packed), Some(bundle.as_slice()));
+        let range = extract_range_with_format(&packed, BinaryFormat::MachO64).unwrap();
+        assert_eq!(&packed[range], bundle.as_slice());
     }
 
     #[test]
-    fn binary_has_embedded_bundle_rejects_malformed_inputs() {
+    fn base_binary_parse_rejects_malformed_and_fake_trailer_inputs() {
         let mut bad_elf = vec![0u8; 64];
         bad_elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
         bad_elf[4] = 2;
@@ -994,31 +993,42 @@ mod tests {
         struct Case {
             name: &'static str,
             bytes: Vec<u8>,
+            valid_clean_base: bool,
         }
         let cases = [
             Case {
                 name: "empty buffer",
                 bytes: Vec::new(),
+                valid_clean_base: false,
             },
             Case {
                 name: "non-executable bytes",
                 bytes: b"not an executable".to_vec(),
+                valid_clean_base: false,
             },
             Case {
                 name: "malformed ELF64 with overflowing e_phoff",
                 bytes: bad_elf,
+                valid_clean_base: false,
             },
             Case {
-                name: "ELF64 trailer with wrong bundle magic",
+                name: "ELF64 trailer with wrong bundle magic is ignored as non-bundle",
                 bytes: elf_wrong_magic,
+                valid_clean_base: true,
             },
             Case {
-                name: "ELF64 trailer with overflowing bundle length",
+                name: "ELF64 trailer with overflowing bundle length is ignored as non-bundle",
                 bytes: elf_huge_len,
+                valid_clean_base: true,
             },
         ];
         for case in cases {
-            assert!(!binary_has_embedded_bundle(&case.bytes), "{}", case.name);
+            assert_eq!(
+                BaseBinary::parse(case.bytes).is_ok(),
+                case.valid_clean_base,
+                "{}",
+                case.name
+            );
         }
     }
 
@@ -1040,7 +1050,8 @@ mod tests {
         }
         assert!(patched);
         let bundle = fake_bundle(b"hi");
-        let err = embed_bytes(&base, &bundle).expect_err("must reject out-of-range __LINKEDIT");
+        let err = embed_bytes_with_format(&base, BinaryFormat::MachO64, &bundle)
+            .expect_err("must reject out-of-range __LINKEDIT");
         assert!(
             err.to_string().contains("__LINKEDIT"),
             "unexpected error: {err}"

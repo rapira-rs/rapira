@@ -390,6 +390,27 @@ pub fn extract_to_dir(data: &[u8], dest: &Path) -> anyhow::Result<ExtractedBundl
         }
     }
 
+    // Apply directory mtimes and permissions deepest-first so read-only parents do not block children.
+    let mut dirs: Vec<&Entry> = bundle
+        .manifest
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, EntryKind::Dir))
+        .collect();
+    dirs.sort_by_key(|entry| std::cmp::Reverse(entry.path.len()));
+    for entry in dirs {
+        let dir_path = stage_dir.join(&entry.path);
+        if entry.mtime > 0
+            && let Some(mtime) = UNIX_EPOCH.checked_add(Duration::from_secs(entry.mtime))
+            && let Ok(dir_file) = fs::File::open(&dir_path)
+        {
+            let _ = dir_file.set_modified(mtime);
+        }
+        let mode = entry.mode & 0o777;
+        fs::set_permissions(&dir_path, fs::Permissions::from_mode(mode))
+            .with_context(|| format!("setting permissions on directory {:?}", entry.path))?;
+    }
+
     match fs::rename(&stage_dir, &target_root) {
         Ok(()) => {
             guard.disarm();
