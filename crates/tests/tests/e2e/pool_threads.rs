@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -19,6 +20,22 @@ const WAIT: Duration = Duration::from_secs(10);
 /// Each GET opens a new HTTP/1.1 connection. The client can keep its response open.
 async fn get(addr: SocketAddr, path: &str) -> anyhow::Result<Receiver<Frame>> {
     timeout(WAIT, wire::submit_async(addr, req(path))).await?
+}
+
+/// Yields to the test runtime while polling the server log so spawned client tasks can send requests.
+async fn wait_app_record(log: &Path, message: &str) -> String {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if let Some(ctx) = server_log::app_contexts(log, message).into_iter().next() {
+            return ctx;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no {message:?} app record within 10s in {}",
+            log.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn http_view(response: Receiver<Frame>) -> anyhow::Result<Value> {
@@ -55,7 +72,7 @@ fn assert_two_apps(srv: &Server, first: &Value, second: &Value) {
 async fn a_free_worker_answers_a_second_http_connection() -> anyhow::Result<()> {
     let srv = two_http_workers();
     let held = get(srv.addr, "/hold").await?;
-    server_log::wait_app_record(&srv.log_file(), "/hold pending 0");
+    wait_app_record(&srv.log_file(), "/hold pending 0").await;
 
     let short = http_view(get(srv.addr, "/short").await?).await;
     std::fs::write(srv.dir.join("http/release"), [])?;
@@ -113,13 +130,13 @@ async fn pending_is_per_pool_and_active_is_per_worker() -> anyhow::Result<()> {
     let srv = two_http_workers();
     let log = srv.log_file();
     let first = get(srv.addr, "/hold-first").await?;
-    server_log::wait_app_record(&log, "/hold-first pending 0");
+    wait_app_record(&log, "/hold-first pending 0").await;
     let second = get(srv.addr, "/hold-second").await?;
-    server_log::wait_app_record(&log, "/hold-second pending 0");
+    wait_app_record(&log, "/hold-second pending 0").await;
 
     let queued = get(srv.addr, "/queued").await?;
-    let first_sample = server_log::wait_app_record(&log, "/hold-first pending 1");
-    let second_sample = server_log::wait_app_record(&log, "/hold-second pending 1");
+    let first_sample = wait_app_record(&log, "/hold-first pending 1").await;
+    let second_sample = wait_app_record(&log, "/hold-second pending 1").await;
     std::fs::write(srv.dir.join("http/release"), [])?;
     assert_eq!(
         serde_json::from_str::<Value>(&first_sample)?,
