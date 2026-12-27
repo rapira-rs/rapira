@@ -13,7 +13,7 @@ The http plugin of the `rapira` binary. It terminates HTTP/1.1 on the configured
 - `Server::from_settings` sets the server identity and `sendFile()` root, removes spool directories of dead server processes and binds the listener before PHP starts.
 - `serve()` runs the accept loop on the control runtime and sends each new HTTP connection to the next HTTP IO thread (`rapira-io-{i}`, up to 16). Each thread runs its own single-threaded Tokio runtime with a `LocalSet`. It receives the HTTP pool's `Intake`, the stop flag and the connection drain timeout.
 
-`PreparedListener::run` accepts connections and distributes them across the IO shards. Each request goes through head admission and the middleware chain in `intake`. `PendingIntake` reads the body (offloading multipart spooling to the blocking pool) and submits the unit to the pool: a `CgiExchange` in classic and worker modes, or an `ExchangeState` in dispatcher mode. Any available worker can serve it, including a later request on the same connection. PHP writes response handoffs (`Start::{Complete, Stream, Error}` and `Chunk::{Data, File, End}`), which the shard writes to the socket as they arrive.
+`PreparedListener::run` accepts connections and distributes them across the IO shards. Each request goes through head admission and the middleware chain in `intake`. `PendingIntake` reads the body (offloading multipart spooling to the blocking pool) and submits the unit to the pool: a `CgiExchange` in classic and worker modes, or an `ExchangeState` in dispatcher mode. Any available worker can serve it, including a later request on the same connection. PHP writes response handoffs (`Start::{Complete, File, Stream, Error}` and `Chunk::{Data, File, End}`), which the shard writes to the socket as they arrive.
 
 `ExchangeState` in `src/php/mod.rs` is the dispatcher-mode unit. It implements `rapira_sapi::work::Held`:
 
@@ -39,16 +39,16 @@ The HTTP pool shares 1,024 intake slots and a 64 MiB budget for pending request 
 - `src/serve.rs`: the accept loop, dedicated single-threaded `LocalSet` IO threads running `hyper` 1.x, and the drain.
 - `src/io/`: the per-connection `TimedIo`, `ConnPhase`, `RequestScope`, `TrackBody`, keepalive/write timeouts, and flush completion (`mod.rs`, `tests.rs`).
 - `src/intake/`: head admission checks (`Host`, field names, declared length), Phase-1 middleware execution, request body reading, SAPI `Request` construction, and multipart offload (`mod.rs`, `tests.rs`).
-- `src/responder/`: the response normalizer (`mod.rs`), lock-free `ResponseSlot`, large-buffer pool, and `HttpResponder` (`slot.rs`), unified `ResponseBody`/`StreamBody`, `sendFile` reads, and `BodyEncoder` framing (`body.rs`), plus unit tests (`tests.rs`).
-- `src/multipart.rs`: the streaming multipart parser and the spool dirs of dispatcher mode.
+- `src/responder/`: the response normalizer (`mod.rs`), lock-free `ResponseSlot` and `HttpResponder` (`slot.rs`), unified `ResponseBody`/`StreamBody`, `sendFile` reads, and `BodyEncoder` framing (`body.rs`), plus unit tests (`tests.rs`).
+- `src/multipart/`: the streaming multipart parser (`mod.rs`), MIME parameter parsing (`params.rs`), spool directories of dispatcher mode (`spool.rs`), and unit tests (`tests.rs`).
 - `src/php/`: the Rust behind the PHP methods: the class entries, the declarations of `rapira_http_plugin` and `rapira_http_register_classes` and the write of the server identity (`mod.rs`), `getRequest()` (`request.rs`), the head, body and trailer writes (`respond.rs`, `headers.rs`), `sendFile()` (`sendfile.rs`), and the unit tests of these parts that need no PHP (`tests.rs`).
 - `src/otel.rs`: host HTTP server span lifecycle and W3C `traceparent` replacement.
 
 ## Middleware
 
-`[http].middleware` lists the middleware names in chain order, the first listed outermost. `Config.middleware` holds `Vec<Arc<dyn Middleware>>` from `rapira_http_middleware`.
+`[http].middleware` lists the middleware names in chain order, the first listed outermost. `Config.middleware` holds `MiddlewareChain` from `rapira_http_middleware`.
 
-Each middleware implements `Middleware` and declares its active lifecycle stages via `phases()` (`Phases::REQUEST`, `Phases::RESPONSE_HEAD`, or both). `on_request(&self, req: &mut RequestCtx)` runs outer to inner and returns `RequestStep::Next` or `RequestStep::Async(...)`. `on_response_head(&self, is_head, extensions, head: &mut ResponseHead)` runs inner to outer before wire framing (only for middlewares strictly outside a short-circuiting stage) and can return a `Box<dyn BodyEncoder>` to transform response body bytes. `RequestCtx` provides `method`, `uri`, `version`, `headers`, `peer`, and per-request `extensions`.
+Each middleware implements `Middleware` and declares its active lifecycle stages via `phases()` (`Phases::REQUEST`, `Phases::RESPONSE_HEAD`, or both). `on_request(&self, req: &mut RequestCtx)` runs outer to inner and returns `RequestStep::Next`, `RequestStep::Respond(...)`, or `RequestStep::Async(...)`. `on_response_head(&self, is_head, extensions, head: &mut ResponseHead)` runs inner to outer before wire framing (only for middlewares strictly outside a short-circuiting stage) and can return a `Box<dyn BodyEncoder>` to transform response body bytes. `RequestCtx` provides `method`, `uri`, `version`, `headers`, `peer`, and per-request `extensions`.
 
 The admission checks run before the chain. A request that fails them does not reach the middleware.
 
@@ -60,7 +60,7 @@ To add a built-in middleware:
 - In `src/config.rs`, add its table to `Section`, as `r#static` is for `[http.static]` and `compress` is for `[http.compress]`.
 - Resolve the table in `settings` and store the result in `Settings`.
 - In `settings` in `src/config.rs`, register its name in `rapira_config::check_stages` and enforce whether its config table is required or optional. Reject a configured table that the list does not name.
-- Add any boot checks to `resolve`, as `check_static_root` is for `static`.
+- Add any boot checks to `resolve`, as `check_dir_root` is for `static` and `sendfile`.
 - Construct `Arc<dyn Middleware>` in `Server::from_settings`. Keep the configured list order when more than one middleware is available.
 - Add cases for the new name to the tables of `middleware_list_and_tables_must_agree` and of a resolve test.
 - Add an e2e test in `crates/tests/tests/e2e/` that starts `rapira` with the new `[http.<name>]` table through `Spawn::http_extra`, and add its `mod` line to `main.rs`.
@@ -69,7 +69,7 @@ To add a built-in middleware:
 
 `rapira_static_files::StaticFiles` is the `static` middleware. It serves files from `[http.static].root`. A miss goes to the next middleware, and to PHP when `static` is the last middleware. A permission error or a bad file name is also a miss. Any other read failure answers 500. That request does not reach PHP.
 
-`StaticFiles` holds served files in memory. All HTTP connections share one cache of up to 16 MiB. It stores files of at most 256 KiB. An entry stays fresh for one second. The next request checks the device, inode, length, modification time and status change time. A permission change does not stop the cache from serving a file. To stop it, delete the file or replace it. A server restart empties the cache.
+`StaticFiles` holds served files in memory. All HTTP connections share one cache of up to 16 MiB with bounded CLOCK eviction. It stores files of at most 256 KiB. An entry stays fresh for one second. The next request checks the device, inode, length, modification time and status change time before opening the file. A permission change does not stop the cache from serving a file. To stop it, delete the file or replace it. A server restart empties the cache.
 
 The cache computes a strong `ETag` from the SHA-256 digest of the bytes. A bundle file uses the bundle digest and inode. The server omits the tag for disk streams and files without a valid HTTP modification date. A `GET` with `If-Range` needs the current strong tag to receive a partial response. A `HEAD` request ignores `Range`, and an unknown `Range` unit returns the full file.
 
@@ -101,7 +101,7 @@ Static `If-Match` and `If-Range` checks use the tag of the selected full respons
 
 ## Shutdown
 
-On stop, the listener closes. A connection accepted before the stop can finish a request during the drain, including its first request. The response carries `Connection: close`. Idle connections can stay open until the drain deadline. At the deadline the plugin closes remaining connections and reports any incomplete requests.
+On stop, the listener closes and every open connection enters `hyper` graceful shutdown. Idle HTTP/1.1 keep-alive connections close immediately. In-flight requests finish during the drain and carry `Connection: close`. At the deadline the plugin closes remaining connections and reports any incomplete requests.
 
 ## Config
 
@@ -115,7 +115,7 @@ The `[http]` table. Unknown keys fail the boot.
 - `keepalive_timeout_secs`: closes an idle keepalive connection, and limits each head read and body-frame read. Default 60.
 - `middleware`: the middleware names in chain order, the first listed outermost. Default: none.
 - `[http.uploads]`: the multipart limits of dispatcher mode: `dir` (default: the system temp dir), `max_file_size_mb` (2), `max_field_size_kb` (256), `max_files` (20), `max_parts` (1024), `max_part_headers` (32). This table under another mode fails the boot.
-- `[http.sendfile]`: `root`, the directory that must contain each `sendFile()` path. Default: the entrypoint directory.
+- `[http.sendfile]`: `root`, the directory that must contain each `sendFile()` path (must exist and be searchable at boot). Default: the entrypoint directory. This table under another mode fails the boot.
 - `[http.static]`: the settings of the `static` middleware: `root` (required, an existing directory) and `forbid` (the file-name suffixes it never serves, default `[".php"]`).
 - `[http.compress]`: optional override settings of the `compress` middleware: `min_size` (default 1024 bytes), `gzip_level` (1..=9, default 4), and `zstd_level` (1..=19, default 3).
 - `[http.pool]`: `entrypoint` (required), `mode`, `workers`, `max_requests`, `max_boot_failures`, `request_terminate_timeout_secs`, `execution_clock` and `env`. See the [example configuration](../../../examples/rapira.toml).
