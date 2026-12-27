@@ -106,7 +106,7 @@ fn expected_tracestate(headers: &HeaderMap) -> TraceState {
 fn check_otel_and_server_addr(parts: &http::request::Parts, flags: u8) {
     let cfg_name = if flags & 1 == 0 { "127.0.0.1" } else { "::1" };
     let cfg_port = if flags & 1 == 0 { 8000 } else { 8123 };
-    let info = ServerInfo::new(cfg_name, cfg_port);
+    let info = ServerInfo::new(cfg_name, cfg_port, rapira_otel::SamplerHint::AlwaysRecord);
     let cache = ConnCache::default();
     let server = cache.server_endpoint(&parts.headers, parts.uri.authority(), &info);
     let addr = server.addr.as_str();

@@ -51,9 +51,9 @@ fn an_incomplete_http_body_cannot_prevent_shutdown() {
     assert!(held.read_head(READ).is_err());
 }
 
-/// During a stop, each accepted HTTP connection gets its last response with `connection: close`.
+/// During a stop, idle HTTP/1.1 connections close immediately while an in-flight request finishes with `connection: close`.
 #[test]
-fn a_stopping_server_answers_requests_on_its_http_connections() {
+fn a_stopping_server_closes_idle_and_finishes_inflight_http_connections() {
     let mut srv = Spawn::http(
         Mode::Dispatcher,
         fixture_path("lifecycle/boot-log-worker.php"),
@@ -68,7 +68,7 @@ fn a_stopping_server_answers_requests_on_its_http_connections() {
         })
         .collect();
     let mut fresh = Conn::open(srv.addr, READ).expect("connect before the stop");
-    // The 100 response on the next connection confirms that the listener accepted both. The POST keeps the drain open until the test sends its body.
+    // The 100 response confirms the listener accepted the earlier connections and keeps one request in flight during drain.
     let mut held = hold_post(&srv);
     signal(srv.pid(), libc::SIGQUIT);
     assert!(
@@ -76,11 +76,19 @@ fn a_stopping_server_answers_requests_on_its_http_connections() {
         "no drain record\n{}",
         diagnostics(&srv)
     );
+    // Standard `hyper::graceful_shutdown()` closes idle HTTP/1.1 connections immediately.
     for (i, conn) in used.iter_mut().enumerate() {
-        exchange(conn, REQUEST, Some("close"))
-            .unwrap_or_else(|e| panic!("held connection {i}: {e}\n{}", diagnostics(&srv)));
+        assert!(
+            exchange(conn, REQUEST, Some("close")).is_err(),
+            "idle keep-alive connection {i} must close on stop\n{}",
+            diagnostics(&srv)
+        );
     }
-    exchange(&mut fresh, REQUEST, Some("close")).expect("the first request during the drain");
+    assert!(
+        exchange(&mut fresh, REQUEST, Some("close")).is_err(),
+        "fresh idle connection must close on stop\n{}",
+        diagnostics(&srv)
+    );
     exchange(&mut held, b"x", Some("close")).expect("complete the held POST");
     assert_exit_code(srv.wait_exit(READ), EXIT_OK, &srv);
 }

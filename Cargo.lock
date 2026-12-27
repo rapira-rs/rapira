@@ -2526,7 +2526,6 @@ version = "0.12.0"
 dependencies = [
  "anyhow",
  "bytes",
- "futures-util",
  "http",
  "http-body",
  "http-body-util",

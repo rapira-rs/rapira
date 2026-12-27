@@ -1,14 +1,11 @@
 //! Host HTTP server span lifecycle and W3C `traceparent` replacement.
 
-use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::str::FromStr as _;
-use std::sync::Arc;
 
 use http::uri::Authority;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts};
 use rapira_http_middleware::PeerAddr;
-use rapira_otel::Endpoint;
 use rapira_otel::opentelemetry::trace::{Span as _, SpanBuilder, SpanKind, Status, Tracer as _};
 use rapira_otel::opentelemetry::{KeyValue, StringValue};
 use rapira_otel::opentelemetry_sdk::trace::{SdkTracer, Span};
@@ -17,31 +14,24 @@ use rapira_otel::opentelemetry_semantic_conventions::trace::{
     HTTP_RESPONSE_STATUS_CODE, NETWORK_PROTOCOL_VERSION, SERVER_ADDRESS, SERVER_PORT, URL_PATH,
     URL_QUERY, URL_SCHEME, USER_AGENT_ORIGINAL,
 };
+pub use rapira_otel::{Endpoint, SamplerHint};
 
 /// Fits standard HTTP request attributes plus `http.response.status_code` and `error.type` in one allocation.
 const INITIAL_ATTR_CAPACITY: usize = 12;
 
-struct ParsedHost<'a> {
-    host: Cow<'a, str>,
-    port: i64,
-}
-
-/// OpenTelemetry defaults and sampling state for one HTTP IO thread.
+/// OpenTelemetry defaults and sampling hint for one HTTP IO thread.
 pub struct ServerInfo {
     default_server: Endpoint,
     server_port: u16,
-    likely_recording: Cell<bool>,
+    sampler_hint: SamplerHint,
 }
 
 impl ServerInfo {
-    pub fn new(name: &str, server_port: u16) -> Self {
+    pub fn new(name: &str, server_port: u16, sampler_hint: SamplerHint) -> Self {
         Self {
-            default_server: Endpoint {
-                addr: StringValue::from(Arc::<str>::from(name)),
-                port: i64::from(server_port),
-            },
+            default_server: Endpoint::from_host_port(name, server_port),
             server_port,
-            likely_recording: Cell::new(false),
+            sampler_hint,
         }
     }
 }
@@ -83,11 +73,7 @@ impl ConnCache {
             {
                 return cached.endpoint.clone();
             }
-            if let Some(parsed) = parse_host_header(h, info.server_port) {
-                let endpoint = Endpoint {
-                    addr: StringValue::from(Arc::<str>::from(parsed.host.as_ref())),
-                    port: parsed.port,
-                };
+            if let Some(endpoint) = parse_host_header(h, info.server_port) {
                 *last_host = Some(CachedHost {
                     raw: Box::from(raw),
                     endpoint: endpoint.clone(),
@@ -100,10 +86,7 @@ impl ConnCache {
             let host = auth.host().trim_start_matches('[').trim_end_matches(']');
             if !host.is_empty() {
                 let port = auth.port_u16().unwrap_or(info.server_port);
-                return Endpoint {
-                    addr: StringValue::from(host.to_owned()),
-                    port: i64::from(port),
-                };
+                return Endpoint::from_host_port(host, port);
             }
         }
 
@@ -213,7 +196,7 @@ pub(crate) fn start_request(
     let span_name = canonical_method.unwrap_or("HTTP");
 
     let mut builder = SpanBuilder::from_name(span_name).with_kind(SpanKind::Server);
-    let prebuilt = info.likely_recording.get();
+    let prebuilt = info.sampler_hint.likely_recording(&parent_cx);
     if prebuilt {
         let mut attrs = Vec::with_capacity(INITIAL_ATTR_CAPACITY);
         collect_request_attributes(
@@ -229,11 +212,7 @@ pub(crate) fn start_request(
 
     let mut span = tracer.build_with_context(builder, &parent_cx);
     rapira_otel::replace_traceparent(&span, &mut parts.headers);
-    let recording = span.is_recording();
-    if recording != prebuilt {
-        info.likely_recording.set(recording);
-    }
-    if !recording {
+    if !span.is_recording() {
         return None;
     }
 
@@ -279,56 +258,10 @@ fn protocol_version(version: Version) -> &'static str {
     }
 }
 
-/// Parses plain ASCII `host` or `host:port` values without allocating an `Authority`.
-fn parse_simple_host_port(s: &str, cfg_port: u16) -> Option<ParsedHost<'_>> {
-    let bytes = s.as_bytes();
-    let mut colon = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b.is_ascii_alphanumeric() || b == b'.' || b == b'-' {
-            continue;
-        }
-        if b == b':' {
-            colon = Some(i);
-            break;
-        }
-        return None;
-    }
-    let Some(colon) = colon else {
-        return (!s.is_empty()).then_some(ParsedHost {
-            host: Cow::Borrowed(s),
-            port: i64::from(cfg_port),
-        });
-    };
-    if colon == 0 {
-        return None;
-    }
-    let port_bytes = &bytes[colon + 1..];
-    if port_bytes.is_empty() {
-        return None;
-    }
-    let mut port: u32 = 0;
-    for &b in port_bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        port = port * 10 + u32::from(b - b'0');
-        if port > u32::from(u16::MAX) {
-            return None;
-        }
-    }
-    Some(ParsedHost {
-        host: Cow::Borrowed(&s[..colon]),
-        port: i64::from(port),
-    })
-}
-
-fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<ParsedHost<'_>> {
+fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<Endpoint> {
     let s = h.to_str().ok()?.trim();
     if s.is_empty() {
         return None;
-    }
-    if let Some(parsed) = parse_simple_host_port(s, cfg_port) {
-        return Some(parsed);
     }
     let auth = Authority::from_str(s).ok()?;
     let host = auth.host().trim_start_matches('[').trim_end_matches(']');
@@ -336,10 +269,7 @@ fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<ParsedHost<'_>> {
         return None;
     }
     let port = auth.port_u16().unwrap_or(cfg_port);
-    Some(ParsedHost {
-        host: Cow::Owned(host.to_owned()),
-        port: i64::from(port),
-    })
+    Some(Endpoint::from_host_port(host, port))
 }
 
 #[cfg(test)]
@@ -569,7 +499,7 @@ mod tests {
                 headers.append(header::HOST, h.parse().unwrap());
             }
             let uri_auth = case.uri_auth.map(|s| Authority::from_str(s).unwrap());
-            let info = ServerInfo::new("configured.local", 8000);
+            let info = ServerInfo::new("configured.local", 8000, SamplerHint::AlwaysRecord);
             let server = ConnCache::default().server_endpoint(&headers, uri_auth.as_ref(), &info);
             assert_eq!(server.addr.as_str(), case.want_addr, "{}", case.name);
             assert_eq!(server.port, case.want_port, "{}", case.name);
@@ -578,7 +508,7 @@ mod tests {
 
     #[test]
     fn conn_cache_caches_host_and_client_attributes() {
-        let info = ServerInfo::new("configured.local", 8000);
+        let info = ServerInfo::new("configured.local", 8000, SamplerHint::AlwaysRecord);
         let cache = ConnCache::default();
 
         struct Step {
@@ -667,7 +597,7 @@ mod tests {
 
     #[test]
     fn start_request_prebuilt_and_lazy_paths_export_identical_attributes() {
-        use std::sync::Mutex;
+        use std::sync::{Arc, Mutex};
 
         use rapira_otel::opentelemetry::InstrumentationScope;
         use rapira_otel::opentelemetry::trace::TracerProvider as _;
@@ -701,6 +631,13 @@ mod tests {
         let tracer_off =
             provider_off.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
 
+        let provider_parent = SdkTracerProvider::builder()
+            .with_sampler(Sampler::ParentBased(Box::new(Sampler::AlwaysOn)))
+            .with_simple_exporter(LocalExporter(Arc::clone(&exported)))
+            .build();
+        let tracer_parent =
+            provider_parent.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
+
         let remote = PeerAddr::Inet(([127, 0, 0, 1], 40000).into());
 
         struct Case {
@@ -725,11 +662,12 @@ mod tests {
         ];
 
         for case in cases {
-            let info = ServerInfo::new("configured.local", 8000);
+            let lazy_info = ServerInfo::new("configured.local", 8000, SamplerHint::NeverRecord);
+            let prebuilt_info =
+                ServerInfo::new("configured.local", 8000, SamplerHint::AlwaysRecord);
             let cache = ConnCache::default();
-            assert!(!info.likely_recording.get(), "{}", case.name);
 
-            for _ in 0..2 {
+            for info in [&lazy_info, &prebuilt_info] {
                 let (mut parts, ()) = http::Request::builder()
                     .method("GET")
                     .uri(case.uri)
@@ -738,9 +676,8 @@ mod tests {
                     .body(())
                     .unwrap()
                     .into_parts();
-                let mut span = start_request(&tracer_on, &mut parts, &remote, &cache, &info)
+                let mut span = start_request(&tracer_on, &mut parts, &remote, &cache, info)
                     .expect("AlwaysOn span must record");
-                assert!(info.likely_recording.get(), "{}", case.name);
                 span.record_status(StatusCode::OK);
                 span.finish();
             }
@@ -769,21 +706,45 @@ mod tests {
             assert_eq!(pair[1].attributes, want, "{} (prebuilt)", case.name);
         }
 
-        let info = ServerInfo::new("configured.local", 8000);
+        let parent_info = ServerInfo::new(
+            "configured.local",
+            8000,
+            SamplerHint::ParentBased { root_likely: true },
+        );
         let cache = ConnCache::default();
-        let (mut warm_parts, ()) = http::Request::builder()
-            .method("GET")
-            .uri("/")
-            .header(header::HOST, "api.example.com:8443")
-            .body(())
-            .unwrap()
-            .into_parts();
-        start_request(&tracer_on, &mut warm_parts, &remote, &cache, &info)
-            .unwrap()
-            .finish();
-        assert!(info.likely_recording.get());
-        let count_before_off = exported.lock().unwrap().len();
+        let count_before_parent = exported.lock().unwrap().len();
+        for (tp, want_recorded) in [
+            (
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+                false,
+            ),
+            (
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                true,
+            ),
+            (
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+                false,
+            ),
+        ] {
+            let (mut parts, ()) = http::Request::builder()
+                .method("GET")
+                .uri("/")
+                .header(header::HOST, "api.example.com:8443")
+                .header("traceparent", tp)
+                .body(())
+                .unwrap()
+                .into_parts();
+            let span = start_request(&tracer_parent, &mut parts, &remote, &cache, &parent_info);
+            assert_eq!(span.is_some(), want_recorded, "traceparent={tp}");
+            if let Some(span) = span {
+                span.finish();
+            }
+        }
+        assert_eq!(exported.lock().unwrap().len(), count_before_parent + 1);
 
+        let off_info = ServerInfo::new("configured.local", 8000, SamplerHint::NeverRecord);
+        let count_before_off = exported.lock().unwrap().len();
         let (mut off_parts, ()) = http::Request::builder()
             .method("GET")
             .uri("/")
@@ -791,11 +752,11 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        assert!(start_request(&tracer_off, &mut off_parts, &remote, &cache, &info).is_none());
-        assert!(!info.likely_recording.get());
+        assert!(start_request(&tracer_off, &mut off_parts, &remote, &cache, &off_info).is_none());
         assert_eq!(exported.lock().unwrap().len(), count_before_off);
 
         let _ = provider_on.shutdown();
         let _ = provider_off.shutdown();
+        let _ = provider_parent.shutdown();
     }
 }

@@ -555,7 +555,8 @@ fn test_http_span(tracer: &SdkTracer) -> crate::otel::HttpSpan {
         .unwrap()
         .into_parts();
     let conn_cache = crate::otel::ConnCache::default();
-    let info = crate::otel::ServerInfo::new("localhost", 8000);
+    let info =
+        crate::otel::ServerInfo::new("localhost", 8000, rapira_otel::SamplerHint::AlwaysRecord);
     crate::otel::start_request(
         tracer,
         &mut parts,

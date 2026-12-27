@@ -292,7 +292,7 @@ impl Server {
             write_timeout: settings.write_timeout,
             superglobals: settings.pool.mode != Mode::Dispatcher,
             keepalive_timeout: settings.keepalive_timeout,
-            middleware,
+            middleware: rapira_http_middleware::MiddlewareChain::new(middleware),
             uploads,
             sendfile_root: settings.sendfile_root,
         };

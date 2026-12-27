@@ -157,13 +157,21 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_trailers(
     })
 }
 
-pub(super) fn write_head_core(st: &mut ExchangeState, status: u16, split: SplitHead) -> Verb {
+fn write_interim_head_core(st: &mut ExchangeState) -> Verb {
     if st.cancelled() {
         discard_unit(st);
         return Verb::Discarded;
     }
     if !matches!(st.phase, Phase::Open) {
         return Verb::HeadWritten;
+    }
+    Verb::Ok
+}
+
+pub(super) fn write_head_core(st: &mut ExchangeState, status: u16, split: SplitHead) -> Verb {
+    let check = write_interim_head_core(st);
+    if check != Verb::Ok {
+        return check;
     }
     // The contract calls an interim head advisory. HTTP/1.1 from PHP carries no interim head, so the plugin drops it here.
     if status != 101 && (100..200).contains(&status) {
@@ -206,6 +214,14 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_head(
             );
             return false;
         }
+        let status = status as u16;
+        if status != 101 && (100..200).contains(&status) {
+            if let Err(msg) = visit_head_table(headers, |_, _| {}) {
+                zend::throw_value_error(msg);
+                return false;
+            }
+            return throw_verb(write_interim_head_core(st));
+        }
         let split = match walk_response_head(headers) {
             Ok(split) => split,
             Err(msg) => {
@@ -213,7 +229,7 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_head(
                 return false;
             }
         };
-        throw_verb(write_head_core(st, status as u16, split))
+        throw_verb(write_head_core(st, status, split))
     })
 }
 

@@ -276,3 +276,56 @@ fn the_target_forms_map_to_uri_and_target() {
         assert_eq!(built.target.as_deref(), case.want_target, "{}", case.name);
     }
 }
+
+#[test]
+fn raw_body_buf_coalesces_small_frames_and_preserves_order() {
+    struct Case {
+        name: &'static str,
+        frames: Vec<Vec<u8>>,
+    }
+    let cases = [
+        Case {
+            name: "empty body",
+            frames: vec![],
+        },
+        Case {
+            name: "single small frame stays inline",
+            frames: vec![b"hello".to_vec()],
+        },
+        Case {
+            name: "small frames below threshold coalesce",
+            frames: vec![b"abc".to_vec(), b"def".to_vec(), b"ghi".to_vec()],
+        },
+        Case {
+            name: "small frames crossing threshold flush and continue",
+            frames: vec![
+                vec![b'a'; COALESCE_MAX - 2],
+                b"bcde".to_vec(),
+                b"tail".to_vec(),
+            ],
+        },
+        Case {
+            name: "mixed large and small frames preserve exact byte order",
+            frames: vec![
+                vec![b'1'; COALESCE_MAX + 1],
+                b"mid".to_vec(),
+                vec![b'2'; COALESCE_MAX],
+                b"end".to_vec(),
+            ],
+        },
+    ];
+    for case in cases {
+        let want: Vec<u8> = case.frames.iter().flatten().copied().collect();
+        let mut buf = RawBodyBuf::default();
+        for frame in case.frames {
+            buf.push(Bytes::from(frame));
+        }
+        let chunks = buf.into_chunks();
+        assert_eq!(chunks.len(), want.len(), "{}", case.name);
+        let mut got = Vec::with_capacity(want.len());
+        for slice in chunks.parts() {
+            got.extend_from_slice(slice);
+        }
+        assert_eq!(got, want, "{}", case.name);
+    }
+}
