@@ -111,6 +111,15 @@ static int rapira_vfs_lookup_rust(const char *path, size_t len, const char *cwd,
     return rc;
 }
 
+static bool rapira_vfs_lexical_under_mount(const char *path) {
+    char expanded[MAXPATHLEN];
+    if (expand_filepath_with_mode(path, expanded, NULL, 0, CWD_FILEPATH) ==
+        NULL) {
+        return false;
+    }
+    return strncmp(expanded, "/app", 4) == 0 &&
+           (expanded[4] == '\0' || expanded[4] == '/');
+}
 // Resolves host ".." prefixes with VCWD_REALPATH before calling pure-Rust VFS.
 // Paths without ".." pay zero host syscalls and one Rust lookup.
 int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
@@ -146,7 +155,6 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
     }
 
     bool exited_mount = false;
-    bool using_host_cwd = false;
 
     // Relative path with host cwd: join host cwd first so host ".." resolves
     // via VCWD_REALPATH.
@@ -166,7 +174,6 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
         memcpy(host_buf + base, cur, cur_len + 1);
         cur = host_buf;
         cur_len = base + cur_len;
-        using_host_cwd = true;
     }
 
     size_t cwd_len = 0;
@@ -192,6 +199,9 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
                                       prefix, sizeof(prefix), &prefix_len) ||
                     !VCWD_REALPATH(prefix, resolved)) {
                     rapira_vfs_clear_lookup(out);
+                    if (rapira_vfs_lexical_under_mount(trimmed)) {
+                        return RAPIRA_VFS_NOT_FOUND;
+                    }
                     if (out_host != NULL && exited_mount) {
                         *out_host = cur;
                     }
@@ -211,6 +221,9 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
                     size_t rlen = strlen(resolved);
                     if (host_buf == NULL || rlen + rest_len >= MAXPATHLEN) {
                         rapira_vfs_clear_lookup(out);
+                        if (rapira_vfs_lexical_under_mount(trimmed)) {
+                            return RAPIRA_VFS_NOT_FOUND;
+                        }
                         if (out_host != NULL && exited_mount) {
                             *out_host = cur;
                         }
@@ -249,14 +262,11 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
         }
         cur = cur + out->host_exit_offset;
         cur_len = strlen(cur);
-        // After leaving /app, relative paths no longer apply; host_buf might
-        // hold cur, so only overwrite host_buf if needed in the next step.
-        (void)using_host_cwd;
     }
 
     rapira_vfs_clear_lookup(out);
-    if (out_host != NULL && exited_mount) {
-        *out_host = cur;
+    if (exited_mount || rapira_vfs_lexical_under_mount(cur)) {
+        return RAPIRA_VFS_LOOP;
     }
     return RAPIRA_VFS_OUTSIDE;
 }
@@ -474,12 +484,27 @@ static inline bool rapira_vfs_needs_relative_resolve(const zend_string *path) {
 
 static zend_op_array *
 rapira_vfs_opcache_compile_file(zend_file_handle *file_handle, int type) {
-    if (file_handle == NULL || file_handle->type != ZEND_HANDLE_FILENAME ||
-        !rapira_vfs_needs_relative_resolve(file_handle->filename) ||
+    if (file_handle == NULL ||
+        !rapira_vfs_needs_relative_resolve(file_handle->filename)) {
+        return rapira_opcache_orig_compile_file(file_handle, type);
+    }
+    if (file_handle->opened_path != NULL) {
+        zend_string *resolved = zend_string_copy(file_handle->opened_path);
+        zend_string_release(file_handle->filename);
+        file_handle->filename = resolved;
+        return rapira_opcache_orig_compile_file(file_handle, type);
+    }
+    if (file_handle->type != ZEND_HANDLE_FILENAME ||
         zend_str_has_nul_byte(file_handle->filename)) {
         return rapira_opcache_orig_compile_file(file_handle, type);
     }
     zend_string *resolved = rapira_vfs_resolve_path(file_handle->filename);
+    if (EG(exception)) {
+        if (resolved != NULL) {
+            zend_string_release(resolved);
+        }
+        return NULL;
+    }
     if (resolved == NULL) {
         // When include_path omits ".", PHP falls back to opening relative to
         // cwd. Resolve virtual cwd here so OPcache keys by canonical path.
@@ -510,7 +535,10 @@ static zend_string *rapira_vfs_opcache_resolve_path(zend_string *filename) {
         return rapira_opcache_orig_resolve_path(filename);
     }
     zend_string *resolved = rapira_vfs_resolve_path(filename);
-    if (resolved == NULL) {
+    if (resolved == NULL || EG(exception)) {
+        if (resolved != NULL) {
+            zend_string_release(resolved);
+        }
         return NULL;
     }
     zend_string *ret = rapira_opcache_orig_resolve_path(resolved);

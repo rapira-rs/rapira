@@ -1106,6 +1106,13 @@ fn packed_binary_blocks_non_utf8_app_escape_and_keeps_symlink_file_url_literal()
         r#"<?php
 declare(strict_types=1);
 
+final class ThrowingIncludeWrapper {
+    public $context;
+    public function url_stat(string $path, int $flags): array|false {
+        throw new \RuntimeException('wrapper-boom');
+    }
+}
+
 $hostTmp = getenv('RAPIRA_TEST_HOST_DIR');
 $d = \Rapira\get_dispatcher();
 try {
@@ -1328,6 +1335,8 @@ fn packed_binary_opcache_fast_path_host_parent_resolution_and_dir_metadata() {
     fs::write(app.join("v2/cfg.php"), "<?php return 'v2';\n").unwrap();
     fs::write(app.join("v1/once.php"), "<?php return 'once-v1';\n").unwrap();
     fs::write(app.join("v2/once.php"), "<?php return 'once-v2';\n").unwrap();
+    fs::write(app.join("v1/fresh.php"), "<?php return 'fresh-v1';\n").unwrap();
+    fs::write(app.join("v2/fresh.php"), "<?php return 'fresh-v2';\n").unwrap();
     fs::write(app.join("public/inc.php"), "<?php return 'abs-inc';\n").unwrap();
     std::os::unix::fs::symlink("../v1/cfg.php", app.join("public/escape-link.php")).unwrap();
 
@@ -1349,6 +1358,13 @@ final class ProbeFileWrapper {
     public function url_stat(string $path, int $flags): array|false {
         self::$opens++;
         return false;
+    }
+}
+
+final class ThrowingIncludeWrapper {
+    public $context;
+    public function url_stat(string $path, int $flags): array|false {
+        throw new \RuntimeException('wrapper-boom');
     }
 }
 
@@ -1374,6 +1390,35 @@ try {
         $relV1Again = include 'cfg.php';
         chdir('/app');
 
+        // 1b. include_once across virtual chdir() when include_path omits '.' must not collide in OPcache.
+        $savedInc = get_include_path();
+        set_include_path('/app/public');
+        chdir('/app/v1');
+        $freshV1 = include_once 'fresh.php';
+        $freshV1Again = include_once 'fresh.php';
+        chdir('/app/v2');
+        $freshV2 = include_once 'fresh.php';
+        $freshV2Again = include_once 'fresh.php';
+        chdir('/app');
+
+        // 1c. A throwing stream wrapper in include_path must abort include before calling OPcache.
+        stream_wrapper_register('rapirathrow', ThrowingIncludeWrapper::class);
+        set_include_path('rapirathrow://dir');
+        chdir('/app/v1');
+        $hitsBeforeThrow = opcache_get_status(false)['opcache_statistics']['hits'] ?? -1;
+        $wrapperThrow = 'no-exception';
+        try {
+            $wrapperThrow = 'returned:' . (string) (include 'cfg.php');
+        } catch (\RuntimeException $e) {
+            $wrapperThrow = 'caught:' . $e->getMessage();
+        } finally {
+            set_include_path($savedInc);
+            stream_wrapper_unregister('rapirathrow');
+            chdir('/app');
+        }
+        $hitsAfterThrow = opcache_get_status(false)['opcache_statistics']['hits'] ?? -1;
+        $wrapperThrowHitDelta = $hitsAfterThrow - $hitsBeforeThrow;
+
         ProbeFileWrapper::$opens = 0;
         stream_wrapper_unregister('file');
         stream_wrapper_register('file', ProbeFileWrapper::class);
@@ -1385,9 +1430,16 @@ try {
         }
         $absFastPathOpens = ProbeFileWrapper::$opens;
 
-        // 2. Host missing-parent and symlink-parent traversal into /app must match POSIX and glob().
+        // 2. Host missing-parent and symlink-parent traversal into /app must match POSIX and glob(),
+        // and write/mutate calls landing lexically under /app must fail with EROFS, never reach host /app.
         $missing = '/rapira-no-such-dir-' . getmypid() . '/../app/worker.php';
         $missingFromApp = '/app/../rapira-no-such-dir-' . getmypid() . '/../app/worker.php';
+        $roErr = static function (callable $fn): string {
+            error_clear_last();
+            $ok = $fn();
+            $msg = (string) (error_get_last()['message'] ?? '');
+            return $ok === false ? $msg : 'UNEXPECTED_OK';
+        };
         $missingChecks = [
             'file_exists' => file_exists($missing),
             'realpath' => realpath($missing),
@@ -1396,6 +1448,10 @@ try {
             'glob' => glob($missing),
             'from_app_exists' => file_exists($missingFromApp),
             'from_app_realpath' => realpath($missingFromApp),
+            'fopen_write_err' => $roErr(static fn (): bool => @fopen('/rapira-no-such-dir-' . getmypid() . '/../app/pwn.txt', 'wb') !== false),
+            'from_app_write_err' => $roErr(static fn (): bool => @fopen('/app/../rapira-no-such-dir-' . getmypid() . '/../app/pwn.txt', 'wb') !== false),
+            'mkdir_err' => $roErr(static fn (): bool => @mkdir('/rapira-no-such-dir-' . getmypid() . '/../app/newdir')),
+            'unlink_err' => $roErr(static fn (): bool => @unlink($missing)),
         ];
 
         $validHostParent = [
@@ -1450,6 +1506,12 @@ try {
             'rel_v1_again' => $relV1Again,
             'rel_once_v1' => $relOnceV1,
             'rel_once_v2' => $relOnceV2,
+            'fresh_v1' => $freshV1,
+            'fresh_v1_again' => $freshV1Again,
+            'fresh_v2' => $freshV2,
+            'fresh_v2_again' => $freshV2Again,
+            'wrapper_throw' => $wrapperThrow,
+            'wrapper_throw_hit_delta' => $wrapperThrowHitDelta,
             'missing' => $missingChecks,
             'valid_host_parent' => $validHostParent,
             'symlink_parent' => $symlinkParentChecks,
@@ -1541,6 +1603,15 @@ try {
     assert_eq!(v["rel_v1_again"], "v1", "{v}");
     assert_eq!(v["rel_once_v1"], "once-v1", "{v}");
     assert_eq!(v["rel_once_v2"], "once-v2", "{v}");
+    assert_eq!(v["fresh_v1"], "fresh-v1", "{v}");
+    assert_eq!(v["fresh_v1_again"], true, "{v}");
+    assert_eq!(v["fresh_v2"], "fresh-v2", "{v}");
+    assert_eq!(v["fresh_v2_again"], true, "{v}");
+    assert_eq!(v["wrapper_throw"], "caught:wrapper-boom", "{v}");
+    assert_eq!(
+        v["wrapper_throw_hit_delta"], 0,
+        "throwing wrapper in include_path must not invoke OPcache: {v}"
+    );
 
     assert_eq!(v["missing"]["file_exists"], false, "{v}");
     assert_eq!(v["missing"]["realpath"], false, "{v}");
@@ -1549,6 +1620,20 @@ try {
     assert_eq!(v["missing"]["glob"], serde_json::json!([]), "{v}");
     assert_eq!(v["missing"]["from_app_exists"], false, "{v}");
     assert_eq!(v["missing"]["from_app_realpath"], false, "{v}");
+    for key in [
+        "fopen_write_err",
+        "from_app_write_err",
+        "mkdir_err",
+        "unlink_err",
+    ] {
+        assert!(
+            v["missing"][key]
+                .as_str()
+                .unwrap_or("")
+                .contains("Read-only file system"),
+            "missing host parent {key} must fail with Read-only file system, got {v}"
+        );
+    }
 
     assert_eq!(v["valid_host_parent"]["exists"], true, "{v}");
     assert_eq!(v["valid_host_parent"]["realpath"], "/app/worker.php", "{v}");
