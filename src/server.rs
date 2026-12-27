@@ -390,21 +390,15 @@ pub(crate) fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<
         engine.set_otel_sink(otel.sink());
     }
     engine.init_runtime_context(rt.handle().clone(), stop.subscribe());
-
-    let kv = match settings
-        .kv
-        .map(|cfg| rapira_kv::KvHost::start(cfg, rt.handle(), stop.subscribe()))
-        .transpose()
-        .context("starting KV plugin")
+    if let Some(cfg) = settings.kv
+        && let Err(err) = rapira_kv::KvHost::start(cfg, rt.handle(), stop.subscribe())
+            .context("starting KV plugin")
     {
-        Ok(kv) => kv,
-        Err(err) => {
-            stop.send_replace(true);
-            drop(engine);
-            shutdown_runtime(rt, None, otel, Instant::now() + stop_timeout);
-            return Err(err);
-        }
-    };
+        stop.send_replace(true);
+        drop(engine);
+        shutdown_runtime(rt, otel, Instant::now() + stop_timeout);
+        return Err(err);
+    }
 
     let grace = settings.server.drain_grace();
     let services = match start_pools(&mut engine, plugins, rt.handle()) {
@@ -413,7 +407,7 @@ pub(crate) fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<
             stop.send_replace(true);
             engine.begin_drain();
             drop(engine);
-            shutdown_runtime(rt, kv, otel, Instant::now() + stop_timeout);
+            shutdown_runtime(rt, otel, Instant::now() + stop_timeout);
             return Err(err);
         }
     };
@@ -442,7 +436,7 @@ pub(crate) fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<
             engine.begin_drain();
             drop(services);
             drop(engine);
-            shutdown_runtime(rt, kv, otel, Instant::now() + stop_timeout);
+            shutdown_runtime(rt, otel, Instant::now() + stop_timeout);
             return Err(err);
         }
     };
@@ -461,7 +455,7 @@ pub(crate) fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<
         thread.join().expect("observability caught its panic");
     }
     drop(engine);
-    shutdown_runtime(rt, kv, otel, exit.deadline);
+    shutdown_runtime(rt, otel, exit.deadline);
     ensure!(!exit.failed, "a server listener stopped");
     Ok(())
 }
@@ -567,7 +561,6 @@ fn run_supervisor(
 
 fn shutdown_runtime(
     rt: tokio::runtime::Runtime,
-    kv: Option<&'static rapira_kv::KvHost>,
     otel: Option<Arc<rapira_otel::Otel>>,
     deadline: Instant,
 ) {
@@ -581,9 +574,6 @@ fn shutdown_runtime(
                 "stop deadline reached with unfinished background futures"
             );
         }
-    }
-    if let Some(kv) = kv {
-        rt.block_on(kv.shutdown(deadline.saturating_duration_since(Instant::now())));
     }
     if let Some(otel) = otel {
         otel.shutdown(deadline.saturating_duration_since(Instant::now()));

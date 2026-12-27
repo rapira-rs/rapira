@@ -67,6 +67,15 @@ pub fn capped_timeout(table: &str, key: &str, secs: u64) -> anyhow::Result<Durat
     Ok(Duration::from_secs(secs))
 }
 
+/// A `_ms` key that must not exceed `MAX_TIMEOUT_SECS * 1_000`.
+pub fn capped_timeout_ms(table: &str, key: &str, ms: u64) -> anyhow::Result<Duration> {
+    const MAX_TIMEOUT_MS: u64 = MAX_TIMEOUT_SECS * 1_000;
+    if ms > MAX_TIMEOUT_MS {
+        bail!("{table}.{key} {ms} is too large (max {MAX_TIMEOUT_MS})");
+    }
+    Ok(Duration::from_millis(ms))
+}
+
 /// One built-in pipeline stage (HTTP middleware or gRPC interceptor) validated against its config list.
 pub struct Stage {
     pub name: &'static str,

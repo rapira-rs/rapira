@@ -101,6 +101,11 @@ fn memory_kv_contract_and_shared_state_in_dispatcher_mode() -> anyhow::Result<()
     assert_eq!(json["empty_get_many"], serde_json::json!([]));
     assert_eq!(json["empty_set_many"], Value::Null);
     assert_eq!(json["empty_del_many"], Value::Null);
+    assert_eq!(
+        json["assoc_get_many"],
+        serde_json::json!({"first": "1", "second": "2"})
+    );
+    assert_eq!(json["assoc_del_gone"], true);
     assert_eq!(json["after_del"], serde_json::json!([false, false, true]));
     assert_eq!(json["set_ttl_missing"], false);
     assert_eq!(json["set_ttl_clear"], true);
@@ -1393,6 +1398,154 @@ fn shutdown_future_drain_warns_on_deadline_and_exits_on_second_sigterm() -> anyh
     let status = second_term.wait_exit(Duration::from_secs(5));
     assert_exit_code(status, 130, &second_term);
 
+    Ok(())
+}
+
+/// Verifies `rediss://.../#insecure` constructs an insecure rustls client and starts a TLS handshake rather than failing on a missing feature flag.
+#[test]
+fn redis_insecure_tls_url_does_not_fail_missing_feature() {
+    let saw_client_hello = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_client_hello);
+    let server = MockTcpServer::start("bind plain tcp for insecure tls", move |mut stream, _stop| {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        let mut head = [0u8; 1];
+        if std::io::Read::read_exact(&mut stream, &mut head).is_ok() && head[0] == 0x16 {
+            saw_flag.store(true, Ordering::Release);
+        }
+        drop(stream);
+    });
+    let exited = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nurl = \"rediss://{}/#insecure\"\nconnect_timeout_ms = 500\ntimeout_ms = 2000\n",
+            server.addr
+        ))
+        .boot_failure();
+    assert!(!exited.status.success(), "expected TLS handshake failure");
+    assert!(
+        saw_client_hello.load(Ordering::Acquire),
+        "expected rediss://.../#insecure to send a TLS ClientHello; log:\n{}",
+        exited.log
+    );
+}
+
+/// Verifies Sentinel lookup honors `connect_timeout_ms` above 500ms instead of hitting redis-rs's hardcoded 500ms response timeout.
+#[test]
+fn sentinel_honors_connect_timeout_above_500ms() -> anyhow::Result<()> {
+    let primary = MockPrimaryServer::start("from-slow-sentinel");
+    let primary_addr = primary.addr();
+    let sentinel = MockTcpServer::start("bind slow mock sentinel", move |stream, stop| {
+        serve_resp_conn(stream, stop, |cmd, _| match cmd {
+            "ROLE" => Some(b"*2\r\n$8\r\nsentinel\r\n*1\r\n$8\r\nmymaster\r\n".to_vec()),
+            "SENTINEL" => {
+                thread::sleep(Duration::from_millis(650));
+                let port = primary_addr.port().to_string();
+                Some(
+                    format!(
+                        "*1\r\n*8\r\n$4\r\nname\r\n$8\r\nmymaster\r\n\
+                         $2\r\nip\r\n$9\r\n127.0.0.1\r\n\
+                         $4\r\nport\r\n${}\r\n{port}\r\n\
+                         $5\r\nflags\r\n$6\r\nmaster\r\n",
+                        port.len()
+                    )
+                    .into_bytes(),
+                )
+            }
+            "PING" => Some(b"+PONG\r\n".to_vec()),
+            "CLIENT" => Some(b"+OK\r\n".to_vec()),
+            _ => Some(b"+OK\r\n".to_vec()),
+        });
+    });
+
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nsentinel = [\"redis://{}\"]\nservice_name = \"mymaster\"\nconnect_timeout_ms = 2000\ntimeout_ms = 2000\n",
+            sentinel.addr
+        ))
+        .spawn();
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/sentinel-get"))?);
+    assert_eq!(status, 200, "body: {body:?}");
+    assert_eq!(body, "from-slow-sentinel");
+    srv.stop();
+    Ok(())
+}
+
+/// Verifies Cluster `clear()` with an empty prefix queries one primary for `CLUSTER SLOTS` and sends `FLUSHDB ASYNC` without `SCAN`.
+#[test]
+fn cluster_unprefixed_clear_uses_flushdb_and_single_slots_query() -> anyhow::Result<()> {
+    let slots = Arc::new(std::sync::Mutex::new(String::new()));
+    let slots_queries = Arc::new(AtomicUsize::new(0));
+    let flushdb_calls = Arc::new(AtomicUsize::new(0));
+    let scan_calls = Arc::new(AtomicUsize::new(0));
+
+    let start_shard = || {
+        let slots = Arc::clone(&slots);
+        let slots_queries = Arc::clone(&slots_queries);
+        let flushdb_calls = Arc::clone(&flushdb_calls);
+        let scan_calls = Arc::clone(&scan_calls);
+        MockTcpServer::start("bind clear shard", move |stream, stop| {
+            serve_resp_conn(stream, stop, |cmd, _| match cmd {
+                "CLUSTER" => {
+                    slots_queries.fetch_add(1, Ordering::AcqRel);
+                    let reply = slots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    Some(reply.into_bytes())
+                }
+                "FLUSHDB" => {
+                    flushdb_calls.fetch_add(1, Ordering::AcqRel);
+                    Some(b"+OK\r\n".to_vec())
+                }
+                "SCAN" => {
+                    scan_calls.fetch_add(1, Ordering::AcqRel);
+                    Some(b"*2\r\n$1\r\n0\r\n*0\r\n".to_vec())
+                }
+                "PING" => Some(b"+PONG\r\n".to_vec()),
+                "READONLY" | "CLIENT" | "AUTH" => Some(b"+OK\r\n".to_vec()),
+                _ => Some(b"+OK\r\n".to_vec()),
+            });
+        })
+    };
+
+    let shard_a = start_shard();
+    let shard_b = start_shard();
+    *slots.lock().unwrap() = format!(
+        "*2\r\n\
+         *3\r\n:0\r\n:8191\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n\
+         *3\r\n:8192\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n",
+        shard_a.addr.port(),
+        shard_b.addr.port()
+    );
+
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\ncluster = [\"redis://{}\", \"redis://{}\"]\nconnect_timeout_ms = 1000\ntimeout_ms = 2000\n",
+            shard_a.addr, shard_b.addr
+        ))
+        .spawn();
+
+    // Reset counters after startup topology discovery.
+    slots_queries.store(0, Ordering::Release);
+    flushdb_calls.store(0, Ordering::Release);
+    scan_calls.store(0, Ordering::Release);
+
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/cluster-clear"))?);
+    assert_eq!(status, 200, "body: {body:?}");
+    assert_eq!(body, "cleared");
+    assert_eq!(
+        slots_queries.load(Ordering::Acquire),
+        1,
+        "expected CLUSTER SLOTS to query one primary"
+    );
+    assert_eq!(
+        flushdb_calls.load(Ordering::Acquire),
+        2,
+        "expected FLUSHDB ASYNC on both primaries"
+    );
+    assert_eq!(
+        scan_calls.load(Ordering::Acquire),
+        0,
+        "expected no SCAN during unprefixed cluster clear"
+    );
+
+    srv.stop();
     Ok(())
 }
 

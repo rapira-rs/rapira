@@ -5,14 +5,13 @@ use std::num::NonZero;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use rapira_config::capped_timeout_ms;
 use rapira_kv_driver::StorageLimits;
-use redis::cluster::ClusterClientBuilder;
 use redis::{ConnectionAddr, ConnectionInfo, IntoConnectionInfo, ProtocolVersion, TlsMode};
 use serde::Deserialize;
 
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 2_000;
-const MAX_TIMEOUT_MS: u64 = 86_400_000;
 const DEFAULT_KEY_LIMIT_BYTES: usize = 512 * 1024;
 const REDIS_VALUE_LIMIT_MB: usize = 512;
 const MIB: usize = 1024 * 1024;
@@ -20,24 +19,24 @@ const MIB: usize = 1024 * 1024;
 /// Driver-specific keys of a `[kv.<name>]` table with `driver = "redis"`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Section {
-    pub url: Option<String>,
-    pub cluster: Option<Vec<String>>,
-    pub sentinel: Option<Vec<String>>,
-    pub service_name: Option<String>,
-    pub username: Option<String>,
-    pub password: Option<String>,
-    pub db: Option<i64>,
-    pub prefix: Option<String>,
-    pub timeout_ms: Option<NonZero<u64>>,
-    pub connect_timeout_ms: Option<NonZero<u64>>,
-    pub resp3: Option<bool>,
-    pub key_limit_bytes: Option<NonZero<usize>>,
-    pub value_limit_mb: Option<NonZero<usize>>,
+pub(crate) struct Section {
+    pub(crate) url: Option<String>,
+    pub(crate) cluster: Option<Vec<String>>,
+    pub(crate) sentinel: Option<Vec<String>>,
+    pub(crate) service_name: Option<String>,
+    pub(crate) username: Option<String>,
+    pub(crate) password: Option<String>,
+    pub(crate) db: Option<i64>,
+    pub(crate) prefix: Option<String>,
+    pub(crate) timeout_ms: Option<NonZero<u64>>,
+    pub(crate) connect_timeout_ms: Option<NonZero<u64>>,
+    pub(crate) resp3: Option<bool>,
+    pub(crate) key_limit_bytes: Option<NonZero<usize>>,
+    pub(crate) value_limit_mb: Option<NonZero<usize>>,
 }
 
 #[derive(Clone)]
-pub enum Topology {
+pub(crate) enum Topology {
     Standalone(ConnectionInfo),
     Cluster {
         nodes: Vec<ConnectionInfo>,
@@ -98,21 +97,16 @@ impl fmt::Debug for Topology {
 }
 
 #[derive(Debug, Clone)]
-pub struct Settings {
-    pub topology: Topology,
-    pub prefix: Vec<u8>,
-    pub timeout: Duration,
-    pub connect_timeout: Duration,
-    pub limits: StorageLimits,
+pub(crate) struct Settings {
+    pub(crate) topology: Topology,
+    pub(crate) prefix: Vec<u8>,
+    pub(crate) timeout: Duration,
+    pub(crate) connect_timeout: Duration,
+    pub(crate) limits: StorageLimits,
 }
 
 fn parse_ms(table: &str, key: &str, value: Option<NonZero<u64>>, default: u64) -> Result<Duration> {
-    let ms = value.map_or(default, NonZero::get);
-    ensure!(
-        ms <= MAX_TIMEOUT_MS,
-        "{table}.{key} {ms} is too large (max {MAX_TIMEOUT_MS})"
-    );
-    Ok(Duration::from_millis(ms))
+    capped_timeout_ms(table, key, value.map_or(default, NonZero::get))
 }
 
 fn parse_url(table: &str, key: &str, raw: &str) -> Result<ConnectionInfo> {
@@ -144,23 +138,52 @@ fn sentinel_tls_mode(table: &str, sentinels: &[ConnectionInfo]) -> Result<Option
     Ok(first)
 }
 
-pub(crate) fn apply_cluster_auth_and_protocol(
-    mut builder: ClusterClientBuilder,
-    username: Option<&str>,
-    password: Option<&str>,
-    resp3: Option<bool>,
-) -> ClusterClientBuilder {
-    if let Some(u) = username {
-        builder = builder.username(u);
+fn validate_cluster_nodes(
+    table: &str,
+    nodes: &[ConnectionInfo],
+    username_override: Option<&str>,
+    password_override: Option<&str>,
+    resp3_override: Option<bool>,
+) -> Result<i64> {
+    let first = &nodes[0];
+    let first_tls = addr_tls_mode(first.addr());
+    let first_settings = first.redis_settings();
+    let database_id = first_settings.db();
+
+    for node in nodes {
+        if matches!(node.addr(), ConnectionAddr::Unix(_)) {
+            bail!("invalid {table}.cluster: cannot use unix socket");
+        }
+        ensure!(
+            addr_tls_mode(node.addr()) == first_tls,
+            "invalid {table}.cluster: Cannot use different TLS modes among initial nodes"
+        );
+        let settings = node.redis_settings();
+        if resp3_override.is_none() {
+            ensure!(
+                settings.protocol() == first_settings.protocol(),
+                "invalid {table}.cluster: Cannot use different protocol among initial nodes"
+            );
+        }
+        if username_override.is_none() {
+            ensure!(
+                settings.username() == first_settings.username(),
+                "invalid {table}.cluster: Cannot use different username among initial nodes"
+            );
+        }
+        if password_override.is_none() {
+            ensure!(
+                settings.password() == first_settings.password(),
+                "invalid {table}.cluster: Cannot use different password among initial nodes"
+            );
+        }
+        let db = settings.db();
+        ensure!(
+            db == 0 || db == database_id,
+            "invalid {table}.cluster: Cannot use different database among initial nodes"
+        );
     }
-    if let Some(p) = password {
-        builder = builder.password(p);
-    }
-    match resp3 {
-        Some(true) => builder.use_protocol(ProtocolVersion::RESP3),
-        Some(false) => builder.use_protocol(ProtocolVersion::RESP2),
-        None => builder,
-    }
+    Ok(database_id)
 }
 
 fn apply_redis_overrides(
@@ -189,7 +212,7 @@ fn apply_redis_overrides(
     info
 }
 
-pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
+pub(crate) fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
     let table = format!("kv.{storage_name}");
 
     let mode_count = usize::from(section.url.is_some())
@@ -254,33 +277,13 @@ pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
         for (idx, raw) in cluster.iter().enumerate() {
             nodes.push(parse_url(&table, &format!("cluster[{idx}]"), raw)?);
         }
-        if section.username.is_none() {
-            let first = nodes[0].redis_settings().username();
-            ensure!(
-                nodes[1..]
-                    .iter()
-                    .all(|n| n.redis_settings().username() == first),
-                "invalid {table}.cluster: Cannot use different username among initial nodes"
-            );
-        }
-        if section.password.is_none() {
-            let first = nodes[0].redis_settings().password();
-            ensure!(
-                nodes[1..]
-                    .iter()
-                    .all(|n| n.redis_settings().password() == first),
-                "invalid {table}.cluster: Cannot use different password among initial nodes"
-            );
-        }
-        apply_cluster_auth_and_protocol(
-            ClusterClientBuilder::new(nodes.clone()),
+        let database_id = validate_cluster_nodes(
+            &table,
+            &nodes,
             section.username.as_deref(),
             section.password.as_deref(),
             section.resp3,
-        )
-        .build()
-        .with_context(|| format!("invalid {table}.cluster"))?;
-        let database_id = nodes[0].redis_settings().db();
+        )?;
         Topology::Cluster {
             nodes,
             username: section.username,
@@ -534,6 +537,12 @@ mod tests {
                 name: "value_limit_mb above 512 rejected",
                 toml: "url = \"redis://127.0.0.1:6379\"\nvalue_limit_mb = 513\n",
                 want_err: Some("kv.sessions.value_limit_mb 513 exceeds Redis string limit (512)"),
+                want_limits: None,
+            },
+            Case {
+                name: "timeout_ms above cap rejected",
+                toml: "url = \"redis://127.0.0.1:6379\"\ntimeout_ms = 86400001\n",
+                want_err: Some("kv.sessions.timeout_ms 86400001 is too large (max 86400000)"),
                 want_limits: None,
             },
             Case {

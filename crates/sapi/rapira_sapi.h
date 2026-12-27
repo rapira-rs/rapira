@@ -213,6 +213,13 @@ typedef struct {
     zend_object std;
 } rapira_dispatcher_info_obj;
 
+// Outcome state of a host-created Rapira\Internal\Future object.
+enum {
+    RAPIRA_FUTURE_PENDING = 0,
+    RAPIRA_FUTURE_RESOLVED = 1,
+    RAPIRA_FUTURE_REJECTED = 2,
+};
+
 // Return codes of rapira_rs_future_await (future.rs).
 enum {
     RAPIRA_FUTURE_AWAIT_RESOLVED = 0,
@@ -226,6 +233,19 @@ enum {
 typedef struct {
     void *words[2];
 } rapira_future_handle;
+
+typedef struct {
+    rapira_future_handle handle;
+    zval memo;
+    uint8_t state;
+    zend_object std;
+} rapira_future_obj;
+
+static zend_always_inline rapira_future_obj *
+rapira_future_from(zend_object *obj) {
+    return (rapira_future_obj *)((char *)obj -
+                                 offsetof(rapira_future_obj, std));
+}
 
 // Initializes rv as a pending Rapira\Internal\Future and returns its handle
 // slot for Rust to write the Arc fat pointer into.
