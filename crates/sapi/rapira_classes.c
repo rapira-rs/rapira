@@ -238,7 +238,15 @@ static void rapira_reclaim_leaked_fibers(void) {
     }
 }
 
+static void rapira_rshutdown_finish_response(bool flush_failed) {
+    rapira_timer_clear_deferred();
+    bool prev = rapira_timer_enter_rust();
+    rapira_rs_finish_response(flush_failed);
+    rapira_timer_leave_rust_nobail(prev);
+}
+
 PHP_RSHUTDOWN_FUNCTION(rapira) {
+    rapira_timer_set_rshutdown(true);
 #ifdef HAVE_PHP_SESSION
     // the session RSHUTDOWN runs after this one (zend_collect_module_handlers),
     // so write the session before the response leaves
@@ -253,18 +261,19 @@ PHP_RSHUTDOWN_FUNCTION(rapira) {
     // An output handler bailout leaves OG(running) set until
     // php_output_deactivate. Skip php_header so it cannot commit a 200 head.
     if (OG(running) != NULL) {
-        rapira_rs_finish_response(true);
+        rapira_rshutdown_finish_response(true);
     } else {
         zend_try { php_header(); }
         zend_catch {
-            rapira_rs_finish_response(true);
+            rapira_rshutdown_finish_response(true);
             if (CG(unclean_shutdown)) {
                 rapira_reclaim_leaked_fibers();
             }
+            rapira_timer_set_rshutdown(false);
             return FAILURE;
         }
         zend_end_try();
-        rapira_rs_finish_response(false);
+        rapira_rshutdown_finish_response(false);
     }
     rapira_dispatcher_release();
     for (size_t i = 0; i < rapira_plugin_count; i++) {
@@ -275,6 +284,7 @@ PHP_RSHUTDOWN_FUNCTION(rapira) {
     if (CG(unclean_shutdown)) {
         rapira_reclaim_leaked_fibers();
     }
+    rapira_timer_set_rshutdown(false);
     return SUCCESS;
 }
 

@@ -126,13 +126,18 @@ PHP_FUNCTION(rapira_finish_request) {
     }
     zend_catch {
         rapira_finishing = false;
+        rapira_timer_clear_deferred();
+        bool prev = rapira_timer_enter_rust();
         rapira_rs_finish_response(true);
+        rapira_timer_leave_rust_nobail(prev);
         zend_bailout();
     }
     zend_end_try();
     bool failed = rapira_flush_failed();
     rapira_finishing = false;
+    bool prev = rapira_timer_enter_rust();
     rapira_rs_finish_response(failed);
+    rapira_timer_leave_rust(prev);
     if (failed) {
         if (!zend_is_unwind_exit(EG(exception)) &&
             !zend_is_graceful_exit(EG(exception))) {
@@ -212,10 +217,18 @@ typedef struct {
 
 ZEND_TLS bool rapira_timer_defer = false;
 ZEND_TLS rapira_timer_pending_t rapira_timer_pending = {0};
+// True while PHP_RSHUTDOWN_FUNCTION(rapira) runs after php_request_shutdown()
+// called zend_unset_timeout() (main/main.c:1993), which disarms the kernel
+// timer while leaving EG(timeout_seconds) intact for the next request.
+ZEND_TLS bool rapira_timer_rshutdown = false;
 
-static void rapira_timer_clear_deferred(void) {
+void rapira_timer_clear_deferred(void) {
     rapira_timer_defer = false;
     rapira_timer_pending.mode = RAPIRA_RESUME_NONE;
+}
+
+void rapira_timer_set_rshutdown(bool active) {
+    rapira_timer_rshutdown = active;
 }
 
 bool rapira_timed_out(void) {
@@ -370,6 +383,14 @@ static void rapira_timer_from_ns(uint64_t remaining_ns, rapira_timer *out) {
 }
 
 int rapira_timer_pause(rapira_timer *saved) {
+    // Pausing an execution timer from Rust requires a deferred C scope so
+    // resuming or expiring the timer happens only after Rust returns to C.
+    if (!rapira_timer_defer) {
+        abort();
+    }
+    if (rapira_timer_rshutdown) {
+        return RAPIRA_TIMER_UNARMED;
+    }
     if (rapira_timer_pending.mode != RAPIRA_RESUME_NONE) {
         int mode = rapira_timer_pending.mode;
         rapira_timer_pending.mode = RAPIRA_RESUME_NONE;
@@ -493,7 +514,7 @@ bool rapira_timer_enter_rust(void) {
     return prev;
 }
 
-void rapira_timer_leave_rust(bool prev) {
+static void rapira_timer_leave_rust_inner(bool prev, bool allow_bail) {
     if (prev) {
         return;
     }
@@ -508,36 +529,45 @@ void rapira_timer_leave_rust(bool prev) {
         rapira_timer_resume_ns(pending.remaining_ns);
         break;
     case RAPIRA_RESUME_EXPIRED:
-        if (EG(exception)) {
-            zend_clear_exception();
+        if (allow_bail) {
+            if (EG(exception)) {
+                zend_clear_exception();
+            }
+            zend_timeout();
         }
-        zend_timeout();
         break;
     default:
         break;
     }
 }
 
+void rapira_timer_leave_rust(bool prev) {
+    rapira_timer_leave_rust_inner(prev, true);
+}
+
+void rapira_timer_leave_rust_nobail(bool prev) {
+    rapira_timer_leave_rust_inner(prev, false);
+}
+
 void rapira_timer_finish_saved(const rapira_timer *saved) {
-    if (rapira_timer_defer) {
-        rapira_timer_pending.mode = RAPIRA_RESUME_SAVED;
-        rapira_timer_pending.saved = *saved;
-        return;
+    // Kernel execution timers must never be re-armed inside a live Rust frame.
+    if (!rapira_timer_defer) {
+        abort();
     }
-    rapira_timer_resume(saved);
+    rapira_timer_pending.mode = RAPIRA_RESUME_SAVED;
+    rapira_timer_pending.saved = *saved;
 }
 
 void rapira_timer_finish_ns(uint64_t remaining_ns) {
+    if (!rapira_timer_defer) {
+        abort();
+    }
     if (remaining_ns == 0) {
         rapira_mark_timed_out();
         return;
     }
-    if (rapira_timer_defer) {
-        rapira_timer_pending.mode = RAPIRA_RESUME_NS;
-        rapira_timer_pending.remaining_ns = remaining_ns;
-        return;
-    }
-    rapira_timer_resume_ns(remaining_ns);
+    rapira_timer_pending.mode = RAPIRA_RESUME_NS;
+    rapira_timer_pending.remaining_ns = remaining_ns;
 }
 
 #if defined(ZEND_MAX_EXECUTION_TIMERS) && defined(__linux__)
@@ -890,8 +920,11 @@ int rapira_request_teardown(void) {
     // lock serves the old session to a request that starts when the response
     // arrives
     RAPIRA_GUARD(rapira_reset_session(), outcome, observed_base);
+    rapira_timer_clear_deferred();
+    bool prev = rapira_timer_enter_rust();
     rapira_rs_finish_response(failed || outcome == RAPIRA_BAILOUT ||
                               CG(unclean_shutdown));
+    rapira_timer_leave_rust_nobail(prev);
     // the internal frame of handle_request is live, so a throw of the
     // teardown flush or of the save handler stays pending. It gets only the
     // fatal record. The record comes after the seal, so it does not cut a
@@ -1661,6 +1694,7 @@ int rapira_request_shutdown(void) {
     rapira_timer_armed = false;
     rapira_timer_armed_ms = 0;
     rapira_timer_clear_deferred();
+    rapira_timer_rshutdown = false;
     rapira_finishing = false;
 #ifdef HAVE_PHP_SESSION
     // left set, it makes RSHUTDOWN skip the handler's close() (mod_user.c:29)
@@ -1685,6 +1719,7 @@ int rapira_request_shutdown(void) {
     rapira_timer_armed_ms = 0;
     rapira_cpu_timer_active = false;
     rapira_timer_clear_deferred();
+    rapira_timer_rshutdown = false;
     rapira_finishing = false;
     // The putenv() writes end with the PHP request, after every RSHUTDOWN.
     rapira_rs_env_clear();

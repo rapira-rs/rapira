@@ -95,20 +95,31 @@ enum {
 // Stops the timer and writes its old value to saved. Returns
 // RAPIRA_TIMER_PAUSED when time remains, RAPIRA_TIMER_EXPIRED when a positive
 // timeout already hit zero, or RAPIRA_TIMER_UNARMED when no timeout is active.
+// Must run inside a deferred timer scope.
 int rapira_timer_pause(rapira_timer *saved);
 // Returns the remaining time in saved, in nanoseconds.
 uint64_t rapira_timer_remaining_ns(const rapira_timer *saved);
 // Enters a Rust FFI scope that defers execution-timer resume until C returns.
-// Always pair with rapira_timer_leave_rust(prev).
+// Always pair with rapira_timer_leave_rust(prev) or
+// rapira_timer_leave_rust_nobail(prev).
 bool rapira_timer_enter_rust(void);
 // Leaves the Rust FFI scope. The outermost call resumes any deferred timer
 // or invokes zend_timeout() when the timer expired during the Rust call.
 void rapira_timer_leave_rust(bool prev);
-// Defers restoring saved until rapira_timer_leave_rust(), or restores
-// immediately when called outside a deferred scope.
+// Leaves the Rust FFI scope without calling zend_timeout(). Use in RSHUTDOWN,
+// zend_catch, and teardown paths that must not bail out uncaught.
+void rapira_timer_leave_rust_nobail(bool prev);
+// Resets deferred timer state after a bailout or request teardown.
+void rapira_timer_clear_deferred(void);
+// Marks that PHP_RSHUTDOWN_FUNCTION(rapira) is active after
+// php_request_shutdown called zend_unset_timeout(), so rapira_timer_pause()
+// treats the disarmed timer as unarmed instead of expired.
+void rapira_timer_set_rshutdown(bool active);
+// Defers restoring saved until rapira_timer_leave_rust*(). Must run inside a
+// deferred timer scope.
 void rapira_timer_finish_saved(const rapira_timer *saved);
-// Defers restoring remaining_ns until rapira_timer_leave_rust(), or marks
-// timeout when remaining_ns is zero.
+// Defers restoring remaining_ns until rapira_timer_leave_rust*(), or marks
+// timeout when remaining_ns is zero. Must run inside a deferred timer scope.
 void rapira_timer_finish_ns(uint64_t remaining_ns);
 // Marks EG(timed_out) and EG(vm_interrupt), and records deferred expiry
 // when inside a Rust FFI scope.

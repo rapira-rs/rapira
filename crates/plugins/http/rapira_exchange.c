@@ -98,7 +98,12 @@ ZEND_METHOD(Rapira_Internal_Http_Exchange, sendFile) {
         efree(cwd);
     }
     rapira_timer_leave_rust(prev);
-    RAPIRA_RETURN_THROWS_UNLESS(sent, "sendFile");
+    if (!sent) {
+        if (!EG(exception)) {
+            zend_throw_error(NULL, "sendFile failed");
+        }
+        RETURN_THROWS();
+    }
 }
 
 ZEND_METHOD(Rapira_Internal_Http_Exchange, writeTrailers) {

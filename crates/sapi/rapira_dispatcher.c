@@ -232,7 +232,12 @@ ZEND_FUNCTION(rapira_sapi_receive) {
     if (timed_out || rapira_timed_out()) {
         zend_timeout();
     }
-    RAPIRA_RETURN_THROWS_UNLESS(ok, "receive");
+    if (!ok) {
+        if (!EG(exception)) {
+            zend_throw_error(NULL, "receive failed");
+        }
+        RETURN_THROWS();
+    }
 }
 
 ZEND_FUNCTION(rapira_sapi_try_receive) {
