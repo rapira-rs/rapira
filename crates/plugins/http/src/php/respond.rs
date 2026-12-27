@@ -56,7 +56,29 @@ pub(super) unsafe fn throw_verb(v: Verb) -> bool {
 
 pub(super) struct Closed;
 
-fn set_length(st: &ExchangeState, head: &mut ResponseHead, len: Option<u64>) {
+pub(super) struct PendingHead {
+    pub(super) head: ResponseHead,
+    pub(super) needs_hop_strip: bool,
+}
+
+pub(super) fn take_pending_head(st: &mut ExchangeState) -> PendingHead {
+    match std::mem::replace(&mut st.phase, Phase::Open) {
+        Phase::Open => PendingHead {
+            head: ResponseHead::new(200),
+            needs_hop_strip: false,
+        },
+        Phase::Committed(committed) => PendingHead {
+            head: committed.head,
+            needs_hop_strip: committed.has_hop_by_hop,
+        },
+        other => {
+            st.phase = other;
+            unreachable!("take_pending_head requires Open or Committed phase");
+        }
+    }
+}
+
+pub(super) fn set_length(st: &ExchangeState, head: &mut ResponseHead, len: Option<u64>) {
     if st.bodiless {
         head.omitted_len = len;
     } else {
@@ -236,14 +258,10 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_head(
 /// Sends a one-shot response (head + optional body) without allocating a stream channel and seals the exchange.
 fn send_complete(st: &mut ExchangeState, body: &[u8], accepted_len: u64) -> Verb {
     st.unlink_spools();
-    let (mut head, needs_hop_strip) = match std::mem::replace(&mut st.phase, Phase::Open) {
-        Phase::Open => (ResponseHead::new(200), false),
-        Phase::Committed(committed) => (committed.head, committed.has_hop_by_hop),
-        other => {
-            st.phase = other;
-            unreachable!("send_complete requires Open or Committed phase");
-        }
-    };
+    let PendingHead {
+        mut head,
+        needs_hop_strip,
+    } = take_pending_head(st);
     set_length(st, &mut head, Some(accepted_len));
     let Some(mut responder) = st.responder.take() else {
         discard_unit(st);

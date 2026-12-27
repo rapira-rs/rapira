@@ -14,7 +14,7 @@ use rapira_http_middleware::{BodyEncoder, BodyStream, FlushMode};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::slot::{Chunk, PooledBuf, take_pooled_buf};
+use super::slot::Chunk;
 
 const SENDFILE_SLICE: usize = 256 << 10;
 
@@ -47,7 +47,7 @@ struct FileRead {
     result: io::Result<usize>,
 }
 
-/// Reads a `sendFile()` slice asynchronously via `spawn_blocking` using pooled buffers.
+/// Reads a `sendFile()` slice asynchronously via `spawn_blocking`.
 struct ActiveFile {
     file: Option<File>,
     offset: u64,
@@ -87,7 +87,7 @@ impl ActiveFile {
                     Ok(n) => {
                         self.offset += n as u64;
                         self.remaining -= n as u64;
-                        return Poll::Ready(Some(Ok(Bytes::from_owner(PooledBuf { buf }))));
+                        return Poll::Ready(Some(Ok(Bytes::from(buf))));
                     }
                     Err(e) => {
                         tracing::warn!(target: "http", "sendFile read failed: {e}");
@@ -104,7 +104,7 @@ impl ActiveFile {
             let want = (self.remaining as usize).min(SENDFILE_SLICE);
             let offset = self.offset;
             self.in_flight = Some(tokio::task::spawn_blocking(move || {
-                let mut buf = take_pooled_buf(want);
+                let mut buf = Vec::with_capacity(want);
                 let result = pread_into(&file, &mut buf, want, offset);
                 FileRead { file, buf, result }
             }));
@@ -164,6 +164,7 @@ enum StreamSource {
         rx: mpsc::Receiver<Chunk>,
         active_file: Option<ActiveFile>,
     },
+    SingleFile(Option<ActiveFile>),
     Middleware {
         first: Option<Bytes>,
         rest: Option<Box<dyn BodyStream>>,
@@ -176,7 +177,7 @@ enum StreamSource {
 impl StreamSource {
     fn stop(&mut self) {
         match self {
-            Self::Php { active_file, .. } => *active_file = None,
+            Self::Php { active_file, .. } | Self::SingleFile(active_file) => *active_file = None,
             Self::Middleware { first, rest } => {
                 *first = None;
                 *rest = None;
@@ -227,6 +228,26 @@ impl StreamSource {
                     }
                 }
             },
+            Self::SingleFile(active_file) => {
+                let Some(af) = active_file.as_mut() else {
+                    return Poll::Ready(StreamEvent::End);
+                };
+                match af.poll_next(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Some(Ok(chunk))) => Poll::Ready(StreamEvent::Chunk(StreamChunk {
+                        bytes: chunk,
+                        interactive: false,
+                    })),
+                    Poll::Ready(Some(Err(()))) => {
+                        *active_file = None;
+                        Poll::Ready(StreamEvent::Abort)
+                    }
+                    Poll::Ready(None) => {
+                        *active_file = None;
+                        Poll::Ready(StreamEvent::End)
+                    }
+                }
+            }
             Self::Middleware { first, rest } => loop {
                 if let Some(chunk) = first.take() {
                     if chunk.is_empty() {
@@ -302,6 +323,21 @@ impl StreamBody {
             encoder,
             declared_len,
             false,
+        )
+    }
+
+    pub(super) fn single_file(
+        file: File,
+        offset: u64,
+        len: u64,
+        encoder: Option<Box<dyn BodyEncoder>>,
+        declared_len: Option<u64>,
+    ) -> Self {
+        Self::new(
+            StreamSource::SingleFile(Some(ActiveFile::new(file, offset, len))),
+            encoder,
+            declared_len,
+            true,
         )
     }
 

@@ -3,7 +3,10 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
-use super::respond::{Verb, closed, discard_unit, emit_head, seal, throw_verb};
+use super::respond::{
+    PendingHead, Verb, closed, discard_unit, emit_head, seal, set_length, take_pending_head,
+    throw_verb,
+};
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,6 +139,12 @@ fn slice_length(size: u64, offset: u64, length: Option<u64>) -> Result<u64, &'st
     }
 }
 
+fn has_file_scheme(raw: &str) -> bool {
+    raw.as_bytes()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+}
+
 /// `cwd` is the cwd of PHP for a relative `path`. None resolves `path` against the process cwd.
 fn open_send_file(
     path: &[u8],
@@ -149,27 +158,10 @@ fn open_send_file(
 
     if let Some(vfs) = rapira_bundle::vfs()
         && let Ok(raw) = std::str::from_utf8(path)
+        && !has_file_scheme(raw)
     {
         let cwd_str = cwd.and_then(|c| c.to_str().ok());
-        let lookup = if raw.starts_with('/') {
-            vfs.lookup(raw, None, true)
-        } else if let Some(c) = cwd_str {
-            if c == "/app" || c.starts_with("/app/") {
-                vfs.lookup(raw, Some(c), true)
-            } else if raw.contains("..") {
-                let joined = Path::new(c).join(raw);
-                joined
-                    .to_str()
-                    .map_or(rapira_bundle::VfsLookup::Outside, |s| {
-                        vfs.lookup(s, None, true)
-                    })
-            } else {
-                rapira_bundle::VfsLookup::Outside
-            }
-        } else {
-            vfs.lookup(raw, None, true)
-        };
-        match lookup {
+        match vfs.lookup(raw, cwd_str, true) {
             rapira_bundle::VfsLookup::Outside => {}
             rapira_bundle::VfsLookup::NotFound | rapira_bundle::VfsLookup::Loop => {
                 return Err(c"no readable file at the path");
@@ -241,6 +233,10 @@ pub(super) unsafe fn send_file_core(
     {
         return Verb::ContentLengthExceeded;
     }
+    // One-shot fast path: send the file over ResponseSlot directly without allocating an mpsc channel.
+    if eos && st.sent_body == 0 && matches!(st.phase, Phase::Open | Phase::Committed(_)) {
+        return send_file_one_shot(st, file, offset);
+    }
     if emit_head(st, Some(&file), eos).is_err() {
         discard_unit(st);
         return Verb::Discarded;
@@ -264,6 +260,46 @@ pub(super) unsafe fn send_file_core(
     if eos {
         unsafe { seal(st) };
     }
+    Verb::Ok
+}
+
+fn send_file_one_shot(st: &mut ExchangeState, file: FileSlice, offset: u64) -> Verb {
+    st.unlink_spools();
+    let PendingHead {
+        mut head,
+        needs_hop_strip,
+    } = take_pending_head(st);
+    let FileSlice {
+        source,
+        len,
+        is_slice,
+    } = file;
+    head.no_transform = is_slice;
+    set_length(st, &mut head, Some(len));
+    let Some(mut responder) = st.responder.take() else {
+        discard_unit(st);
+        return Verb::Discarded;
+    };
+    let send_res = if st.bodiless || len == 0 {
+        responder.write_complete_bytes(head, bytes::Bytes::new(), false, needs_hop_strip)
+    } else {
+        match source {
+            SendSource::Memory(bytes) => {
+                responder.write_complete_bytes(head, bytes, false, needs_hop_strip)
+            }
+            SendSource::Disk(disk_file) => {
+                responder.write_file(head, disk_file, offset, len, needs_hop_strip)
+            }
+        }
+    };
+    if send_res.is_err() {
+        st.phase = Phase::Discarded;
+        Outcome::Failure.record();
+        return Verb::Discarded;
+    }
+    st.sent_body = len;
+    st.phase = Phase::Sealed;
+    Outcome::Success.record();
     Verb::Ok
 }
 
@@ -376,6 +412,40 @@ mod tests {
                 "{}",
                 case.name
             );
+        }
+    }
+
+    #[test]
+    fn has_file_scheme_matches_case_insensitively() {
+        struct Case {
+            name: &'static str,
+            raw: &'static str,
+            want: bool,
+        }
+        let cases = [
+            Case {
+                name: "lowercase file scheme",
+                raw: "file:///app/downloads/report.bin",
+                want: true,
+            },
+            Case {
+                name: "uppercase FILE scheme",
+                raw: "FILE:///app/downloads/report.bin",
+                want: true,
+            },
+            Case {
+                name: "relative path starting with file",
+                raw: "file/report.bin",
+                want: false,
+            },
+            Case {
+                name: "absolute path",
+                raw: "/app/downloads/report.bin",
+                want: false,
+            },
+        ];
+        for case in cases {
+            assert_eq!(has_file_scheme(case.raw), case.want, "{}", case.name);
         }
     }
 }

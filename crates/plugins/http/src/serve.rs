@@ -589,7 +589,7 @@ mod tests {
                 keepalive_timeout: Duration::from_secs(5),
                 middleware: MiddlewareChain::new(middleware),
                 uploads: None,
-                sendfile_root: PathBuf::from("."),
+                sendfile_root: Some(PathBuf::from(".")),
             };
             let mut builder = http1::Builder::new();
             builder
@@ -682,7 +682,7 @@ mod tests {
             keepalive_timeout: Duration::from_secs(5),
             middleware: MiddlewareChain::new(middleware),
             uploads: None,
-            sendfile_root: PathBuf::from("."),
+            sendfile_root: Some(PathBuf::from(".")),
         };
         let mut builder = http1::Builder::new();
         builder
