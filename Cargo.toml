@@ -125,9 +125,9 @@ rapira_temporal = { workspace = true, optional = true }
 rapira_otel = { workspace = true }
 rapira_observability = { workspace = true }
 libc = { workspace = true }
-mimalloc = "0.1"
+mimalloc = { version = "0.1", features = ["no_thp"] }
 serde = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3.18", default-features = false, features = ["fmt", "ansi", "env-filter", "json"] }
