@@ -7,6 +7,9 @@ extern bool rapira_rs_log_enabled(zend_object *level);
 extern void rapira_rs_log_call(zend_string *message, zend_object *level,
                                zend_string *context);
 
+static void log_value(zval *out, zval *value, zend_refcounted **path,
+                      size_t depth);
+
 static void log_clear_exception(void) {
     if (EG(exception) && !zend_is_unwind_exit(EG(exception)) &&
         !zend_is_graceful_exit(EG(exception))) {
@@ -15,27 +18,64 @@ static void log_clear_exception(void) {
 }
 
 // Throwable stores the diagnostic fields in private properties.
-static void log_throwable(zval *out, zend_object *obj, int depth) {
+static void log_throwable(zval *out, zend_object *obj, zend_refcounted **path,
+                          size_t depth, int chain_depth) {
     array_init_size(out, 6);
     add_assoc_str(out, "class", zend_string_copy(obj->ce->name));
     zend_class_entry *base = zend_get_exception_base(obj);
-    const char *names[] = {"message", "code", "file", "line", "previous"};
-    for (size_t i = 0; i < (depth ? 5 : 4); i++) {
+    static const char *const names[] = {"message", "code", "file", "line",
+                                        "previous"};
+    for (size_t i = 0; i < (chain_depth > 0 ? 5 : 4); i++) {
         const char *key = names[i];
-        zval tmp, copy;
+        zval tmp;
         ZVAL_UNDEF(&tmp);
         zval *prop =
             zend_read_property(base, obj, key, strlen(key), true, &tmp);
+        log_clear_exception();
+        if (EG(exception)) {
+            zval_ptr_dtor(&tmp);
+            break;
+        }
         if (i < 4) {
-            ZVAL_COPY_DEREF(&copy, prop);
-            add_assoc_zval(out, key, &copy);
-        } else if (Z_TYPE_P(prop) == IS_OBJECT) {
-            log_throwable(&copy, Z_OBJ_P(prop), depth - 1);
-            add_assoc_zval(out, key, &copy);
+            zval input, normalized;
+            ZVAL_COPY_DEREF(&input, prop);
+            log_value(&normalized, &input, path, depth + 1);
+            zval_ptr_dtor(&input);
+            log_clear_exception();
+            if (EG(exception)) {
+                zval_ptr_dtor(&normalized);
+                zval_ptr_dtor(&tmp);
+                break;
+            }
+            add_assoc_zval(out, key, &normalized);
+        } else {
+            ZVAL_DEREF(prop);
+            if (Z_TYPE_P(prop) == IS_OBJECT &&
+                instanceof_function(Z_OBJCE_P(prop), zend_ce_throwable) &&
+                depth + 1 < PHP_JSON_PARSER_DEFAULT_DEPTH) {
+                zend_object *prev = Z_OBJ_P(prop);
+                bool seen = false;
+                for (size_t j = 0; j <= depth; j++) {
+                    if (path[j] == (zend_refcounted *)prev) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    path[depth + 1] = (zend_refcounted *)prev;
+                    zval nested;
+                    log_throwable(&nested, prev, path, depth + 1,
+                                  chain_depth - 1);
+                    if (EG(exception)) {
+                        zval_ptr_dtor(&nested);
+                        zval_ptr_dtor(&tmp);
+                        break;
+                    }
+                    add_assoc_zval(out, key, &nested);
+                }
+            }
         }
         zval_ptr_dtor(&tmp);
-        if (EG(exception))
-            break;
     }
 }
 
@@ -60,7 +100,7 @@ static void log_value(zval *out, zval *value, zend_refcounted **path,
 
     zend_object *obj = Z_TYPE_P(value) == IS_OBJECT ? Z_OBJ_P(value) : NULL;
     if (obj && depth == 1 && instanceof_function(obj->ce, zend_ce_throwable)) {
-        log_throwable(out, obj, 4);
+        log_throwable(out, obj, path, depth, 4);
         return;
     }
     if (obj && instanceof_function(obj->ce, php_json_serializable_ce)) {
@@ -69,18 +109,26 @@ static void log_value(zval *out, zval *value, zend_refcounted **path,
             return;
         ZEND_GUARD_PROTECT_RECURSION(guard, JSON);
         zval result;
+        ZVAL_UNDEF(&result);
         zend_call_method_with_0_params(obj, obj->ce, NULL, "jsonserialize",
                                        &result);
+        log_clear_exception();
+        if (EG(exception)) {
+            ZEND_GUARD_UNPROTECT_RECURSION(guard, JSON);
+            zval_ptr_dtor(&result);
+            return;
+        }
         bool self = Z_TYPE(result) == IS_OBJECT && Z_OBJ(result) == obj;
         if (!self && !Z_ISUNDEF(result)) {
             zval data;
             ZVAL_COPY_DEREF(&data, &result);
             log_value(out, &data, path, depth + 1);
             zval_ptr_dtor(&data);
+            log_clear_exception();
         }
         ZEND_GUARD_UNPROTECT_RECURSION(guard, JSON);
         zval_ptr_dtor(&result);
-        if (!self)
+        if (!self || EG(exception))
             return;
     } else if (obj && (obj->ce->ce_flags & ZEND_ACC_ENUM)) {
         if (obj->ce->enum_backing_type != IS_UNDEF)
@@ -105,6 +153,10 @@ static void log_value(zval *out, zval *value, zend_refcounted **path,
             log_value(&normalized, &input, path, depth + 1);
             zval_ptr_dtor(&input);
             log_clear_exception();
+            if (EG(exception)) {
+                zval_ptr_dtor(&normalized);
+                break;
+            }
             if (Z_TYPE_P(entry) == IS_ARRAY && Z_TYPE(normalized) == IS_ARRAY &&
                 Z_ARRVAL_P(entry) == Z_ARRVAL(normalized)) {
                 zval_ptr_dtor(&normalized);
@@ -119,14 +171,31 @@ static void log_value(zval *out, zval *value, zend_refcounted **path,
         ZEND_HASH_FOREACH_END();
         return;
     }
+
     HashTable *source = zend_get_properties_for(value, ZEND_PROP_PURPOSE_JSON);
-    // A callback can remove a property or change an alias of the current slot.
-    HashTable *copy = source ? zend_array_dup(source) : zend_new_array(0);
+    if (source == NULL || EG(exception)) {
+        if (source != NULL) {
+            zend_release_properties(source);
+        }
+        log_clear_exception();
+        return;
+    }
+    if (zend_hash_num_elements(source) == 0) {
+        zend_release_properties(source);
+        object_init(out);
+        return;
+    }
+    // Snapshot properties before hooks run, then copy only public normalized
+    // entries into a clean HashTable so private IS_PTR entries never enter
+    // stdClass->properties.
+    HashTable *snapshot = zend_array_dup(source);
     zend_release_properties(source);
+    HashTable *out_ht = zend_new_array(zend_hash_num_elements(snapshot));
+    zend_ulong index;
     zend_string *key;
     zval *entry;
-    ZEND_HASH_FOREACH_STR_KEY_VAL(copy, key, entry) {
-        if (key && ZSTR_LEN(key) && ZSTR_VAL(key)[0] == '\0')
+    ZEND_HASH_FOREACH_KEY_VAL(snapshot, index, key, entry) {
+        if (key != NULL && ZSTR_LEN(key) > 0 && ZSTR_VAL(key)[0] == '\0')
             continue;
         zval tmp, input, normalized;
         ZVAL_UNDEF(&tmp);
@@ -135,21 +204,36 @@ static void log_value(zval *out, zval *value, zend_refcounted **path,
             zend_property_info *info = Z_PTR_P(data);
             if ((info->flags & ZEND_ACC_VIRTUAL) &&
                 !info->hooks[ZEND_PROPERTY_HOOK_GET]) {
-                zend_hash_del(copy, key);
                 continue;
             }
             data = zend_read_property_ex(info->ce, obj, info->name, true, &tmp);
+            log_clear_exception();
+            if (EG(exception)) {
+                zval_ptr_dtor(&tmp);
+                break;
+            }
         }
         ZVAL_COPY_DEREF(&input, data);
         log_value(&normalized, &input, path, depth + 1);
         zval_ptr_dtor(&input);
         zval_ptr_dtor(&tmp);
         log_clear_exception();
-        zval_ptr_dtor(entry);
-        ZVAL_COPY_VALUE(entry, &normalized);
+        if (EG(exception)) {
+            zval_ptr_dtor(&normalized);
+            break;
+        }
+        if (key != NULL)
+            zend_hash_update(out_ht, key, &normalized);
+        else
+            zend_hash_index_update(out_ht, index, &normalized);
     }
     ZEND_HASH_FOREACH_END();
-    ZVAL_ARR(out, copy);
+    zend_array_destroy(snapshot);
+    if (EG(exception)) {
+        zend_array_destroy(out_ht);
+        return;
+    }
+    ZVAL_ARR(out, out_ht);
     convert_to_object(out);
 }
 
@@ -174,9 +258,18 @@ ZEND_FUNCTION(Rapira_log) {
         zval input, normalized;
         ZVAL_ARR(&input, context);
         log_value(&normalized, &input, path, 0);
+        log_clear_exception();
+        if (EG(exception)) {
+            zval_ptr_dtor(&normalized);
+            RETURN_THROWS();
+        }
         php_json_encode(&buf, &normalized, PHP_JSON_PARTIAL_OUTPUT_ON_ERROR);
         zval_ptr_dtor(&normalized);
         log_clear_exception();
+        if (EG(exception)) {
+            smart_str_free(&buf);
+            RETURN_THROWS();
+        }
     }
     rapira_rs_log_call(message, severity, buf.s);
     smart_str_free(&buf);

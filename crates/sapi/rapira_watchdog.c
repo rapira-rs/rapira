@@ -96,8 +96,12 @@ void rapira_watchdog_clear(const rapira_interrupt *slot) {
     sigemptyset(&set);
     sigaddset(&set, SIGRTMAX);
     pthread_sigmask(SIG_BLOCK, &set, &saved);
+    // Drain all queued wake signals pending on this thread.
     struct timespec zero = {0};
-    while (sigtimedwait(&set, NULL, &zero) == -1 && errno == EINTR) {
+    for (;;) {
+        if (sigtimedwait(&set, NULL, &zero) < 0 && errno != EINTR) {
+            break;
+        }
     }
     pthread_sigmask(SIG_SETMASK, &saved, NULL);
 #endif

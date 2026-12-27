@@ -173,16 +173,19 @@ unsafe extern "C" fn import(array: *mut zval) {
 }
 
 /// # Safety
-/// `ptr` is non-null and points to `len` readable bytes.
+/// When `ptr` is non-null and `len > 0`, `ptr` must point to `len` readable bytes.
 unsafe fn bytes<'a>(ptr: *const c_char, len: usize) -> &'a [u8] {
-    // SAFETY: the caller gives a live buffer of len bytes.
+    if ptr.is_null() || len == 0 {
+        return &[];
+    }
+    // SAFETY: `ptr` is non-null and the caller gives a live buffer of `len` bytes.
     unsafe { std::slice::from_raw_parts(ptr.cast(), len) }
 }
 
 /// Returns the permanent string of `name` from the table of the pool, or null. A `putenv()` write hides the table. A written value goes to the output pointers, and a removal leaves them unchanged. The written value is a C string. It stays valid until the next `putenv()` or the end of this PHP request.
 ///
 /// # Safety
-/// `name` points to `name_len` readable bytes. `value` and `value_len` are writable.
+/// When `name` is non-null and `name_len > 0`, `name` points to `name_len` readable bytes. `value` and `value_len` are writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_env_get(
     name: *const c_char,
@@ -190,7 +193,10 @@ pub unsafe extern "C" fn rapira_rs_env_get(
     value: *mut *const c_char,
     value_len: *mut usize,
 ) -> *mut zend_string {
-    // SAFETY: the caller gives a live buffer of name_len bytes.
+    if name.is_null() || name_len == 0 {
+        return null_mut();
+    }
+    // SAFETY: `name` is non-null and the caller gives a live buffer of `name_len` bytes.
     let name = unsafe { bytes(name, name_len) };
     let written = WRITES.with_borrow(|writes| {
         let Some((_, write)) = writes.iter().find(|(n, _)| **n == *name) else {
@@ -218,14 +224,17 @@ pub unsafe extern "C" fn rapira_rs_env_get(
 /// Writes `name` into the putenv() layer. A null `value` is a removal.
 ///
 /// # Safety
-/// `name` points to `name_len` readable bytes. A non-null `value` is a C string.
+/// When `name` is non-null and `name_len > 0`, `name` points to `name_len` readable bytes. A non-null `value` is a C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_env_put(
     name: *const c_char,
     name_len: usize,
     value: *const c_char,
 ) {
-    // SAFETY: the caller gives a live buffer of name_len bytes.
+    if name.is_null() || name_len == 0 {
+        return;
+    }
+    // SAFETY: `name` is non-null and the caller gives a live buffer of `name_len` bytes.
     let name = unsafe { bytes(name, name_len) };
     // SAFETY: the caller gives a C string when value is not null.
     let value = (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) }.into());
@@ -320,5 +329,28 @@ mod tests {
         for case in cases {
             assert_eq!(index_key(case.input), case.want, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn env_ffi_guards_null_and_empty_names() {
+        let mut value = std::ptr::null();
+        let mut value_len = 99usize;
+        // SAFETY: Passing null or zero length must return cleanly without dereferencing `name`.
+        let got = unsafe { rapira_rs_env_get(std::ptr::null(), 0, &mut value, &mut value_len) };
+        assert!(got.is_null());
+        assert!(value.is_null());
+        assert_eq!(value_len, 99);
+
+        let got_nonzero =
+            unsafe { rapira_rs_env_get(std::ptr::null(), 4, &mut value, &mut value_len) };
+        assert!(got_nonzero.is_null());
+
+        // SAFETY: Passing null or zero length to `rapira_rs_env_put` must be a safe no-op.
+        unsafe {
+            rapira_rs_env_put(std::ptr::null(), 0, std::ptr::null());
+            rapira_rs_env_put(std::ptr::null(), 4, c"ignored".as_ptr());
+            rapira_rs_env_put(c"EMPTY".as_ptr(), 0, c"ignored".as_ptr());
+        }
+        rapira_rs_env_clear();
     }
 }

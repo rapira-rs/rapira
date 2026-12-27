@@ -261,12 +261,22 @@ impl HttpIdentity {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rapira_rs_http_server_name() -> *mut zend_string {
-    HttpIdentity::current().server_name.as_ptr()
+    crate::callbacks::guard(null_mut(), || {
+        SERVER_IDENTITY
+            .get()
+            .map(|id| id.server_name.as_ptr())
+            .or_else(|| SERVER_STRINGS.get().map(|s| s.empty.as_ptr()))
+            .unwrap_or_else(null_mut)
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rapira_rs_http_server_port() -> zend_long {
-    HttpIdentity::current().port.into()
+    crate::callbacks::guard(0, || {
+        SERVER_IDENTITY
+            .get()
+            .map_or(0, |id| zend_long::from(id.port))
+    })
 }
 
 /// Resolves the configured entrypoint to its real path and gives that path to PHP: the script file, `SCRIPT_FILENAME`, `DOCUMENT_ROOT` and the boot argv. OPcache then keys the entrypoint by the path of the release, so a symlink deploy and a reload run the new release. A path that does not resolve stays as configured.
@@ -396,4 +406,15 @@ pub(crate) unsafe fn populate_request_context(ctx: &mut CgiExchange) {
     ri.path_translated = script().filename().as_ptr() as *mut c_char;
     ri.content_type = reqc.ctype.as_ref().map_or(null(), |s| s.as_ptr());
     ri.content_length = reqc.body.len as i64;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_server_identity_ffi_returns_fallback_when_unset() {
+        assert!(rapira_rs_http_server_name().is_null());
+        assert_eq!(rapira_rs_http_server_port(), 0);
+    }
 }

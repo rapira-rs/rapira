@@ -73,12 +73,13 @@ pub unsafe fn add_list<'v>(dst: *mut zval, name: &str, values: impl Iterator<Ite
 }
 
 /// The key pointer of a header name for add_assoc_zval_ex.
-/// The symtable prefilter in add_assoc_zval_ex reads the byte after a leading `-`. For the name "-" that byte is past the name, so a NUL-terminated copy replaces it.
+/// The symtable prefilter in add_assoc_zval_ex reads byte 0 (and byte 1 after a leading `-`).
+/// Replace `""` and `"-"` with static NUL-terminated strings so the prefilter never dereferences past the slice or a dangling empty pointer.
 fn header_key(name: &str) -> *const c_char {
-    if name == "-" {
-        c"-".as_ptr()
-    } else {
-        name.as_ptr().cast()
+    match name {
+        "" => c"".as_ptr(),
+        "-" => c"-".as_ptr(),
+        _ => name.as_ptr().cast(),
     }
 }
 
@@ -174,5 +175,17 @@ mod tests {
         for c in cases {
             assert_eq!(ip_text(c.addr.ip(), &mut [0; _]), c.want, "{}", c.name);
         }
+    }
+
+    #[test]
+    fn header_key_handles_empty_and_dash_safely() {
+        let empty = header_key("");
+        // SAFETY: `header_key("")` must point to a readable NUL byte, not a dangling slice pointer.
+        assert_eq!(unsafe { *empty }, 0);
+
+        let dash = header_key("-");
+        // SAFETY: `header_key("-")` must point to a readable NUL-terminated "-" string.
+        assert_eq!(unsafe { *dash }, b'-' as c_char);
+        assert_eq!(unsafe { *dash.add(1) }, 0);
     }
 }
