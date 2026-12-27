@@ -1,18 +1,22 @@
 //! Per-worker runtime owning the Cycle, Pull, quota, OPcache reload state, and in-flight Dispatcher Units.
 
+mod dispatcher;
+mod ffi;
+mod opcache;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::{CStr, c_int};
+use std::ffi::c_int;
 use std::path::Path;
-use std::ptr::{NonNull, null, null_mut};
+use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
-use crate::callbacks::{fatal_error_recorded, guard};
+use crate::callbacks::fatal_error_recorded;
 use crate::context::{
-    BoundContext, clean_realpath_cache, ctx, populate_request_context, resolve_script, script,
+    BoundContext, clean_realpath_cache, populate_request_context, resolve_script, script,
 };
 use crate::diagnostics::{Severity, error_type_to_level};
 use crate::engine::Workers;
@@ -20,34 +24,22 @@ use crate::pool::{Event, Pool};
 use crate::queue::{Pull, Wait, WorkerSlot};
 use crate::reload::OpcacheCoordinator;
 use crate::start::run_script;
-use crate::stream::PausedTimer;
 use crate::types::CgiExchange;
-use crate::work::{Held, HeldPtr};
+use crate::work::Held;
 use crate::{
     E_CORE, FAILURE, RAPIRA_BAILOUT, RAPIRA_HANDLE_CONTINUE, RAPIRA_HANDLE_RECYCLE,
     RAPIRA_HANDLE_STOP, RAPIRA_OK, RAPIRA_THROW, SUCCESS, php_request_startup,
-    rapira_ce_closed_exception, rapira_ce_timeout_exception, rapira_clear_had_fatal,
-    rapira_clear_last_error, rapira_eg, rapira_extend_timeout, rapira_opcache_reset,
-    rapira_opcache_state, rapira_pg, rapira_receive_timed, rapira_receive_untimed,
+    rapira_clear_had_fatal, rapira_clear_last_error, rapira_eg, rapira_pg, rapira_receive_untimed,
     rapira_request_activate, rapira_request_shutdown, rapira_request_teardown, rapira_run_handler,
-    rapira_sg, rapira_stash_boot_shutdown_functions, rapira_take_had_fatal, rapira_unit_object,
-    zend, zend_fcall_info, zend_fcall_info_cache, zend_is_auto_global_str, zend_long, zval,
+    rapira_sg, rapira_stash_boot_shutdown_functions, rapira_take_had_fatal, zend, zend_fcall_info,
+    zend_fcall_info_cache, zend_is_auto_global_str, zend_long,
 };
+
+pub(crate) use opcache::opcache_restart_scheduled;
+use opcache::{OPCACHE_POLL, opcache_state};
 
 /// Maximum unsettled dispatcher units held concurrently by one worker thread.
 pub(crate) const MAX_CONCURRENT_UNITS: usize = 128;
-
-const CLOSED_MSG: &CStr = c"no more work for this app instance";
-const TIMEOUT_MSG: &CStr = c"no work became available within the timeout";
-const CAPACITY_MSG: &CStr = c"this worker reached its concurrent unit limit of 128; finalize or release a unit before calling receive()";
-
-/// Flags returned by `rapira_opcache_state()`.
-const OPCACHE_ON: c_int = 1;
-const OPCACHE_PENDING: c_int = 2;
-const OPCACHE_RESTARTING: c_int = 4;
-
-/// Interval at which an idle pull checks for a completed OPcache restart when OPcache booted off.
-const OPCACHE_POLL: Duration = Duration::from_secs(1);
 
 /// Wait after the first failed boot of a sequence; doubles per consecutive failure up to `BOOT_RETRY_MAX`.
 const BOOT_RETRY_BASE: Duration = Duration::from_millis(500);
@@ -61,18 +53,6 @@ pub(crate) enum End {
     Stop,
     /// The worker starts a new app instance.
     Recycle,
-}
-
-/// What an app boot does about OPcache.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpcacheBoot {
-    Run,
-    /// OPcache is on and a restart is pending. This app instance holds the usage lock, so it leaves at its first pull.
-    LeaveAtFirstPull,
-    /// OPcache is off for this app instance. It leaves when `last_restart_time` is not `seen`.
-    Wait {
-        seen: zend_long,
-    },
 }
 
 enum RecvMode {
@@ -170,7 +150,7 @@ pub(crate) struct Worker {
     unsettled: Cell<usize>,
     /// Active dispatcher units handed to PHP (`<= MAX_CONCURRENT_UNITS` after compaction), kept so bailouts can reclaim them.
     live: RefCell<Vec<*mut dyn Held>>,
-    /// Finalized dispatcher units still referenced by PHP until `free_obj` runs (O(1) drop).
+    /// Settled dispatcher units still referenced by PHP until `free_obj` runs (O(1) drop).
     retired: RefCell<HashMap<*const (), *mut dyn Held>>,
 }
 
@@ -246,129 +226,6 @@ impl Worker {
             Some(End::Recycle) if self.slot.is_closed() => Some(End::Stop),
             other => other,
         }
-    }
-
-    /// Removes `ptr` from the worker's in-flight registry before `free_obj` frees the box.
-    fn forget_held(&self, ptr: *const ()) {
-        let mut live = self.live.borrow_mut();
-        if let Some(pos) = live.iter().position(|u| std::ptr::addr_eq(*u, ptr)) {
-            live.swap_remove(pos);
-            return;
-        }
-        drop(live);
-        self.retired.borrow_mut().remove(&ptr);
-    }
-
-    /// Decrements unsettled count and refreshes worker progress when other units remain unsettled during script execution.
-    fn on_unit_settled(&self) {
-        let remaining = self.unsettled.get().saturating_sub(1);
-        self.unsettled.set(remaining);
-        if remaining > 0 && self.in_script.get() {
-            // SAFETY: called on an active PHP worker thread during `run_script()`.
-            unsafe { rapira_extend_timeout() };
-            self.pool.refresh_activity(self.index);
-        }
-    }
-
-    /// Reclaims every Dispatcher unit that `free_obj` never saw, for example after a shutdown or OOM bailout.
-    fn reclaim_all(&self) {
-        let live = std::mem::take(&mut *self.live.borrow_mut());
-        let retired = std::mem::take(&mut *self.retired.borrow_mut());
-        self.unsettled.set(0);
-        for ptr in live.into_iter().chain(retired.into_values()) {
-            // SAFETY: `ptr` came from `Box::leak` in `receive_into` and was not reclaimed by `free_obj`.
-            let st = unsafe { Box::from_raw(ptr) };
-            if !st.settled() {
-                self.pool
-                    .record_worker(self.index, Event::Handled { errored: true });
-            }
-        }
-    }
-
-    /// Moves settled units from `live` into `retired` and returns the remaining unsettled count (`<= MAX_CONCURRENT_UNITS`).
-    /// # Safety
-    /// Must not be called while a plugin holds an active `&mut` to any `Held` unit.
-    unsafe fn compact_live(&self) -> usize {
-        let mut live = self.live.borrow_mut();
-        let mut retired = None;
-        let mut i = 0;
-        while i < live.len() {
-            let ptr = live[i];
-            // SAFETY: every pointer in `live` owns a leaked `Held` box until `forget_held` or `reclaim_all`, and no plugin holds `&mut` here.
-            if unsafe { (*ptr).settled() } {
-                live.swap_remove(i);
-                let map = retired.get_or_insert_with(|| self.retired.borrow_mut());
-                map.insert(ptr.cast::<()>(), ptr);
-            } else {
-                i += 1;
-            }
-        }
-        live.len()
-    }
-
-    /// Counts unsettled units currently held by this worker (`<= MAX_CONCURRENT_UNITS`).
-    #[inline]
-    fn active_count(&self) -> usize {
-        self.unsettled.get()
-    }
-
-    fn on_opcache_restart_scheduled(&self, reason: c_int) {
-        if !self.host_reset.get() {
-            self.opcache_scheduled.set(Some(reason));
-        }
-    }
-
-    /// Wakes all workers after PHP releases the OPcache lock so a scheduled OPcache restart can run.
-    fn reload_for_opcache_restart(&self) {
-        let Some(reason) = self.opcache_scheduled.take() else {
-            return;
-        };
-        self.workers.wake();
-        // https://github.com/php/php-src/blob/php-8.6.0/ext/opcache/ZendAccelerator.h#L105-L109
-        let why = match reason {
-            0 => "out of memory",
-            1 => "hash table full",
-            _ => "opcache_reset()",
-        };
-        warn!(target: "rapira", "OPcache scheduled a restart ({why}); every app restarts so that the restart can run");
-    }
-
-    /// Runs a standalone request calling `opcache_reset()` when a host reload requested one.
-    #[must_use = "start the app or run the unit only after the reset request succeeds"]
-    fn reset_opcache_before_request(&self) -> bool {
-        let Some(sent) = self.opcache.claim_reset() else {
-            return true;
-        };
-        let started = unsafe { php_request_startup() } == SUCCESS;
-        if started {
-            self.host_reset.set(true);
-            unsafe { rapira_opcache_reset() };
-            self.host_reset.set(false);
-        }
-        let shutdown = unsafe { rapira_request_shutdown() };
-        self.opcache.finish_reset(sent, started);
-        self.reload_for_opcache_restart();
-        started && shutdown != RAPIRA_BAILOUT as c_int
-    }
-
-    /// Reads OPcache state once at app boot (requires an active PHP request).
-    fn note_opcache_at_boot(&self) {
-        self.opcache_wait.set(None);
-        match opcache_boot(opcache_state(), self.previous_end.get()) {
-            OpcacheBoot::Run => {}
-            OpcacheBoot::LeaveAtFirstPull => self.mark_end(End::Recycle),
-            OpcacheBoot::Wait { seen } => {
-                info!(target: "rapira", "the app booted with OPcache off; it restarts when the OPcache restart has run");
-                self.opcache_wait.set(Some(seen));
-            }
-        }
-    }
-
-    /// True when the app booted with OPcache off and the pending restart ran (or the state read failed).
-    fn opcache_restart_ran(&self) -> bool {
-        self.opcache_wait
-            .get()
-            .is_some_and(|seen| opcache_state().is_none_or(|state| state.last_restart != seen))
     }
 
     /// Probes without marking idle when work is already queued; marks idle before blocking,
@@ -452,52 +309,6 @@ impl Worker {
             _ => None,
         };
         self.pull_loop(deadline, matches!(wait, Wait::Never), |t| self.slot.recv(t))
-    }
-
-    /// Non-blocking pull for a worker with active units: yields to idle peers and skips cancelled units.
-    #[inline]
-    fn next_pull_busy_try(&self) -> Pull {
-        self.pull_loop(None, true, |_| self.slot.try_recv_busy())
-    }
-
-    /// Pulls for a blocking `receive()` while active units exist: pauses the execution timer across the park so
-    /// `SIGALRM` cannot longjmp across Rust frames, and honors watchdog interrupts and wall-clock budget.
-    fn pull_busy_interruptible(&self, wait: Wait) -> Pull {
-        let fast = self.next_pull_busy_try();
-        if !matches!(fast, Pull::NoUnit) {
-            return fast;
-        }
-        // SAFETY: called on an active PHP worker thread.
-        let Ok(timer) = (unsafe { PausedTimer::pause() }) else {
-            return Pull::Interrupted;
-        };
-        let park_start = timer.park_start();
-        let user_deadline = match wait {
-            Wait::For(t) => Some(park_start + t),
-            _ => None,
-        };
-        let deadline = timer.deadline(user_deadline);
-
-        let got = self.pull_loop(deadline, false, |t| {
-            self.slot.recv_interruptible(t, || {
-                // SAFETY: `rapira_timed_out` reads the atomic `EG(timed_out)` flag of this PHP worker thread.
-                unsafe { crate::rapira_timed_out() }
-            })
-        });
-
-        if matches!(got, Pull::Interrupted) || (matches!(got, Pull::NoUnit) && timer.wall_expired())
-        {
-            timer.expire();
-            return Pull::Interrupted;
-        }
-        if timer.finish().is_err() {
-            if let Pull::Unit(unit) = got {
-                unit.shed();
-                self.pool.record_worker(self.index, Event::Shed);
-            }
-            return Pull::Interrupted;
-        }
-        got
     }
 
     /// Probes non-blockingly first while keeping the execution timer armed; disarms only before parking or stopping.
@@ -703,168 +514,6 @@ impl Worker {
             RAPIRA_HANDLE_STOP
         }
     }
-
-    /// Dispatcher-mode `receive()` / `tryReceive()` core: checks control state and capacity, pulls next unit, and writes its PHP object.
-    /// # Safety
-    /// `rv` is writable, `timed_out` is null or writable, and the PHP engine is active on this thread.
-    unsafe fn receive_into(&self, rv: *mut zval, mode: RecvMode, timed_out: *mut bool) -> bool {
-        if !self.in_script.get() {
-            unsafe { zend::throw_exception(rapira_ce_closed_exception, CLOSED_MSG) };
-            return false;
-        }
-        // SAFETY: `rapira_timed_out` reads the atomic `EG(timed_out)` flag on this PHP worker thread.
-        if unsafe { crate::rapira_timed_out() } {
-            if !timed_out.is_null() {
-                // SAFETY: caller guarantees non-null `timed_out` is writable.
-                unsafe { *timed_out = true };
-            }
-            return false;
-        }
-        self.reload_for_opcache_restart();
-        if self.live.borrow().len() >= MAX_CONCURRENT_UNITS {
-            // SAFETY: no plugin holds `&mut Held` during `receive_into`.
-            let _ = unsafe { self.compact_live() };
-        }
-        let has_active = self.unsettled.get() > 0;
-        if !self.ended() {
-            if self.opcache_restart_ran() {
-                info!(target: "rapira", "the OPcache restart has run; restarting the app");
-                self.mark_end(End::Recycle);
-            } else if let Some(ctrl) = self.slot.poll_control() {
-                match ctrl {
-                    Pull::Reload => self.mark_end(End::Recycle),
-                    Pull::Closed => self.mark_end(End::Stop),
-                    _ => {}
-                }
-            }
-        }
-        if self.ended() {
-            // SAFETY: active PHP worker thread; preserve any pending timeout state.
-            if !has_active && !unsafe { crate::rapira_timed_out() } {
-                self.pool.record_worker(self.index, Event::Idle);
-                unsafe { rapira_receive_untimed() };
-            }
-            unsafe { zend::throw_exception(rapira_ce_closed_exception, CLOSED_MSG) };
-            return false;
-        }
-        if self.unsettled.get() >= MAX_CONCURRENT_UNITS {
-            match mode {
-                RecvMode::Try => return false,
-                RecvMode::Wait(0) => {
-                    unsafe { zend::throw_exception(rapira_ce_timeout_exception, TIMEOUT_MSG) };
-                    return false;
-                }
-                RecvMode::Wait(_) => {
-                    unsafe { zend::throw_error(CAPACITY_MSG) };
-                    return false;
-                }
-            }
-        }
-        let wait = match mode {
-            RecvMode::Try | RecvMode::Wait(0) => Wait::Never,
-            RecvMode::Wait(-1) => Wait::Forever,
-            RecvMode::Wait(t) => Wait::For(Duration::from_micros(t as u64)),
-        };
-
-        let got = if has_active {
-            match mode {
-                RecvMode::Try | RecvMode::Wait(0) => self.next_pull_busy_try(),
-                RecvMode::Wait(_) => self.pull_busy_interruptible(wait),
-            }
-        } else {
-            match self.next_pull(Wait::Never) {
-                Pull::Unit(unit) => {
-                    // SAFETY: active PHP worker thread; skip arming if a timeout already fired so `Unit::Interrupted` stays intact.
-                    if !unsafe { crate::rapira_timed_out() } {
-                        self.pool.record_worker(self.index, Event::Active);
-                        unsafe { rapira_receive_timed() };
-                    }
-                    Pull::Unit(unit)
-                }
-                // SAFETY: `rapira_timed_out` reads the atomic `EG(timed_out)` flag on this PHP worker thread.
-                Pull::NoUnit if unsafe { crate::rapira_timed_out() } => Pull::Interrupted,
-                Pull::NoUnit if matches!(wait, Wait::Never) => {
-                    // Keep max_execution_time armed while marking the worker idle for readiness and watchdog.
-                    self.pool.record_worker(self.index, Event::Idle);
-                    Pull::NoUnit
-                }
-                Pull::NoUnit => {
-                    // SAFETY: active PHP worker thread; `rapira_receive_untimed` leaves a pending timeout untouched.
-                    unsafe { rapira_receive_untimed() };
-                    if unsafe { crate::rapira_timed_out() } {
-                        Pull::Interrupted
-                    } else {
-                        self.pool.record_worker(self.index, Event::Idle);
-                        let pull = self.next_pull(wait);
-                        match &pull {
-                            Pull::Unit(_) | Pull::NoUnit => {
-                                self.pool.record_worker(self.index, Event::Active);
-                                unsafe { rapira_receive_timed() };
-                            }
-                            Pull::Closed | Pull::Reload | Pull::Interrupted => {}
-                        }
-                        pull
-                    }
-                }
-                other => {
-                    // SAFETY: active PHP worker thread; preserve any pending timeout.
-                    if unsafe { crate::rapira_timed_out() } {
-                        Pull::Interrupted
-                    } else {
-                        self.pool.record_worker(self.index, Event::Idle);
-                        unsafe { rapira_receive_untimed() };
-                        other
-                    }
-                }
-            }
-        };
-
-        unsafe {
-            match got {
-                Pull::Unit(unit) => {
-                    self.tick_quota();
-                    self.unsettled.set(self.unsettled.get() + 1);
-                    let ptr = NonNull::from(Box::leak(unit.into_held()));
-                    self.live.borrow_mut().push(ptr.as_ptr());
-                    // A Zend OOM bailout in `rapira_unit_object` longjmps past this frame, so this frame holds no Drop values or live RefCell borrows; `reclaim_all` reclaims the box.
-                    rapira_unit_object(rv, ptr.as_ref().class())
-                        .cast::<HeldPtr>()
-                        .write(HeldPtr(Some(ptr)));
-                    true
-                }
-                Pull::Closed | Pull::Reload => {
-                    zend::throw_exception(rapira_ce_closed_exception, CLOSED_MSG);
-                    false
-                }
-                Pull::NoUnit if matches!(mode, RecvMode::Try) => false,
-                Pull::NoUnit => {
-                    zend::throw_exception(rapira_ce_timeout_exception, TIMEOUT_MSG);
-                    false
-                }
-                Pull::Interrupted => {
-                    if !timed_out.is_null() {
-                        *timed_out = true;
-                    }
-                    false
-                }
-            }
-        }
-    }
-}
-
-struct OpcacheState {
-    flags: c_int,
-    last_restart: zend_long,
-}
-
-fn opcache_state() -> Option<OpcacheState> {
-    let mut last_restart = 0;
-    // SAFETY: The worker has an active PHP request. The C function writes to a local value.
-    let flags = unsafe { rapira_opcache_state(&mut last_restart) };
-    (flags >= 0).then_some(OpcacheState {
-        flags,
-        last_restart,
-    })
 }
 
 /// Starts the boot request with `argv` of `php entrypoint.php` and builds `$_SERVER`, matching CLI.
@@ -952,119 +601,8 @@ fn run_classic_unit(ctx: Box<CgiExchange>) -> bool {
     }
 }
 
-/// Decides how an app boot reacts to OPcache state and the previous instance's `last_restart_time`.
-/// An instance that boots while a restart is pending has OPcache off for its whole life, and the restart runs
-/// only when no app holds the usage lock (`ZEND_RINIT_FUNCTION(zend_accelerator)` in `ZendAccelerator.c`).
-fn opcache_boot(state: Option<OpcacheState>, previous_end: Option<zend_long>) -> OpcacheBoot {
-    let Some(OpcacheState {
-        flags,
-        last_restart,
-    }) = state
-    else {
-        return OpcacheBoot::Run;
-    };
-    if flags & OPCACHE_ON != 0 {
-        return if flags & OPCACHE_PENDING != 0 {
-            OpcacheBoot::LeaveAtFirstPull
-        } else {
-            OpcacheBoot::Run
-        };
-    }
-    let restart = flags & (OPCACHE_PENDING | OPCACHE_RESTARTING) != 0
-        || previous_end.is_some_and(|end| end != last_restart);
-    if restart {
-        OpcacheBoot::Wait {
-            seen: previous_end.unwrap_or(last_restart),
-        }
-    } else {
-        OpcacheBoot::Run
-    }
-}
-
 fn give_up_boot(failures: u32, limit: u32, served: bool) -> bool {
     limit != 0 && failures >= limit && !served
-}
-
-/// `opcache_reset()` holds the shared allocator lock while scheduling a restart.
-/// https://github.com/php/php-src/blob/php-8.6.0/ext/opcache/zend_accelerator_module.c#L935-L938
-/// OPcache calls this hook before setting `restart_pending`.
-/// https://github.com/php/php-src/blob/php-8.6.0/ext/opcache/ZendAccelerator.c#L3797-L3811
-pub(crate) unsafe extern "C" fn opcache_restart_scheduled(reason: c_int) {
-    let _ = with_active(|w| w.on_opcache_restart_scheduled(reason));
-}
-
-/// # Safety
-/// Called from the C `handle_request` shell on a resident worker thread inside its active request with valid `fci` and `fcc`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rapira_rs_handle_request(
-    fci: *mut zend_fcall_info,
-    fcc: *mut zend_fcall_info_cache,
-) -> c_int {
-    guard(RAPIRA_HANDLE_RECYCLE, || {
-        with_active(|w| w.handle_request(fci, fcc)).unwrap_or(RAPIRA_HANDLE_STOP)
-    }) as c_int
-}
-
-/// # Safety
-/// Called from C (`rapira_finish_request`) on a worker thread inside an active request whose `CgiExchange` is bound in `SG(server_context)`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rapira_rs_finish_response(flush_failed: bool) {
-    guard((), || unsafe {
-        if let Some(c) = ctx() {
-            // Shutdown functions, destructors, and the teardown flush can also report a fatal error.
-            c.finish_response(flush_failed || fatal_error_recorded() || rapira_take_had_fatal());
-        }
-    });
-}
-
-/// # Safety
-/// `timeout_us >= -1`. `rv` is the return value of the receive shell, `timed_out` is writable, and the engine is active on this thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_receive(
-    timeout_us: i64,
-    rv: *mut zval,
-    timed_out: *mut bool,
-) -> bool {
-    unsafe { *timed_out = false };
-    guard(false, || {
-        with_active(|w| unsafe { w.receive_into(rv, RecvMode::Wait(timeout_us), timed_out) })
-            .unwrap_or_else(|| {
-                unsafe { zend::throw_exception(rapira_ce_closed_exception, CLOSED_MSG) };
-                false
-            })
-    })
-}
-
-/// # Safety
-/// As `rapira_rs_receive`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_try_receive(rv: *mut zval) -> bool {
-    guard(false, || {
-        with_active(|w| unsafe { w.receive_into(rv, RecvMode::Try, null_mut()) }).unwrap_or_else(
-            || {
-                unsafe { zend::throw_exception(rapira_ce_closed_exception, CLOSED_MSG) };
-                false
-            },
-        )
-    })
-}
-
-/// Writes the two counts of a `DispatcherInfo` object: intake depth and unsettled units held by this worker.
-/// # Safety
-/// `pending` and `active` are writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rapira_rs_dispatcher_counts(pending: *mut i64, active: *mut i64) {
-    guard((), || unsafe {
-        if with_active(|w| {
-            *pending = w.pool.pending() as i64;
-            *active = w.active_count() as i64;
-        })
-        .is_none()
-        {
-            *pending = 0;
-            *active = 0;
-        }
-    })
 }
 
 #[cfg(test)]

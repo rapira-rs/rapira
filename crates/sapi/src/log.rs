@@ -19,19 +19,24 @@ unsafe fn level_from_case(level: *mut zend_object) -> Level {
     }
 }
 
+#[inline]
+fn app_log_enabled(level: Level) -> bool {
+    match level {
+        Level::ERROR => tracing::enabled!(target: "app", Level::ERROR),
+        Level::WARN => tracing::enabled!(target: "app", Level::WARN),
+        Level::INFO => tracing::enabled!(target: "app", Level::INFO),
+        Level::DEBUG => tracing::enabled!(target: "app", Level::DEBUG),
+        Level::TRACE => tracing::enabled!(target: "app", Level::TRACE),
+    }
+}
+
 /// # Safety
 /// `level` is NULL or a live LogLevel case.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_log_enabled(level: *mut zend_object) -> bool {
     guard(false, || {
         // SAFETY: caller guarantees `level` is NULL or a live LogLevel case.
-        match unsafe { level_from_case(level) } {
-            Level::ERROR => tracing::enabled!(target: "app", Level::ERROR),
-            Level::WARN => tracing::enabled!(target: "app", Level::WARN),
-            Level::INFO => tracing::enabled!(target: "app", Level::INFO),
-            Level::DEBUG => tracing::enabled!(target: "app", Level::DEBUG),
-            Level::TRACE => tracing::enabled!(target: "app", Level::TRACE),
-        }
+        app_log_enabled(unsafe { level_from_case(level) })
     })
 }
 
@@ -48,6 +53,9 @@ pub unsafe extern "C" fn rapira_rs_log_call(
         // SAFETY: caller owns `message`, optional `context`, and optional LogLevel `level` for the call.
         unsafe {
             let lvl = level_from_case(level);
+            if !app_log_enabled(lvl) {
+                return;
+            }
             let message = String::from_utf8_lossy(zend::zstr_bytes(message));
             if context.is_null() {
                 crate::diagnostics::event_at!("app", lvl, "{}", message);

@@ -1,5 +1,6 @@
 use std::sync::mpsc;
 
+use super::opcache::*;
 use super::*;
 use crate::queue::{BudgetLease, Intake, PoolQueue};
 use crate::work::Unit;

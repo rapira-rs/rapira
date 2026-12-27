@@ -136,7 +136,10 @@ pub unsafe fn exception_pending() -> bool {
 /// instanceof_function is inline, so this function repeats its two halves: the identity check and the exported slow path.
 /// # Safety
 /// Both class entries are registered.
-pub unsafe fn instanceof(ce: *const zend_class_entry, base: *const zend_class_entry) -> bool {
+pub(crate) unsafe fn instanceof(
+    ce: *const zend_class_entry,
+    base: *const zend_class_entry,
+) -> bool {
     ce == base || unsafe { crate::instanceof_function_slow(ce, base) }
 }
 
@@ -155,7 +158,7 @@ pub unsafe fn zval_type(zv: *const zval) -> u32 {
 /// Returns the case name bytes of a PHP enum instance (`zend_enum_fetch_case_name`, Zend/zend_enum.h).
 /// # Safety
 /// `obj` is a live enum instance whose `properties_table[0]` outlives `'a`.
-pub unsafe fn enum_case_name<'a>(obj: *mut zend_object) -> Option<&'a [u8]> {
+pub(crate) unsafe fn enum_case_name<'a>(obj: *mut zend_object) -> Option<&'a [u8]> {
     unsafe {
         let name_zv = (*obj).properties_table.as_ptr();
         (zval_type(name_zv) == IS_STRING).then(|| zstr_bytes((*name_zv).value.str_))

@@ -1778,18 +1778,44 @@ static void rapira_cli_register_stdio_constants(void) {
                                        "wb");
 }
 
-// Disarms any timer that php_request_startup() arms and sets
-// max_execution_time=0 for the active request so php_execute_script_ex()
-// does not re-arm it when max_input_time != -1. zend_ini_deactivate()
-// restores the INI entry during request shutdown.
-void rapira_disable_execution_timeout(void) {
-    zend_try {
-        zend_string *key = ZSTR_INIT_LITERAL("max_execution_time", false);
-        zend_alter_ini_entry_chars_ex(key, "0", 1, ZEND_INI_SYSTEM,
-                                      ZEND_INI_STAGE_RUNTIME, 1);
-        zend_string_release(key);
+static void rapira_set_thread_ini_entry(const char *name, size_t name_len,
+                                        const char *value, size_t value_len,
+                                        bool lock_system) {
+    zend_ini_entry *entry =
+        zend_hash_str_find_ptr(EG(ini_directives), name, name_len);
+    if (entry == NULL) {
+        return;
     }
-    zend_end_try();
+    zend_string *val = zend_string_init(value, value_len, true);
+    if (entry->on_modify &&
+        entry->on_modify(entry, val, entry->mh_arg1, entry->mh_arg2,
+                         entry->mh_arg3, ZEND_INI_STAGE_STARTUP) != SUCCESS) {
+        zend_string_release_ex(val, true);
+        return;
+    }
+    if (entry->orig_value != NULL) {
+        zend_string_release_ex(entry->orig_value, true);
+    }
+    if (entry->value != NULL) {
+        zend_string_release_ex(entry->value, true);
+    }
+    entry->value = val;
+    entry->orig_value = NULL;
+    entry->modified = false;
+    if (lock_system) {
+        entry->modifiable = PHP_INI_SYSTEM;
+    }
+}
+
+// Sets max_execution_time=0 and max_input_time=-1 on this secondary ZTS
+// thread's private EG(ini_directives) table before php_request_startup() runs
+// so Zend never arms a POSIX timer or process-wide setitimer on this thread.
+void rapira_disable_execution_timeout(void) {
+    bool lock_system = !rapira_has_execution_timers();
+    rapira_set_thread_ini_entry(ZEND_STRL("max_execution_time"), ZEND_STRL("0"),
+                                lock_system);
+    rapira_set_thread_ini_entry(ZEND_STRL("max_input_time"), ZEND_STRL("-1"),
+                                lock_system);
 }
 
 // Zend takes ownership of fp before it allocates the filename. Keep the

@@ -33,6 +33,10 @@ pub enum CycleAction {
     Stop,
 }
 
+fn secondary_thread_timers_ok(has_pools: bool, has_timers: bool, timeouts_disabled: bool) -> bool {
+    !has_pools || has_timers || timeouts_disabled
+}
+
 /// Spawns a caller-owned secondary ZTS PHP thread tracked until exit by [`crate::Engine::drop`].
 ///
 /// Runs untimed script cycles inside `rapira serve` and supports both disk and embedded
@@ -54,8 +58,11 @@ pub fn spawn_php_thread(
 
     let ctx = crate::runtime_context().context("host runtime context is not initialized")?;
     ensure!(
-        !ctx.workers().has_queues()
-            || unsafe { rapira_has_execution_timers() || rapira_are_timeouts_disabled() },
+        secondary_thread_timers_ok(
+            ctx.has_pools(),
+            unsafe { rapira_has_execution_timers() },
+            unsafe { rapira_are_timeouts_disabled() },
+        ),
         "secondary PHP threads require per-thread execution timers when a single-worker pool is active"
     );
     let default_env = Arc::clone(ctx.default_env());
@@ -77,6 +84,9 @@ pub fn spawn_php_thread(
                     name.len(),
                     false,
                 );
+                // Disable timeouts in this thread's private EG(ini_directives) before the first
+                // php_request_startup() so Zend never arms setitimer or a POSIX timer.
+                rapira_disable_execution_timeout();
             }
             let sig_guard = crate::watchdog::unblock_all_signals()
                 .expect("unblock the secondary PHP thread signals");
@@ -119,7 +129,6 @@ fn run_php_cycles(
 
             let started = crate::worker::boot_request_startup();
             let script_ok = if started {
-                rapira_disable_execution_timeout();
                 (*rapira_cg()).skip_shebang = true;
                 crate::start::run_script(script_path)
             } else {
@@ -191,6 +200,55 @@ mod tests {
             assert!(
                 err.to_string().contains(case.want_err),
                 "case={}: got={err:#}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn secondary_thread_timer_policy_rejects_single_worker_pool_without_per_thread_timers() {
+        struct Case {
+            name: &'static str,
+            has_pools: bool,
+            has_timers: bool,
+            timeouts_disabled: bool,
+            want_ok: bool,
+        }
+        let cases = [
+            Case {
+                name: "no worker pools allows secondary threads even without per-thread timers",
+                has_pools: false,
+                has_timers: false,
+                timeouts_disabled: false,
+                want_ok: true,
+            },
+            Case {
+                name: "single-worker pool without per-thread timers rejects secondary threads",
+                has_pools: true,
+                has_timers: false,
+                timeouts_disabled: false,
+                want_ok: false,
+            },
+            Case {
+                name: "multi-worker pool with startup timeouts disabled allows secondary threads",
+                has_pools: true,
+                has_timers: false,
+                timeouts_disabled: true,
+                want_ok: true,
+            },
+            Case {
+                name: "per-thread execution timers allow secondary threads with pools",
+                has_pools: true,
+                has_timers: true,
+                timeouts_disabled: false,
+                want_ok: true,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                secondary_thread_timers_ok(case.has_pools, case.has_timers, case.timeouts_disabled),
+                case.want_ok,
+                "{}",
                 case.name
             );
         }
