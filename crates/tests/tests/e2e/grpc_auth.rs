@@ -274,6 +274,14 @@ async fn auth_covers_the_plugin_routes() {
             reply: b"\x00\x00\x00\x00\x02\x08\x01",
         },
         Case {
+            name: "unknown health method without a token",
+            path: "/grpc.health.v1.Health/Unknown",
+            message: b"",
+            authorization: None,
+            grpc_status: "16",
+            reply: b"",
+        },
+        Case {
             name: "reflection without a token",
             path: REFLECTION,
             message: b"\x3a\x00",
