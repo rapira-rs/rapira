@@ -1,13 +1,16 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use rapira_config::PoolSettings;
+use rapira_sapi::Engine;
 use rapira_sapi::plugin::Plugin;
 use rapira_sapi::pool::Pool;
+use rapira_sapi::work::Intake;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
@@ -96,7 +99,204 @@ impl Supervisor {
     }
 }
 
-type Wake = Arc<(Mutex<Supervisor>, Condvar)>;
+struct Wake {
+    state: Mutex<Supervisor>,
+    ready: Condvar,
+}
+
+impl Wake {
+    fn new(has_observability: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(Supervisor::new(has_observability)),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn push_signal(&self, sig: libc::c_int) {
+        let mut state = self.state.lock().unwrap();
+        if state.force_exit_on_signal && matches!(sig, libc::SIGTERM | libc::SIGINT) {
+            drop(state);
+            rapira_sapi::exit::exit(130);
+        }
+        state.signals.push_back(sig);
+        self.ready.notify_one();
+    }
+
+    fn mark_workers_done(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.workers_done = true;
+        self.ready.notify_one();
+    }
+
+    fn mark_plugins_done(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.plugins_done = true;
+        self.ready.notify_one();
+    }
+
+    fn mark_obs_done(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.obs_done = true;
+        self.ready.notify_one();
+    }
+
+    fn mark_failed(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.failed = true;
+        self.ready.notify_one();
+    }
+
+    fn wait_action(&self, deadline: Option<Instant>) -> Action {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            let action = state.next_action();
+            if action != Action::Wait {
+                return action;
+            }
+            match deadline {
+                None => state = self.ready.wait(state).unwrap(),
+                Some(until) => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        let code = i32::from(state.failed);
+                        drop(state);
+                        error!(target: "rapira", "stop deadline reached; exiting without PHP module shutdown");
+                        rapira_sapi::exit::exit(code);
+                    }
+                    let (guard, _) = self.ready.wait_timeout(state, left).unwrap();
+                    state = guard;
+                }
+            }
+        }
+    }
+
+    fn arm_post_drain_force_exit(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .signals
+            .iter()
+            .any(|&sig| matches!(sig, libc::SIGTERM | libc::SIGINT))
+        {
+            drop(state);
+            rapira_sapi::exit::exit(130);
+        }
+        state.force_exit_on_signal = true;
+    }
+}
+
+/// Caps multi-thread `rapira-io` workers so high-core hosts do not spawn excess idle threads beside HTTP shards.
+const MAX_IO_THREADS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuntimePlan {
+    thread_name: &'static str,
+    worker_threads: usize,
+}
+
+fn io_runtime_plan(needs_io: bool, has_otel: bool, cpus: usize) -> RuntimePlan {
+    if needs_io {
+        RuntimePlan {
+            thread_name: "rapira-io",
+            worker_threads: cpus.clamp(1, MAX_IO_THREADS),
+        }
+    } else {
+        // HTTP runs connections on its own shard threads. Use 2 threads when OpenTelemetry exports share this runtime.
+        RuntimePlan {
+            thread_name: "rapira-ctrl",
+            worker_threads: if has_otel { 2 } else { 1 },
+        }
+    }
+}
+
+struct PreparedPlugin {
+    plugin: Box<dyn Plugin>,
+    pool: PoolSettings,
+}
+
+struct StartedPlugin {
+    plugin: Box<dyn Plugin>,
+    intake: Intake,
+}
+
+struct SupervisorExit {
+    failed: bool,
+    deadline: Instant,
+}
+
+/// Moves heap-owned pool fields out without cloning `entrypoint` or `env` while preserving `mode`, `workers`, and `execution_clock` for plugin setup.
+fn take_pool(pool: &mut PoolSettings) -> PoolSettings {
+    std::mem::replace(
+        pool,
+        PoolSettings {
+            entrypoint: PathBuf::new(),
+            workers: pool.workers,
+            mode: pool.mode,
+            max_requests: 0,
+            max_boot_failures: 0,
+            request_terminate_timeout: Duration::ZERO,
+            execution_clock: pool.execution_clock,
+            env: BTreeMap::new(),
+        },
+    )
+}
+
+fn prepare_plugins(
+    http: Option<rapira_http::config::Settings>,
+    grpc: Option<rapira_grpc::config::Settings>,
+) -> Result<Vec<PreparedPlugin>> {
+    let mut plugins = Vec::new();
+    if let Some(mut http) = http {
+        let pool = take_pool(&mut http.pool);
+        plugins.push(PreparedPlugin {
+            plugin: Box::new(rapira_http::Server::from_settings(http)?),
+            pool,
+        });
+    }
+    if let Some(mut grpc) = grpc {
+        let pool = take_pool(&mut grpc.pool);
+        plugins.push(PreparedPlugin {
+            plugin: Box::new(rapira_grpc::Server::from_settings(grpc)?),
+            pool,
+        });
+    }
+    Ok(plugins)
+}
+
+fn start_engine(plugins: &[PreparedPlugin], php_ini: rapira_sapi::PhpIni) -> Result<Engine> {
+    // OPcache can call exit() before PHP startup returns. A forked child
+    // must leave the server's pidfile and uploads in place.
+    // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/ext/opcache/zend_accelerator_debug.c#L91
+    static STARTING: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn cleanup_startup() {
+        if STARTING.load(Ordering::Relaxed) == std::process::id() {
+            rapira_sapi::exit::cleanup();
+        }
+    }
+    // SAFETY: The callback has C linkage and uses only process-wide state.
+    ensure!(
+        unsafe { libc::atexit(cleanup_startup) } == 0,
+        "registering startup cleanup"
+    );
+    STARTING.store(std::process::id(), Ordering::Relaxed);
+    let engine = Engine::start(
+        crate::PLUGIN_HOOKS,
+        plugins.iter().map(|prepared| &prepared.pool),
+        php_ini,
+    );
+    STARTING.store(0, Ordering::Relaxed);
+    engine
+}
+
+fn build_io_runtime(needs_io: bool, has_otel: bool) -> Result<tokio::runtime::Runtime> {
+    let cpus = thread::available_parallelism().map_or(1, usize::from);
+    let plan = io_runtime_plan(needs_io, has_otel, cpus);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(plan.worker_threads)
+        .thread_name(plan.thread_name)
+        .enable_all()
+        .build()
+        .context("starting the IO runtime")
+}
 
 /// Caps automatic soft RLIMIT_NOFILE raises so child close loops do not stall when rlim_max is huge.
 const NOFILE_CAP: libc::rlim_t = 524_288;
@@ -145,7 +345,7 @@ fn raise_nofile_limit() {
     }
 }
 
-pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
+pub(crate) fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     // Block server and timer signals before spawning any threads so every child thread inherits the mask.
     let signals = Signals::block(&SERVER_SIGNALS)?;
     rapira_sapi::block_timer_signal()?;
@@ -165,189 +365,210 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
         .transpose()
         .context("preparing observability")?;
     let has_grpc = settings.grpc.is_some();
-    let mut plugins: Vec<(Box<dyn Plugin>, PoolSettings)> = Vec::new();
-    if let Some(http) = settings.http {
-        let pool = http.pool.clone();
-        plugins.push((Box::new(rapira_http::Server::from_settings(http)?), pool));
-    }
-    if let Some(grpc) = settings.grpc {
-        let pool = grpc.pool.clone();
-        plugins.push((Box::new(rapira_grpc::Server::from_settings(grpc)?), pool));
-    }
+    let plugins = prepare_plugins(settings.http, settings.grpc)?;
 
-    let wake: Wake = Arc::new((Mutex::new(Supervisor::new(obs.is_some())), Condvar::new()));
+    let wake = Wake::new(obs.is_some());
     {
         let wake = Arc::clone(&wake);
         signals
-            .start(move |sig| {
-                let mut state = wake.0.lock().unwrap();
-                if state.force_exit_on_signal && matches!(sig, libc::SIGTERM | libc::SIGINT) {
-                    drop(state);
-                    rapira_sapi::exit::exit(130);
-                }
-                state.signals.push_back(sig);
-                wake.1.notify_one();
-            })
+            .start(move |sig| wake.push_signal(sig))
             .context("starting signal thread")?;
     }
-    // OPcache can call exit() before PHP startup returns. A forked child
-    // must leave the server's pidfile and uploads in place.
-    // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/ext/opcache/zend_accelerator_debug.c#L91
-    static STARTING: AtomicU32 = AtomicU32::new(0);
-    extern "C" fn cleanup_startup() {
-        if STARTING.load(Ordering::Relaxed) == std::process::id() {
-            rapira_sapi::exit::cleanup();
-        }
-    }
-    // SAFETY: The callback has C linkage and uses only process-wide state.
-    ensure!(
-        unsafe { libc::atexit(cleanup_startup) } == 0,
-        "registering startup cleanup"
-    );
-    STARTING.store(std::process::id(), Ordering::Relaxed);
-    let engine = rapira_sapi::Engine::start(
-        crate::PLUGIN_HOOKS,
-        plugins.iter().map(|(_, pool)| pool),
-        php_ini,
-    );
-    STARTING.store(0, Ordering::Relaxed);
-    let mut engine = engine?;
+
+    let mut engine = start_engine(&plugins, php_ini)?;
     if let Some(pidfile) = &pidfile {
         pidfile.publish().context("writing pidfile")?;
     }
+
     let needs_io = has_grpc
         || settings
             .kv
             .as_ref()
-            .is_some_and(rapira_kv::config::Settings::needs_io_runtime);
-    let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    if needs_io {
-        runtime.thread_name("rapira-io");
-    } else {
-        // HTTP runs connections on its own threads. One thread can run the listener and timers.
-        runtime.worker_threads(1).thread_name("rapira-ctrl");
-    }
-    let rt = runtime
-        .enable_all()
-        .build()
-        .context("starting the IO runtime")?;
-    let otel = or_exit(
-        settings
-            .otel
-            .as_ref()
-            .map(|cfg| rapira_otel::Otel::start(cfg, rt.handle()))
-            .transpose()
-            .context("starting OpenTelemetry"),
-    );
+            .is_some_and(rapira_kv::config::Settings::needs_io_runtime)
+        || cfg!(feature = "temporal");
+    let rt = build_io_runtime(needs_io, settings.otel.is_some())?;
+    let (stop, _) = watch::channel(false);
+    let stop_timeout = settings.server.stop_timeout;
+
+    let otel = match settings
+        .otel
+        .as_ref()
+        .map(|cfg| rapira_otel::Otel::start(cfg, rt.handle()))
+        .transpose()
+        .context("starting OpenTelemetry")
+    {
+        Ok(otel) => otel,
+        Err(err) => {
+            drop(engine);
+            rt.shutdown_timeout(stop_timeout);
+            return Err(err);
+        }
+    };
     if let Some(otel) = &otel {
         engine.set_otel_sink(otel.sink());
     }
-    let (stop, _) = watch::channel(false);
     engine.init_runtime_context(rt.handle().clone(), stop.subscribe());
-    let kv = or_exit(
-        settings
-            .kv
-            .map(|cfg| rapira_kv::KvHost::start(cfg, rt.handle(), stop.subscribe()))
-            .transpose()
-            .context("starting KV plugin"),
-    );
+
+    let kv = match settings
+        .kv
+        .map(|cfg| rapira_kv::KvHost::start(cfg, rt.handle(), stop.subscribe()))
+        .transpose()
+        .context("starting KV plugin")
+    {
+        Ok(kv) => kv,
+        Err(err) => {
+            stop.send_replace(true);
+            drop(engine);
+            shutdown_runtime(rt, None, otel, Instant::now() + stop_timeout);
+            return Err(err);
+        }
+    };
+
     let grace = settings.server.drain_grace();
-    let mut services = Vec::new();
-    for (plugin, cfg) in plugins {
-        // SAFETY: both plugins supply static dispatcher records.
-        let intake = or_exit(unsafe { engine.start_pool(cfg, &*plugin, rt.handle()) });
-        services.push((plugin, intake));
-    }
+    let services = match start_pools(&mut engine, plugins, rt.handle()) {
+        Ok(services) => services,
+        Err(err) => {
+            stop.send_replace(true);
+            engine.begin_drain();
+            drop(engine);
+            shutdown_runtime(rt, kv, otel, Instant::now() + stop_timeout);
+            return Err(err);
+        }
+    };
     {
         let wake = Arc::clone(&wake);
-        engine.set_workers_done_notify(Arc::new(move || {
-            let mut state = wake.0.lock().unwrap();
-            state.workers_done = true;
-            wake.1.notify_one();
-        }));
+        engine.set_workers_done_notify(Arc::new(move || wake.mark_workers_done()));
     }
     let pools: Arc<[Arc<Pool>]> = engine.pools().into();
+    let otel_sink = otel.as_ref().map(|o| o.sink());
+    let obs = match obs
+        .map(|server| {
+            spawn_observability(
+                server,
+                Arc::clone(&pools),
+                otel_sink,
+                stop.subscribe(),
+                grace,
+                Arc::clone(&wake),
+            )
+        })
+        .transpose()
+    {
+        Ok(obs) => obs,
+        Err(err) => {
+            stop.send_replace(true);
+            engine.begin_drain();
+            drop(services);
+            drop(engine);
+            shutdown_runtime(rt, kv, otel, Instant::now() + stop_timeout);
+            return Err(err);
+        }
+    };
+    spawn_plugins(
+        services,
+        otel.clone(),
+        &stop,
+        grace,
+        rt.handle(),
+        Arc::clone(&wake),
+    );
+
+    let exit = run_supervisor(&wake, &pools, &mut engine, &stop, stop_timeout);
+    wake.arm_post_drain_force_exit();
+    if let Some(thread) = obs {
+        thread.join().expect("observability caught its panic");
+    }
+    drop(engine);
+    shutdown_runtime(rt, kv, otel, exit.deadline);
+    ensure!(!exit.failed, "a server listener stopped");
+    Ok(())
+}
+
+fn start_pools(
+    engine: &mut Engine,
+    plugins: Vec<PreparedPlugin>,
+    io: &tokio::runtime::Handle,
+) -> Result<Vec<StartedPlugin>> {
+    let mut services = Vec::with_capacity(plugins.len());
+    for PreparedPlugin { plugin, pool } in plugins {
+        // SAFETY: both plugins supply static dispatcher records.
+        let intake = unsafe { engine.start_pool(pool, &*plugin, io) }?;
+        services.push(StartedPlugin { plugin, intake });
+    }
+    Ok(services)
+}
+
+fn spawn_plugins(
+    services: Vec<StartedPlugin>,
+    otel: Option<Arc<rapira_otel::Otel>>,
+    stop: &watch::Sender<bool>,
+    grace: Duration,
+    rt: &tokio::runtime::Handle,
+    wake: Arc<Wake>,
+) {
     let mut tasks = JoinSet::new();
-    for (plugin, intake) in services {
+    for StartedPlugin { plugin, intake } in services {
         let name = plugin.name();
         let otel = otel.clone();
         let stop = stop.subscribe();
         tasks.spawn_on(
             async move { (name, plugin.serve(intake, otel, stop, grace).await) },
-            rt.handle(),
+            rt,
         );
     }
     let stopped = stop.subscribe();
-    let plugins_wake = Arc::clone(&wake);
     rt.spawn(async move {
         while let Some(result) = tasks.join_next().await {
             let (name, result) = result.unwrap_or_else(|e| ("task", Err(e.into())));
-            service_end(&format!("plugin {name}"), result, &stopped, &plugins_wake);
+            service_end("plugin ", name, result, &stopped, &wake);
         }
-        let mut state = plugins_wake.0.lock().unwrap();
-        state.plugins_done = true;
-        plugins_wake.1.notify_one();
+        wake.mark_plugins_done();
     });
-    let otel_sink = otel.as_ref().map(|o| o.sink());
-    let obs = obs.map(|server| {
-        let build = rapira_observability::Build {
-            version: env!("CARGO_PKG_VERSION"),
-            php_version: rapira_sapi::linked_php_version(),
-        };
-        let stopped = stop.subscribe();
-        let obs_wake = Arc::clone(&wake);
-        let pools = Arc::clone(&pools);
-        or_exit(
-            thread::Builder::new()
-                .name("rapira-obs".into())
-                .spawn(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        server.serve(pools, build, otel_sink, stopped.clone(), grace)
-                    }))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("observability thread panicked")));
-                    service_end("observability", result, &stopped, &obs_wake);
-                    let mut state = obs_wake.0.lock().unwrap();
-                    state.obs_done = true;
-                    obs_wake.1.notify_one();
-                })
-                .context("starting observability"),
-        )
-    });
+}
 
-    let mut deadline: Option<Instant> = None;
+fn spawn_observability(
+    server: rapira_observability::Server,
+    pools: Arc<[Arc<Pool>]>,
+    otel_sink: Option<Arc<rapira_otel::SpanSink>>,
+    stopped: watch::Receiver<bool>,
+    grace: Duration,
+    wake: Arc<Wake>,
+) -> Result<thread::JoinHandle<()>> {
+    let build = rapira_observability::Build {
+        version: env!("CARGO_PKG_VERSION"),
+        php_version: rapira_sapi::linked_php_version(),
+    };
+    thread::Builder::new()
+        .name("rapira-obs".into())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                server.serve(pools, build, otel_sink, stopped.clone(), grace)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("observability thread panicked")));
+            service_end("", "observability", result, &stopped, &wake);
+            wake.mark_obs_done();
+        })
+        .context("starting observability")
+}
+
+fn run_supervisor(
+    wake: &Wake,
+    pools: &[Arc<Pool>],
+    engine: &mut Engine,
+    stop: &watch::Sender<bool>,
+    stop_timeout: Duration,
+) -> SupervisorExit {
+    let mut deadline = None;
     let failed = loop {
-        let action = {
-            let mut state = wake.0.lock().unwrap();
-            loop {
-                let action = state.next_action();
-                if action != Action::Wait {
-                    break action;
-                }
-                match deadline {
-                    None => state = wake.1.wait(state).unwrap(),
-                    Some(until) => {
-                        let left = until.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            let code = i32::from(state.failed);
-                            drop(state);
-                            error!(target: "rapira", "stop deadline reached; exiting without PHP module shutdown");
-                            rapira_sapi::exit::exit(code);
-                        }
-                        let (guard, _) = wake.1.wait_timeout(state, left).unwrap();
-                        state = guard;
-                    }
-                }
-            }
-        };
-        match action {
+        match wake.wait_action(deadline) {
             Action::Wait => unreachable!(),
-            Action::PrintStatus => status(&pools),
+            Action::PrintStatus => status(pools),
             Action::Reload => {
                 info!(target: "rapira", "reloading all pools");
                 engine.reload();
             }
             Action::BeginDrain => {
-                deadline = Some(Instant::now() + settings.server.stop_timeout);
+                deadline = Some(Instant::now() + stop_timeout);
                 stop.send_replace(true);
                 info!(target: "rapira", "stopping server");
                 engine.begin_drain();
@@ -356,23 +577,18 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
             Action::ForceExit(code) => rapira_sapi::exit::exit(code),
         }
     };
-    {
-        let mut state = wake.0.lock().unwrap();
-        if state
-            .signals
-            .iter()
-            .any(|&sig| matches!(sig, libc::SIGTERM | libc::SIGINT))
-        {
-            drop(state);
-            rapira_sapi::exit::exit(130);
-        }
-        state.force_exit_on_signal = true;
+    SupervisorExit {
+        failed,
+        deadline: deadline.expect("the server set a deadline when it started the drain"),
     }
-    if let Some(thread) = obs {
-        thread.join().expect("observability caught its panic");
-    }
-    drop(engine);
-    let deadline = deadline.expect("the server set a deadline when it started the drain");
+}
+
+fn shutdown_runtime(
+    rt: tokio::runtime::Runtime,
+    kv: Option<&'static rapira_kv::KvHost>,
+    otel: Option<Arc<rapira_otel::Otel>>,
+    deadline: Instant,
+) {
     if let Some(ctx) = rapira_sapi::runtime_context() {
         let unfinished =
             rt.block_on(ctx.drain_futures(deadline.saturating_duration_since(Instant::now())));
@@ -392,19 +608,21 @@ pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     }
     // Join the IO threads within the time left after PHP and tracing stop.
     rt.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
-    ensure!(!failed, "a server listener stopped");
-    Ok(())
 }
 
 /// A listener failure wakes the main loop directly. During an operator stop, a cut drain still exits successfully.
-fn service_end(name: &str, result: Result<()>, stop: &watch::Receiver<bool>, wake: &Wake) {
+fn service_end(
+    prefix: &str,
+    name: &str,
+    result: Result<()>,
+    stop: &watch::Receiver<bool>,
+    wake: &Wake,
+) {
     if let Err(e) = result {
-        error!(target: "rapira", "{name}: {e:#}");
+        error!(target: "rapira", "{prefix}{name}: {e:#}");
     }
     if !*stop.borrow() {
-        let mut state = wake.0.lock().unwrap();
-        state.failed = true;
-        wake.1.notify_one();
+        wake.mark_failed();
     }
 }
 
@@ -416,13 +634,6 @@ fn status(pools: &[Arc<Pool>]) {
             info!(target: "rapira", "pool={} worker={i} state={} handled={} errors={} recycles={} last_activity_ms={}", p.name, w.state.label(), w.handled, w.errors, w.recycles, w.last_activity_ms);
         }
     }
-}
-
-fn or_exit<T>(result: Result<T>) -> T {
-    result.unwrap_or_else(|e| {
-        error!(target: "rapira", "{e:#}");
-        rapira_sapi::exit::exit(1);
-    })
 }
 
 #[cfg(test)]
@@ -683,6 +894,87 @@ mod tests {
                 rlim_max: case.max,
             };
             assert_eq!(target_nofile_limit(limit), case.want, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn io_runtime_plan_sizes_ctrl_and_caps_io_threads() {
+        struct Case {
+            name: &'static str,
+            needs_io: bool,
+            has_otel: bool,
+            cpus: usize,
+            want: RuntimePlan,
+        }
+        let cases = [
+            Case {
+                name: "http only without otel uses 1 ctrl thread",
+                needs_io: false,
+                has_otel: false,
+                cpus: 16,
+                want: RuntimePlan {
+                    thread_name: "rapira-ctrl",
+                    worker_threads: 1,
+                },
+            },
+            Case {
+                name: "http with otel uses 2 ctrl threads",
+                needs_io: false,
+                has_otel: true,
+                cpus: 16,
+                want: RuntimePlan {
+                    thread_name: "rapira-ctrl",
+                    worker_threads: 2,
+                },
+            },
+            Case {
+                name: "http with otel on 1 cpu still uses 2 ctrl threads",
+                needs_io: false,
+                has_otel: true,
+                cpus: 1,
+                want: RuntimePlan {
+                    thread_name: "rapira-ctrl",
+                    worker_threads: 2,
+                },
+            },
+            Case {
+                name: "io runtime scales up to cpu count below cap",
+                needs_io: true,
+                has_otel: false,
+                cpus: 4,
+                want: RuntimePlan {
+                    thread_name: "rapira-io",
+                    worker_threads: 4,
+                },
+            },
+            Case {
+                name: "io runtime caps worker threads at 16",
+                needs_io: true,
+                has_otel: true,
+                cpus: 64,
+                want: RuntimePlan {
+                    thread_name: "rapira-io",
+                    worker_threads: 16,
+                },
+            },
+            Case {
+                name: "io runtime uses at least 1 thread",
+                needs_io: true,
+                has_otel: false,
+                cpus: 0,
+                want: RuntimePlan {
+                    thread_name: "rapira-io",
+                    worker_threads: 1,
+                },
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                io_runtime_plan(case.needs_io, case.has_otel, case.cpus),
+                case.want,
+                "{}",
+                case.name
+            );
         }
     }
 }
