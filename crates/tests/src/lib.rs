@@ -115,14 +115,23 @@ pub fn drain_resp_deadline(
                 }
             }
             Err(mpsc::error::TryRecvError::Disconnected) => return Some(resp),
-            Err(mpsc::error::TryRecvError::Empty) => {
-                if std::time::Instant::now() >= deadline {
-                    return None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
+            Err(mpsc::error::TryRecvError::Empty) => break,
         }
     }
+    let at = tokio::time::Instant::from_std(deadline);
+    crate::wire::runtime().block_on(async {
+        loop {
+            match tokio::time::timeout_at(at, rx.recv()).await {
+                Ok(Some(frame)) => {
+                    if resp.fold(frame) {
+                        return Some(resp);
+                    }
+                }
+                Ok(None) => return Some(resp),
+                Err(_) => return None,
+            }
+        }
+    })
 }
 
 pub fn drain_resp(mut rx: mpsc::Receiver<Frame>) -> Resp {

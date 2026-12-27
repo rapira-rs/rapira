@@ -9,26 +9,26 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Section {
-    pub listen: String,
+    listen: String,
     /// Idle keep-alive connections close after this many seconds. The default is 60, as in [http].
-    pub keepalive_timeout_secs: Option<u64>,
+    keepalive_timeout_secs: Option<u64>,
     /// Turns on `GET /metrics`.
-    pub metrics: Option<Endpoints>,
+    metrics: Option<Endpoints>,
     /// Turns on `GET /livez` and `GET /readyz`.
-    pub probes: Option<Endpoints>,
+    probes: Option<Endpoints>,
 }
 
 /// A sub-table with no keys.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Endpoints {}
+struct Endpoints {}
 
 #[derive(Debug)]
 pub struct Settings {
-    pub listen: ListenAddr,
-    pub keepalive_timeout: Duration,
-    pub metrics: bool,
-    pub probes: bool,
+    pub(crate) listen: ListenAddr,
+    pub(crate) keepalive_timeout: Duration,
+    pub(crate) metrics: bool,
+    pub(crate) probes: bool,
 }
 
 pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {

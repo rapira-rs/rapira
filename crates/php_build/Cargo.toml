@@ -9,4 +9,4 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-cc = "1.2"
+cc = { workspace = true }

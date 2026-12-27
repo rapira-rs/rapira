@@ -100,6 +100,7 @@ impl PreparedListener {
                         RawSocket::Tcp(l) => {
                             accept_batch(l, |raw| {
                                 let (stream, peer) = accept_tcp(raw)?;
+                                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                                 let _ = stream.set_nodelay(true);
                                 serve.spawn_tcp(stream, peer);
                                 Ok(())
@@ -115,25 +116,25 @@ impl PreparedListener {
                             .await
                         }
                     };
-                    let Err(e) = step else {
+                    let Err(AcceptFailure { err, kind }) = step else {
                         last_fd_limit_log = None;
                         continue;
                     };
-                    match classify_accept_error(&e) {
+                    match kind {
                         AcceptError::Fatal => {
-                            return Err(e).with_context(|| format!("listener failed on {addr}"));
+                            return Err(err).with_context(|| format!("listener failed on {addr}"));
                         }
                         AcceptError::Skipped => {
-                            tracing::debug!(target: "net", "accept skipped on {addr}: {e}");
+                            tracing::debug!(target: "net", "accept skipped on {addr}: {err}");
                             continue;
                         }
                         AcceptError::FdLimit => {
                             if should_log_fd_limit(&mut last_fd_limit_log, Instant::now()) {
-                                tracing::error!(target: "net", "accept failed on {addr}: {e}");
+                                tracing::error!(target: "net", "accept failed on {addr}: {err}");
                             }
                         }
                         AcceptError::Transient => {
-                            tracing::warn!(target: "net", "accept failed on {addr}: {e}");
+                            tracing::warn!(target: "net", "accept failed on {addr}: {err}");
                         }
                     }
                     tokio::time::sleep(ACCEPT_BACKOFF).await;
@@ -151,22 +152,32 @@ impl PreparedListener {
     }
 }
 
-async fn accept_batch<L, F>(l: &AsyncFd<L>, mut accept_one: F) -> std::io::Result<()>
+struct AcceptFailure {
+    err: std::io::Error,
+    kind: AcceptError,
+}
+
+async fn accept_batch<L, F>(l: &AsyncFd<L>, mut accept_one: F) -> Result<(), AcceptFailure>
 where
     L: AsRawFd,
     F: FnMut(&L) -> std::io::Result<()>,
 {
-    let mut guard = l.readable().await?;
+    let mut guard = l.readable().await.map_err(|err| AcceptFailure {
+        kind: classify_accept_error(&err),
+        err,
+    })?;
     for _ in 0..ACCEPT_BATCH_LIMIT {
         match guard.try_io(|inner| accept_one(inner.get_ref())) {
             Ok(Ok(())) => {}
-            Ok(Err(e)) if classify_accept_error(&e) == AcceptError::Skipped => {
-                // Readiness stays set on non-WouldBlock errors; yield so `select!` can observe `stop`.
-                drop(guard);
-                tokio::task::yield_now().await;
-                return Err(e);
+            Ok(Err(err)) => {
+                let kind = classify_accept_error(&err);
+                if kind == AcceptError::Skipped {
+                    // Readiness stays set on non-WouldBlock errors; yield so `select!` can observe `stop`.
+                    drop(guard);
+                    tokio::task::yield_now().await;
+                }
+                return Err(AcceptFailure { err, kind });
             }
-            Ok(Err(e)) => return Err(e),
             Err(_would_block) => return Ok(()),
         }
     }
@@ -452,7 +463,7 @@ mod tests {
                         })
                         .await;
                         assert!(
-                            step.is_err_and(|e| classify_accept_error(&e) == AcceptError::Skipped),
+                            step.is_err_and(|f| f.kind == AcceptError::Skipped),
                             "{}",
                             case.name
                         );
