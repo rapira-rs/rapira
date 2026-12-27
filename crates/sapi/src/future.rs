@@ -6,18 +6,17 @@ use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
 
 use crate::callbacks::guard;
 use crate::runtime::RuntimeContext;
+use crate::stream::PausedTimer;
 use crate::{
     RAPIRA_FUTURE_AWAIT_INTERRUPTED, RAPIRA_FUTURE_AWAIT_REJECTED, RAPIRA_FUTURE_AWAIT_RESOLVED,
-    RAPIRA_FUTURE_AWAIT_TIMEOUT, RAPIRA_TIMER_EXPIRED, RAPIRA_TIMER_PAUSED, rapira_is_cpu_clock,
-    rapira_timed_out, rapira_timer, rapira_timer_pause, rapira_timer_remaining_ns,
-    rapira_timer_resume, rapira_timer_resume_ns, zend_class_entry, zval,
+    RAPIRA_FUTURE_AWAIT_TIMEOUT, zend_class_entry, zval,
 };
 
 /// A Rust result that can be materialized into a PHP `zval` on `Future::await()`.
@@ -358,53 +357,21 @@ fn wait_interruptible(done: &AtomicBool, notify: &Notify, timeout_us: i64) -> Pa
     if timeout_us == 0 {
         return ParkOutcome::Timeout;
     }
-    // SAFETY: reads the atomic `EG(timed_out)` flag on this active PHP thread.
-    if unsafe { rapira_timed_out() } {
-        return ParkOutcome::Interrupted;
-    }
-
-    let mut saved = MaybeUninit::<rapira_timer>::uninit();
     // SAFETY: called on an active PHP worker thread.
-    let pause = unsafe { rapira_timer_pause(saved.as_mut_ptr()) };
-    if pause == RAPIRA_TIMER_EXPIRED as c_int {
+    let Ok(timer) = (unsafe { PausedTimer::pause() }) else {
         return ParkOutcome::Interrupted;
-    }
-    let paused = pause == RAPIRA_TIMER_PAUSED as c_int;
-    // SAFETY: reads per-thread SAPI TLS on this active PHP thread.
-    let wall_budget = if paused && !unsafe { rapira_is_cpu_clock() } {
-        // SAFETY: `rapira_timer_pause` returned `RAPIRA_TIMER_PAUSED`, initializing `saved`.
-        let ns = unsafe { rapira_timer_remaining_ns(saved.as_ptr()) };
-        Some(Duration::from_nanos(ns))
-    } else {
-        None
     };
 
-    // SAFETY: re-check after pausing timer to close the pause window race.
-    if unsafe { rapira_timed_out() } {
-        if paused {
-            // SAFETY: `saved` was initialized by `rapira_timer_pause`.
-            unsafe { rapira_timer_resume(saved.as_ptr()) };
-        }
-        return ParkOutcome::Interrupted;
-    }
-
-    let park_start = Instant::now();
-    let budget_deadline = wall_budget.map(|b| park_start + b);
+    let park_start = timer.park_start();
     let user_deadline =
         (timeout_us > 0).then(|| park_start + Duration::from_micros(timeout_us as u64));
-    let deadline = match (user_deadline, budget_deadline) {
-        (Some(u), Some(b)) => Some(u.min(b)),
-        (u, b) => u.or(b),
-    };
+    let deadline = timer.deadline(user_deadline);
 
     let Some(handle) = Handle::try_current()
         .ok()
         .or_else(|| crate::runtime_context().map(|ctx| ctx.io().clone()))
     else {
-        if paused {
-            // SAFETY: `saved` was initialized by `rapira_timer_pause`.
-            unsafe { rapira_timer_resume(saved.as_ptr()) };
-        }
+        let _ = timer.finish();
         return if done.load(Ordering::Acquire) {
             ParkOutcome::Ready
         } else {
@@ -419,32 +386,13 @@ fn wait_interruptible(done: &AtomicBool, notify: &Notify, timeout_us: i64) -> Pa
         crate::watchdog::wake(),
     ));
 
-    if got == ParkOutcome::Interrupted
-        || (got == ParkOutcome::Timeout && budget_deadline.is_some_and(|b| Instant::now() >= b))
-    {
+    if got == ParkOutcome::Interrupted || (got == ParkOutcome::Timeout && timer.wall_expired()) {
+        timer.expire();
         return ParkOutcome::Interrupted;
     }
 
-    if paused {
-        if let Some(budget) = wall_budget {
-            let rem = budget.saturating_sub(park_start.elapsed());
-            if rem.is_zero() {
-                if got == ParkOutcome::Ready {
-                    // SAFETY: active PHP thread; arm 1 ns so PHP times out cleanly after handover.
-                    unsafe { rapira_timer_resume_ns(1) };
-                } else {
-                    return ParkOutcome::Interrupted;
-                }
-            } else {
-                // SAFETY: active PHP thread; restores the remaining wall-clock budget.
-                unsafe {
-                    rapira_timer_resume_ns(rem.as_nanos().min(u64::MAX as u128) as u64);
-                }
-            }
-        } else {
-            // SAFETY: `saved` was initialized by `rapira_timer_pause`.
-            unsafe { rapira_timer_resume(saved.as_ptr()) };
-        }
+    if timer.finish().is_err() {
+        return ParkOutcome::Interrupted;
     }
 
     got

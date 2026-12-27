@@ -363,7 +363,9 @@ impl Engine {
             rapira_install_request_hooks();
             zend_accel_schedule_restart_hook = Some(crate::worker::opcache_restart_scheduled);
         }
-        crate::env::install();
+        if !cli {
+            crate::env::install();
+        }
         crate::context::intern_server_strings();
         if cfg.timed {
             // The reservation blocks the wake signal on this thread, and each later thread inherits the mask.

@@ -1436,3 +1436,41 @@ fn sapi_flush_watchdog_interrupts_parked_write() {
         assert_eq!(next.status(), 200, "{mode:?}\n{}", diagnostics(&srv));
     }
 }
+
+/// Under default wall-clock `max_execution_time`, a write parked in `stream::send()` must time out when the budget expires even with the watchdog off.
+#[test]
+fn parked_stream_write_respects_wall_clock_max_execution_time() {
+    let srv = Spawn::http(
+        Mode::Dispatcher,
+        tests::fixture("timeout_tests/park-dispatcher.php"),
+    )
+    .workers(1)
+    .http_extra("write_timeout_secs = 20")
+    .php_ini("display_errors = Off\nlog_errors = On\nmax_execution_time = 2\nmax_input_time = -1\n")
+    .json_log()
+    .spawn();
+
+    let mut client = std::net::TcpStream::connect(srv.addr).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .expect("read timeout");
+    std::io::Write::write_all(
+        &mut client,
+        b"GET /?before=200&after=0&clock=wall HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
+    )
+    .expect("send");
+    // Read one byte so the server fills the kernel socket buffer and parks in stream::send().
+    let mut head = [0u8; 1];
+    std::io::Read::read_exact(&mut client, &mut head).expect("first byte");
+
+    assert!(
+        wait_log_contains(&srv, "Maximum execution time", Duration::from_secs(6)),
+        "parked stream::send must honor wall-clock max_execution_time\n{}",
+        diagnostics(&srv)
+    );
+    drop(client);
+
+    // Worker recycles cleanly and keeps serving.
+    let next = drain_resp(submit(srv.addr, req("/?before=0&after=0&clock=wall")).expect("next"));
+    assert_eq!(next.status(), 200, "\n{}", diagnostics(&srv));
+}

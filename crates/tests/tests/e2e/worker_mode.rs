@@ -457,3 +457,68 @@ fn server_keys_keep_order_and_mangling() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// A re-entrant `rapira_finish_request()` inside an output handler must return `false` and preserve the outer flush failure.
+#[test]
+fn reentrant_finish_request_returns_false_and_preserves_outer_flush_failure() -> anyhow::Result<()>
+{
+    let mut srv = Spawn::http(Mode::Worker, fixture("worker/reentrant-finish-worker.php"))
+        .json_log()
+        .spawn();
+    let resp = drain_resp(submit(srv.addr, req("/"))?);
+    assert_eq!(
+        resp.status(),
+        500,
+        "outer output handler throw must produce 500, got body={:?}",
+        resp.body_string()
+    );
+    srv.stop();
+
+    let log = srv.log_file();
+    let inner = server_log::app_contexts(&log, "inner-finish");
+    assert_eq!(
+        inner.len(),
+        1,
+        "expected one inner-finish record: {inner:?}"
+    );
+    assert!(
+        inner[0].contains(r#""returned":false"#),
+        "re-entrant rapira_finish_request() must return false, got {:?}",
+        inner[0]
+    );
+    assert!(
+        server_log::records(&log)
+            .iter()
+            .any(|e| e.message.contains("outer-flush-fail")),
+        "outer output handler exception must be logged"
+    );
+    Ok(())
+}
+
+/// A teardown exception after a POST with `Content-Type` must not double-free `content_type_dup` or kill the worker.
+#[test]
+fn teardown_exception_after_post_content_type_does_not_crash() -> anyhow::Result<()> {
+    let srv = Spawn::http(
+        Mode::Worker,
+        fixture("worker/teardown-throw-post-worker.php"),
+    )
+    .spawn();
+
+    for i in 1..=3 {
+        let mut rq = req("/");
+        *rq.method_mut() = Method::POST;
+        rq.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        *rq.body_mut() = format!("k=v{i}").into_bytes();
+        let resp = drain_resp(submit(srv.addr, rq)?);
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body_string(), format!("ok:{i}:v{i}"));
+    }
+
+    let follow_up = drain_resp(submit(srv.addr, req("/"))?);
+    assert_eq!(follow_up.status(), 200);
+    assert_eq!(follow_up.body_string(), "ok:4:none");
+    Ok(())
+}

@@ -3,13 +3,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, mpsc};
+use std::sync::mpsc;
 use std::thread::Builder;
 
 use anyhow::{Context, ensure};
 
 use crate::engine::{Engine, EngineStartConfig, IniConfig};
-use crate::env::PoolEnv;
 use crate::{
     RAPIRA_MODE_CLASSIC, SUCCESS, php_request_startup, rapira_cli_execute_script, rapira_eg,
     rapira_request_shutdown, rapira_sg, rapira_thread_end, rapira_thread_start,
@@ -94,7 +93,6 @@ impl Engine {
             argv_storage.push(cstring(arg, &format!("argument #{i}"))?);
         }
 
-        let default_env = Arc::new(PoolEnv::new(&std::collections::BTreeMap::new()));
         let script_buf = script.to_path_buf();
         let (tx, rx) = mpsc::sync_channel::<i32>(1);
 
@@ -103,13 +101,7 @@ impl Engine {
                 .name("rapira-main".into())
                 .stack_size(8 << 20),
             move || {
-                let status = run_cli_thread(
-                    &script_buf,
-                    &script_cstr,
-                    &translated,
-                    &argv_storage,
-                    default_env,
-                );
+                let status = run_cli_thread(&script_buf, &script_cstr, &translated, &argv_storage);
                 let _ = tx.send(status);
             },
         )?;
@@ -119,12 +111,13 @@ impl Engine {
     }
 }
 
+/// Runs the CLI script on `rapira-main` using native PHP `getenv()` and `putenv()`.
+/// No concurrent Rust thread may access `std::env` or OS `environ` while this thread runs.
 fn run_cli_thread(
     script: &Path,
     script_cstr: &CStr,
     translated: &CStr,
     argv_storage: &[CString],
-    default_env: Arc<PoolEnv>,
 ) -> i32 {
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: enters TSRM for this CLI thread with CLASSIC mode and no PHP CPU clock.
@@ -139,7 +132,6 @@ fn run_cli_thread(
         };
         let sig_guard =
             crate::watchdog::unblock_all_signals().expect("unblock the CLI PHP thread signals");
-        crate::env::enter_pool(default_env);
         crate::context::set_cli_script(script);
 
         let mut argv_ptrs: Vec<*mut std::os::raw::c_char> =

@@ -96,13 +96,23 @@ enum {
 // RAPIRA_TIMER_PAUSED when time remains, RAPIRA_TIMER_EXPIRED when a positive
 // timeout already hit zero, or RAPIRA_TIMER_UNARMED when no timeout is active.
 int rapira_timer_pause(rapira_timer *saved);
-// Arms the timer again with the value that rapira_timer_pause saved.
-void rapira_timer_resume(const rapira_timer *saved);
 // Returns the remaining time in saved, in nanoseconds.
 uint64_t rapira_timer_remaining_ns(const rapira_timer *saved);
-// Arms the timer again with remaining_ns nanoseconds (clamped to at least 1
-// timer tick when non-zero). Call it on a PHP thread.
-void rapira_timer_resume_ns(uint64_t remaining_ns);
+// Enters a Rust FFI scope that defers execution-timer resume until C returns.
+// Always pair with rapira_timer_leave_rust(prev).
+bool rapira_timer_enter_rust(void);
+// Leaves the Rust FFI scope. The outermost call resumes any deferred timer
+// or invokes zend_timeout() when the timer expired during the Rust call.
+void rapira_timer_leave_rust(bool prev);
+// Defers restoring saved until rapira_timer_leave_rust(), or restores
+// immediately when called outside a deferred scope.
+void rapira_timer_finish_saved(const rapira_timer *saved);
+// Defers restoring remaining_ns until rapira_timer_leave_rust(), or marks
+// timeout when remaining_ns is zero.
+void rapira_timer_finish_ns(uint64_t remaining_ns);
+// Marks EG(timed_out) and EG(vm_interrupt), and records deferred expiry
+// when inside a Rust FFI scope.
+void rapira_mark_timed_out(void);
 // Returns true when EG(timed_out) is set on this PHP thread.
 bool rapira_timed_out(void);
 // Returns true when this worker pool uses execution_clock = "cpu".
@@ -382,10 +392,14 @@ ZEND_FUNCTION(rapira_sapi_host_created);
 
 // Returns from the internal function when call reports false. Rust throws
 // before it reports false, and the zend_throw_error here covers a missing
-// throw.
+// throw. Wraps the Rust call in a deferred timer scope so kernel signals never
+// fire across live Rust frames.
 #define RAPIRA_RETURN_THROWS_UNLESS(call, what)                                \
     do {                                                                       \
-        if (!(call)) {                                                         \
+        bool rapira_timer_prev_ = rapira_timer_enter_rust();                   \
+        bool rapira_ok_ = (call);                                              \
+        rapira_timer_leave_rust(rapira_timer_prev_);                           \
+        if (!rapira_ok_) {                                                     \
             if (!EG(exception)) {                                              \
                 zend_throw_error(NULL, "%s failed", what);                     \
             }                                                                  \
