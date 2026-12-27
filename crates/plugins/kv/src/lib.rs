@@ -153,12 +153,8 @@ pub unsafe extern "C" fn rapira_kv_rs_clear_scratch() {
 }
 
 fn kv_future_error(err: KvError) -> FutureError {
-    FutureError {
-        target: "kv",
-        // SAFETY: `rapira_kv_ce_storage_exception` is written once during MINIT and immutable afterwards.
-        ce: unsafe { rapira_kv_ce_storage_exception },
-        message: err.into_message(),
-    }
+    // SAFETY: `rapira_kv_ce_storage_exception` is written once during MINIT and immutable afterwards.
+    unsafe { FutureError::new("kv", rapira_kv_ce_storage_exception, err.into_message()) }
 }
 
 fn duration_from_us(us: i64) -> Option<Duration> {
