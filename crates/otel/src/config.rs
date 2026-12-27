@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
+use http::HeaderMap;
 use http::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
 use url::Url;
@@ -32,7 +33,7 @@ pub struct Settings {
     pub endpoint: Option<String>,
     pub protocol: Protocol,
     pub service_name: Option<String>,
-    pub headers: BTreeMap<String, String>,
+    pub headers: HeaderMap,
     pub grpc_uses_tls: bool,
 }
 
@@ -42,7 +43,7 @@ pub fn resolve(section: Option<Section>) -> Result<Option<Settings>> {
 }
 
 /// Pure resolver parameterized by environment lookup so unit tests read no host environment or files.
-pub fn settings_with_env(
+pub(crate) fn settings_with_env(
     section: Option<Section>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<Settings>> {
@@ -170,23 +171,16 @@ fn parse_service_name(raw: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-fn parse_toml_headers(raw_headers: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
-    let mut out = BTreeMap::new();
+fn parse_toml_headers(raw_headers: &BTreeMap<String, String>) -> Result<HeaderMap> {
+    let mut out = HeaderMap::with_capacity(raw_headers.len());
     for (k, v) in raw_headers {
         let name = HeaderName::from_bytes(k.trim().as_bytes())
             .with_context(|| format!("invalid otel.headers key `{k}`"))?;
-        HeaderValue::from_str(v)
+        let val = HeaderValue::from_str(v)
             .with_context(|| format!("invalid otel.headers value for `{k}`"))?;
-        out.insert(name.as_str().to_owned(), v.clone());
+        out.insert(name, val);
     }
     Ok(out)
-}
-
-fn starts_with_ignore_ascii_case(haystack: &str, prefix: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 fn resolve_grpc_uses_tls(
@@ -202,18 +196,15 @@ fn resolve_grpc_uses_tls(
     let Some(effective) = toml_endpoint.or(env_endpoint.as_deref()) else {
         return false;
     };
-    let effective = effective.trim();
-    if starts_with_ignore_ascii_case(effective, b"https://") {
-        return true;
-    }
-    if starts_with_ignore_ascii_case(effective, b"http://")
-        || starts_with_ignore_ascii_case(effective, b"unix:")
+    // Match `opentelemetry-otlp`: an explicit scheme exists only when `://` precedes `/`, `?`, and `#`.
+    if let Some((scheme, _)) = effective.split_once("://")
+        && !scheme.contains(['/', '?', '#'])
     {
-        return false;
+        return scheme.eq_ignore_ascii_case("https");
     }
     !env("OTEL_EXPORTER_OTLP_TRACES_INSECURE")
         .or_else(|| env("OTEL_EXPORTER_OTLP_INSECURE"))
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
 #[cfg(test)]
@@ -598,10 +589,13 @@ mod tests {
             let got = settings_with_env(Some(section), env_lookup(&[]));
             match (case.want, case.want_err) {
                 (Some(pairs), None) => {
-                    let want: BTreeMap<String, String> = pairs
-                        .iter()
-                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                        .collect();
+                    let mut want = HeaderMap::new();
+                    for &(k, v) in pairs {
+                        want.insert(
+                            HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                            HeaderValue::from_str(v).unwrap(),
+                        );
+                    }
                     assert_eq!(got.unwrap().unwrap().headers, want, "{}", case.name);
                 }
                 (None, Some(substr)) => {
@@ -694,19 +688,40 @@ mod tests {
                 want: false,
             },
             Case {
-                name: "grpc signal env unix: disables tls",
+                name: "grpc signal env unix: without :// is schemeless like opentelemetry-otlp",
                 toml: "protocol = \"grpc\"",
                 env: &[(
                     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
                     "unix:/run/buildkit/otel-grpc.sock",
                 )],
-                want: false,
+                want: true,
             },
             Case {
                 name: "grpc env uppercase UNIX:/// disables tls",
                 toml: "protocol = \"grpc\"",
                 env: &[("OTEL_EXPORTER_OTLP_ENDPOINT", "UNIX:///dev/otel-grpc.sock")],
                 want: false,
+            },
+            Case {
+                name: "grpc env non-https explicit scheme dns:/// disables tls",
+                toml: "protocol = \"grpc\"",
+                env: &[("OTEL_EXPORTER_OTLP_ENDPOINT", "dns:///collector:4317")],
+                want: false,
+            },
+            Case {
+                name: "grpc env slash before :// is schemeless and uses tls",
+                toml: "protocol = \"grpc\"",
+                env: &[("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4317/p://q")],
+                want: true,
+            },
+            Case {
+                name: "grpc env padded insecure value does not disable tls",
+                toml: "protocol = \"grpc\"",
+                env: &[
+                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "collector:4317"),
+                    ("OTEL_EXPORTER_OTLP_INSECURE", " true "),
+                ],
+                want: true,
             },
         ];
 

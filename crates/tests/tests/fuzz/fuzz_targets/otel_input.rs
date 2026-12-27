@@ -7,13 +7,177 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use arbitrary::{Arbitrary, Unstructured};
 use rapira_otel::normalize::{
-    InvalidSpan, RawAttr, RawAttrKey, RawAttrValue, RawEvent, RawLink, RawScope, RawSpan,
-    RawSpanKind, RawStatus, RawStatusCode, normalize_span,
+    InvalidSpan, MAX_ARRAY_DEPTH, RawAttr, RawAttrKey, RawAttrValue, RawEvent, RawLink, RawScope,
+    RawSpan, RawSpanKind, RawStatus, RawStatusCode, normalize_span,
 };
 use rapira_otel::opentelemetry::Value;
 use rapira_otel::opentelemetry::trace::{SpanId, Status};
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
+
+enum OwnedAttrKey {
+    Int(i64),
+    Bytes(Vec<u8>),
+}
+
+enum OwnedAttrValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Bytes(Vec<u8>),
+    Array(Vec<(OwnedAttrKey, OwnedAttrValue)>),
+    Unsupported,
+}
+
+struct OwnedAttr {
+    key: OwnedAttrKey,
+    value: OwnedAttrValue,
+}
+
+struct OwnedScope {
+    name: Vec<u8>,
+    version: Option<Vec<u8>>,
+    schema_url: Option<Vec<u8>>,
+    attributes: Vec<OwnedAttr>,
+}
+
+struct OwnedEvent {
+    name: Vec<u8>,
+    time_ns: i64,
+    attributes: Vec<OwnedAttr>,
+    dropped_attributes_count: i64,
+}
+
+struct OwnedLink {
+    trace_id: Vec<u8>,
+    span_id: Vec<u8>,
+    trace_flags: i64,
+    is_remote: bool,
+    trace_state: Vec<u8>,
+    attributes: Vec<OwnedAttr>,
+    dropped_attributes_count: i64,
+}
+
+struct OwnedStatus {
+    code: RawStatusCode,
+    description: Vec<u8>,
+}
+
+struct OwnedSpan {
+    trace_id: Vec<u8>,
+    span_id: Vec<u8>,
+    parent_span_id: Option<Vec<u8>>,
+    name: Vec<u8>,
+    kind: RawSpanKind,
+    start_time_ns: i64,
+    end_time_ns: i64,
+    scope: OwnedScope,
+    status: OwnedStatus,
+    attributes: Vec<OwnedAttr>,
+    events: Vec<Option<OwnedEvent>>,
+    links: Vec<Option<OwnedLink>>,
+    parent_is_remote: bool,
+    trace_state: Vec<u8>,
+    dropped_attributes_count: i64,
+    dropped_events_count: i64,
+    dropped_links_count: i64,
+}
+
+impl OwnedAttrKey {
+    fn as_raw(&self) -> RawAttrKey<'_> {
+        match self {
+            Self::Int(n) => RawAttrKey::Int(*n),
+            Self::Bytes(b) => RawAttrKey::Bytes(b),
+        }
+    }
+}
+
+impl OwnedAttrValue {
+    fn as_raw(&self) -> RawAttrValue<'_> {
+        match self {
+            Self::Null => RawAttrValue::Null,
+            Self::Bool(b) => RawAttrValue::Bool(*b),
+            Self::Int(n) => RawAttrValue::Int(*n),
+            Self::Float(f) => RawAttrValue::Float(*f),
+            Self::Bytes(b) => RawAttrValue::Bytes(b),
+            Self::Array(entries) => RawAttrValue::Array(
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.as_raw(), v.as_raw()))
+                    .collect(),
+            ),
+            Self::Unsupported => RawAttrValue::Unsupported,
+        }
+    }
+}
+
+fn borrow_attrs(attrs: &[OwnedAttr]) -> Vec<RawAttr<'_>> {
+    attrs
+        .iter()
+        .map(|a| RawAttr {
+            key: a.key.as_raw(),
+            value: a.value.as_raw(),
+        })
+        .collect()
+}
+
+impl OwnedSpan {
+    fn as_raw(&self) -> RawSpan<'_> {
+        RawSpan {
+            trace_id: &self.trace_id,
+            span_id: &self.span_id,
+            parent_span_id: self.parent_span_id.as_deref(),
+            name: &self.name,
+            kind: self.kind,
+            start_time_ns: self.start_time_ns,
+            end_time_ns: self.end_time_ns,
+            scope: RawScope {
+                name: &self.scope.name,
+                version: self.scope.version.as_deref(),
+                schema_url: self.scope.schema_url.as_deref(),
+                attributes: borrow_attrs(&self.scope.attributes),
+            },
+            status: RawStatus {
+                code: self.status.code,
+                description: &self.status.description,
+            },
+            attributes: borrow_attrs(&self.attributes),
+            events: self
+                .events
+                .iter()
+                .map(|entry| {
+                    entry.as_ref().map(|ev| RawEvent {
+                        name: &ev.name,
+                        time_ns: ev.time_ns,
+                        attributes: borrow_attrs(&ev.attributes),
+                        dropped_attributes_count: ev.dropped_attributes_count,
+                    })
+                })
+                .collect(),
+            links: self
+                .links
+                .iter()
+                .map(|entry| {
+                    entry.as_ref().map(|link| RawLink {
+                        trace_id: &link.trace_id,
+                        span_id: &link.span_id,
+                        trace_flags: link.trace_flags,
+                        is_remote: link.is_remote,
+                        trace_state: &link.trace_state,
+                        attributes: borrow_attrs(&link.attributes),
+                        dropped_attributes_count: link.dropped_attributes_count,
+                    })
+                })
+                .collect(),
+            parent_is_remote: self.parent_is_remote,
+            trace_state: &self.trace_state,
+            dropped_attributes_count: self.dropped_attributes_count,
+            dropped_events_count: self.dropped_events_count,
+            dropped_links_count: self.dropped_links_count,
+        }
+    }
+}
 
 fn is_lower_hex(raw: &[u8], expected_len: usize, allow_zero: bool) -> bool {
     raw.len() == expected_len
@@ -42,23 +206,23 @@ fn gen_hex_or_raw(u: &mut Unstructured<'_>, byte_len: usize) -> arbitrary::Resul
     }
 }
 
-fn gen_attr_key(u: &mut Unstructured<'_>) -> arbitrary::Result<RawAttrKey> {
+fn gen_attr_key(u: &mut Unstructured<'_>) -> arbitrary::Result<OwnedAttrKey> {
     if bool::arbitrary(u)? {
-        Ok(RawAttrKey::Int(i64::arbitrary(u)?))
+        Ok(OwnedAttrKey::Int(i64::arbitrary(u)?))
     } else {
-        Ok(RawAttrKey::Bytes(Vec::<u8>::arbitrary(u)?))
+        Ok(OwnedAttrKey::Bytes(Vec::<u8>::arbitrary(u)?))
     }
 }
 
-fn gen_attr_value(u: &mut Unstructured<'_>, depth: usize) -> arbitrary::Result<RawAttrValue> {
+fn gen_attr_value(u: &mut Unstructured<'_>, depth: usize) -> arbitrary::Result<OwnedAttrValue> {
     let limit = if depth >= 8 { 6 } else { 7 };
     match u.int_in_range(0..=limit)? {
-        0 => Ok(RawAttrValue::Null),
-        1 => Ok(RawAttrValue::Bool(bool::arbitrary(u)?)),
-        2 => Ok(RawAttrValue::Int(i64::arbitrary(u)?)),
-        3 => Ok(RawAttrValue::Float(f64::arbitrary(u)?)),
-        4 => Ok(RawAttrValue::Bytes(Vec::<u8>::arbitrary(u)?)),
-        5 => Ok(RawAttrValue::Unsupported),
+        0 => Ok(OwnedAttrValue::Null),
+        1 => Ok(OwnedAttrValue::Bool(bool::arbitrary(u)?)),
+        2 => Ok(OwnedAttrValue::Int(i64::arbitrary(u)?)),
+        3 => Ok(OwnedAttrValue::Float(f64::arbitrary(u)?)),
+        4 => Ok(OwnedAttrValue::Bytes(Vec::<u8>::arbitrary(u)?)),
+        5 => Ok(OwnedAttrValue::Unsupported),
         _ => {
             let len = u.int_in_range(0..=6)?;
             let mut items = Vec::with_capacity(len);
@@ -67,16 +231,16 @@ fn gen_attr_value(u: &mut Unstructured<'_>, depth: usize) -> arbitrary::Result<R
                 let v = gen_attr_value(u, depth + 1)?;
                 items.push((k, v));
             }
-            Ok(RawAttrValue::Array(items))
+            Ok(OwnedAttrValue::Array(items))
         }
     }
 }
 
-fn gen_attrs(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<RawAttr>> {
+fn gen_attrs(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<OwnedAttr>> {
     let len = u.int_in_range(0..=10)?;
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
-        out.push(RawAttr {
+        out.push(OwnedAttr {
             key: gen_attr_key(u)?,
             value: gen_attr_value(u, 0)?,
         });
@@ -84,7 +248,7 @@ fn gen_attrs(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<RawAttr>> {
     Ok(out)
 }
 
-fn gen_span(u: &mut Unstructured<'_>) -> arbitrary::Result<RawSpan> {
+fn gen_span(u: &mut Unstructured<'_>) -> arbitrary::Result<OwnedSpan> {
     let trace_id = gen_hex_or_raw(u, 16)?;
     let span_id = gen_hex_or_raw(u, 8)?;
     let parent_span_id = if bool::arbitrary(u)? {
@@ -108,7 +272,7 @@ fn gen_span(u: &mut Unstructured<'_>) -> arbitrary::Result<RawSpan> {
     let mut events = Vec::with_capacity(ev_len);
     for _ in 0..ev_len {
         if bool::arbitrary(u)? {
-            events.push(Some(RawEvent {
+            events.push(Some(OwnedEvent {
                 name: Vec::<u8>::arbitrary(u)?,
                 time_ns: i64::arbitrary(u)?,
                 attributes: gen_attrs(u)?,
@@ -122,7 +286,7 @@ fn gen_span(u: &mut Unstructured<'_>) -> arbitrary::Result<RawSpan> {
     let mut links = Vec::with_capacity(link_len);
     for _ in 0..link_len {
         if bool::arbitrary(u)? {
-            links.push(Some(RawLink {
+            links.push(Some(OwnedLink {
                 trace_id: gen_hex_or_raw(u, 16)?,
                 span_id: gen_hex_or_raw(u, 8)?,
                 trace_flags: i64::arbitrary(u)?,
@@ -136,7 +300,7 @@ fn gen_span(u: &mut Unstructured<'_>) -> arbitrary::Result<RawSpan> {
         }
     }
 
-    Ok(RawSpan {
+    Ok(OwnedSpan {
         trace_id,
         span_id,
         parent_span_id,
@@ -144,7 +308,7 @@ fn gen_span(u: &mut Unstructured<'_>) -> arbitrary::Result<RawSpan> {
         kind,
         start_time_ns: i64::arbitrary(u)?,
         end_time_ns: i64::arbitrary(u)?,
-        scope: RawScope {
+        scope: OwnedScope {
             name: Vec::<u8>::arbitrary(u)?,
             version: bool::arbitrary(u)?
                 .then(|| Vec::<u8>::arbitrary(u))
@@ -154,7 +318,7 @@ fn gen_span(u: &mut Unstructured<'_>) -> arbitrary::Result<RawSpan> {
                 .transpose()?,
             attributes: gen_attrs(u)?,
         },
-        status: RawStatus {
+        status: OwnedStatus {
             code: status_code,
             description: Vec::<u8>::arbitrary(u)?,
         },
@@ -180,11 +344,11 @@ fn assert_unique_non_empty_keys<'a>(
     }
 }
 
-fn is_scalar_homogeneous_list(entries: &[(RawAttrKey, RawAttrValue)]) -> bool {
+fn is_scalar_homogeneous_list(entries: &[(OwnedAttrKey, OwnedAttrValue)]) -> bool {
     let list = entries
         .iter()
         .enumerate()
-        .all(|(i, (k, _))| matches!(k, RawAttrKey::Int(n) if *n == i as i64));
+        .all(|(i, (k, _))| matches!(k, OwnedAttrKey::Int(n) if *n == i as i64));
     if !list {
         return false;
     }
@@ -193,23 +357,23 @@ fn is_scalar_homogeneous_list(entries: &[(RawAttrKey, RawAttrValue)]) -> bool {
     }
     entries
         .iter()
-        .all(|(_, v)| matches!(v, RawAttrValue::Bool(_)))
+        .all(|(_, v)| matches!(v, OwnedAttrValue::Bool(_)))
         || entries
             .iter()
-            .all(|(_, v)| matches!(v, RawAttrValue::Int(_)))
+            .all(|(_, v)| matches!(v, OwnedAttrValue::Int(_)))
         || entries
             .iter()
-            .all(|(_, v)| matches!(v, RawAttrValue::Int(_) | RawAttrValue::Float(_)))
+            .all(|(_, v)| matches!(v, OwnedAttrValue::Int(_) | OwnedAttrValue::Float(_)))
         || entries
             .iter()
-            .all(|(_, v)| matches!(v, RawAttrValue::Bytes(_)))
+            .all(|(_, v)| matches!(v, OwnedAttrValue::Bytes(_)))
 }
 
-fn has_unsupported_or_deep(val: &RawAttrValue, depth: usize) -> bool {
+fn has_unsupported_or_deep(val: &OwnedAttrValue, depth: usize) -> bool {
     match val {
-        RawAttrValue::Unsupported => true,
-        RawAttrValue::Array(entries) => {
-            depth >= 63
+        OwnedAttrValue::Unsupported => true,
+        OwnedAttrValue::Array(entries) => {
+            depth >= MAX_ARRAY_DEPTH
                 || entries
                     .iter()
                     .any(|(_, v)| has_unsupported_or_deep(v, depth + 1))
@@ -234,20 +398,20 @@ fn fuzz_normalize(rest: &[u8]) {
     let mut json_fallback_keys = HashSet::new();
     for attr in &raw.attributes {
         let key = match &attr.key {
-            RawAttrKey::Int(n) => n.to_string(),
-            RawAttrKey::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+            OwnedAttrKey::Int(n) => n.to_string(),
+            OwnedAttrKey::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
         };
         if key.is_empty() {
             continue;
         }
-        if has_unsupported_or_deep(&attr.value, 0) {
+        if has_unsupported_or_deep(&attr.value, 1) {
             continue;
         }
         match &attr.value {
-            RawAttrValue::Null => {
+            OwnedAttrValue::Null => {
                 json_fallback_keys.remove(&key);
             }
-            RawAttrValue::Array(entries) if !is_scalar_homogeneous_list(entries) => {
+            OwnedAttrValue::Array(entries) if !is_scalar_homogeneous_list(entries) => {
                 json_fallback_keys.insert(key);
             }
             _ => {
@@ -256,7 +420,7 @@ fn fuzz_normalize(rest: &[u8]) {
         }
     }
 
-    let got = normalize_span(raw.clone());
+    let got = normalize_span(raw.as_raw());
     if !valid_tid {
         assert_eq!(got.unwrap_err(), InvalidSpan::TraceId);
         return;
