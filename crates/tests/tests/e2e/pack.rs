@@ -1072,3 +1072,147 @@ fn pack_cli_terminates_on_sigterm() {
         "expected SIGTERM termination, got {status:?}"
     );
 }
+
+#[test]
+fn packed_binary_blocks_non_utf8_app_escape_and_keeps_symlink_file_url_literal() {
+    if !vfs_supported() {
+        return;
+    }
+    let work = scratch_dir();
+    let app = work.join("app");
+    let host_tmp = work.join("host-tmp");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&host_tmp).unwrap();
+    let host_tmp = host_tmp.canonicalize().unwrap();
+
+    fs::write(
+        app.join("rapira.toml"),
+        "[http]\nlisten = \"127.0.0.1:0\"\n[http.pool]\nentrypoint = \"worker.php\"\nmode = \"dispatcher\"\nworkers = 1\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("worker.php"),
+        r#"<?php
+declare(strict_types=1);
+
+$hostTmp = getenv('RAPIRA_TEST_HOST_DIR');
+$d = \Rapira\get_dispatcher();
+try {
+    while (true) {
+        $ex = $d->receive();
+        $err = static function (callable $fn): array {
+            $msg = '';
+            set_error_handler(static function (int $no, string $str) use (&$msg): bool {
+                $msg = $str;
+                return true;
+            });
+            try {
+                $ok = $fn();
+            } finally {
+                restore_error_handler();
+            }
+            return ['ok' => $ok, 'err' => $msg];
+        };
+
+        $nonUtf8Write = $err(static fn () => fopen("/app/\xff", 'wb'));
+        $nonUtf8FileUrlWrite = $err(static fn () => fopen("file:///app/\xff", 'wb'));
+        $nonUtf8Unlink = $err(static fn () => unlink("/app/\xff"));
+        $nonUtf8Read = $err(static fn () => fopen("/app/\xff", 'rb'));
+        $nonUtf8Exists = file_exists("/app/\xff");
+
+        // symlink() and link() treat file:// as a literal relative path, not a stream URL.
+        $symlinkFileUrl = $err(static fn () => symlink('x', 'file:///app/foo'));
+        $linkFileUrl = $err(static fn () => link('file:///app/worker.php', $hostTmp . '/hardlink'));
+
+        // open_basedir with a non-UTF-8 host entry must still allow /app entries.
+        ini_set('open_basedir', "/tmp/\xff:/app");
+        $obdAllowsApp = file_exists('/app/worker.php');
+
+        $ex->writeHead(200, ['content-type' => ['application/json']]);
+        $ex->writeBody(json_encode([
+            'non_utf8_write' => $nonUtf8Write,
+            'non_utf8_file_url_write' => $nonUtf8FileUrlWrite,
+            'non_utf8_unlink' => $nonUtf8Unlink,
+            'non_utf8_read' => $nonUtf8Read,
+            'non_utf8_exists' => $nonUtf8Exists,
+            'obd_allows_app' => $obdAllowsApp,
+            'symlink_file_url' => $symlinkFileUrl,
+            'link_file_url' => $linkFileUrl,
+        ], JSON_THROW_ON_ERROR));
+    }
+} catch (\Rapira\Exception\ClosedException) {
+}
+"#,
+    )
+    .unwrap();
+
+    let packed = work.join("packed-vfs-safety");
+    let out = run_pack(&[app.to_str().unwrap(), "--output", packed.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "pack failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let run_dir = work.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let mut srv = Spawn::packed(&packed, "http")
+        .work_dir(&run_dir)
+        .env("RAPIRA_TEST_HOST_DIR", host_tmp.to_str().unwrap())
+        .spawn();
+
+    let StatusBody { status, body } = http_get(srv.addr, "/", REQ)
+        .unwrap_or_else(|e| panic!("GET /: {e}\n{}", diagnostics(&srv)));
+    srv.stop();
+
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let v: Value = serde_json::from_slice(&body).expect("JSON response");
+
+    assert_eq!(v["non_utf8_write"]["ok"], false, "{v}");
+    assert!(
+        v["non_utf8_write"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Read-only file system"),
+        "non-UTF-8 write under /app must fail with EROFS, got {v}"
+    );
+    assert_eq!(v["non_utf8_file_url_write"]["ok"], false, "{v}");
+    assert!(
+        v["non_utf8_file_url_write"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Read-only file system"),
+        "non-UTF-8 file:// write under /app must fail with EROFS, got {v}"
+    );
+    assert_eq!(v["non_utf8_unlink"]["ok"], false, "{v}");
+    assert!(
+        v["non_utf8_unlink"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Read-only file system"),
+        "non-UTF-8 unlink under /app must fail with EROFS, got {v}"
+    );
+    assert_eq!(v["non_utf8_read"]["ok"], false, "{v}");
+    assert_eq!(v["non_utf8_exists"], false, "{v}");
+    assert_eq!(
+        v["obd_allows_app"], true,
+        "non-UTF-8 host entry in open_basedir must not break /app access: {v}"
+    );
+
+    assert_eq!(v["symlink_file_url"]["ok"], false, "{v}");
+    assert!(
+        v["symlink_file_url"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("No such file or directory"),
+        "symlink() with file:// must treat it as a literal path, got {v}"
+    );
+    assert_eq!(v["link_file_url"]["ok"], false, "{v}");
+    assert!(
+        v["link_file_url"]["err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("No such file or directory"),
+        "link() with file:// must treat it as a literal path, got {v}"
+    );
+}

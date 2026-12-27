@@ -80,25 +80,35 @@ unsafe fn write_c_str(src: &str, dst: *mut c_char, cap: usize, out_len: *mut usi
     true
 }
 
-unsafe fn slice_str<'a>(ptr: *const c_char, len: usize) -> Option<&'a str> {
+unsafe fn slice_bytes<'a>(ptr: *const c_char, len: usize) -> Option<&'a [u8]> {
     if ptr.is_null() {
         return None;
     }
     // SAFETY: caller guarantees `ptr` points to `len` readable bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
+}
+
+unsafe fn slice_str<'a>(ptr: *const c_char, len: usize) -> Option<&'a str> {
+    let bytes = unsafe { slice_bytes(ptr, len) }?;
     std::str::from_utf8(bytes).ok()
 }
 
-unsafe fn vfs_args<'a>(
+struct VfsBytes<'a> {
+    vfs: &'static Vfs,
+    raw: &'a [u8],
+    cwd: Option<&'a [u8]>,
+}
+
+unsafe fn vfs_byte_args<'a>(
     path: *const c_char,
     len: usize,
     cwd: *const c_char,
     cwd_len: usize,
-) -> Option<(&'static Vfs, &'a str, Option<&'a str>)> {
+) -> Option<VfsBytes<'a>> {
     let vfs = rapira_bundle::vfs()?;
-    let raw = unsafe { slice_str(path, len) }?;
-    let cwd_str = unsafe { slice_str(cwd, cwd_len) };
-    Some((vfs, raw, cwd_str))
+    let raw = unsafe { slice_bytes(path, len) }?;
+    let cwd = unsafe { slice_bytes(cwd, cwd_len) };
+    Some(VfsBytes { vfs, raw, cwd })
 }
 
 #[unsafe(no_mangle)]
@@ -133,7 +143,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_has_non_file_scheme(
     path: *const c_char,
     len: usize,
 ) -> bool {
-    unsafe { slice_str(path, len) }.is_some_and(rapira_bundle::vfs::has_non_file_scheme)
+    unsafe { slice_bytes(path, len) }.is_some_and(rapira_bundle::vfs::has_non_file_scheme_bytes)
 }
 
 /// # Safety
@@ -145,8 +155,8 @@ pub unsafe extern "C" fn rapira_rs_vfs_is_under_root(
     cwd: *const c_char,
     cwd_len: usize,
 ) -> bool {
-    unsafe { vfs_args(path, len, cwd, cwd_len) }
-        .is_some_and(|(vfs, raw, cwd_str)| vfs.is_under_mount(raw, cwd_str))
+    unsafe { vfs_byte_args(path, len, cwd, cwd_len) }
+        .is_some_and(|args| args.vfs.is_under_mount_bytes(args.raw, args.cwd))
 }
 
 /// # Safety
@@ -160,13 +170,13 @@ pub unsafe extern "C" fn rapira_rs_vfs_check_open_basedir(
     cwd: *const c_char,
     cwd_len: usize,
 ) -> bool {
-    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
+    let Some(args) = (unsafe { vfs_byte_args(path, len, cwd, cwd_len) }) else {
         return false;
     };
-    let Some(obd) = (unsafe { slice_str(open_basedir, obd_len) }) else {
+    let Some(obd) = (unsafe { slice_bytes(open_basedir, obd_len) }) else {
         return false;
     };
-    vfs.check_open_basedir(raw, obd, cwd_str)
+    args.vfs.check_open_basedir_bytes(args.raw, obd, args.cwd)
 }
 
 /// # Safety
@@ -183,10 +193,10 @@ pub unsafe extern "C" fn rapira_rs_vfs_stat(
     canon_cap: usize,
     canon_len: *mut usize,
 ) -> c_int {
-    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
+    let Some(args) = (unsafe { vfs_byte_args(path, len, cwd, cwd_len) }) else {
         return RAPIRA_VFS_OUTSIDE;
     };
-    match vfs.lookup(raw, cwd_str, follow_links) {
+    match args.vfs.lookup_bytes(args.raw, args.cwd, follow_links) {
         VfsLookup::Outside => RAPIRA_VFS_OUTSIDE,
         VfsLookup::NotFound => RAPIRA_VFS_NOT_FOUND,
         VfsLookup::Loop => RAPIRA_VFS_LOOP,
@@ -212,10 +222,10 @@ pub unsafe extern "C" fn rapira_rs_vfs_readlink(
     out_cap: usize,
     out_len: *mut usize,
 ) -> c_int {
-    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
+    let Some(args) = (unsafe { vfs_byte_args(path, len, cwd, cwd_len) }) else {
         return RAPIRA_VFS_OUTSIDE;
     };
-    match vfs.lookup(raw, cwd_str, false) {
+    match args.vfs.lookup_bytes(args.raw, args.cwd, false) {
         VfsLookup::Outside => RAPIRA_VFS_OUTSIDE,
         VfsLookup::NotFound => RAPIRA_VFS_NOT_FOUND,
         VfsLookup::Loop => RAPIRA_VFS_LOOP,
@@ -245,10 +255,10 @@ pub unsafe extern "C" fn rapira_rs_vfs_open(
     out_file: *mut RapiraVfsFile,
     path_max: usize,
 ) -> c_int {
-    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
+    let Some(args) = (unsafe { vfs_byte_args(path, len, cwd, cwd_len) }) else {
         return RAPIRA_VFS_OUTSIDE;
     };
-    match vfs.lookup(raw, cwd_str, true) {
+    match args.vfs.lookup_bytes(args.raw, args.cwd, true) {
         VfsLookup::Outside => RAPIRA_VFS_OUTSIDE,
         VfsLookup::NotFound => RAPIRA_VFS_NOT_FOUND,
         VfsLookup::Loop => RAPIRA_VFS_LOOP,
@@ -296,10 +306,10 @@ pub unsafe extern "C" fn rapira_rs_vfs_opendir(
     if !out_count.is_null() {
         unsafe { *out_count = 0 };
     }
-    let Some((vfs, raw, cwd_str)) = (unsafe { vfs_args(path, len, cwd, cwd_len) }) else {
+    let Some(args) = (unsafe { vfs_byte_args(path, len, cwd, cwd_len) }) else {
         return RAPIRA_VFS_OUTSIDE;
     };
-    match vfs.list_dir_with_canonical(raw, cwd_str) {
+    match args.vfs.list_dir_with_canonical_bytes(args.raw, args.cwd) {
         Ok(None) => RAPIRA_VFS_OUTSIDE,
         Ok(Some((canonical, entries))) => {
             if !unsafe { write_c_str(canonical, canon_buf, canon_cap, canon_len) } {
@@ -430,5 +440,48 @@ pub unsafe extern "C" fn rapira_rs_vfs_glob_get(
 pub unsafe extern "C" fn rapira_rs_vfs_glob_free(list: *mut Vec<GlobItem>) {
     if !list.is_null() {
         drop(unsafe { Box::from_raw(list) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_non_file_scheme_handles_non_utf8_bytes() {
+        struct Case {
+            name: &'static str,
+            input: &'static [u8],
+            want: bool,
+        }
+        let cases = [
+            Case {
+                name: "non-file scheme with invalid UTF-8 suffix",
+                input: b"nosuch://\xff",
+                want: true,
+            },
+            Case {
+                name: "file scheme with invalid UTF-8 suffix",
+                input: b"file:///app/\xff",
+                want: false,
+            },
+            Case {
+                name: "plain path with invalid UTF-8 bytes",
+                input: b"/app/\xff",
+                want: false,
+            },
+            Case {
+                name: "empty slice",
+                input: b"",
+                want: false,
+            },
+        ];
+        for case in cases {
+            let got = unsafe {
+                rapira_rs_vfs_has_non_file_scheme(case.input.as_ptr().cast(), case.input.len())
+            };
+            assert_eq!(got, case.want, "{}", case.name);
+        }
+        assert!(!unsafe { rapira_rs_vfs_has_non_file_scheme(null(), 0) });
     }
 }

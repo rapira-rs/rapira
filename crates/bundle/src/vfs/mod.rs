@@ -242,50 +242,71 @@ impl Vfs {
 
     /// Returns `true` when `(raw, cwd)` resolves inside `/app`, even if no entry exists.
     pub fn is_under_mount(&self, raw: &str, cwd: Option<&str>) -> bool {
-        !matches!(self.lookup(raw, cwd, false), VfsLookup::Outside)
+        self.is_under_mount_bytes(raw.as_bytes(), cwd.map(str::as_bytes))
+    }
+
+    /// Byte-slice equivalent of `is_under_mount`, confining non-UTF-8 paths under `/app` to the VFS mount.
+    pub fn is_under_mount_bytes(&self, raw: &[u8], cwd: Option<&[u8]>) -> bool {
+        !matches!(self.lookup_bytes(raw, cwd, false), VfsLookup::Outside)
     }
 
     /// Checks whether PHP's `open_basedir` list allows `path` inside the virtual namespace.
     pub fn check_open_basedir(&self, path: &str, open_basedir: &str, cwd: Option<&str>) -> bool {
+        self.check_open_basedir_bytes(
+            path.as_bytes(),
+            open_basedir.as_bytes(),
+            cwd.map(str::as_bytes),
+        )
+    }
+
+    /// Byte-slice equivalent of `check_open_basedir`, handling non-UTF-8 paths and skipping non-UTF-8 host entries without failing the whole list.
+    pub fn check_open_basedir_bytes(
+        &self,
+        path: &[u8],
+        open_basedir: &[u8],
+        cwd: Option<&[u8]>,
+    ) -> bool {
         if open_basedir.is_empty() {
             return true;
         }
-        let Some(target) = self.resolve_for_open_basedir(path, cwd) else {
+        let Some(target) = self.resolve_for_open_basedir_bytes(path, cwd) else {
             return false;
         };
-        for entry in open_basedir.split(':').filter(|s| !s.is_empty()) {
-            let (base, allow_subpath): (Cow<'_, str>, bool) = match self.lookup(entry, cwd, true) {
+        for entry in open_basedir.split(|&b| b == b':').filter(|s| !s.is_empty()) {
+            let (base, allow_subpath): (Cow<'_, [u8]>, bool) = match self
+                .lookup_bytes(entry, cwd, true)
+            {
                 VfsLookup::Found { canonical, node } => (
-                    Cow::Borrowed(canonical),
-                    matches!(node, VfsNode::Dir { .. }) || entry.ends_with('/'),
+                    Cow::Borrowed(canonical.as_bytes()),
+                    matches!(node, VfsNode::Dir { .. }) || entry.ends_with(b"/"),
                 ),
                 _ => {
-                    if entry.ends_with('/') {
-                        let trimmed = entry.trim_end_matches('/');
+                    if entry.ends_with(b"/") {
+                        let trimmed = trim_trailing_slashes_bytes(entry);
                         if matches!(
-                            self.lookup(trimmed, cwd, true),
+                            self.lookup_bytes(trimmed, cwd, true),
                             VfsLookup::Found { node, .. } if !matches!(node, VfsNode::Dir { .. })
                         ) {
                             continue;
                         }
                     }
-                    let Some(stripped) = strip_file_scheme(entry) else {
+                    let Some(stripped) = strip_file_scheme_bytes(entry) else {
                         continue;
                     };
-                    let Some(norm) = normalize_lexical(stripped, cwd) else {
+                    let Some(norm) = normalize_lexical_bytes(stripped, cwd) else {
                         continue;
                     };
                     (Cow::Owned(norm), true)
                 }
             };
-            if base == "/" && target.starts_with('/') {
+            if base.as_ref() == b"/" && target.starts_with(b"/") {
                 return true;
             }
-            if target == base.as_ref()
+            if target.as_slice() == base.as_ref()
                 || (allow_subpath
                     && target
                         .strip_prefix(base.as_ref())
-                        .is_some_and(|rest| rest.starts_with('/')))
+                        .is_some_and(|rest| rest.starts_with(b"/")))
             {
                 return true;
             }
@@ -294,32 +315,30 @@ impl Vfs {
     }
 
     /// Resolves symlinks (including dangling targets) lexically before checking `open_basedir`.
-    fn resolve_for_open_basedir(&self, path: &str, cwd: Option<&str>) -> Option<Cow<'_, str>> {
-        match self.lookup(path, cwd, true) {
-            VfsLookup::Found { canonical, .. } => return Some(Cow::Borrowed(canonical)),
+    fn resolve_for_open_basedir_bytes(&self, path: &[u8], cwd: Option<&[u8]>) -> Option<Vec<u8>> {
+        match self.lookup_bytes(path, cwd, true) {
+            VfsLookup::Found { canonical, .. } => return Some(canonical.as_bytes().to_vec()),
             VfsLookup::Loop => return None,
             VfsLookup::NotFound | VfsLookup::Outside => {}
         }
-        let stripped = strip_file_scheme(path)?;
+        let stripped = strip_file_scheme_bytes(path)?;
         if stripped.is_empty() {
             return None;
         }
-        let full: Cow<'_, str> = if stripped.starts_with('/') {
-            Cow::Borrowed(stripped)
-        } else {
-            let base = cwd.filter(|c| c.starts_with('/'))?;
-            Cow::Owned(format!("{}/{stripped}", base.trim_end_matches('/')))
-        };
-
-        let mut pending: VecDeque<&str> = full.split('/').filter(|s| !s.is_empty()).collect();
-        let mut cur = String::with_capacity(full.len());
+        let full = join_path_bytes(stripped, cwd, true)?;
+        let mut pending: VecDeque<Vec<u8>> = full
+            .split(|&b| b == b'/')
+            .filter(|s| !s.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect();
+        let mut cur = Vec::with_capacity(full.len());
         let mut symlinks_followed = 0usize;
 
         while let Some(segment) = pending.pop_front() {
-            match segment {
-                "." => continue,
-                ".." => {
-                    if let Some(slash) = cur.rfind('/') {
+            match segment.as_slice() {
+                b"." => continue,
+                b".." => {
+                    if let Some(slash) = cur.iter().rposition(|&b| b == b'/') {
                         cur.truncate(slash);
                     }
                     continue;
@@ -327,11 +346,12 @@ impl Vfs {
                 _ => {}
             }
             let prev_len = cur.len();
-            cur.push('/');
-            cur.push_str(segment);
+            cur.push(b'/');
+            cur.extend_from_slice(&segment);
             if cur.len() > MOUNT_ROOT.len()
-                && is_mount_path(&cur)
-                && let Some(node) = self.nodes.get(cur.as_str())
+                && is_mount_path_bytes(&cur)
+                && let Ok(cur_str) = std::str::from_utf8(&cur)
+                && let Some(node) = self.nodes.get(cur_str)
             {
                 match node {
                     VfsNode::Symlink { target, .. } => {
@@ -345,7 +365,7 @@ impl Vfs {
                             cur.truncate(prev_len);
                         }
                         for part in target.rsplit('/').filter(|s| !s.is_empty()) {
-                            pending.push_front(part);
+                            pending.push_front(part.as_bytes().to_vec());
                         }
                     }
                     VfsNode::File { .. } if !pending.is_empty() => return None,
@@ -354,9 +374,9 @@ impl Vfs {
             }
         }
         if cur.is_empty() {
-            cur.push('/');
+            cur.push(b'/');
         }
-        Some(Cow::Owned(cur))
+        Some(cur)
     }
 
     /// Resolves `raw` component-by-component and follows symlinks before applying `..`.
@@ -365,10 +385,139 @@ impl Vfs {
         self.lookup_with_hops(raw, cwd, follow_last, &mut hops)
     }
 
+    /// Byte-slice equivalent of `lookup`. Any non-UTF-8 path that enters `/app` returns `VfsLookup::NotFound` instead of escaping to `VfsLookup::Outside`.
+    pub fn lookup_bytes(&self, raw: &[u8], cwd: Option<&[u8]>, follow_last: bool) -> VfsLookup<'_> {
+        if let Ok(raw_str) = std::str::from_utf8(raw) {
+            match cwd {
+                None => return self.lookup(raw_str, None, follow_last),
+                Some(c) if std::str::from_utf8(c).is_ok() => {
+                    return self.lookup(raw_str, std::str::from_utf8(c).ok(), follow_last);
+                }
+                Some(_) if raw_str.starts_with('/') || split_scheme_bytes(raw).is_some() => {
+                    return self.lookup(raw_str, None, follow_last);
+                }
+                Some(_) => {}
+            }
+        }
+        self.walk_path_bytes(raw, cwd, follow_last)
+    }
+
+    fn walk_path_bytes(&self, raw: &[u8], cwd: Option<&[u8]>, follow_last: bool) -> VfsLookup<'_> {
+        let stripped = if raw.starts_with(b"/") {
+            raw
+        } else if let Some(path) = strip_file_scheme_bytes(raw) {
+            path
+        } else {
+            return VfsLookup::Outside;
+        };
+        if stripped.is_empty() {
+            return VfsLookup::Outside;
+        }
+        let must_be_dir = stripped.ends_with(b"/");
+        let candidate = if must_be_dir {
+            trim_trailing_slashes_bytes(stripped)
+        } else {
+            stripped
+        };
+        let Some(full) = join_path_bytes(candidate, cwd, true) else {
+            return VfsLookup::Outside;
+        };
+        let mut hops = 0;
+        self.walk_components_bytes(&full, must_be_dir, follow_last, &mut hops)
+    }
+
+    fn walk_components_bytes(
+        &self,
+        full: &[u8],
+        mut must_be_dir: bool,
+        follow_last: bool,
+        hops: &mut usize,
+    ) -> VfsLookup<'_> {
+        let mut path = full
+            .split(|&b| b == b'/')
+            .filter(|s| !s.is_empty())
+            .peekable();
+        let mut target_parts: Vec<&[u8]> = Vec::new();
+        let mut cur: Vec<u8> = Vec::with_capacity(full.len());
+
+        loop {
+            let from_symlink = !target_parts.is_empty();
+            let Some(segment) = target_parts.pop().or_else(|| path.next()) else {
+                break;
+            };
+            match segment {
+                b"." => continue,
+                b".." => {
+                    if from_symlink && cur.as_slice() == MOUNT_ROOT.as_bytes() {
+                        return VfsLookup::NotFound;
+                    }
+                    if let Some(slash) = cur.iter().rposition(|&b| b == b'/') {
+                        cur.truncate(slash);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
+            let prev_len = cur.len();
+            cur.push(b'/');
+            cur.extend_from_slice(segment);
+            if cur.len() > MOUNT_ROOT.len() && is_mount_path_bytes(&cur) {
+                let Ok(cur_str) = std::str::from_utf8(&cur) else {
+                    return VfsLookup::NotFound;
+                };
+                let Some((canonical, node)) = self.nodes.get_key_value(cur_str) else {
+                    return VfsLookup::NotFound;
+                };
+                let is_last = target_parts.is_empty() && path.peek().is_none();
+                match node {
+                    VfsNode::Symlink { target, .. } if !is_last || follow_last || must_be_dir => {
+                        *hops += 1;
+                        if *hops > MAX_SYMLINK_DEPTH {
+                            return VfsLookup::Loop;
+                        }
+                        if target.starts_with('/') {
+                            return VfsLookup::NotFound;
+                        }
+                        if is_last && target.ends_with('/') {
+                            must_be_dir = true;
+                        }
+                        cur.truncate(prev_len);
+                        target_parts.extend(
+                            target
+                                .as_bytes()
+                                .rsplit(|&b| b == b'/')
+                                .filter(|s| !s.is_empty()),
+                        );
+                    }
+                    VfsNode::File { .. } if !is_last || must_be_dir => {
+                        return VfsLookup::NotFound;
+                    }
+                    _ if is_last => return VfsLookup::Found { canonical, node },
+                    _ => {}
+                }
+            }
+        }
+
+        if !is_mount_path_bytes(&cur) {
+            return VfsLookup::Outside;
+        }
+        let Ok(cur_str) = std::str::from_utf8(&cur) else {
+            return VfsLookup::NotFound;
+        };
+        match self.nodes.get_key_value(cur_str) {
+            Some((key, node)) => VfsLookup::Found {
+                canonical: key.as_str(),
+                node,
+            },
+            None => VfsLookup::NotFound,
+        }
+    }
+
     /// Resolves `path` in the VFS and maps errors to `io::Error`, returning `None` outside `/app`.
     pub fn lookup_io(&self, path: &Path) -> Option<io::Result<(&str, &VfsNode)>> {
-        let raw = path.to_str()?;
-        match self.lookup(raw, None, true) {
+        use std::os::unix::ffi::OsStrExt;
+        match self.lookup_bytes(path.as_os_str().as_bytes(), None, true) {
             VfsLookup::Outside => None,
             VfsLookup::NotFound => Some(Err(io::Error::from(io::ErrorKind::NotFound))),
             VfsLookup::Loop => Some(Err(io::Error::other("symlink loop"))),
@@ -394,7 +543,8 @@ impl Vfs {
         follow_last: bool,
         hops: &mut usize,
     ) -> VfsLookup<'_> {
-        let mut walk = || self.walk_components(candidate, must_be_dir, follow_last, hops);
+        let mut walk =
+            || self.walk_components_bytes(candidate.as_bytes(), must_be_dir, follow_last, hops);
         let Some(rest) = strip_mount_prefix(candidate) else {
             // A leading extra slash or a dot component can lead to /app.
             if candidate.starts_with("//") || candidate.as_bytes().windows(2).any(|p| p == b"/.") {
@@ -487,87 +637,29 @@ impl Vfs {
         )
     }
 
-    fn walk_components(
-        &self,
-        full: &str,
-        mut must_be_dir: bool,
-        follow_last: bool,
-        hops: &mut usize,
-    ) -> VfsLookup<'_> {
-        let mut path = full.split('/').filter(|s| !s.is_empty()).peekable();
-        let mut target_parts = Vec::new();
-        let mut cur = String::with_capacity(full.len());
-
-        loop {
-            let from_symlink = !target_parts.is_empty();
-            let Some(segment) = target_parts.pop().or_else(|| path.next()) else {
-                break;
-            };
-            match segment {
-                "." => continue,
-                ".." => {
-                    if from_symlink && cur == MOUNT_ROOT {
-                        return VfsLookup::NotFound;
-                    }
-                    if let Some(slash) = cur.rfind('/') {
-                        cur.truncate(slash);
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-
-            let prev_len = cur.len();
-            cur.push('/');
-            cur.push_str(segment);
-            if cur.len() > MOUNT_ROOT.len() && is_mount_path(&cur) {
-                let Some((canonical, node)) = self.nodes.get_key_value(cur.as_str()) else {
-                    return VfsLookup::NotFound;
-                };
-                let is_last = target_parts.is_empty() && path.peek().is_none();
-                match node {
-                    VfsNode::Symlink { target, .. } if !is_last || follow_last || must_be_dir => {
-                        *hops += 1;
-                        if *hops > MAX_SYMLINK_DEPTH {
-                            return VfsLookup::Loop;
-                        }
-                        if target.starts_with('/') {
-                            return VfsLookup::NotFound;
-                        }
-                        if is_last && target.ends_with('/') {
-                            must_be_dir = true;
-                        }
-                        cur.truncate(prev_len);
-                        target_parts.extend(target.rsplit('/').filter(|s| !s.is_empty()));
-                    }
-                    VfsNode::File { .. } if !is_last || must_be_dir => {
-                        return VfsLookup::NotFound;
-                    }
-                    _ if is_last => return VfsLookup::Found { canonical, node },
-                    _ => {}
-                }
-            }
-        }
-
-        if !is_mount_path(&cur) {
-            return VfsLookup::Outside;
-        }
-        match self.nodes.get_key_value(cur.as_str()) {
-            Some((key, node)) => VfsLookup::Found {
-                canonical: key.as_str(),
-                node,
-            },
-            None => VfsLookup::NotFound,
-        }
-    }
-
     /// Lists directory children after following symlinks and returns the canonical path.
     pub fn list_dir_with_canonical(
         &self,
         raw: &str,
         cwd: Option<&str>,
     ) -> Result<Option<(&str, &[DirEntry])>, VfsDirError> {
-        match self.lookup(raw, cwd, true) {
+        self.list_dir_from_lookup(self.lookup(raw, cwd, true))
+    }
+
+    /// Byte-slice equivalent of `list_dir_with_canonical`.
+    pub fn list_dir_with_canonical_bytes(
+        &self,
+        raw: &[u8],
+        cwd: Option<&[u8]>,
+    ) -> Result<Option<(&str, &[DirEntry])>, VfsDirError> {
+        self.list_dir_from_lookup(self.lookup_bytes(raw, cwd, true))
+    }
+
+    fn list_dir_from_lookup<'a>(
+        &'a self,
+        lookup: VfsLookup<'a>,
+    ) -> Result<Option<(&'a str, &'a [DirEntry])>, VfsDirError> {
+        match lookup {
             VfsLookup::Outside => Ok(None),
             VfsLookup::NotFound => Err(VfsDirError::NotFound),
             VfsLookup::Loop => Err(VfsDirError::Loop),
@@ -589,14 +681,91 @@ impl Vfs {
 
 /// Returns `true` when `raw` starts with a PHP stream wrapper scheme other than `file://`.
 pub fn has_non_file_scheme(raw: &str) -> bool {
-    matches!(split_scheme(raw), Some((scheme, _)) if !scheme.eq_ignore_ascii_case("file"))
+    has_non_file_scheme_bytes(raw.as_bytes())
+}
+
+/// Byte-slice equivalent of `has_non_file_scheme`.
+pub fn has_non_file_scheme_bytes(raw: &[u8]) -> bool {
+    matches!(split_scheme_bytes(raw), Some(scheme) if !scheme.eq_ignore_ascii_case(b"file"))
+}
+
+fn is_mount_path_bytes(path: &[u8]) -> bool {
+    let root = MOUNT_ROOT.as_bytes();
+    path == root || (path.len() > root.len() && path.starts_with(root) && path[root.len()] == b'/')
+}
+
+fn trim_trailing_slashes_bytes(mut raw: &[u8]) -> &[u8] {
+    while let Some(rest) = raw.strip_suffix(b"/") {
+        raw = rest;
+    }
+    raw
+}
+
+fn join_path_bytes<'a>(
+    raw: &'a [u8],
+    cwd: Option<&[u8]>,
+    require_abs_cwd: bool,
+) -> Option<Cow<'a, [u8]>> {
+    if raw.starts_with(b"/") {
+        return Some(Cow::Borrowed(raw));
+    }
+    let base = cwd.filter(|c| {
+        if require_abs_cwd {
+            c.starts_with(b"/")
+        } else {
+            !c.is_empty()
+        }
+    })?;
+    let base = trim_trailing_slashes_bytes(base);
+    let mut joined = Vec::with_capacity(base.len() + 1 + raw.len());
+    joined.extend_from_slice(base);
+    joined.push(b'/');
+    joined.extend_from_slice(raw);
+    Some(Cow::Owned(joined))
+}
+
+// PHP accepts an empty authority or localhost for a local file.
+// https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/main/streams/streams.c#L1982-L2010
+fn strip_file_scheme_bytes(raw: &[u8]) -> Option<&[u8]> {
+    let Some(scheme) = split_scheme_bytes(raw) else {
+        return Some(raw);
+    };
+    if !scheme.eq_ignore_ascii_case(b"file") {
+        return None;
+    }
+    let rest = &raw[scheme.len() + 3..];
+    let slash = rest.iter().position(|&b| b == b'/')?;
+    (slash == 0 || rest[..slash].eq_ignore_ascii_case(b"localhost")).then_some(&rest[slash..])
+}
+
+fn normalize_lexical_bytes(raw: &[u8], cwd: Option<&[u8]>) -> Option<Vec<u8>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let full = join_path_bytes(raw, cwd, false)?;
+    let mut stack: Vec<&[u8]> = Vec::new();
+    for seg in full.split(|&b| b == b'/') {
+        match seg {
+            b"" | b"." => {}
+            b".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    if stack.is_empty() {
+        return Some(vec![b'/']);
+    }
+    let mut out = Vec::with_capacity(full.len());
+    for seg in stack {
+        out.push(b'/');
+        out.extend_from_slice(seg);
+    }
+    Some(out)
 }
 
 pub(super) fn is_mount_path(path: &str) -> bool {
-    path == MOUNT_ROOT
-        || (path.len() > MOUNT_ROOT.len()
-            && path.starts_with(MOUNT_ROOT)
-            && path.as_bytes()[MOUNT_ROOT.len()] == b'/')
+    is_mount_path_bytes(path.as_bytes())
 }
 
 pub(super) fn strip_mount_prefix(path: &str) -> Option<&str> {
@@ -609,44 +778,8 @@ pub(super) fn strip_mount_prefix(path: &str) -> Option<&str> {
     })
 }
 
-fn normalize_lexical(raw: &str, cwd: Option<&str>) -> Option<String> {
-    if raw.is_empty() {
-        return None;
-    }
-    let full: Cow<'_, str> = if raw.starts_with('/') {
-        Cow::Borrowed(raw)
-    } else {
-        let base = cwd.filter(|c| !c.is_empty())?;
-        Cow::Owned(format!("{}/{raw}", base.trim_end_matches('/')))
-    };
-    let mut stack = Vec::new();
-    for seg in full.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                stack.pop();
-            }
-            s => stack.push(s),
-        }
-    }
-    Some(if stack.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", stack.join("/"))
-    })
-}
-
 fn strip_file_scheme(raw: &str) -> Option<&str> {
-    let Some((scheme, rest)) = split_scheme(raw) else {
-        return Some(raw);
-    };
-    if !scheme.eq_ignore_ascii_case("file") {
-        return None;
-    }
-    // PHP accepts an empty authority or localhost for a local file.
-    // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/main/streams/streams.c#L1982-L2010
-    let slash = rest.find('/')?;
-    (slash == 0 || rest[..slash].eq_ignore_ascii_case("localhost")).then_some(&rest[slash..])
+    strip_file_scheme_bytes(raw.as_bytes()).and_then(|b| std::str::from_utf8(b).ok())
 }
 
 /// Extracts a PHP stream wrapper scheme (`scheme://...`) matching `php_stream_locate_url_wrapper`.
@@ -662,11 +795,6 @@ pub(super) fn split_scheme_bytes(raw: &[u8]) -> Option<&[u8]> {
     } else {
         None
     }
-}
-
-pub(super) fn split_scheme(raw: &str) -> Option<(&str, &str)> {
-    let len = split_scheme_bytes(raw.as_bytes())?.len();
-    Some((&raw[..len], &raw[len + 3..]))
 }
 
 #[cfg(test)]
@@ -1140,5 +1268,123 @@ pub(super) mod tests {
             };
             assert_eq!(got, case.want, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn non_utf8_paths_stay_confined_to_vfs_mount() {
+        let vfs = mem_vfs(&[
+            Spec::File("rapira.toml", b""),
+            Spec::File("worker.php", b"<?php"),
+            Spec::Dir("sub"),
+            Spec::Link("sub/link", ".."),
+        ]);
+
+        struct LookupCase {
+            name: &'static str,
+            raw: &'static [u8],
+            cwd: Option<&'static [u8]>,
+            want: Result<&'static str, &'static str>,
+            under_mount: bool,
+        }
+        let cases = [
+            LookupCase {
+                name: "direct non-UTF-8 path under /app stays in mount",
+                raw: b"/app/\xff",
+                cwd: None,
+                want: Err("not_found"),
+                under_mount: true,
+            },
+            LookupCase {
+                name: "file URL with non-UTF-8 byte under /app stays in mount",
+                raw: b"file:///app/\xff",
+                cwd: None,
+                want: Err("not_found"),
+                under_mount: true,
+            },
+            LookupCase {
+                name: "file localhost URL with non-UTF-8 byte under /app stays in mount",
+                raw: b"FILE://LOCALHOST/app/\xff",
+                cwd: None,
+                want: Err("not_found"),
+                under_mount: true,
+            },
+            LookupCase {
+                name: "relative non-UTF-8 path inside /app cwd stays in mount",
+                raw: b"\xff",
+                cwd: Some(b"/app"),
+                want: Err("not_found"),
+                under_mount: true,
+            },
+            LookupCase {
+                name: "missing non-UTF-8 segment under /app followed by .. stays in mount",
+                raw: b"/app/\xff/../../tmp/out",
+                cwd: None,
+                want: Err("not_found"),
+                under_mount: true,
+            },
+            LookupCase {
+                name: "explicit exit from /app to host non-UTF-8 stays outside",
+                raw: b"/app/../tmp/\xff",
+                cwd: None,
+                want: Err("outside"),
+                under_mount: false,
+            },
+            LookupCase {
+                name: "host non-UTF-8 path stays outside",
+                raw: b"/tmp/\xff",
+                cwd: None,
+                want: Err("outside"),
+                under_mount: false,
+            },
+            LookupCase {
+                name: "relative UTF-8 path escaping non-UTF-8 host cwd into /app resolves",
+                raw: b"../../app/worker.php",
+                cwd: Some(b"/tmp/\xff"),
+                want: Ok("/app/worker.php"),
+                under_mount: true,
+            },
+            LookupCase {
+                name: "non-file scheme with non-UTF-8 suffix stays outside",
+                raw: b"nosuch://\xff",
+                cwd: None,
+                want: Err("outside"),
+                under_mount: false,
+            },
+        ];
+        for case in cases {
+            let got = match vfs.lookup_bytes(case.raw, case.cwd, true) {
+                VfsLookup::Found { canonical, .. } => Ok(canonical),
+                VfsLookup::NotFound => Err("not_found"),
+                VfsLookup::Loop => Err("loop"),
+                VfsLookup::Outside => Err("outside"),
+            };
+            assert_eq!(got, case.want, "{}", case.name);
+            assert_eq!(
+                vfs.is_under_mount_bytes(case.raw, case.cwd),
+                case.under_mount,
+                "{}: is_under_mount_bytes",
+                case.name
+            );
+        }
+
+        assert!(has_non_file_scheme_bytes(b"nosuch://\xff"));
+        assert!(!has_non_file_scheme_bytes(b"file:///app/\xff"));
+        assert!(vfs.check_open_basedir_bytes(b"/app/worker.php", b"/tmp/\xff:/app", None));
+        assert!(vfs.check_open_basedir_bytes(b"/app/\xff", b"/tmp/\xff:/app", None));
+        assert!(!vfs.check_open_basedir_bytes(b"/app/\xff", b"/tmp/\xff:/app/sub", None));
+
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8_app = Path::new(OsStr::from_bytes(b"/app/\xff"));
+        assert_eq!(
+            vfs.lookup_io(non_utf8_app).unwrap().unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "lookup_io must confine non-UTF-8 /app paths inside VFS"
+        );
+        let non_utf8_host = Path::new(OsStr::from_bytes(b"/tmp/\xff"));
+        assert!(
+            vfs.lookup_io(non_utf8_host).is_none(),
+            "lookup_io must leave non-UTF-8 host paths outside VFS"
+        );
     }
 }

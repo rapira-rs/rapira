@@ -1267,21 +1267,41 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
     }
 
     bool persistent = (flags & (unsigned int)STREAM_OPEN_PERSISTENT) != 0;
+    char *persistent_id = NULL;
+    if (persistent) {
+        int open_flags = 0;
+        if (php_stream_parse_fopen_modes(mode, &open_flags) == FAILURE) {
+            open_flags = 0;
+        }
+        spprintf(&persistent_id, 0, "rapira_vfs_%d_%.*s", open_flags,
+                 (int)file.canonical_len, file.canonical);
+        php_stream *reused = NULL;
+        switch (php_stream_from_persistent_id(persistent_id, &reused)) {
+        case PHP_STREAM_PERSISTENT_SUCCESS:
+            if (opened_path != NULL) {
+                *opened_path =
+                    zend_string_init(file.canonical, file.canonical_len, false);
+            }
+            efree(persistent_id);
+            return reused;
+        case PHP_STREAM_PERSISTENT_FAILURE:
+            efree(persistent_id);
+            return NULL;
+        default:
+            break;
+        }
+    }
     rapira_vfs_file_handle_t *h = pemalloc(sizeof(*h), persistent);
     h->data = file.data;
     h->len = file.len;
     h->pos = 0;
     h->stat = file.stat;
 
-    char persistent_buf[48];
-    const char *persistent_id = NULL;
-    if (persistent) {
-        snprintf(persistent_buf, sizeof(persistent_buf), "rapira_vfs:%p",
-                 (void *)h);
-        persistent_id = persistent_buf;
-    }
     php_stream *stream = php_stream_alloc_rel(&rapira_vfs_file_stream_ops, h,
                                               persistent_id, mode);
+    if (persistent_id != NULL) {
+        efree(persistent_id);
+    }
     if (stream == NULL) {
         pefree(h, persistent);
         return NULL;
@@ -2175,7 +2195,9 @@ static ZEND_NAMED_FUNCTION(rapira_vfs_symlink) {
     (void)target_len;
     (void)link_len;
 
-    if (rapira_vfs_deny_write(link, NULL, REPORT_ERRORS)) {
+    // symlink() treats stream URLs as literal relative paths, not file:// URLs.
+    if (!php_is_stream_path(link) &&
+        rapira_vfs_deny_write(link, NULL, REPORT_ERRORS)) {
         RETURN_FALSE;
     }
     // Keep the symlink target literal. Only translate the link path.
@@ -2196,8 +2218,20 @@ static ZEND_NAMED_FUNCTION(rapira_vfs_link) {
     (void)target_len;
     (void)link_len;
 
-    if (rapira_vfs_deny_write(target, link, REPORT_ERRORS)) {
-        RETURN_FALSE;
+    // link() treats stream URLs as literal relative paths, not file:// URLs.
+    bool check_target = !php_is_stream_path(target);
+    bool check_link = !php_is_stream_path(link);
+    if (check_target && check_link) {
+        if (rapira_vfs_deny_write(target, link, REPORT_ERRORS)) {
+            RETURN_FALSE;
+        }
+    } else if (check_target || check_link) {
+        const char *checked = check_target ? target : link;
+        if (rapira_vfs_deny_write(checked, NULL, 0)) {
+            php_error_docref(NULL, E_WARNING, "%s,%s: %s", target, link,
+                             rapira_vfs_strerror(EROFS));
+            RETURN_FALSE;
+        }
     }
     rapira_vfs_call_with_paths(INTERNAL_FUNCTION_PARAM_PASSTHRU, orig_link, 1,
                                target, 2, link, false);
