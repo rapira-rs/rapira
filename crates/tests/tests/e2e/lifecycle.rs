@@ -531,7 +531,7 @@ fn worker_bootstrap_that_never_serves_failboots() {
     assert_eq!(status.code(), Some(EXIT_FAILBOOT), "{log}");
 }
 
-/// An unfinalized exchange whose client left is finalized, so `activeCount()` does not count it. The next `receive()` discards it, and the discard is logged.
+/// An unfinalized exchange whose client left stays unsettled in `activeCount()` until PHP drops it. The next `receive()` overwrites the variable, discarding the old unit and logging the discard.
 #[test]
 fn cancelled_exchange_is_discarded_by_next_receive() {
     let srv = Spawn::http(
@@ -574,7 +574,7 @@ fn cancelled_exchange_is_discarded_by_next_receive() {
     assert_eq!(status, 200, "\n{}", diagnostics(&srv));
     assert_eq!(
         body,
-        b"2:cancelled active=0",
+        b"2:cancelled active=1",
         "the next request must preserve the worker and script cycle\n{}",
         diagnostics(&srv)
     );

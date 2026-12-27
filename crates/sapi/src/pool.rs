@@ -122,6 +122,12 @@ impl Pool {
         self.draining.load(SeqCst)
     }
 
+    /// True when worker `index` is currently marked active by its own thread.
+    #[inline]
+    pub(crate) fn is_active(&self, index: usize) -> bool {
+        self.workers[index].state.load(Relaxed) == State::Active as u8
+    }
+
     /// A worker with a unit in progress stays active until its next pull.
     pub(crate) fn begin_drain(&self) {
         self.draining.store(true, SeqCst);
@@ -161,7 +167,7 @@ impl Pool {
                 }
             }
             Event::Idle => {
-                let prev = worker.state.load(SeqCst);
+                let prev = worker.state.load(Relaxed);
                 worker.inactive(State::Idle);
                 if prev == State::Starting as u8 || (prev == State::Active as u8 && self.draining())
                 {
@@ -169,13 +175,17 @@ impl Pool {
                 }
             }
             Event::Active => {
-                let prev = worker.state.load(SeqCst);
+                let prev = worker.state.load(Relaxed);
                 let since = now_millis();
                 crate::watchdog::arm(since);
                 worker.last_activity_ms.store(since, Relaxed);
-                worker.state.store(State::Active as u8, SeqCst);
-                if prev == State::Starting as u8 || (prev == State::Idle as u8 && self.draining()) {
-                    self.queue.sync_ready(|| self.ready());
+                if prev != State::Active as u8 {
+                    worker.state.store(State::Active as u8, SeqCst);
+                    if prev == State::Starting as u8
+                        || (prev == State::Idle as u8 && self.draining())
+                    {
+                        self.queue.sync_ready(|| self.ready());
+                    }
                 }
             }
             Event::Stopped => {

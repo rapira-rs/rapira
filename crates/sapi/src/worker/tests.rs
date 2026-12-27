@@ -208,8 +208,9 @@ fn reclaim_skips_the_released_unit_and_drops_each_remaining_unit_once() {
         hold("open", false, false);
     }
     worker.unsettled.set(MAX_CONCURRENT_UNITS - 1);
+    assert_eq!(worker.active_count(), MAX_CONCURRENT_UNITS - 1);
     // SAFETY: No plugin borrows these units.
-    assert_eq!(unsafe { worker.compact_live() }, MAX_CONCURRENT_UNITS - 2);
+    assert_eq!(unsafe { worker.compact_live() }, MAX_CONCURRENT_UNITS - 1);
     worker.forget_held(settled.cast());
     // SAFETY: `hold` used `Box::into_raw`. The worker no longer owns this unit.
     drop(unsafe { Box::from_raw(settled) });
@@ -289,4 +290,70 @@ async fn an_expired_pull_stops_after_one_cancelled_unit() {
     let got = worker.next_pull(Wait::Never);
     assert!(matches!(got, Pull::Unit(ref unit) if !unit.cancelled()));
     assert_eq!(events.try_recv().unwrap(), "second");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pull_with_transitions_only_when_state_changes() {
+    use crate::pool::State;
+
+    // 1. Active worker with a queued unit stays Active without calling before_wait or dipping to Idle.
+    let (dropped, _events) = mpsc::channel();
+    let TestWorker { worker, intake } = test_worker(0);
+    worker.pool.record_worker(worker.index, Event::Active);
+    worker.pool.begin_drain();
+    intake
+        .submit(
+            Unit::Dispatcher(Box::new(HeldUnit {
+                name: "queued",
+                settled: false,
+                cancelled: false,
+                dropped,
+            })),
+            0,
+        )
+        .await
+        .unwrap();
+    let mut waited = false;
+    let got = worker.pull_with(|| waited = true);
+    assert!(matches!(got, Pull::Unit(_)));
+    assert!(
+        !waited,
+        "fast-path pull must not run before_wait when a unit is queued"
+    );
+    assert_eq!(worker.pool.state(worker.index), State::Active);
+
+    // 2. Idle worker receiving Pull::Closed during drain stays Draining.
+    let TestWorker { worker, intake } = test_worker(0);
+    worker.pool.record_worker(worker.index, Event::Idle);
+    worker.pool.begin_drain();
+    assert_eq!(worker.pool.state(worker.index), State::Draining);
+    drop(intake);
+    let got = worker.pull_with(|| {});
+    assert!(matches!(got, Pull::Closed));
+    assert_eq!(
+        worker.pool.state(worker.index),
+        State::Draining,
+        "Pull::Closed during drain must leave the worker in Draining state"
+    );
+
+    // 3. Active worker receiving Pull::Closed on fast probe transitions to Draining.
+    let TestWorker { worker, intake } = test_worker(0);
+    worker.pool.record_worker(worker.index, Event::Active);
+    worker.pool.begin_drain();
+    drop(intake);
+    let got = worker.pull_with(|| {});
+    assert!(matches!(got, Pull::Closed));
+    assert_eq!(
+        worker.pool.state(worker.index),
+        State::Draining,
+        "Pull::Closed after an active unit must transition to Draining"
+    );
+
+    // 4. Starting worker receiving Pull::Closed never marks the pool served.
+    let TestWorker { worker, intake } = test_worker(0);
+    drop(intake);
+    let got = worker.pull_with(|| {});
+    assert!(matches!(got, Pull::Closed));
+    assert!(!worker.pool.served());
+    assert_eq!(worker.pool.state(worker.index), State::Starting);
 }

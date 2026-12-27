@@ -13,7 +13,6 @@ use tracing::{error, info, warn};
 use crate::callbacks::{fatal_error_recorded, guard};
 use crate::context::{
     BoundContext, clean_realpath_cache, ctx, populate_request_context, resolve_script, script,
-    unbind_server_context,
 };
 use crate::diagnostics::{Severity, error_type_to_level};
 use crate::engine::Workers;
@@ -286,7 +285,7 @@ impl Worker {
         }
     }
 
-    /// Moves finalized units from `live` into `retired` and returns the remaining active count (`<= MAX_CONCURRENT_UNITS`).
+    /// Moves settled units from `live` into `retired` and returns the remaining unsettled count (`<= MAX_CONCURRENT_UNITS`).
     /// # Safety
     /// Must not be called while a plugin holds an active `&mut` to any `Held` unit.
     unsafe fn compact_live(&self) -> usize {
@@ -296,7 +295,7 @@ impl Worker {
         while i < live.len() {
             let ptr = live[i];
             // SAFETY: every pointer in `live` owns a leaked `Held` box until `forget_held` or `reclaim_all`, and no plugin holds `&mut` here.
-            if unsafe { (*ptr).is_finalized() } {
+            if unsafe { (*ptr).settled() } {
                 live.swap_remove(i);
                 let map = retired.get_or_insert_with(|| self.retired.borrow_mut());
                 map.insert(ptr.cast::<()>(), ptr);
@@ -307,21 +306,10 @@ impl Worker {
         live.len()
     }
 
-    /// Counts unfinalized units currently held by this worker (`<= MAX_CONCURRENT_UNITS`).
-    /// # Safety
-    /// Must not be called while a plugin holds an active `&mut` to any `Held` unit.
-    unsafe fn active_count(&self) -> usize {
-        if self.unsettled.get() == 0 {
-            return 0;
-        }
-        self.live
-            .borrow()
-            .iter()
-            .filter(|&&ptr| {
-                // SAFETY: every pointer in `live` owns a leaked `Held` box until `forget_held` or `reclaim_all`, and no plugin holds `&mut` here.
-                unsafe { !(*ptr).is_finalized() }
-            })
-            .count()
+    /// Counts unsettled units currently held by this worker (`<= MAX_CONCURRENT_UNITS`).
+    #[inline]
+    fn active_count(&self) -> usize {
+        self.unsettled.get()
     }
 
     fn on_opcache_restart_scheduled(&self, reason: c_int) {
@@ -383,16 +371,30 @@ impl Worker {
             .is_some_and(|seen| opcache_state().is_none_or(|state| state.last_restart != seen))
     }
 
-    /// Marks the worker idle across the pull and active before returning to PHP.
+    /// Probes without marking idle when work is already queued; marks idle before blocking,
+    /// marks active only when returning a unit, and never emits `Event::Active` on `Pull::Closed` or `Pull::Reload`.
     #[inline]
-    fn pull_with(&self, select: impl FnOnce(&Self) -> Pull) -> Pull {
+    fn pull_with(&self, before_wait: impl FnOnce()) -> Pull {
         self.reload_for_opcache_restart();
         if self.ended() {
             return Pull::Closed;
         }
-        self.pool.record_worker(self.index, Event::Idle);
-        let got = select(self);
-        self.pool.record_worker(self.index, Event::Active);
+        let got = match self.next_pull(Wait::Never) {
+            Pull::NoUnit => {
+                before_wait();
+                self.pool.record_worker(self.index, Event::Idle);
+                self.next_pull(Wait::Forever)
+            }
+            other => {
+                if matches!(other, Pull::Closed | Pull::Reload) && self.pool.is_active(self.index) {
+                    self.pool.record_worker(self.index, Event::Idle);
+                }
+                other
+            }
+        };
+        if matches!(got, Pull::Unit(_)) {
+            self.pool.record_worker(self.index, Event::Active);
+        }
         got
     }
 
@@ -502,16 +504,13 @@ impl Worker {
     #[inline]
     fn pull_timed(&self) -> Pull {
         let mut disarmed = false;
-        let got = self.pull_with(|w| {
-            let got = w.next_pull(Wait::Never);
-            if !matches!(got, Pull::NoUnit) {
-                return got;
-            }
+        let got = self.pull_with(|| {
+            // SAFETY: called on an active PHP worker thread before parking.
             unsafe { rapira_receive_untimed() };
             disarmed = true;
-            w.next_pull(Wait::Forever)
         });
         if !disarmed && matches!(got, Pull::Closed | Pull::Reload) {
+            // SAFETY: called on an active PHP worker thread before leaving the worker loop.
             unsafe { rapira_receive_untimed() };
         }
         got
@@ -524,7 +523,7 @@ impl Worker {
             resolve_script(entrypoint);
             clean_realpath_cache();
             loop {
-                match self.pull_with(|w| w.next_pull(Wait::Forever)) {
+                match self.pull_with(|| {}) {
                     Pull::Unit(unit) => {
                         let mut ctx = unit.into_cgi();
                         let errored = if !self.reset_opcache_before_request() {
@@ -722,20 +721,11 @@ impl Worker {
             return false;
         }
         self.reload_for_opcache_restart();
-        let remaining_after_compact = if self.live.borrow().len() >= MAX_CONCURRENT_UNITS {
+        if self.live.borrow().len() >= MAX_CONCURRENT_UNITS {
             // SAFETY: no plugin holds `&mut Held` during `receive_into`.
-            Some(unsafe { self.compact_live() })
-        } else {
-            None
-        };
-        let has_active = self.unsettled.get() > 0
-            && match remaining_after_compact {
-                Some(remaining) => remaining > 0,
-                None => self.live.borrow().iter().any(|&ptr| {
-                    // SAFETY: every pointer in `live` owns a leaked `Held` box until `forget_held` or `reclaim_all`, and no plugin holds `&mut` here.
-                    unsafe { !(*ptr).is_finalized() }
-                }),
-            };
+            let _ = unsafe { self.compact_live() };
+        }
+        let has_active = self.unsettled.get() > 0;
         if !self.ended() {
             if self.opcache_restart_ran() {
                 info!(target: "rapira", "the OPcache restart has run; restarting the app");
@@ -1010,11 +1000,9 @@ pub extern "C" fn rapira_rs_handle_request(
     fci: *mut zend_fcall_info,
     fcc: *mut zend_fcall_info_cache,
 ) -> c_int {
-    let action = guard(RAPIRA_HANDLE_RECYCLE, || {
+    guard(RAPIRA_HANDLE_RECYCLE, || {
         with_active(|w| w.handle_request(fci, fcc)).unwrap_or(RAPIRA_HANDLE_STOP)
-    });
-    unbind_server_context();
-    action as c_int
+    }) as c_int
 }
 
 /// # Safety
@@ -1061,9 +1049,9 @@ pub unsafe extern "C" fn rapira_rs_try_receive(rv: *mut zval) -> bool {
     })
 }
 
-/// Writes the two counts of a `DispatcherInfo` object: intake depth and unfinalized units held by this worker.
+/// Writes the two counts of a `DispatcherInfo` object: intake depth and unsettled units held by this worker.
 /// # Safety
-/// `pending` and `active` are writable, the engine is active on this thread, and no plugin holds `&mut Held`.
+/// `pending` and `active` are writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_dispatcher_counts(pending: *mut i64, active: *mut i64) {
     guard((), || unsafe {
