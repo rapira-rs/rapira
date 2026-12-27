@@ -7,6 +7,7 @@
 mod config;
 
 use std::io::{self, Write};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -17,19 +18,63 @@ use http::header::{
 };
 use rapira_http_middleware::coding::{Encoding, NegotiatedEncoding, compressible};
 use rapira_http_middleware::{
-    BodyEncoder, Middleware, Phases, RepresentationMeta, RequestCtx, RequestStep, ResponseHead,
+    BodyEncoder, FlushMode, Middleware, Phases, RepresentationMeta, RequestCtx, RequestStep,
+    ResponseHead,
 };
+use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
 
 pub use config::{Section, Settings, resolve};
+
+const ZSTD_POOL_CAP: usize = 32;
+const ZSTD_OUT_STEP: usize = 4096;
+
+struct ZstdPool {
+    level: i32,
+    idle: Mutex<Vec<zstd::stream::raw::Encoder<'static>>>,
+}
+
+impl ZstdPool {
+    fn new(level: i32) -> Self {
+        Self {
+            level,
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take(&self) -> io::Result<zstd::stream::raw::Encoder<'static>> {
+        let cached = {
+            let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+            idle.pop()
+        };
+        if let Some(mut enc) = cached
+            && enc.reinit().is_ok()
+        {
+            return Ok(enc);
+        }
+        zstd::stream::raw::Encoder::new(self.level)
+    }
+
+    fn put(&self, enc: zstd::stream::raw::Encoder<'static>) {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        if idle.len() < ZSTD_POOL_CAP {
+            idle.push(enc);
+        }
+    }
+}
 
 /// Compresses eligible HTTP responses with `zstd` or `gzip`.
 pub struct Compress {
     settings: Settings,
+    zstd_pool: Arc<ZstdPool>,
 }
 
 impl Compress {
     pub fn new(settings: Settings) -> Self {
-        Self { settings }
+        let zstd_pool = Arc::new(ZstdPool::new(settings.zstd_level));
+        Self {
+            settings,
+            zstd_pool,
+        }
     }
 }
 
@@ -122,7 +167,7 @@ impl Middleware for Compress {
         } else {
             let enc = match enc {
                 Encoding::Gzip => CompressEncoder::gzip(self.settings.gzip_level),
-                Encoding::Zstd => CompressEncoder::zstd(self.settings.zstd_level).ok()?,
+                Encoding::Zstd => CompressEncoder::zstd(&self.zstd_pool).ok()?,
             };
             Some(Box::new(enc))
         };
@@ -221,13 +266,13 @@ fn negotiate_encoding<'a>(values: impl Iterator<Item = &'a [u8]>) -> Option<Enco
             if !valid {
                 continue;
             }
-            if coding.eq_ignore_ascii_case(b"zstd") {
-                zstd_q = Some(q);
-            } else if coding.eq_ignore_ascii_case(b"gzip") || coding.eq_ignore_ascii_case(b"x-gzip")
-            {
-                gzip_q = Some(q);
-            } else if coding == b"*" {
-                star_q = Some(q);
+            match coding {
+                b"*" => star_q = Some(q),
+                c if c.eq_ignore_ascii_case(b"zstd") => zstd_q = Some(q),
+                c if c.eq_ignore_ascii_case(b"gzip") || c.eq_ignore_ascii_case(b"x-gzip") => {
+                    gzip_q = Some(q);
+                }
+                _ => {}
             }
         }
     }
@@ -267,9 +312,83 @@ fn parse_qvalue(raw: &[u8]) -> Option<u16> {
     }
 }
 
+struct ZstdEncoder {
+    enc: Option<zstd::stream::raw::Encoder<'static>>,
+    pool: Arc<ZstdPool>,
+}
+
+impl ZstdEncoder {
+    fn encode_into(&mut self, chunk: &[u8], mode: FlushMode, out: &mut Vec<u8>) -> io::Result<()> {
+        let Some(enc) = self.enc.as_mut() else {
+            return Ok(());
+        };
+        if !chunk.is_empty() {
+            let mut input = InBuffer::around(chunk);
+            while input.pos() < chunk.len() {
+                let remaining_in = chunk.len() - input.pos();
+                if out.capacity() - out.len() < ZSTD_OUT_STEP {
+                    out.reserve(remaining_in.clamp(ZSTD_OUT_STEP, 64 << 10));
+                }
+                let before_in = input.pos();
+                let before_out = out.len();
+                let mut output = OutBuffer::around_pos(out, before_out);
+                enc.run(&mut input, &mut output)?;
+                if input.pos() == before_in && out.len() == before_out {
+                    out.reserve(out.capacity().max(ZSTD_OUT_STEP));
+                }
+            }
+        }
+        match mode {
+            FlushMode::None => Ok(()),
+            FlushMode::Sync => {
+                let mut need = ZSTD_OUT_STEP;
+                loop {
+                    if out.capacity() - out.len() < need {
+                        out.reserve(need);
+                    }
+                    let pos = out.len();
+                    let mut output = OutBuffer::around_pos(out, pos);
+                    let remaining = enc.flush(&mut output)?;
+                    if remaining == 0 {
+                        return Ok(());
+                    }
+                    need = remaining.max(ZSTD_OUT_STEP);
+                }
+            }
+            FlushMode::Finish => {
+                let mut need = ZSTD_OUT_STEP;
+                let res = loop {
+                    if out.capacity() - out.len() < need {
+                        out.reserve(need);
+                    }
+                    let pos = out.len();
+                    let mut output = OutBuffer::around_pos(out, pos);
+                    match enc.finish(&mut output, false) {
+                        Ok(0) => break Ok(()),
+                        Ok(remaining) => need = remaining.max(ZSTD_OUT_STEP),
+                        Err(err) => break Err(err),
+                    }
+                };
+                if let Some(enc) = self.enc.take() {
+                    self.pool.put(enc);
+                }
+                res
+            }
+        }
+    }
+}
+
+impl Drop for ZstdEncoder {
+    fn drop(&mut self) {
+        if let Some(enc) = self.enc.take() {
+            self.pool.put(enc);
+        }
+    }
+}
+
 enum CompressEncoder {
     Gzip(GzEncoder<Vec<u8>>),
-    Zstd(zstd::stream::write::Encoder<'static, Vec<u8>>),
+    Zstd(ZstdEncoder),
     Finished,
 }
 
@@ -281,65 +400,57 @@ impl CompressEncoder {
         ))
     }
 
-    fn zstd(level: i32) -> io::Result<Self> {
-        Ok(Self::Zstd(zstd::stream::write::Encoder::new(
-            Vec::with_capacity(4096),
-            level,
-        )?))
-    }
-
-    fn drain_into(&mut self, out: &mut Vec<u8>) {
-        let buf = match self {
-            Self::Gzip(enc) => enc.get_mut(),
-            Self::Zstd(enc) => enc.get_mut(),
-            Self::Finished => return,
-        };
-        if !buf.is_empty() {
-            if out.is_empty() {
-                std::mem::swap(out, buf);
-            } else {
-                out.extend_from_slice(buf);
-                buf.clear();
-            }
-        }
+    fn zstd(pool: &Arc<ZstdPool>) -> io::Result<Self> {
+        Ok(Self::Zstd(ZstdEncoder {
+            enc: Some(pool.take()?),
+            pool: Arc::clone(pool),
+        }))
     }
 }
 
 impl BodyEncoder for CompressEncoder {
-    fn write(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    fn encode(&mut self, chunk: &[u8], mode: FlushMode, out: &mut Vec<u8>) -> io::Result<()> {
         match self {
-            Self::Gzip(enc) => enc.write_all(chunk)?,
-            Self::Zstd(enc) => enc.write_all(chunk)?,
-            Self::Finished => return Ok(()),
-        }
-        self.drain_into(out);
-        Ok(())
-    }
-
-    fn flush(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
-        match self {
-            Self::Gzip(enc) => enc.flush()?,
-            Self::Zstd(enc) => enc.flush()?,
-            Self::Finished => return Ok(()),
-        }
-        self.drain_into(out);
-        Ok(())
-    }
-
-    fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
-        let tail = match std::mem::replace(self, Self::Finished) {
-            Self::Gzip(enc) => enc.finish()?,
-            Self::Zstd(enc) => enc.finish()?,
-            Self::Finished => return Ok(()),
-        };
-        if !tail.is_empty() {
-            if out.is_empty() {
-                *out = tail;
-            } else {
-                out.extend_from_slice(&tail);
+            Self::Gzip(_) if mode == FlushMode::Finish => {
+                let Self::Gzip(mut enc) = std::mem::replace(self, Self::Finished) else {
+                    unreachable!();
+                };
+                if !chunk.is_empty() {
+                    enc.write_all(chunk)?;
+                }
+                let tail = enc.finish()?;
+                if !tail.is_empty() {
+                    if out.is_empty() {
+                        *out = tail;
+                    } else {
+                        out.extend_from_slice(&tail);
+                    }
+                }
+                Ok(())
             }
+            Self::Gzip(enc) => {
+                if !chunk.is_empty() {
+                    enc.write_all(chunk)?;
+                }
+                if mode == FlushMode::Sync {
+                    enc.flush()?;
+                }
+                let buf = enc.get_mut();
+                if !buf.is_empty() {
+                    out.extend_from_slice(buf);
+                    buf.clear();
+                }
+                Ok(())
+            }
+            Self::Zstd(zstd) => {
+                let res = zstd.encode_into(chunk, mode, out);
+                if mode == FlushMode::Finish {
+                    *self = Self::Finished;
+                }
+                res
+            }
+            Self::Finished => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -823,5 +934,108 @@ mod tests {
                 .any(|v| v.as_bytes().eq_ignore_ascii_case(b"accept-encoding"));
             assert_eq!(has_vary, case.want_vary, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn gzip_encoder_retains_buffer_capacity_and_round_trips_modes() {
+        use std::io::Read as _;
+
+        let mut enc = CompressEncoder::gzip(4);
+        let mut wire = Vec::new();
+        let part1 = b"alpha-gzip-chunk-".repeat(16);
+        let part2 = b"beta-gzip-chunk-".repeat(16);
+
+        let mut out = Vec::new();
+        enc.encode(&part1, FlushMode::Sync, &mut out).unwrap();
+        assert!(!out.is_empty(), "sync flush must emit bytes immediately");
+        wire.extend_from_slice(&out);
+        let cap_after_sync = match &enc {
+            CompressEncoder::Gzip(gz) => gz.get_ref().capacity(),
+            _ => unreachable!(),
+        };
+        assert!(
+            cap_after_sync >= 4096,
+            "encoder must keep internal buffer capacity, got {cap_after_sync}"
+        );
+
+        let mut out2 = Vec::new();
+        enc.encode(&part2, FlushMode::None, &mut out2).unwrap();
+        wire.extend_from_slice(&out2);
+
+        let mut tail = Vec::new();
+        enc.encode(&[], FlushMode::Finish, &mut tail).unwrap();
+        wire.extend_from_slice(&tail);
+
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(wire.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        let mut expected = part1;
+        expected.extend_from_slice(&part2);
+        assert_eq!(decoded, expected);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn zstd_encoder_reuses_pooled_contexts_and_round_trips() {
+        let pool = Arc::new(ZstdPool::new(3));
+        assert_eq!(pool.idle.lock().unwrap().len(), 0);
+
+        // One-shot finish returns the context to the pool.
+        let payload = b"hello zstd pooled compression ".repeat(64);
+        let mut enc = CompressEncoder::zstd(&pool).unwrap();
+        let mut one_shot = Vec::new();
+        enc.encode(&payload, FlushMode::Finish, &mut one_shot)
+            .unwrap();
+        assert_eq!(
+            zstd::stream::decode_all(one_shot.as_slice()).unwrap(),
+            payload
+        );
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+
+        // Multi-chunk streaming reuses the pooled context and supports FlushMode::None and Sync.
+        let mut enc = CompressEncoder::zstd(&pool).unwrap();
+        assert_eq!(pool.idle.lock().unwrap().len(), 0);
+        let mut streamed = Vec::new();
+        let chunk_a = b"chunk-a-".repeat(64);
+        let chunk_b = b"chunk-b-".repeat(64);
+        let mut out = Vec::new();
+        enc.encode(&chunk_a, FlushMode::Sync, &mut out).unwrap();
+        assert!(!out.is_empty(), "sync flush must emit bytes immediately");
+        streamed.extend_from_slice(&out);
+        out.clear();
+        enc.encode(&chunk_b, FlushMode::None, &mut out).unwrap();
+        streamed.extend_from_slice(&out);
+        out.clear();
+        enc.encode(&[], FlushMode::Finish, &mut out).unwrap();
+        streamed.extend_from_slice(&out);
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+        let mut expected = chunk_a;
+        expected.extend_from_slice(&chunk_b);
+        assert_eq!(
+            zstd::stream::decode_all(streamed.as_slice()).unwrap(),
+            expected
+        );
+
+        // Dropping an unfinished encoder returns the context and reinit clears session state.
+        {
+            let mut aborted = CompressEncoder::zstd(&pool).unwrap();
+            let mut scratch = Vec::new();
+            aborted
+                .encode(b"aborted prefix", FlushMode::None, &mut scratch)
+                .unwrap();
+        }
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+
+        let mut reused = CompressEncoder::zstd(&pool).unwrap();
+        let mut clean = Vec::new();
+        reused
+            .encode(b"fresh frame after abort", FlushMode::Finish, &mut clean)
+            .unwrap();
+        assert_eq!(
+            zstd::stream::decode_all(clean.as_slice()).unwrap(),
+            b"fresh frame after abort"
+        );
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
     }
 }

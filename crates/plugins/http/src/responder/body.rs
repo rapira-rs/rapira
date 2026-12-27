@@ -10,7 +10,7 @@ use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
-use rapira_http_middleware::{BodyEncoder, BodyStream};
+use rapira_http_middleware::{BodyEncoder, BodyStream, FlushMode};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -30,21 +30,14 @@ impl fmt::Display for StreamAbort {
 
 impl std::error::Error for StreamAbort {}
 
-/// Encode a body chunk, flushing intermediate chunks and finalizing the last chunk.
+/// Encode a body chunk with the requested flush mode.
 pub(super) fn encode(
     encoder: &mut dyn BodyEncoder,
     input: &[u8],
-    finish: bool,
+    mode: FlushMode,
 ) -> io::Result<Bytes> {
     let mut out = Vec::new();
-    if !input.is_empty() {
-        encoder.write(input, &mut out)?;
-    }
-    if finish {
-        encoder.finish(&mut out)?;
-    } else {
-        encoder.flush(&mut out)?;
-    }
+    encoder.encode(input, mode, &mut out)?;
     Ok(Bytes::from(out))
 }
 
@@ -129,7 +122,7 @@ fn pread_into(file: &File, buf: &mut Vec<u8>, want: usize, offset: u64) -> io::R
         let n = unsafe { libc::pread(file.as_raw_fd(), buf.as_mut_ptr().cast(), want, off) };
         if n >= 0 {
             let n = n as usize;
-            debug_assert!(n <= want);
+            assert!(n <= want, "pread returned {n} bytes for {want}-byte buffer");
             // SAFETY: `pread` initialized the first `n` bytes of `buf`.
             unsafe { buf.set_len(n) };
             return Ok(n);
@@ -149,10 +142,21 @@ impl Drop for ActiveFile {
     }
 }
 
+struct StreamChunk {
+    bytes: Bytes,
+    interactive: bool,
+}
+
 enum StreamEvent {
-    Chunk(Bytes),
+    Chunk(StreamChunk),
     End,
     Abort,
+}
+
+struct EncodedChunk {
+    encoder: Box<dyn BodyEncoder>,
+    result: io::Result<Bytes>,
+    last: bool,
 }
 
 enum StreamSource {
@@ -188,7 +192,10 @@ impl StreamSource {
                     match af.poll_next(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Some(Ok(chunk))) => {
-                            return Poll::Ready(StreamEvent::Chunk(chunk));
+                            return Poll::Ready(StreamEvent::Chunk(StreamChunk {
+                                bytes: chunk,
+                                interactive: false,
+                            }));
                         }
                         Poll::Ready(Some(Err(()))) => {
                             *active_file = None;
@@ -205,7 +212,10 @@ impl StreamSource {
                     Poll::Ready(None) => return Poll::Ready(StreamEvent::Abort),
                     Poll::Ready(Some(Chunk::Data(chunk))) if chunk.is_empty() => continue,
                     Poll::Ready(Some(Chunk::Data(chunk))) => {
-                        return Poll::Ready(StreamEvent::Chunk(chunk));
+                        return Poll::Ready(StreamEvent::Chunk(StreamChunk {
+                            bytes: chunk,
+                            interactive: true,
+                        }));
                     }
                     Poll::Ready(Some(Chunk::File { file, offset, len })) => {
                         if len > 0 {
@@ -222,7 +232,10 @@ impl StreamSource {
                     if chunk.is_empty() {
                         continue;
                     }
-                    return Poll::Ready(StreamEvent::Chunk(chunk));
+                    return Poll::Ready(StreamEvent::Chunk(StreamChunk {
+                        bytes: chunk,
+                        interactive: false,
+                    }));
                 }
                 let Some(stream) = rest.as_mut() else {
                     return Poll::Ready(StreamEvent::End);
@@ -235,7 +248,10 @@ impl StreamSource {
                     }
                     Poll::Ready(Some(Ok(chunk))) if chunk.is_empty() => continue,
                     Poll::Ready(Some(Ok(chunk))) => {
-                        return Poll::Ready(StreamEvent::Chunk(chunk));
+                        return Poll::Ready(StreamEvent::Chunk(StreamChunk {
+                            bytes: chunk,
+                            interactive: false,
+                        }));
                     }
                     Poll::Ready(Some(Err(e))) => {
                         tracing::error!(target: "http", "middleware stream read failed: {e}");
@@ -248,7 +264,10 @@ impl StreamSource {
                 if let Some(chunk) = data.take()
                     && !chunk.is_empty()
                 {
-                    return Poll::Ready(StreamEvent::Chunk(chunk));
+                    return Poll::Ready(StreamEvent::Chunk(StreamChunk {
+                        bytes: chunk,
+                        interactive: false,
+                    }));
                 }
                 Poll::Ready(StreamEvent::Abort)
             }
@@ -260,6 +279,9 @@ impl StreamSource {
 pub(crate) struct StreamBody {
     source: StreamSource,
     encoder: Option<Box<dyn BodyEncoder>>,
+    in_flight_encode: Option<JoinHandle<EncodedChunk>>,
+    encoded: bool,
+    offload_finish: bool,
     declared_len: Option<u64>,
     sent_raw: u64,
     pending_error: bool,
@@ -279,6 +301,7 @@ impl StreamBody {
             },
             encoder,
             declared_len,
+            false,
         )
     }
 
@@ -295,21 +318,27 @@ impl StreamBody {
             },
             encoder,
             declared_len,
+            true,
         )
     }
 
     pub(super) fn truncated(data: Option<Bytes>, declared_len: Option<u64>) -> Self {
-        Self::new(StreamSource::Truncated { data }, None, declared_len)
+        Self::new(StreamSource::Truncated { data }, None, declared_len, false)
     }
 
     fn new(
         source: StreamSource,
         encoder: Option<Box<dyn BodyEncoder>>,
         declared_len: Option<u64>,
+        offload_finish: bool,
     ) -> Self {
+        let encoded = encoder.is_some();
         Self {
             source,
             encoder,
+            in_flight_encode: None,
+            encoded,
+            offload_finish,
             declared_len,
             sent_raw: 0,
             pending_error: false,
@@ -328,6 +357,14 @@ impl StreamBody {
     }
 }
 
+impl Drop for StreamBody {
+    fn drop(&mut self) {
+        if let Some(handle) = self.in_flight_encode.take() {
+            handle.abort();
+        }
+    }
+}
+
 impl Body for StreamBody {
     type Data = Bytes;
     type Error = StreamAbort;
@@ -337,7 +374,7 @@ impl Body for StreamBody {
     }
 
     fn size_hint(&self) -> SizeHint {
-        if self.encoder.is_none()
+        if !self.encoded
             && let Some(len) = self.declared_len
         {
             return SizeHint::with_exact(len.saturating_sub(self.sent_raw));
@@ -359,30 +396,97 @@ impl Body for StreamBody {
         }
 
         loop {
-            let last;
-            let chunk = match ready!(this.source.poll_next(cx)) {
-                StreamEvent::Chunk(chunk) => {
-                    this.sent_raw += chunk.len() as u64;
-                    last = this.declared_len == Some(this.sent_raw);
-                    chunk
+            if let Some(handle) = &mut this.in_flight_encode {
+                let out = ready!(Pin::new(handle).poll(cx));
+                this.in_flight_encode = None;
+                let Ok(EncodedChunk {
+                    encoder,
+                    result,
+                    last,
+                }) = out
+                else {
+                    return this.trigger_abort(cx);
+                };
+                if !last {
+                    this.encoder = Some(encoder);
+                }
+                let wire = match result {
+                    Ok(bytes) => bytes,
+                    Err(_) => return this.trigger_abort(cx),
+                };
+                if last {
+                    this.source.stop();
+                    this.finished = true;
+                }
+                if !wire.is_empty() {
+                    return Poll::Ready(Some(Ok(Frame::data(wire))));
+                }
+                if last {
+                    return Poll::Ready(None);
+                }
+                continue;
+            }
+
+            let (chunk, mode, last, offload) = match ready!(this.source.poll_next(cx)) {
+                StreamEvent::Chunk(StreamChunk { bytes, interactive }) => {
+                    this.sent_raw += bytes.len() as u64;
+                    let last = this.declared_len == Some(this.sent_raw);
+                    let mode = if last {
+                        FlushMode::Finish
+                    } else if interactive {
+                        FlushMode::Sync
+                    } else {
+                        FlushMode::None
+                    };
+                    let offload = !interactive || bytes.len() > super::INLINE_ENCODE_MAX;
+                    if !interactive {
+                        this.offload_finish = true;
+                    }
+                    (bytes, mode, last, offload)
                 }
                 StreamEvent::End => {
                     if this.declared_len.is_some_and(|cl| this.sent_raw < cl) {
                         return this.trigger_abort(cx);
                     }
-                    last = true;
-                    Bytes::new()
+                    (Bytes::new(), FlushMode::Finish, true, this.offload_finish)
                 }
                 StreamEvent::Abort => return this.trigger_abort(cx),
             };
-            let wire = match &mut this.encoder {
-                None => chunk,
-                Some(encoder) => match encode(encoder.as_mut(), &chunk, last) {
-                    Ok(bytes) => bytes,
-                    Err(_) => return this.trigger_abort(cx),
-                },
+
+            if !this.encoded {
+                if last {
+                    this.source.stop();
+                    this.finished = true;
+                }
+                if !chunk.is_empty() {
+                    return Poll::Ready(Some(Ok(Frame::data(chunk))));
+                }
+                if last {
+                    return Poll::Ready(None);
+                }
+                continue;
+            }
+
+            if offload {
+                let mut encoder = this.encoder.take().expect("encoded stream holds encoder");
+                this.in_flight_encode = Some(tokio::task::spawn_blocking(move || {
+                    let result = encode(encoder.as_mut(), &chunk, mode);
+                    EncodedChunk {
+                        encoder,
+                        result,
+                        last,
+                    }
+                }));
+                continue;
+            }
+
+            let encoder = this.encoder.as_mut().expect("encoded stream holds encoder");
+            let wire = match encode(encoder.as_mut(), &chunk, mode) {
+                Ok(bytes) => bytes,
+                Err(_) => return this.trigger_abort(cx),
             };
             if last {
+                this.encoder = None;
                 this.source.stop();
                 this.finished = true;
             }

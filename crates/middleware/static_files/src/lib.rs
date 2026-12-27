@@ -3,6 +3,7 @@ mod config;
 
 pub use config::{Section, Settings, resolve};
 
+use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,6 @@ pub struct StaticFiles {
     forbid: Arc<[String]>,
 }
 
-const CHUNK: usize = 64 * 1024;
 const DISK_CHUNK: usize = 128 * 1024;
 
 /// Keep large bundle responses in bounded chunks during compression.
@@ -45,7 +45,7 @@ impl BodyStream for MemoryStream {
         mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Bytes>>> {
-        let n = self.0.len().min(CHUNK);
+        let n = self.0.len().min(DISK_CHUNK);
         Poll::Ready((n > 0).then(|| Ok(self.0.split_to(n))))
     }
 }
@@ -107,8 +107,7 @@ impl StaticFiles {
         Self { dir, root, forbid }
     }
 
-    /// Decode the URL once. A decoded leading slash would replace the root on join.
-    pub fn file_path(&self, path: &str) -> Option<PathBuf> {
+    fn relative_path<'a>(&self, path: &'a str) -> Option<Cow<'a, str>> {
         if path.ends_with('/') {
             return None;
         }
@@ -118,20 +117,34 @@ impl StaticFiles {
         if decoded.starts_with('/') {
             return None;
         }
-        let rel = Path::new(decoded.trim_end_matches('/'));
-        cache::is_allowed_target(rel, &self.forbid).then(|| self.root.join(rel))
+        let rel = match decoded {
+            Cow::Borrowed(s) => Cow::Borrowed(s.trim_end_matches('/')),
+            Cow::Owned(mut s) => {
+                let len = s.trim_end_matches('/').len();
+                s.truncate(len);
+                Cow::Owned(s)
+            }
+        };
+        cache::is_allowed_target(Path::new(rel.as_ref()), &self.forbid).then_some(rel)
     }
 
-    async fn serve(&self, req: &mut RequestCtx, path: PathBuf) -> io::Result<ShortResponse> {
-        let mime = mime_guess::from_path(&path)
-            .first_raw()
-            .unwrap_or("application/octet-stream");
-        let file = match &self.dir {
-            StaticDir::Disk(dir) => dir.open(path).await?,
-            StaticDir::Vfs(dir) => dir.open(&path)?,
-        };
-        respond(req, file, HeaderValue::from_static(mime)).await
+    /// Decode the URL once. A decoded leading slash would replace the root on join.
+    pub fn file_path(&self, path: &str) -> Option<PathBuf> {
+        self.relative_path(path)
+            .map(|rel| self.root.join(rel.as_ref()))
     }
+}
+
+fn is_miss(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::IsADirectory
+            | io::ErrorKind::InvalidFilename
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::NotADirectory
+    )
 }
 
 impl Middleware for StaticFiles {
@@ -143,31 +156,42 @@ impl Middleware for StaticFiles {
         if req.method != Method::GET && req.method != Method::HEAD {
             return RequestStep::Next;
         }
-        let Some(path) = self.file_path(req.uri.path()) else {
+        let Some(rel) = self.relative_path(req.uri.path()) else {
             return RequestStep::Next;
         };
-        RequestStep::Async(Box::pin(async move {
-            match self.serve(req, path).await {
-                Ok(res) => Some(res),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::NotFound
-                            | io::ErrorKind::PermissionDenied
-                            | io::ErrorKind::IsADirectory
-                            | io::ErrorKind::InvalidFilename
-                            | io::ErrorKind::InvalidInput
-                            | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    None
-                }
+        match &self.dir {
+            StaticDir::Vfs(dir) => match dir.open(rel.as_ref()) {
+                Ok(file) => RequestStep::Respond(respond_memory(req, file)),
+                Err(err) if is_miss(&err) => RequestStep::Next,
                 Err(err) => {
                     tracing::error!(target: "http", "static file read failed for {}: {err}", req.uri.path());
-                    Some(ShortResponse::full(ResponseHead::new(500), Bytes::new()))
+                    RequestStep::Respond(ShortResponse::full(ResponseHead::new(500), Bytes::new()))
                 }
+            },
+            StaticDir::Disk(dir) => {
+                if let Some(file) = dir.lookup_fresh(Path::new(rel.as_ref())) {
+                    return RequestStep::Respond(respond_memory(req, file));
+                }
+                let rel = PathBuf::from(rel.into_owned());
+                RequestStep::Async(Box::pin(async move {
+                    match dir.open(rel).await {
+                        Ok(file) => match respond(req, file).await {
+                            Ok(res) => Some(res),
+                            Err(err) if is_miss(&err) => None,
+                            Err(err) => {
+                                tracing::error!(target: "http", "static file read failed for {}: {err}", req.uri.path());
+                                Some(ShortResponse::full(ResponseHead::new(500), Bytes::new()))
+                            }
+                        },
+                        Err(err) if is_miss(&err) => None,
+                        Err(err) => {
+                            tracing::error!(target: "http", "static file read failed for {}: {err}", req.uri.path());
+                            Some(ShortResponse::full(ResponseHead::new(500), Bytes::new()))
+                        }
+                    }
+                }))
             }
-        }))
+        }
     }
 }
 
@@ -335,18 +359,22 @@ fn byte_range(spec: &str, size: u64) -> Option<Range<u64>> {
     Some(start..end)
 }
 
-async fn respond(
-    req: &mut RequestCtx,
-    file: CachedFile,
-    mime: HeaderValue,
-) -> io::Result<ShortResponse> {
+enum PreparedHead {
+    Immediate(ShortResponse),
+    Body {
+        head: ResponseHead,
+        range: Range<u64>,
+    },
+}
+
+fn prepare_head(req: &mut RequestCtx, file: &CachedFile) -> PreparedHead {
     let size = file.meta.len;
     let modified = (req.headers.contains_key(header::IF_UNMODIFIED_SINCE)
         || req.headers.contains_key(header::IF_MODIFIED_SINCE))
     .then(|| file.meta.modified().map(HttpDate::from))
     .flatten();
     let full = RepresentationMeta {
-        content_type: mime,
+        content_type: file.mime.clone(),
         len: size,
     };
     let selected = select(
@@ -358,20 +386,24 @@ async fn respond(
         req.extensions.get(),
     );
     let mut head = ResponseHead::new(200);
-    if let Some(tag) = file.etag {
-        head.headers.insert(header::ETAG, tag);
+    if let Some(tag) = &file.etag {
+        head.headers.insert(header::ETAG, tag.clone());
     }
-    if let Some(last_modified) = file.last_modified {
-        head.headers.insert(header::LAST_MODIFIED, last_modified);
+    if let Some(last_modified) = &file.last_modified {
+        head.headers
+            .insert(header::LAST_MODIFIED, last_modified.clone());
     }
     let range = match selected {
         Selection::PreconditionFailed => {
-            return Ok(ShortResponse::full(ResponseHead::new(412), Bytes::new()));
+            return PreparedHead::Immediate(ShortResponse::full(
+                ResponseHead::new(412),
+                Bytes::new(),
+            ));
         }
         Selection::NotModified => {
             req.extensions.insert(full);
             head.status = 304;
-            return Ok(ShortResponse::full(head, Bytes::new()));
+            return PreparedHead::Immediate(ShortResponse::full(head, Bytes::new()));
         }
         Selection::Unsatisfiable => {
             head.status = 416;
@@ -379,7 +411,7 @@ async fn respond(
                 header::CONTENT_RANGE,
                 HeaderValue::from_str(&format!("bytes */{size}")).expect("file size"),
             );
-            return Ok(ShortResponse::full(head, Bytes::new()));
+            return PreparedHead::Immediate(ShortResponse::full(head, Bytes::new()));
         }
         Selection::Partial(range) => {
             req.extensions.insert(full.clone());
@@ -399,21 +431,42 @@ async fn respond(
         .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     head.headers.insert(header::CONTENT_TYPE, full.content_type);
     if req.method == Method::HEAD || len == 0 {
-        return Ok(ShortResponse::full(head, Bytes::new()));
+        return PreparedHead::Immediate(ShortResponse::full(head, Bytes::new()));
     }
+    PreparedHead::Body { head, range }
+}
+
+fn finish_memory(head: ResponseHead, mut body: Bytes, range: Range<u64>) -> ShortResponse {
+    body.truncate(range.end as usize);
+    body.advance(range.start as usize);
+    if body.len() <= cache::MAX_FILE as usize {
+        return ShortResponse::full(head, body);
+    }
+    ShortResponse {
+        body: body.split_to(DISK_CHUNK),
+        rest: Some(Box::new(MemoryStream(body))),
+        head,
+    }
+}
+
+fn respond_memory(req: &mut RequestCtx, file: CachedFile) -> ShortResponse {
+    match prepare_head(req, &file) {
+        PreparedHead::Immediate(res) => res,
+        PreparedHead::Body { head, range } => match file.body {
+            FileBody::Memory(body) => finish_memory(head, body, range),
+            FileBody::Disk(_) => unreachable!("memory path receives FileBody::Memory"),
+        },
+    }
+}
+
+async fn respond(req: &mut RequestCtx, file: CachedFile) -> io::Result<ShortResponse> {
+    let (head, range) = match prepare_head(req, &file) {
+        PreparedHead::Immediate(res) => return Ok(res),
+        PreparedHead::Body { head, range } => (head, range),
+    };
+    let len = range.end - range.start;
     let mut stream = match file.body {
-        FileBody::Memory(mut body) => {
-            body.truncate(range.end as usize);
-            body.advance(range.start as usize);
-            if body.len() <= CHUNK {
-                return Ok(ShortResponse::full(head, body));
-            }
-            return Ok(ShortResponse {
-                body: body.split_to(CHUNK),
-                rest: Some(Box::new(MemoryStream(body))),
-                head,
-            });
-        }
+        FileBody::Memory(body) => return Ok(finish_memory(head, body, range)),
         FileBody::Disk(mut file) => {
             if range.start != 0 {
                 file.seek(SeekFrom::Start(range.start)).await?;
@@ -864,6 +917,32 @@ mod tests {
                 case.negotiated.as_ref(),
             );
             assert_selection(got, case.want, case.name);
+        }
+    }
+
+    #[test]
+    fn finish_memory_keeps_cached_files_full_up_to_max_file() {
+        struct Case {
+            name: &'static str,
+            len: usize,
+            want_stream: bool,
+        }
+        let cases = [
+            Case {
+                name: "cached asset at 256 KiB returns ShortResponse::full",
+                len: cache::MAX_FILE as usize,
+                want_stream: false,
+            },
+            Case {
+                name: "memory asset above 256 KiB splits into bounded stream",
+                len: cache::MAX_FILE as usize + 1,
+                want_stream: true,
+            },
+        ];
+        for case in cases {
+            let body = Bytes::from(vec![b'a'; case.len]);
+            let resp = finish_memory(ResponseHead::new(200), body, 0..case.len as u64);
+            assert_eq!(resp.rest.is_some(), case.want_stream, "{}", case.name);
         }
     }
 }

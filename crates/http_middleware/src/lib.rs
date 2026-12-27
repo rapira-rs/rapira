@@ -102,17 +102,20 @@ pub struct RepresentationMeta {
     pub len: u64,
 }
 
+/// Flush mode applied after encoding a body chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushMode {
+    /// Buffer encoded output until the encoder emits full blocks.
+    None,
+    /// Flush buffered encoded bytes so the client receives incremental output.
+    Sync,
+    /// Finalize the encoded stream and emit any trailer bytes.
+    Finish,
+}
+
 /// Push-based body transform (for example gzip or zstd compression).
 pub trait BodyEncoder: Send {
-    fn write(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()>;
-
-    /// Flushes buffered encoded bytes after a streamed chunk so clients receive incremental output.
-    fn flush(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
-        let _ = out;
-        Ok(())
-    }
-
-    fn finish(&mut self, out: &mut Vec<u8>) -> io::Result<()>;
+    fn encode(&mut self, chunk: &[u8], mode: FlushMode, out: &mut Vec<u8>) -> io::Result<()>;
 }
 
 /// Asynchronous byte stream for short-circuit responses that stream beyond the initial chunk.
@@ -152,6 +155,7 @@ pub struct ShortCircuit {
 /// Synchronous fast path or async future returned by `Middleware::on_request`.
 pub enum RequestStep<'a> {
     Next,
+    Respond(ShortResponse),
     Async(Pin<Box<dyn Future<Output = Option<ShortResponse>> + Send + 'a>>),
 }
 
@@ -205,6 +209,7 @@ impl MiddlewareChain {
             }
             let response = match mw.on_request(req) {
                 RequestStep::Next => continue,
+                RequestStep::Respond(res) => Some(res),
                 RequestStep::Async(fut) => fut.await,
             };
             if let Some(response) = response {
@@ -235,7 +240,10 @@ impl MiddlewareChain {
             if mw.phases().contains(Phases::RESPONSE_HEAD)
                 && let Some(enc) = mw.on_response_head(is_head, extensions, head)
             {
-                debug_assert!(encoder.is_none());
+                assert!(
+                    encoder.is_none(),
+                    "at most one middleware may supply a BodyEncoder"
+                );
                 encoder = Some(enc);
             }
         }
@@ -375,5 +383,81 @@ mod tests {
             *log.lock().unwrap(),
             vec!["outer-req", "mid-req", "outer-head"]
         );
+    }
+
+    struct SyncShortMw;
+
+    impl Middleware for SyncShortMw {
+        fn phases(&self) -> Phases {
+            Phases::REQUEST
+        }
+
+        fn on_request<'a>(&'a self, _req: &'a mut RequestCtx) -> RequestStep<'a> {
+            RequestStep::Respond(ShortResponse::full(
+                ResponseHead::new(200),
+                Bytes::from_static(b"fast"),
+            ))
+        }
+    }
+
+    #[test]
+    fn synchronous_respond_short_circuits_without_async_boxing() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let chain = MiddlewareChain::new(vec![
+            Arc::new(TraceMw {
+                name: "outer",
+                short_circuit: false,
+                log: Arc::clone(&log),
+            }),
+            Arc::new(SyncShortMw),
+            Arc::new(TraceMw {
+                name: "inner",
+                short_circuit: false,
+                log: Arc::clone(&log),
+            }),
+        ]);
+        let mut ctx = test_ctx();
+        let reply = poll_ready(chain.run_request(&mut ctx)).expect("short circuit");
+        assert_eq!(reply.outer_depth, 1);
+        assert_eq!(reply.response.body, Bytes::from_static(b"fast"));
+        assert_eq!(*log.lock().unwrap(), vec!["outer-req"]);
+    }
+
+    struct DummyEncoder;
+
+    impl BodyEncoder for DummyEncoder {
+        fn encode(
+            &mut self,
+            _chunk: &[u8],
+            _mode: FlushMode,
+            _out: &mut Vec<u8>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct EncoderMw;
+
+    impl Middleware for EncoderMw {
+        fn phases(&self) -> Phases {
+            Phases::RESPONSE_HEAD
+        }
+
+        fn on_response_head(
+            &self,
+            _is_head: bool,
+            _extensions: &Extensions,
+            _head: &mut ResponseHead,
+        ) -> Option<Box<dyn BodyEncoder>> {
+            Some(Box::new(DummyEncoder))
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "at most one middleware may supply a BodyEncoder")]
+    fn run_response_head_panics_when_two_middlewares_supply_encoders() {
+        let chain = MiddlewareChain::new(vec![Arc::new(EncoderMw), Arc::new(EncoderMw)]);
+        let mut head = ResponseHead::new(200);
+        let _ = chain.run_response_head(None, false, &Extensions::new(), &mut head);
     }
 }

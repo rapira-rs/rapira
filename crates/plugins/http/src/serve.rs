@@ -466,8 +466,8 @@ mod tests {
     use bytes::Bytes;
     use http::Extensions;
     use rapira_http_middleware::{
-        BodyEncoder, Middleware, MiddlewareChain, Phases, RequestCtx, RequestStep, ResponseHead,
-        ShortResponse,
+        BodyEncoder, FlushMode, Middleware, MiddlewareChain, Phases, RequestCtx, RequestStep,
+        ResponseHead, ShortResponse,
     };
     use rapira_sapi::queue::PoolQueue;
 
@@ -496,7 +496,7 @@ mod tests {
     }
 
     impl BodyEncoder for BlockingEncoder {
-        fn write(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        fn encode(&mut self, chunk: &[u8], _mode: FlushMode, out: &mut Vec<u8>) -> io::Result<()> {
             if let Some(tx) = self.started.take() {
                 let _ = tx.send(());
             }
@@ -504,10 +504,6 @@ mod tests {
                 let _ = rx.recv_timeout(Duration::from_millis(1200));
             }
             out.extend_from_slice(chunk);
-            Ok(())
-        }
-
-        fn finish(&mut self, _out: &mut Vec<u8>) -> io::Result<()> {
             Ok(())
         }
     }

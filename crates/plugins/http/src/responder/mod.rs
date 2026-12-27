@@ -12,7 +12,7 @@ use http::header::{
 };
 use http::{Extensions, HeaderMap, Response, StatusCode};
 use rapira_http_middleware::{
-    BodyEncoder, BodyStream, MiddlewareChain, ResponseHead, ShortCircuit,
+    BodyEncoder, BodyStream, FlushMode, MiddlewareChain, ResponseHead, ShortCircuit,
 };
 use tokio::sync::mpsc;
 
@@ -117,8 +117,13 @@ async fn encode_complete(
     let Some(mut encoder) = encoder else {
         return Ok(body);
     };
+    let mode = if finish {
+        FlushMode::Finish
+    } else {
+        FlushMode::Sync
+    };
     let inline = body.len() <= INLINE_ENCODE_MAX;
-    let mut run = move || encode(encoder.as_mut(), &body, finish);
+    let mut run = move || encode(encoder.as_mut(), &body, mode);
     if inline {
         run()
     } else {

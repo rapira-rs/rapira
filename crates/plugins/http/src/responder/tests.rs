@@ -9,8 +9,8 @@ use http::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use http::{Extensions, HeaderMap, Method, StatusCode, Uri, Version};
 use http_body::Body as _;
 use rapira_http_middleware::{
-    BodyEncoder, BodyStream, Middleware, MiddlewareChain, Peer, PeerAddr, Phases, RequestCtx,
-    ResponseHead, ShortResponse,
+    BodyEncoder, BodyStream, FlushMode, Middleware, MiddlewareChain, Peer, PeerAddr, Phases,
+    RequestCtx, ResponseHead, ShortResponse,
 };
 use tokio::sync::mpsc;
 
@@ -392,16 +392,14 @@ struct FailingEncoder {
 }
 
 impl BodyEncoder for FailingEncoder {
-    fn write(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        if self.fail_write {
-            return Err(io::Error::other("encode write boom"));
+    fn encode(&mut self, chunk: &[u8], mode: FlushMode, out: &mut Vec<u8>) -> io::Result<()> {
+        if !chunk.is_empty() {
+            if self.fail_write {
+                return Err(io::Error::other("encode write boom"));
+            }
+            out.extend_from_slice(chunk);
         }
-        out.extend_from_slice(chunk);
-        Ok(())
-    }
-
-    fn finish(&mut self, _out: &mut Vec<u8>) -> io::Result<()> {
-        if self.fail_finish {
+        if mode == FlushMode::Finish && self.fail_finish {
             return Err(io::Error::other("encode finish boom"));
         }
         Ok(())
@@ -672,13 +670,9 @@ async fn complete_response_encoding_offloads_large_bodies() {
     }
 
     impl BodyEncoder for ThreadRecordingEncoder {
-        fn write(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        fn encode(&mut self, chunk: &[u8], _mode: FlushMode, out: &mut Vec<u8>) -> io::Result<()> {
             *self.seen.lock().unwrap() = Some(std::thread::current().id());
             out.extend_from_slice(chunk);
-            Ok(())
-        }
-
-        fn finish(&mut self, _out: &mut Vec<u8>) -> io::Result<()> {
             Ok(())
         }
     }
@@ -859,6 +853,206 @@ async fn hop_by_hop_connection_nominations_do_not_strip_middleware_headers() {
                 "{}",
                 case.name
             );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stream_body_offloads_file_streams_and_selects_flush_modes() {
+    use std::sync::Mutex;
+    use std::thread::ThreadId;
+
+    struct EncodeCall {
+        mode: FlushMode,
+        tid: ThreadId,
+    }
+
+    struct RecordingEncoder {
+        calls: Arc<Mutex<Vec<EncodeCall>>>,
+    }
+
+    impl BodyEncoder for RecordingEncoder {
+        fn encode(&mut self, chunk: &[u8], mode: FlushMode, out: &mut Vec<u8>) -> io::Result<()> {
+            self.calls.lock().unwrap().push(EncodeCall {
+                mode,
+                tid: std::thread::current().id(),
+            });
+            out.extend_from_slice(chunk);
+            Ok(())
+        }
+    }
+
+    struct RecordingMw {
+        calls: Arc<Mutex<Vec<EncodeCall>>>,
+    }
+
+    impl Middleware for RecordingMw {
+        fn phases(&self) -> Phases {
+            Phases::RESPONSE_HEAD
+        }
+
+        fn on_response_head(
+            &self,
+            _is_head: bool,
+            _extensions: &Extensions,
+            _head: &mut ResponseHead,
+        ) -> Option<Box<dyn BodyEncoder>> {
+            Some(Box::new(RecordingEncoder {
+                calls: Arc::clone(&self.calls),
+            }))
+        }
+    }
+
+    async fn collect_body(mut body: ResponseBody) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+        {
+            let data = frame
+                .expect("stream frame ok")
+                .into_data()
+                .expect("data frame");
+            out.extend_from_slice(&data);
+        }
+        out
+    }
+
+    enum StreamKind {
+        Middleware,
+        PhpSmall,
+        PhpLarge,
+    }
+    struct Case {
+        name: &'static str,
+        kind: StreamKind,
+        want_modes: &'static [FlushMode],
+        want_offloaded: bool,
+    }
+    let cases = [
+        Case {
+            name: "middleware file stream offloads and avoids mid-stream sync flushes",
+            kind: StreamKind::Middleware,
+            want_modes: &[FlushMode::None, FlushMode::Finish],
+            want_offloaded: true,
+        },
+        Case {
+            name: "small interactive php stream flushes inline per chunk",
+            kind: StreamKind::PhpSmall,
+            want_modes: &[FlushMode::Sync, FlushMode::Sync, FlushMode::Finish],
+            want_offloaded: false,
+        },
+        Case {
+            name: "large interactive php chunk offloads while keeping sync flush",
+            kind: StreamKind::PhpLarge,
+            want_modes: &[FlushMode::Sync, FlushMode::Finish],
+            want_offloaded: true,
+        },
+    ];
+
+    let current_tid = std::thread::current().id();
+    for case in cases {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let chain = MiddlewareChain::new(vec![Arc::new(RecordingMw {
+            calls: Arc::clone(&calls),
+        })]);
+        let (resp, expected) = match case.kind {
+            StreamKind::Middleware => {
+                let first = Bytes::from(vec![b'a'; 64]);
+                let second = Bytes::from(vec![b'b'; 64]);
+                let mut expected = first.to_vec();
+                expected.extend_from_slice(&second);
+                let mut head = ResponseHead::new(200);
+                head.known_len = Some(expected.len() as u64);
+                let resp = build_short_response(
+                    &chain,
+                    false,
+                    false,
+                    ShortCircuit {
+                        outer_depth: 1,
+                        response: ShortResponse {
+                            head,
+                            body: first,
+                            rest: Some(Box::new(VecStream(vec![Ok(second)]))),
+                        },
+                        extensions: Extensions::new(),
+                    },
+                )
+                .await
+                .expect(case.name);
+                (resp, expected)
+            }
+            StreamKind::PhpSmall => {
+                let (tx, rx) = mpsc::channel(4);
+                tx.try_send(Chunk::Data(Bytes::from_static(b"one")))
+                    .unwrap();
+                tx.try_send(Chunk::Data(Bytes::from_static(b"two")))
+                    .unwrap();
+                tx.try_send(Chunk::End).unwrap();
+                let resp = build_php_response(
+                    &chain,
+                    false,
+                    false,
+                    &Extensions::new(),
+                    Start::Stream {
+                        head: ResponseHead::new(200),
+                        rx,
+                        needs_hop_strip: false,
+                    },
+                )
+                .await
+                .expect(case.name);
+                (resp, b"onetwo".to_vec())
+            }
+            StreamKind::PhpLarge => {
+                let big = vec![b'z'; INLINE_ENCODE_MAX + 1];
+                let (tx, rx) = mpsc::channel(4);
+                tx.try_send(Chunk::Data(Bytes::from(big.clone()))).unwrap();
+                tx.try_send(Chunk::End).unwrap();
+                let resp = build_php_response(
+                    &chain,
+                    false,
+                    false,
+                    &Extensions::new(),
+                    Start::Stream {
+                        head: ResponseHead::new(200),
+                        rx,
+                        needs_hop_strip: false,
+                    },
+                )
+                .await
+                .expect(case.name);
+                (resp, big)
+            }
+        };
+
+        let got = collect_body(resp.into_body()).await;
+        assert_eq!(got, expected, "{}", case.name);
+        let recorded = calls.lock().unwrap();
+        let got_modes: Vec<FlushMode> = recorded.iter().map(|c| c.mode).collect();
+        assert_eq!(got_modes, case.want_modes, "{}", case.name);
+        match case.kind {
+            StreamKind::Middleware => {
+                assert!(
+                    recorded
+                        .iter()
+                        .all(|c| (c.tid != current_tid) == case.want_offloaded),
+                    "{}: every middleware stream encode must offload",
+                    case.name
+                );
+            }
+            StreamKind::PhpSmall => {
+                assert!(
+                    recorded.iter().all(|c| c.tid == current_tid),
+                    "{}: small interactive chunks must stay inline",
+                    case.name
+                );
+            }
+            StreamKind::PhpLarge => {
+                assert_ne!(
+                    recorded[0].tid, current_tid,
+                    "{}: large php chunk must offload",
+                    case.name
+                );
+            }
         }
     }
 }
