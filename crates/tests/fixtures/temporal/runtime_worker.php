@@ -33,7 +33,9 @@ $handler = static function (): void {
     $deadlock = new DeadlockError('deadlock');
 
     $defaultRuntime = Runtime::default();
+    $defaultRuntimeAgain = Runtime::default();
     $createdRuntime = Runtime::create();
+    $createdRuntimeAgain = Runtime::create();
 
     $privateCtorBlocked = false;
     try {
@@ -83,6 +85,8 @@ $handler = static function (): void {
         'deadlock_is_error' => $deadlock instanceof \Error && !($deadlock instanceof \Exception),
         'default_shutdown' => $defaultRuntime->isShutdownRequested(),
         'created_shutdown' => $createdRuntime->isShutdownRequested(),
+        'default_memoized' => $defaultRuntime === $defaultRuntimeAgain,
+        'created_distinct' => $createdRuntime !== $defaultRuntime && $createdRuntime !== $createdRuntimeAgain,
         'private_ctor_blocked' => $privateCtorBlocked,
         'clone_blocked' => $cloneBlocked,
         'serialize_blocked' => $serializeBlocked,

@@ -77,6 +77,8 @@ fn temporal_bridge_exceptions_and_runtime_in_serve_http() -> anyhow::Result<()> 
         assert_eq!(data["deadlock_is_error"], true);
         assert_eq!(data["default_shutdown"], false);
         assert_eq!(data["created_shutdown"], false);
+        assert_eq!(data["default_memoized"], true);
+        assert_eq!(data["created_distinct"], true);
         assert_eq!(data["private_ctor_blocked"], true);
         assert_eq!(data["clone_blocked"], true);
         assert_eq!(data["serialize_blocked"], true);

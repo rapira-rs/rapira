@@ -24,7 +24,11 @@ pub(crate) const PLUGIN_HOOKS: &[rapira_sapi::PluginHooks] = &[
         forget: Some(rapira_kv::rapira_kv_forget),
     },
     #[cfg(feature = "temporal")]
-    rapira_sapi::PluginHooks::classes(rapira_temporal::rapira_temporal_register_classes),
+    rapira_sapi::PluginHooks {
+        register_classes: Some(rapira_temporal::rapira_temporal_register_classes),
+        rshutdown: Some(rapira_temporal::rapira_temporal_rshutdown),
+        forget: Some(rapira_temporal::rapira_temporal_forget),
+    },
 ];
 
 #[derive(Parser)]
