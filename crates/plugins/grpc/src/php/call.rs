@@ -171,6 +171,27 @@ unsafe fn build_metadata(dst: *mut zval, fields: &[MetadataField]) {
     }
 }
 
+/// Builds `Context::$metadata` directly from request headers without copying text values.
+/// Pre-decoded `-bin` fields live in `st.decoded_bin()` so no `Drop` values sit on the stack across Zend allocations.
+/// # Safety
+/// `dst` is writable. The engine is active on this thread.
+unsafe fn build_request_metadata(dst: *mut zval, st: &mut CallState) {
+    st.prepare_context_bin();
+    let headers = &st.request().metadata;
+    let decoded_bin = st.decoded_bin();
+    unsafe {
+        let mut entries: zval = std::mem::zeroed();
+        rapira_array_init(&mut entries, headers.keys_len() as u32);
+        crate::call::for_each_context_field(headers, decoded_bin, |key, values| {
+            add_list(&mut entries, key, values);
+        });
+        let ce = rapira_ce_grpc_metadata;
+        let [entries_slot] = *METADATA_SLOTS.get_or_init(|| [zend::prop_offset(ce, c"entries")]);
+        let _ = object_init_ex(dst, ce);
+        zend::slot_init((*dst).value.obj, entries_slot, &entries);
+    }
+}
+
 fn protocol_case(protocol: Protocol) -> &'static CStr {
     match protocol {
         Protocol::Grpc => c"Grpc",
@@ -185,7 +206,7 @@ fn protocol_case(protocol: Protocol) -> &'static CStr {
 unsafe fn build_context(dst: *mut zval, st: &mut CallState) {
     unsafe {
         let mut metadata: zval = std::mem::zeroed();
-        build_metadata(&mut metadata, st.context_metadata());
+        build_request_metadata(&mut metadata, st);
         let req = st.request();
         let mut remote: zval = std::mem::zeroed();
         build_address(&mut remote, &req.remote);

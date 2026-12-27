@@ -1,6 +1,7 @@
 //! Host RPC server span lifecycle and W3C `traceparent` replacement.
 
-use std::net::SocketAddr;
+use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::Instant;
 
 use connectrpc::{ConnectError, ErrorCode, Protocol, RequestContext};
@@ -11,22 +12,10 @@ use rapira_otel::opentelemetry_semantic_conventions::trace::{
     CLIENT_ADDRESS, CLIENT_PORT, ERROR_TYPE, RPC_METHOD, RPC_RESPONSE_STATUS_CODE, RPC_SYSTEM_NAME,
     SERVER_ADDRESS, SERVER_PORT,
 };
-use rapira_sapi::Addr;
+use rapira_otel::{Endpoint, SamplerHint};
 
-/// Pre-formatted TCP listener endpoint cached once at startup for OTel span attributes.
-pub(crate) struct ServerEndpoint {
-    pub(crate) addr: StringValue,
-    pub(crate) port: i64,
-}
-
-impl ServerEndpoint {
-    pub(crate) fn from_addr(sa: SocketAddr) -> Self {
-        Self {
-            addr: StringValue::from(sa.ip().to_string()),
-            port: i64::from(sa.port()),
-        }
-    }
-}
+/// Fits RPC system, method, server/client endpoint, response status, and error type in one allocation.
+const INITIAL_ATTR_CAPACITY: usize = 8;
 
 /// Tracks the active server span for one unary or server-streaming RPC call.
 pub(crate) struct GrpcSpan {
@@ -38,41 +27,83 @@ pub(crate) struct GrpcSpan {
 
 struct Failure {
     code: ErrorCode,
-    message: String,
+    message: Cow<'static, str>,
+}
+
+fn rpc_method_name(path: &Arc<str>) -> Arc<str> {
+    if let Some(stripped) = path.strip_prefix('/') {
+        Arc::from(stripped)
+    } else {
+        Arc::clone(path)
+    }
+}
+
+fn collect_rpc_attributes(
+    out: &mut Vec<KeyValue>,
+    protocol: Protocol,
+    method: Arc<str>,
+    server_addr: Option<&Endpoint>,
+    client_addr: Option<&Endpoint>,
+) {
+    out.push(KeyValue::new(RPC_SYSTEM_NAME, system_name(protocol)));
+    out.push(KeyValue::new(RPC_METHOD, StringValue::from(method)));
+    if let Some(ep) = server_addr {
+        out.push(KeyValue::new(SERVER_ADDRESS, ep.addr.clone()));
+        out.push(KeyValue::new(SERVER_PORT, ep.port));
+    }
+    if let Some(peer) = client_addr {
+        out.push(KeyValue::new(CLIENT_ADDRESS, peer.addr.clone()));
+        out.push(KeyValue::new(CLIENT_PORT, peer.port));
+    }
 }
 
 impl GrpcSpan {
     /// Extracts the parent context, starts the server span, and replaces `traceparent` on `ctx`.
     pub(crate) fn start(
         tracer: Option<&SdkTracer>,
-        path: &str,
+        sampler_hint: SamplerHint,
+        path: &Arc<str>,
         ctx: &mut RequestContext,
-        server_addr: Option<&ServerEndpoint>,
+        server_addr: Option<&Endpoint>,
     ) -> Option<Self> {
         let tracer = tracer?;
         let protocol = ctx.protocol().unwrap_or(Protocol::Connect);
         let until = ctx.deadline();
 
         let parent_cx = rapira_otel::extract_parent(ctx.headers());
-        let rpc_method = path.strip_prefix('/').unwrap_or(path);
-        let mut span = tracer.build_with_context(
-            SpanBuilder::from_name(rpc_method.to_owned()).with_kind(SpanKind::Server),
-            &parent_cx,
-        );
+        let prebuilt = sampler_hint.likely_recording(&parent_cx);
+
+        let builder = if prebuilt {
+            let method = rpc_method_name(path);
+            let client_addr = ctx.extensions().get::<Endpoint>();
+            let mut attrs = Vec::with_capacity(INITIAL_ATTR_CAPACITY);
+            collect_rpc_attributes(
+                &mut attrs,
+                protocol,
+                Arc::clone(&method),
+                server_addr,
+                client_addr,
+            );
+            let mut b = SpanBuilder::from_name(method.to_string()).with_kind(SpanKind::Server);
+            b.attributes = Some(attrs);
+            b
+        } else {
+            SpanBuilder::from_name("").with_kind(SpanKind::Server)
+        };
+
+        let mut span = tracer.build_with_context(builder, &parent_cx);
         rapira_otel::replace_traceparent(&span, ctx.headers_mut());
         if !span.is_recording() {
             return None;
         }
 
-        span.set_attribute(KeyValue::new(RPC_SYSTEM_NAME, system_name(protocol)));
-        span.set_attribute(KeyValue::new(RPC_METHOD, rpc_method.to_owned()));
-        if let Some(ep) = server_addr {
-            span.set_attribute(KeyValue::new(SERVER_ADDRESS, ep.addr.clone()));
-            span.set_attribute(KeyValue::new(SERVER_PORT, ep.port));
-        }
-        if let Some(Addr::Inet(sa)) = ctx.extensions().get::<Addr>() {
-            span.set_attribute(KeyValue::new(CLIENT_ADDRESS, sa.ip().to_string()));
-            span.set_attribute(KeyValue::new(CLIENT_PORT, i64::from(sa.port())));
+        if !prebuilt {
+            let method = rpc_method_name(path);
+            let client_addr = ctx.extensions().get::<Endpoint>();
+            span.update_name(method.to_string());
+            let mut attrs = Vec::with_capacity(INITIAL_ATTR_CAPACITY);
+            collect_rpc_attributes(&mut attrs, protocol, method, server_addr, client_addr);
+            span.set_attributes(attrs);
         }
 
         Some(Self {
@@ -85,13 +116,14 @@ impl GrpcSpan {
 
     /// The deadline can still replace the application status while ConnectRPC encodes it.
     pub(crate) fn set_failure(&mut self, err: &ConnectError) {
+        let message = if is_server_error(err.code) {
+            err.message.clone().map_or(Cow::Borrowed(""), Cow::Owned)
+        } else {
+            Cow::Borrowed("")
+        };
         self.failure = Some(Failure {
             code: err.code,
-            message: if is_server_error(err.code) {
-                err.message.clone().unwrap_or_default()
-            } else {
-                String::new()
-            },
+            message,
         });
     }
 
@@ -102,14 +134,23 @@ impl GrpcSpan {
         }
         let code = match self.protocol {
             Protocol::Grpc | Protocol::GrpcWeb => "OK",
-            Protocol::Connect | _ => "ok",
+            _ => "ok",
         };
         self.span
             .set_attribute(KeyValue::new(RPC_RESPONSE_STATUS_CODE, code));
         self.span.end();
     }
 
-    fn finish_code(&mut self, code: ErrorCode, message: String) {
+    /// Finishes the span with `DEADLINE_EXCEEDED` when the wire timeout fires.
+    pub(crate) fn finish_deadline_exceeded(mut self) {
+        self.failure = None;
+        self.finish_code(
+            ErrorCode::DeadlineExceeded,
+            Cow::Borrowed("request deadline exceeded"),
+        );
+    }
+
+    fn finish_code(&mut self, code: ErrorCode, message: Cow<'static, str>) {
         let code_str = status_code_str(self.protocol, code);
         self.span
             .set_attribute(KeyValue::new(RPC_RESPONSE_STATUS_CODE, code_str));
@@ -129,10 +170,10 @@ impl Drop for GrpcSpan {
         if crate::call::expired(self.until) {
             self.finish_code(
                 ErrorCode::DeadlineExceeded,
-                "request deadline exceeded".to_owned(),
+                Cow::Borrowed("request deadline exceeded"),
             );
         } else {
-            self.finish_code(ErrorCode::Canceled, String::new());
+            self.finish_code(ErrorCode::Canceled, Cow::Borrowed(""));
         }
     }
 }
@@ -140,14 +181,14 @@ impl Drop for GrpcSpan {
 fn system_name(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::Grpc | Protocol::GrpcWeb => "grpc",
-        Protocol::Connect | _ => "connectrpc",
+        _ => "connectrpc",
     }
 }
 
 fn status_code_str(protocol: Protocol, code: ErrorCode) -> &'static str {
     match protocol {
         Protocol::Grpc | Protocol::GrpcWeb => grpc_status_name(code),
-        Protocol::Connect | _ => code.as_str(),
+        _ => code.as_str(),
     }
 }
 
@@ -187,7 +228,7 @@ fn is_server_error(code: ErrorCode) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use connectrpc::http::HeaderMap;
@@ -385,6 +426,7 @@ mod tests {
         struct Case {
             name: &'static str,
             sampler: Sampler,
+            hint: SamplerHint,
             protocol: Protocol,
             deadline_offset_secs: Option<i64>,
             want_exported: usize,
@@ -397,6 +439,19 @@ mod tests {
             Case {
                 name: "gRPC drop without deadline records CANCELLED and Unset",
                 sampler: Sampler::AlwaysOn,
+                hint: SamplerHint::AlwaysRecord,
+                protocol: Protocol::Grpc,
+                deadline_offset_secs: None,
+                want_exported: 1,
+                want_flags: "01",
+                want_status_code: Some("CANCELLED"),
+                want_error_type: None,
+                want_error_msg: None,
+            },
+            Case {
+                name: "gRPC lazy path (unlikely hint on AlwaysOn) exports identical span",
+                sampler: Sampler::AlwaysOn,
+                hint: SamplerHint::Ratio { likely: false },
                 protocol: Protocol::Grpc,
                 deadline_offset_secs: None,
                 want_exported: 1,
@@ -408,6 +463,7 @@ mod tests {
             Case {
                 name: "gRPC drop with future deadline records CANCELLED and Unset",
                 sampler: Sampler::AlwaysOn,
+                hint: SamplerHint::AlwaysRecord,
                 protocol: Protocol::Grpc,
                 deadline_offset_secs: Some(60),
                 want_exported: 1,
@@ -419,6 +475,7 @@ mod tests {
             Case {
                 name: "gRPC drop with expired deadline records DEADLINE_EXCEEDED and Error",
                 sampler: Sampler::AlwaysOn,
+                hint: SamplerHint::AlwaysRecord,
                 protocol: Protocol::Grpc,
                 deadline_offset_secs: Some(-1),
                 want_exported: 1,
@@ -430,6 +487,7 @@ mod tests {
             Case {
                 name: "Connect drop without deadline records lowercase canceled and Unset",
                 sampler: Sampler::AlwaysOn,
+                hint: SamplerHint::AlwaysRecord,
                 protocol: Protocol::Connect,
                 deadline_offset_secs: None,
                 want_exported: 1,
@@ -441,6 +499,7 @@ mod tests {
             Case {
                 name: "Connect drop with expired deadline records lowercase deadline_exceeded and Error",
                 sampler: Sampler::AlwaysOn,
+                hint: SamplerHint::AlwaysRecord,
                 protocol: Protocol::Connect,
                 deadline_offset_secs: Some(-1),
                 want_exported: 1,
@@ -452,6 +511,7 @@ mod tests {
             Case {
                 name: "always_off sampler writes unsampled traceparent and exports zero spans",
                 sampler: Sampler::AlwaysOff,
+                hint: SamplerHint::NeverRecord,
                 protocol: Protocol::Grpc,
                 deadline_offset_secs: None,
                 want_exported: 0,
@@ -461,6 +521,10 @@ mod tests {
                 want_error_msg: None,
             },
         ];
+
+        let path: Arc<str> = Arc::from("rapira.test.v1.EchoService/Echo");
+        let ep = Endpoint::from_addr(([127, 0, 0, 1], 9000).into());
+        let peer = Endpoint::from_addr(([10, 0, 0, 2], 45678).into());
 
         for case in cases {
             let exported = Arc::new(Mutex::new(Vec::new()));
@@ -488,14 +552,9 @@ mod tests {
             let mut ctx = RequestContext::new(headers)
                 .with_protocol(Some(case.protocol))
                 .with_deadline(deadline);
+            ctx.extensions_mut().insert(peer.clone());
 
-            let ep = ServerEndpoint::from_addr(([127, 0, 0, 1], 9000).into());
-            let span = GrpcSpan::start(
-                Some(&tracer),
-                "/rapira.test.v1.EchoService/Echo",
-                &mut ctx,
-                Some(&ep),
-            );
+            let span = GrpcSpan::start(Some(&tracer), case.hint, &path, &mut ctx, Some(&ep));
             assert_eq!(span.is_some(), case.want_exported > 0, "{}", case.name);
 
             let got_tp = ctx.header("traceparent").unwrap().to_str().unwrap();
@@ -526,6 +585,25 @@ mod tests {
             assert_eq!(spans.len(), case.want_exported, "{}", case.name);
             if let Some(want_code) = case.want_status_code {
                 let sp = &spans[0];
+                assert_eq!(sp.name, "rapira.test.v1.EchoService/Echo", "{}", case.name);
+                assert_eq!(
+                    span_str_attr(sp, RPC_METHOD).as_deref(),
+                    Some("rapira.test.v1.EchoService/Echo"),
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    span_str_attr(sp, SERVER_ADDRESS).as_deref(),
+                    Some("127.0.0.1"),
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    span_str_attr(sp, CLIENT_ADDRESS).as_deref(),
+                    Some("10.0.0.2"),
+                    "{}",
+                    case.name
+                );
                 assert_eq!(
                     span_str_attr(sp, RPC_RESPONSE_STATUS_CODE).as_deref(),
                     Some(want_code),

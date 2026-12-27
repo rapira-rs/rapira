@@ -1409,7 +1409,7 @@ async fn drain_waits_for_calls_within_the_grace() {
     }
 }
 
-/// Both an open Watch and a final Watch report NOT_SERVING and end within the grace period.
+/// An open Watch reports NOT_SERVING and ends within the grace period, while an idle HTTP/1.1 connection closes on stop.
 #[tokio::test]
 async fn drain_ends_health_watch_streams() {
     // A stop timeout of 4 s gives a drain grace of 2 s.
@@ -1418,7 +1418,7 @@ async fn drain_ends_health_watch_streams() {
         .toml("[server]\nstop_timeout_secs = 4")
         .json_log()
         .spawn();
-    let mut last = Conn::open(&listen(&srv), Wire::Http1)
+    let mut idle = Conn::open(&listen(&srv), Wire::Http1)
         .await
         .expect("connect");
     let mut conn = Conn::open(&listen(&srv), Wire::H2).await.expect("connect");
@@ -1438,13 +1438,13 @@ async fn drain_ends_health_watch_streams() {
     let started = Instant::now();
     signal(srv.pid(), libc::SIGQUIT);
     assert!(wait_log_contains(&srv, "draining open connections", grace));
-    let last = last.send(
+    let idle_res = idle.send(
         Method::POST,
         "/grpc.health.v1.Health/Watch",
         &[("content-type", "application/connect+proto")],
         b"\0\0\0\0\0",
     );
-    let (srv, rest, last) = tokio::join!(exited(srv), body.collect(), last);
+    let (srv, rest, idle_res) = tokio::join!(exited(srv), body.collect(), idle_res);
     assert_eq!(plugin_error(&srv), None);
     assert!(
         started.elapsed() < grace / 2,
@@ -1459,17 +1459,10 @@ async fn drain_ends_health_watch_streams() {
         "{trailers:?}"
     );
     assert_eq!(&rest.to_bytes()[..], b"\0\0\0\0\x02\x08\x02", "NOT_SERVING");
-    let last = last.expect("the final Watch ends");
-    assert_eq!(last.status, 200);
-    assert_eq!(last.field("connection"), Some("close"));
-    let frames = tests::grpc::envelopes(&last.body);
-    let [status, end] = &frames[..] else {
-        panic!("{frames:?}")
-    };
-    assert_eq!((status.flags, &status.message[..]), (0, &b"\x08\x02"[..]));
-    assert_eq!(end.flags, 2);
-    let end: Value = serde_json::from_slice(&end.message).unwrap();
-    assert!(end.is_object() && end.get("error").is_none(), "{end}");
+    assert!(
+        idle_res.is_err(),
+        "idle HTTP/1.1 connection closes on stop, got {idle_res:?}"
+    );
 }
 
 enum Next {

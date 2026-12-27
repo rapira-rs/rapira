@@ -7,15 +7,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use buffa_descriptor::generated::descriptor::method_options::IdempotencyLevel;
 use buffa_descriptor::{
     DescriptorPool, DynamicMessage, MessageIndex, ServiceDescriptor, ServiceIndex,
 };
 use connectrpc::MethodKind;
-use ureq::tls::{RootCerts, TlsConfig};
 
-use crate::json_budget::decode_json_bounded;
+use crate::json_budget::{JsonPlan, decode_json_bounded};
+
+const MAX_DESCRIPTOR_SET_BYTES: usize = 64 << 20;
 
 /// Where `grpc.descriptor_set` points.
 #[derive(Debug, PartialEq)]
@@ -42,32 +43,82 @@ impl fmt::Display for Source {
     }
 }
 
-/// Gets the descriptor set at boot.
-fn download(url: &str) -> Result<Vec<u8>, ureq::Error> {
-    let timeout = Some(Duration::from_secs(30));
-    let agent = ureq::Agent::config_builder()
-        .timeout_connect(timeout)
-        .timeout_recv_response(timeout)
-        .timeout_recv_body(timeout)
-        .tls_config(
-            TlsConfig::builder()
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
+fn is_https_downgrade(previous: &[reqwest::Url], next: &reqwest::Url) -> bool {
+    next.scheme() == "http" && previous.iter().any(|u| u.scheme() == "https")
+}
+
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if is_https_downgrade(attempt.previous(), attempt.url()) {
+            return attempt.error("refusing redirect from https to http");
+        }
+        reqwest::redirect::Policy::default().redirect(attempt)
+    })
+}
+
+async fn download_async(url: &str) -> anyhow::Result<Vec<u8>> {
+    let timeout = Duration::from_secs(30);
+    let client = reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .read_timeout(timeout)
+        .redirect(redirect_policy())
         .build()
-        .new_agent();
-    agent
+        .map_err(|e| anyhow!("{}", e.without_url()))?;
+    let mut response = client
         .get(url)
-        .call()?
-        .body_mut()
-        .with_config()
-        .limit(64 << 20)
-        .read_to_vec()
+        .send()
+        .await
+        .map_err(|e| anyhow!("{}", e.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("http status: {}", status.as_u16());
+    }
+    if let Some(len) = response.content_length()
+        && len > MAX_DESCRIPTOR_SET_BYTES as u64
+    {
+        bail!("response body exceeds 64 MiB limit");
+    }
+    let cap = response
+        .content_length()
+        .map_or(0, |len| (len as usize).min(MAX_DESCRIPTOR_SET_BYTES));
+    let mut bytes = Vec::with_capacity(cap);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("{}", e.without_url()))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_DESCRIPTOR_SET_BYTES {
+            bail!("response body exceeds 64 MiB limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// Gets the descriptor set at boot.
+fn download(url: &str) -> anyhow::Result<Vec<u8>> {
+    let run = || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(download_async(url))
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|s| {
+            let handle = s.spawn(run);
+            handle
+                .join()
+                .map_err(|_| anyhow!("descriptor download thread panicked"))?
+        })
+    } else {
+        run()
+    }
 }
 
 /// The services of a FileDescriptorSet that rapira serves.
 pub struct Schema {
     pub(crate) pool: Arc<DescriptorPool>,
+    pub(crate) json_plan: JsonPlan,
     /// The key is `package.Service/Method`, the request path without its leading slash.
     pub(crate) methods: HashMap<Arc<str>, Method>,
     /// The configured services in configuration order.
@@ -201,8 +252,10 @@ impl Schema {
             listed.push(index);
         }
 
+        let json_plan = JsonPlan::new(&pool);
         Ok(Schema {
             pool: Arc::new(pool),
+            json_plan,
             methods,
             services: listed,
         })
@@ -223,7 +276,7 @@ impl Schema {
     }
 
     /// Returns a cloned route key and its `Method` in one lookup.
-    pub fn route(&self, path: &str) -> Option<(Arc<str>, Method)> {
+    pub(crate) fn route(&self, path: &str) -> Option<(Arc<str>, Method)> {
         self.methods
             .get_key_value(path)
             .map(|(k, &m)| (Arc::clone(k), m))
@@ -234,6 +287,7 @@ impl Schema {
         let json = std::str::from_utf8(json)?;
         let msg = decode_json_bounded(
             Arc::clone(&self.pool),
+            &self.json_plan,
             m.input,
             json,
             buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
@@ -241,7 +295,7 @@ impl Schema {
         Ok(msg.encode_to_vec())
     }
 
-    pub fn proto_to_json(&self, m: &Method, bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn proto_to_json(&self, m: &Method, bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
         // The app produces the reply, so the element memory limit for untrusted input does not apply. to_json decodes an Any payload again under the default limit.
         let opts = buffa::DecodeOptions::new().with_element_memory_limit(usize::MAX);
         let msg =
@@ -358,10 +412,68 @@ mod tests {
                     .expect("service index"),
             );
         }
+        let json_plan = JsonPlan::new(&pool);
         Schema {
             pool: Arc::new(pool),
+            json_plan,
             methods,
             services,
+        }
+    }
+
+    #[test]
+    fn redirect_policy_rejects_https_to_http_downgrade() {
+        struct Case {
+            name: &'static str,
+            previous: &'static [&'static str],
+            next: &'static str,
+            want_downgrade: bool,
+        }
+        let cases = [
+            Case {
+                name: "https to http is rejected",
+                previous: &["https://example.com/a.binpb"],
+                next: "http://example.com/b.binpb",
+                want_downgrade: true,
+            },
+            Case {
+                name: "http to https to http is rejected",
+                previous: &["http://example.com/a", "https://example.com/b"],
+                next: "http://example.com/c",
+                want_downgrade: true,
+            },
+            Case {
+                name: "https to https is allowed",
+                previous: &["https://example.com/a.binpb"],
+                next: "https://cdn.example.com/b.binpb",
+                want_downgrade: false,
+            },
+            Case {
+                name: "http to http is allowed",
+                previous: &["http://example.com/a.binpb"],
+                next: "http://example.com/b.binpb",
+                want_downgrade: false,
+            },
+            Case {
+                name: "http to https upgrade is allowed",
+                previous: &["http://example.com/a.binpb"],
+                next: "https://example.com/b.binpb",
+                want_downgrade: false,
+            },
+        ];
+        for case in cases {
+            let prev: Vec<reqwest::Url> = case
+                .previous
+                .iter()
+                .map(|u| reqwest::Url::parse(u).unwrap())
+                .collect();
+            let next = reqwest::Url::parse(case.next).unwrap();
+            assert_eq!(
+                is_https_downgrade(&prev, &next),
+                case.want_downgrade,
+                "{}",
+                case.name
+            );
         }
     }
 

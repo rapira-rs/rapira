@@ -34,7 +34,7 @@ pub(crate) struct Call {
     /// `package.Service/Method`, without a leading slash.
     pub method: Arc<str>,
     pub protocol: Protocol,
-    /// The request headers as received. `context_metadata()` drops the transport names and decodes `-bin` values.
+    /// The request headers as received. `for_each_context_field()` drops transport names and streams printable text values alongside pre-decoded `-bin` values.
     pub metadata: HeaderMap,
     pub deadline: Option<Deadline>,
     pub remote: Addr,
@@ -104,45 +104,58 @@ fn reserved(name: &str) -> bool {
 }
 
 /// The Metadata rule for a text value: printable ASCII, 0x20 to 0x7E.
-pub(crate) fn printable(value: &[u8]) -> bool {
+fn printable(value: &[u8]) -> bool {
     value.iter().all(|b| (0x20..=0x7e).contains(b))
 }
 
 /// A metadata name that carries binary values.
-pub(crate) fn is_binary(name: &[u8]) -> bool {
+fn is_binary(name: &[u8]) -> bool {
     name.ends_with(b"-bin")
 }
 
-/// Builds `Context::$metadata` from the keys that the transport does not own, with `-bin` values decoded. It drops a text value that is not printable and an undecodable `-bin` value. A key with no values left is absent.
+/// Yields printable text values for `name` directly from `headers` without copying.
+fn printable_values<'a>(
+    headers: &'a HeaderMap,
+    name: &'a HeaderName,
+) -> impl Iterator<Item = &'a [u8]> + 'a {
+    headers.get_all(name).iter().filter_map(move |v| {
+        let bytes = v.as_bytes();
+        if printable(bytes) {
+            Some(bytes)
+        } else {
+            tracing::debug!(target: "grpc", "dropped a non-printable {name} value");
+            None
+        }
+    })
+}
+
+fn decode_bin_values(headers: &HeaderMap, name: &HeaderName) -> Vec<Vec<u8>> {
+    let mut values = Vec::new();
+    for v in headers.get_all(name) {
+        for piece in v.as_bytes().split(|&b| b == b',').map(<[u8]>::trim_ascii) {
+            match BIN_DECODE.decode(piece) {
+                Ok(decoded) => values.push(decoded),
+                Err(e) => {
+                    tracing::debug!(target: "grpc", "dropped an undecodable {name} value: {e}");
+                }
+            }
+        }
+    }
+    values
+}
+
+/// Decodes only `-bin` request headers into `MetadataField` entries.
+/// Call this before Zend allocation runs so decoded buffers live outside Zend bailout frames.
 /// A `-bin` value is split on "," first: "Implementations must split Binary-Headers on "," before decoding the Base64-encoded values." https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md#requests
 /// The optional whitespace around "," follows the HTTP list rule. https://www.rfc-editor.org/rfc/rfc9110#section-5.6.1
-pub fn context_metadata(headers: &HeaderMap) -> Vec<MetadataField> {
+pub fn decode_context_bin(headers: &HeaderMap) -> Vec<MetadataField> {
     let mut out = Vec::new();
     for name in headers.keys() {
-        if reserved(name.as_str()) {
+        let key = name.as_str();
+        if reserved(key) || !is_binary(key.as_bytes()) {
             continue;
         }
-        let binary = is_binary(name.as_str().as_bytes());
-        let mut values: Vec<Vec<u8>> = Vec::new();
-        for v in headers.get_all(name) {
-            let v = v.as_bytes();
-            if !binary {
-                if printable(v) {
-                    values.push(v.to_vec());
-                } else {
-                    tracing::debug!(target: "grpc", "dropped a non-printable {name} value");
-                }
-                continue;
-            }
-            for piece in v.split(|&b| b == b',').map(<[u8]>::trim_ascii) {
-                match BIN_DECODE.decode(piece) {
-                    Ok(decoded) => values.push(decoded),
-                    Err(e) => {
-                        tracing::debug!(target: "grpc", "dropped an undecodable {name} value: {e}");
-                    }
-                }
-            }
-        }
+        let values = decode_bin_values(headers, name);
         if !values.is_empty() {
             out.push(MetadataField {
                 name: name.clone(),
@@ -151,6 +164,37 @@ pub fn context_metadata(headers: &HeaderMap) -> Vec<MetadataField> {
         }
     }
     out
+}
+
+/// Streams `Context::$metadata` fields in header order without copying text values or header names.
+/// It drops reserved names, non-printable text values, and keys with no values left.
+/// `decoded_bin` must come from `decode_context_bin(headers)`.
+pub fn for_each_context_field<'a>(
+    headers: &'a HeaderMap,
+    decoded_bin: &'a [MetadataField],
+    mut visit: impl FnMut(&'a str, &mut dyn Iterator<Item = &'a [u8]>),
+) {
+    let mut bin_idx = 0usize;
+    for name in headers.keys() {
+        let key = name.as_str();
+        if reserved(key) {
+            continue;
+        }
+        if is_binary(key.as_bytes()) {
+            if let Some(field) = decoded_bin.get(bin_idx)
+                && field.name == name
+            {
+                let mut iter = field.values.iter().map(Vec::as_slice);
+                visit(key, &mut iter);
+                bin_idx += 1;
+            }
+            continue;
+        }
+        let mut iter = printable_values(headers, name).peekable();
+        if iter.peek().is_some() {
+            visit(key, &mut iter);
+        }
+    }
 }
 
 /// Validates a response metadata field name and text value before mutating call state.
@@ -290,8 +334,8 @@ pub(crate) struct CallState {
     streaming: bool,
     headers: Vec<MetadataField>,
     trailers: Vec<MetadataField>,
-    /// Cached decoded metadata for `Context::$metadata` so Zend OOM bailout frames hold no `Drop` values.
-    context_metadata: Option<Vec<MetadataField>>,
+    /// Decoded `-bin` metadata for `Context::$metadata` so Zend OOM bailout frames hold no `Drop` values.
+    decoded_bin: Vec<MetadataField>,
     /// Reserved pool body-budget bytes held until `getMessage()` copies into PHP or the call drops.
     budget: Option<BudgetLease>,
 }
@@ -306,7 +350,7 @@ impl CallState {
             streaming: false,
             headers: Vec::new(),
             trailers: Vec::new(),
-            context_metadata: None,
+            decoded_bin: Vec::new(),
             budget: None,
         }
     }
@@ -347,13 +391,17 @@ impl CallState {
         &self.trailers
     }
 
-    pub(crate) fn context_metadata(&mut self) -> &[MetadataField] {
-        self.context_metadata
-            .get_or_insert_with(|| context_metadata(&self.req.metadata))
+    /// Decodes only `-bin` request headers into `self.decoded_bin` before Zend allocation runs.
+    pub(crate) fn prepare_context_bin(&mut self) {
+        self.decoded_bin = decode_context_bin(&self.req.metadata);
+    }
+
+    pub(crate) fn decoded_bin(&self) -> &[MetadataField] {
+        &self.decoded_bin
     }
 
     pub(crate) fn release_context(&mut self) {
-        self.context_metadata = None;
+        self.decoded_bin = Vec::new();
         self.req.metadata = HeaderMap::new();
     }
 

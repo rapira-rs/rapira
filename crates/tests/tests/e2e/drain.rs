@@ -102,27 +102,45 @@ async fn connect_call(conn: &mut tests::grpc::Conn) -> tests::grpc::Response {
         .expect("the call")
 }
 
-/// During a stop, each accepted gRPC HTTP/1.1 connection gets its last Connect response.
+/// During a stop, idle gRPC HTTP/1.1 connections close immediately while an in-flight HTTP/1.1 call finishes with `connection: close`.
 #[tokio::test]
-async fn a_stopping_server_answers_on_its_grpc_http1_connections() {
-    let srv = Spawn::grpc(fixture_path("grpc/echo-worker.php"))
+async fn a_stopping_server_closes_idle_and_finishes_inflight_grpc_http1_connections() {
+    let srv = Spawn::grpc(tests::fixture("grpc/unary-worker.php"))
         .json_log()
         .spawn();
     wait_serving(&srv, "grpc", 1);
-    // The first reply on a later connection confirms that the listener accepted this one.
-    let mut conns = vec![
-        tests::grpc::Conn::open(&listen(&srv), tests::grpc::Wire::Http1)
+
+    let mut idle_fresh = tests::grpc::Conn::open(&listen(&srv), tests::grpc::Wire::Http1)
+        .await
+        .expect("connect idle before the stop");
+    let mut idle_used = tests::grpc::Conn::open(&listen(&srv), tests::grpc::Wire::Http1)
+        .await
+        .expect("connect keep-alive");
+    let first = connect_call(&mut idle_used).await;
+    assert_eq!(first.status, 200, "\n{}", diagnostics(&srv));
+
+    let marker = srv.dir.join("marker");
+    let hold = format!("hold:{}", marker.display()).into_bytes();
+    let mut inflight = tests::grpc::Conn::open(&listen(&srv), tests::grpc::Wire::Http1)
+        .await
+        .expect("connect inflight");
+    let inflight_call = tokio::spawn(async move {
+        inflight
+            .send(
+                http::Method::POST,
+                tests::grpc::ECHO_PATH,
+                &[
+                    ("content-type", "application/proto"),
+                    ("connect-protocol-version", "1"),
+                ],
+                &hold,
+            )
             .await
-            .expect("connect before the stop"),
-    ];
-    for _ in 0..4 {
-        let mut conn = tests::grpc::Conn::open(&listen(&srv), tests::grpc::Wire::Http1)
-            .await
-            .expect("connect");
-        let response = connect_call(&mut conn).await;
-        assert_eq!(response.status, 200, "\n{}", diagnostics(&srv));
-        conns.push(conn);
-    }
+    });
+    let log = srv.log_file();
+    tokio::task::spawn_blocking(move || tests::server_log::wait_app_record(&log, "held"))
+        .await
+        .expect("the in-flight call reached PHP");
 
     signal(srv.pid(), libc::SIGQUIT);
     assert!(
@@ -130,88 +148,137 @@ async fn a_stopping_server_answers_on_its_grpc_http1_connections() {
         "no drain record\n{}",
         diagnostics(&srv)
     );
-    for (i, conn) in conns.iter_mut().enumerate() {
-        let response = connect_call(conn).await;
-        assert_eq!(
-            response.status,
-            200,
-            "connection {i}\n{}",
-            diagnostics(&srv)
-        );
-        assert_eq!(response.body.as_ref(), tests::grpc::HI, "connection {i}");
-        assert_eq!(
-            response
-                .headers
-                .get(http::header::CONNECTION)
-                .and_then(|v| v.to_str().ok()),
-            Some("close"),
-            "connection {i}"
+
+    // Standard `hyper::graceful_shutdown()` closes idle HTTP/1.1 connections immediately.
+    for (name, conn) in [
+        ("fresh idle", &mut idle_fresh),
+        ("keep-alive idle", &mut idle_used),
+    ] {
+        let res = tokio::time::timeout(
+            READ,
+            conn.send(
+                http::Method::POST,
+                tests::grpc::ECHO_PATH,
+                &[
+                    ("content-type", "application/proto"),
+                    ("connect-protocol-version", "1"),
+                ],
+                tests::grpc::HI,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{name} connection stalled during drain"));
+        assert!(
+            res.is_err(),
+            "{name} connection must close on stop, got {res:?}"
         );
     }
+
+    // Release the in-flight HTTP/1.1 call; it finishes cleanly with `connection: close`.
+    std::fs::write(&marker, b"go").expect("release held call");
+    let response = tokio::time::timeout(READ, inflight_call)
+        .await
+        .expect("in-flight call within 10 s")
+        .expect("join")
+        .expect("in-flight call succeeds");
+    assert_eq!(response.status, 200, "\n{}", diagnostics(&srv));
+    assert_eq!(
+        response
+            .headers
+            .get(http::header::CONNECTION)
+            .and_then(|v| v.to_str().ok()),
+        Some("close")
+    );
+
     tokio::time::timeout(READ, exited(srv))
         .await
-        .expect("the server exits after the last response");
+        .expect("the server exits after the in-flight response");
 }
 
 #[tokio::test]
-async fn drain_keeps_the_health_names_for_the_last_connect_check() {
+async fn drain_reports_not_serving_for_configured_health_names() {
+    use http_body_util::BodyExt as _;
+
+    const WATCH: &str = "/grpc.health.v1.Health/Watch";
     const CHECK: &str = "/grpc.health.v1.Health/Check";
-    const PROTO: tests::grpc::Fields = &[("content-type", "application/proto")];
+    const GRPC: tests::grpc::Fields = &[("content-type", "application/grpc"), ("te", "trailers")];
     struct Case {
         name: &'static str,
         message: &'static [u8],
-        status: u16,
     }
     let cases = [
         Case {
             name: "whole server",
             message: b"",
-            status: 200,
         },
         Case {
             name: "configured service",
             message: b"\x0a\x1arapira.test.v1.EchoService",
-            status: 200,
-        },
-        Case {
-            name: "unknown service",
-            message: b"\x0a\x01x",
-            status: 404,
         },
     ];
     let srv = Spawn::grpc(fixture_path("grpc/echo-worker.php"))
         .json_log()
         .spawn();
-    let mut conns = Vec::new();
+
+    let mut check_conn = tests::grpc::Conn::open(&listen(&srv), tests::grpc::Wire::Http1)
+        .await
+        .unwrap();
+    let unknown = check_conn
+        .send(
+            http::Method::POST,
+            CHECK,
+            &[("content-type", "application/proto")],
+            b"\x0a\x01x",
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown.status, 404);
+    let error: serde_json::Value = serde_json::from_slice(&unknown.body).unwrap();
+    assert_eq!(error["code"], "not_found");
+
+    let mut watches = Vec::new();
     for case in cases {
-        let mut conn = tests::grpc::Conn::open(&listen(&srv), tests::grpc::Wire::Http1)
+        let mut conn = tests::grpc::Conn::open(&listen(&srv), tests::grpc::Wire::H2)
             .await
             .unwrap();
-        let before = conn
-            .send(http::Method::POST, CHECK, PROTO, case.message)
+        let resp = conn
+            .request(
+                http::Method::POST,
+                WATCH,
+                GRPC,
+                &tests::grpc::envelope(case.message),
+            )
             .await
             .unwrap();
-        assert_eq!(before.status, case.status, "{}", case.name);
-        if case.status == 200 {
-            assert_eq!(&before.body[..], b"\x08\x01", "{}: SERVING", case.name);
-        }
-        conns.push((case, conn));
+        let mut body = resp.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(
+            &first[..],
+            b"\x00\x00\x00\x00\x02\x08\x01",
+            "{}: SERVING",
+            case.name
+        );
+        watches.push((case, conn, body));
     }
+
     signal(srv.pid(), libc::SIGQUIT);
     assert!(wait_log_contains(&srv, "draining open connections", READ));
-    for (case, mut conn) in conns {
-        let after = conn
-            .send(http::Method::POST, CHECK, PROTO, case.message)
-            .await
-            .unwrap();
-        assert_eq!(after.status, case.status, "{}", case.name);
-        assert_eq!(after.field("connection"), Some("close"), "{}", case.name);
-        if case.status == 200 {
-            assert_eq!(&after.body[..], b"\x08\x02", "{}: NOT_SERVING", case.name);
-        } else {
-            let error: serde_json::Value = serde_json::from_slice(&after.body).unwrap();
-            assert_eq!(error["code"], "not_found", "{}", case.name);
-        }
+
+    for (case, _conn, body) in watches {
+        let rest = body.collect().await.unwrap();
+        let trailers = rest.trailers().cloned().unwrap_or_default();
+        assert_eq!(
+            trailers.get("grpc-status").map(|v| v.as_bytes()),
+            Some(&b"0"[..]),
+            "{}: {trailers:?}",
+            case.name
+        );
+        assert_eq!(
+            &rest.to_bytes()[..],
+            b"\x00\x00\x00\x00\x02\x08\x02",
+            "{}: NOT_SERVING",
+            case.name
+        );
     }
     assert_eq!(plugin_error(&exited(srv).await), None);
 }

@@ -30,9 +30,9 @@ The grpc plugin of the `rapira` binary. It serves unary and server-streaming RPC
 - `build.rs`: compiles the C files with `rapira_php_build::compile` against the PHP headers. `rapira_grpc.h` includes `rapira_sapi.h` by its path in `crates/sapi`.
 - `rapira_grpc.stub.php`: the PHP stub of the `Rapira\Grpc` and `Rapira\Internal\Grpc` classes.
 - `rapira_grpc_arginfo.h`: generated from the stub by `make stubs`. Do not edit it.
-- `rapira_grpc.h`: the C layout of the call object, and the class entries. The two call classes share this layout. The call object is also its own response metadata.
-- `rapira_grpc_classes.c`: the `rapira_grpc_plugin` record, `rapira_grpc_register_classes` and the object handlers of the call. MINIT calls `rapira_grpc_register_classes` after the base classes. The stub aliases the constructors of the internal classes, `name()`, `receive()`, `tryReceive()`, `getInfo()` and the dispatcher info counters to the shared shells in `crates/sapi/rapira_dispatcher.c`.
-- `rapira_grpc.c`: the constructors of the value classes, the `MethodKind` predicates, the method shell of `getServices()` of the dispatcher, and the method shells of the call, with its `ResponseMetadata` methods.
+- `rapira_grpc.h`: includes `rapira_sapi.h`, declares the class entries that `rapira_grpc.c` reads, and declares `rapira_grpc_register_classes`. The call classes share `rapira_unit_obj` from `rapira_sapi.h`, and each call object is also its own response metadata.
+- `rapira_grpc_classes.c`: defines the `rapira_grpc_plugin` record and `rapira_grpc_register_classes`, and wires the shared dispatcher and unit object handlers from `crates/sapi/rapira_dispatcher.c`. MINIT calls `rapira_grpc_register_classes` after the base classes. The stub aliases the constructors of the internal classes, `name()`, `receive()`, `tryReceive()`, `getInfo()` and the dispatcher info counters to the shared shells in `crates/sapi/rapira_dispatcher.c`.
+- `rapira_grpc.c`: the constructors of the value classes (including `Metadata`), the `MethodKind` predicates, the method shell of `getServices()` of the dispatcher, and the method shells of the call, with its `ResponseMetadata` methods.
 - `src/lib.rs`: `Server` and its `Plugin` impl.
 - `src/config.rs`: `Section` (the `[grpc]` table), `Settings`, `resolve` with the boot checks (using `rapira_config::check_stages`), and `Server::from_settings`, which loads the descriptor set, builds the interceptors and binds the listener.
 - `src/serve.rs`: the accept loop, one connect-rust connection per accepted socket, and the drain.
@@ -42,7 +42,7 @@ The grpc plugin of the `rapira` binary. It serves unary and server-streaming RPC
 - `src/schema.rs`: the descriptor set and its `Source` (a file or a URL), the download, the method routes, the JSON transcoding, and the service list of `getServices()`.
 - `src/json_budget.rs`: single-pass memory and recursion budget wrapper (`decode_json_bounded`) for Connect JSON decoding.
 - `src/call/`: call state, response writes, metadata validation and unit tests (`mod.rs`, `tests.rs`).
-- `src/php/`: the Rust behind the PHP methods: the class entries and the declarations of `rapira_grpc_plugin` and `rapira_grpc_register_classes` (`mod.rs`), the PHP method bindings over `CallState` (`call.rs`), and the `Metadata` constructor (`values.rs`).
+- `src/php/`: the Rust behind the PHP methods: the class entries and the declarations of `rapira_grpc_plugin` and `rapira_grpc_register_classes` (`mod.rs`), and the PHP method bindings over `CallState` (`call.rs`).
 
 ## Protocols
 
@@ -71,7 +71,7 @@ The remote address is in the request extensions as `rapira_sapi::Addr`. PHP gets
 
 The interceptor chain covers PHP methods, health, reflection and unknown RPC paths. ConnectRPC checks the HTTP method and protocol first. It can reject a POST with an unsupported content type before any interceptor runs. For an RPC, ConnectRPC calls `intercept_head` before it reads the request body. If the interceptor rejects the call, the client gets an error in its protocol and PHP does not see the call. To change the metadata that PHP sees, use `intercept_unary`. The headers in `intercept_head` are read-only.
 
-`rapira_grpc_auth::Auth` is the `auth` interceptor. It reads the bearer tokens from `[grpc.auth].tokens_file` at server boot. Each call needs exactly one `authorization: Bearer <token>` value with a configured token. https://www.rfc-editor.org/rfc/rfc6750#section-2.1 `grpc.health.v1.Health` needs no token, because Kubernetes gRPC probes cannot send metadata. A call without a valid token gets UNAUTHENTICATED with `www-authenticate: Bearer`: the gRPC status 16, or the HTTP status 401 for a Connect unary request. PHP still sees the `authorization` metadata of a call that passes. A token crosses the network in clear text, so put a TLS proxy in front of the listener when clients connect over a network that you do not trust. https://www.rfc-editor.org/rfc/rfc6750#section-5.3 A changed tokens file needs a stop and a start of rapira.
+`rapira_grpc_auth::Auth` is the `auth` interceptor. It reads the bearer tokens from `[grpc.auth].tokens_file` at server boot. Each call needs exactly one `authorization: Bearer <token>` value with a configured token. https://www.rfc-editor.org/rfc/rfc6750#section-2.1 `grpc.health.v1.Health` `Check` and `Watch` need no token, because Kubernetes gRPC probes cannot send metadata. A call without a valid token gets UNAUTHENTICATED with `www-authenticate: Bearer`: the gRPC status 16, or the HTTP status 401 for a Connect unary request. PHP still sees the `authorization` metadata of a call that passes. A token crosses the network in clear text, so put a TLS proxy in front of the listener when clients connect over a network that you do not trust. https://www.rfc-editor.org/rfc/rfc6750#section-5.3 A changed tokens file needs a stop and a start of rapira.
 
 To add a built-in interceptor:
 
@@ -106,7 +106,7 @@ protoc --include_imports --descriptor_set_out=api.binpb -I proto proto/billing/v
 
 `descriptor_set` is a path or a URL. A value that starts with `http://` or `https://` is a URL, as for a Buf image input: https://buf.build/docs/reference/inputs/#image-formats. The server downloads the set with a GET request at boot. A reload does not download it again.
 
-- The download follows up to 10 redirects. It also follows a redirect from an `https://` URL to an `http://` URL. A response status of 400 or above fails the boot.
+- The download follows up to 10 redirects. It refuses a redirect from an `https://` URL to an `http://` URL. A response status of 400 or above fails the boot.
 - HTTPS trusts the certificate store of the system. On Linux, `SSL_CERT_FILE` and `SSL_CERT_DIR` replace that store. On macOS, the store is the keychain, and the two variables have no effect.
 - The userinfo of the URL (`https://user:password@host/api.binpb`) goes out as HTTP Basic credentials. The log shows the URL without its userinfo and its query.
 - The download uses the proxy that `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY` names. `NO_PROXY` lists the hosts that need no proxy.
