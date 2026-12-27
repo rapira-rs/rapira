@@ -2,7 +2,7 @@
 
 #![no_main]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, UNIX_EPOCH};
 
 use arbitrary::{Arbitrary, Unstructured};
@@ -344,12 +344,15 @@ fn assert_unique_non_empty_keys<'a>(
     }
 }
 
-fn is_scalar_homogeneous_list(entries: &[(OwnedAttrKey, OwnedAttrValue)]) -> bool {
-    let list = entries
+fn is_owned_list(entries: &[(OwnedAttrKey, OwnedAttrValue)]) -> bool {
+    entries
         .iter()
         .enumerate()
-        .all(|(i, (k, _))| matches!(k, OwnedAttrKey::Int(n) if *n == i as i64));
-    if !list {
+        .all(|(i, (k, _))| matches!(k, OwnedAttrKey::Int(n) if *n == i as i64))
+}
+
+fn is_scalar_homogeneous_list(entries: &[(OwnedAttrKey, OwnedAttrValue)]) -> bool {
+    if !is_owned_list(entries) {
         return false;
     }
     if entries.is_empty() {
@@ -395,7 +398,7 @@ fn fuzz_normalize(rest: &[u8]) {
         .as_deref()
         .is_some_and(|p| is_lower_hex(p, 16, false));
 
-    let mut json_fallback_keys = HashSet::new();
+    let mut json_fallback_keys: HashMap<String, bool> = HashMap::new();
     for attr in &raw.attributes {
         let key = match &attr.key {
             OwnedAttrKey::Int(n) => n.to_string(),
@@ -412,7 +415,7 @@ fn fuzz_normalize(rest: &[u8]) {
                 json_fallback_keys.remove(&key);
             }
             OwnedAttrValue::Array(entries) if !is_scalar_homogeneous_list(entries) => {
-                json_fallback_keys.insert(key);
+                json_fallback_keys.insert(key, is_owned_list(entries));
             }
             _ => {
                 json_fallback_keys.remove(&key);
@@ -469,9 +472,9 @@ fn fuzz_normalize(rest: &[u8]) {
 
     assert_unique_non_empty_keys(span.attributes.iter());
     assert_unique_non_empty_keys(span.instrumentation_scope.attributes());
-    let mut seen_json_keys = HashSet::new();
+    let mut seen_json_keys: HashMap<String, bool> = HashMap::new();
     for kv in &span.attributes {
-        if json_fallback_keys.contains(kv.key.as_str()) {
+        if let Some(&want_list) = json_fallback_keys.get(kv.key.as_str()) {
             let Value::String(s) = &kv.value else {
                 panic!(
                     "non-homogeneous array `{}` must encode to JSON string",
@@ -485,8 +488,22 @@ fn fuzz_normalize(rest: &[u8]) {
                     s.as_str()
                 )
             });
-            assert!(parsed.is_array() || parsed.is_object());
-            seen_json_keys.insert(kv.key.as_str().to_owned());
+            if want_list {
+                assert!(
+                    parsed.is_array(),
+                    "0-indexed list `{}` must encode as JSON array, got {}",
+                    kv.key.as_str(),
+                    s.as_str()
+                );
+            } else {
+                assert!(
+                    parsed.is_object(),
+                    "associative array `{}` must encode as JSON object, got {}",
+                    kv.key.as_str(),
+                    s.as_str()
+                );
+            }
+            seen_json_keys.insert(kv.key.as_str().to_owned(), want_list);
         }
     }
     assert_eq!(seen_json_keys, json_fallback_keys);

@@ -1557,6 +1557,7 @@ name = "rapira_config"
 version = "0.12.0"
 dependencies = [
  "anyhow",
+ "libc",
  "rapira_bundle",
  "serde",
 ]
@@ -1582,6 +1583,7 @@ dependencies = [
  "rapira_otel",
  "rapira_sapi",
  "rapira_static_files",
+ "serde",
  "serde_json",
 ]
 
