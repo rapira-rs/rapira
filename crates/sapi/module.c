@@ -1616,6 +1616,9 @@ void rapira_install_request_hooks(void) {
         rapira_orig_error_cb = zend_error_cb;
         zend_error_cb = rapira_error_cb;
     }
+#if PHP_VERSION_ID >= 80500
+    rapira_vfs_install_opcache_hooks();
+#endif
 }
 
 // The ZTS thread constructor copies the ini entries and initializes the stack
