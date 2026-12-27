@@ -1,6 +1,7 @@
-#include "rapira_sapi.h"
+#include "rapira_sapi_internal.h"
 
 #include <Zend/zend_smart_str.h>
+#include <ext/json/php_json.h>
 #include <math.h>
 
 extern bool rapira_rs_log_enabled(zend_object *level);
@@ -160,8 +161,12 @@ static void log_value(zval *out, zval *value, zend_refcounted **path,
                 zval_ptr_dtor(&normalized);
                 break;
             }
-            if (Z_TYPE_P(entry) == IS_ARRAY && Z_TYPE(normalized) == IS_ARRAY &&
-                Z_ARRVAL_P(entry) == Z_ARRVAL(normalized)) {
+            if ((Z_TYPE_P(entry) == IS_ARRAY &&
+                 Z_TYPE(normalized) == IS_ARRAY &&
+                 Z_ARRVAL_P(entry) == Z_ARRVAL(normalized)) ||
+                (Z_TYPE_P(entry) == IS_OBJECT &&
+                 Z_TYPE(normalized) == IS_OBJECT &&
+                 Z_OBJ_P(entry) == Z_OBJ(normalized))) {
                 zval_ptr_dtor(&normalized);
                 continue;
             }

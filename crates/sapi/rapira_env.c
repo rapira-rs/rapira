@@ -1,4 +1,4 @@
-#include "rapira_sapi.h"
+#include "rapira_sapi_internal.h"
 
 // Returns the permanent string of a name in the table of the pool. For a
 // putenv() value it returns NULL and sets value.
@@ -39,8 +39,10 @@ static ZEND_NAMED_FUNCTION(rapira_getenv) {
     }
     const char *value = NULL;
     size_t value_len = 0;
-    zend_string *fixed =
-        rapira_rs_env_get(name, strnlen(name, name_len), &value, &value_len);
+#if PHP_VERSION_ID < 80600
+    name_len = strnlen(name, name_len);
+#endif
+    zend_string *fixed = rapira_rs_env_get(name, name_len, &value, &value_len);
     if (fixed) {
         RETURN_INTERNED_STR(fixed);
     }
@@ -61,7 +63,9 @@ static ZEND_NAMED_FUNCTION(rapira_putenv) {
     RAPIRA_PARAM_ENV(setting, setting_len)
     ZEND_PARSE_PARAMETERS_END();
 
+#if PHP_VERSION_ID < 80600
     setting_len = strnlen(setting, setting_len);
+#endif
     if (setting_len == 0 || setting[0] == '=') {
         zend_argument_value_error(1, "must have a valid syntax");
         RETURN_THROWS();

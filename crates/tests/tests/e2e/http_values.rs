@@ -26,6 +26,7 @@ fn value_objects_construct_and_refuse() -> anyhow::Result<()> {
         "readonly: enforced",
         "arity: enforced",
         r"union: Rapira\Http\Request::__construct(): Argument #8 ($remote) must be of type Rapira\InetAddress|Rapira\UnixAddress, string given",
+        "double-construct: enforced",
         "done",
     ] {
         assert!(body.contains(line), "missing {line:?} in {body:?}");

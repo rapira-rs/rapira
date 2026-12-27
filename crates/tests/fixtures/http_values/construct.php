@@ -68,4 +68,24 @@ try {
     echo 'union: ', $e->getMessage(), "\n";
 }
 
+$doubleOk = true;
+foreach ([
+    static fn () => $remote->__construct('1.1.1.1', 80),
+    static fn () => $tls->__construct('TLSv1.2', 'X', null, null, null, null, null),
+] as $i => $call) {
+    try {
+        $call();
+        echo "double-construct-$i: allowed\n";
+        $doubleOk = false;
+    } catch (\Error $e) {
+        if ($e->getPrevious() !== null) {
+            echo "double-construct-$i: chained\n";
+            $doubleOk = false;
+        }
+    }
+}
+if ($doubleOk) {
+    echo "double-construct: enforced\n";
+}
+
 echo 'done';

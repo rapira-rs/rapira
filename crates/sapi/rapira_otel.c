@@ -1,4 +1,4 @@
-#include "rapira_sapi.h"
+#include "rapira_sapi_internal.h"
 
 #include "rapira_otel_arginfo.h"
 
@@ -10,41 +10,69 @@ zend_class_entry *rapira_ce_otel_event;
 zend_class_entry *rapira_ce_otel_link;
 zend_class_entry *rapira_ce_otel_span;
 
-static zend_always_inline void
-rapira_prop_array_or_empty(zend_class_entry *ce, zend_object *obj,
-                           const char *name, size_t name_len, zval *value) {
-    if (value) {
-        zend_update_property(ce, obj, name, name_len, value);
-    } else {
-        zval empty;
-        ZVAL_EMPTY_ARRAY(&empty);
-        zend_update_property(ce, obj, name, name_len, &empty);
-    }
-}
+static struct {
+    const zend_property_info *name;
+    const zend_property_info *version;
+    const zend_property_info *schema_url;
+    const zend_property_info *attributes;
+} otel_scope_props;
 
-static zend_always_inline void rapira_prop_str_or_empty(zend_class_entry *ce,
-                                                        zend_object *obj,
-                                                        const char *name,
-                                                        size_t name_len,
-                                                        zend_string *value) {
-    zend_update_property_str(ce, obj, name, name_len,
-                             value ? value : ZSTR_EMPTY_ALLOC());
-}
+static struct {
+    const zend_property_info *code;
+    const zend_property_info *description;
+} otel_status_props;
 
-static void rapira_init_status(zend_object *obj, zval *code,
+static struct {
+    const zend_property_info *name;
+    const zend_property_info *time;
+    const zend_property_info *attributes;
+    const zend_property_info *dropped_attributes;
+} otel_event_props;
+
+static struct {
+    const zend_property_info *trace_id;
+    const zend_property_info *span_id;
+    const zend_property_info *trace_flags;
+    const zend_property_info *is_remote;
+    const zend_property_info *trace_state;
+    const zend_property_info *attributes;
+    const zend_property_info *dropped_attributes;
+} otel_link_props;
+
+static struct {
+    const zend_property_info *trace_id;
+    const zend_property_info *span_id;
+    const zend_property_info *parent_span_id;
+    const zend_property_info *name;
+    const zend_property_info *kind;
+    const zend_property_info *start_time;
+    const zend_property_info *end_time;
+    const zend_property_info *scope;
+    const zend_property_info *status;
+    const zend_property_info *attributes;
+    const zend_property_info *events;
+    const zend_property_info *links;
+    const zend_property_info *parent_is_remote;
+    const zend_property_info *trace_state;
+    const zend_property_info *dropped_attributes;
+    const zend_property_info *dropped_events;
+    const zend_property_info *dropped_links;
+} otel_span_props;
+
+static bool rapira_init_status(zend_object *obj, zval *code,
                                zend_string *description) {
-    zval default_code;
-    if (!code) {
-        rapira_zval_enum_case(&default_code, rapira_ce_otel_status_code,
-                              "Unset");
-        code = &default_code;
+    zval *code_slot = rapira_readonly_slot(obj, otel_status_props.code);
+    if (UNEXPECTED(code_slot == NULL)) {
+        return false;
     }
-    zend_update_property(rapira_ce_otel_status, obj, ZEND_STRL("code"), code);
-    if (code == &default_code) {
-        zval_ptr_dtor(&default_code);
+    if (code != NULL) {
+        ZVAL_COPY(code_slot, code);
+    } else {
+        ZVAL_OBJ_COPY(code_slot, zend_enum_get_case_cstr(
+                                     rapira_ce_otel_status_code, "Unset"));
     }
-    rapira_prop_str_or_empty(rapira_ce_otel_status, obj,
-                             ZEND_STRL("description"), description);
+    return rapira_readonly_str_or_empty(obj, otel_status_props.description,
+                                        description);
 }
 
 ZEND_METHOD(Rapira_OpenTelemetry_Scope, __construct) {
@@ -61,12 +89,15 @@ ZEND_METHOD(Rapira_OpenTelemetry_Scope, __construct) {
     Z_PARAM_ARRAY(attributes)
     ZEND_PARSE_PARAMETERS_END();
 
-    zend_class_entry *ce = rapira_ce_otel_scope;
     zend_object *obj = Z_OBJ_P(ZEND_THIS);
-    zend_update_property_str(ce, obj, ZEND_STRL("name"), name);
-    rapira_prop_str_or_null(ce, obj, ZEND_STRL("version"), version);
-    rapira_prop_str_or_null(ce, obj, ZEND_STRL("schemaUrl"), schema_url);
-    rapira_prop_array_or_empty(ce, obj, ZEND_STRL("attributes"), attributes);
+    if (!rapira_readonly_str(obj, otel_scope_props.name, name) ||
+        !rapira_readonly_str_or_null(obj, otel_scope_props.version, version) ||
+        !rapira_readonly_str_or_null(obj, otel_scope_props.schema_url,
+                                     schema_url) ||
+        !rapira_readonly_array_or_empty(obj, otel_scope_props.attributes,
+                                        attributes)) {
+        RETURN_THROWS();
+    }
 }
 
 ZEND_METHOD(Rapira_OpenTelemetry_Trace_Status, __construct) {
@@ -79,7 +110,9 @@ ZEND_METHOD(Rapira_OpenTelemetry_Trace_Status, __construct) {
     Z_PARAM_STR(description)
     ZEND_PARSE_PARAMETERS_END();
 
-    rapira_init_status(Z_OBJ_P(ZEND_THIS), code, description);
+    if (!rapira_init_status(Z_OBJ_P(ZEND_THIS), code, description)) {
+        RETURN_THROWS();
+    }
 }
 
 ZEND_METHOD(Rapira_OpenTelemetry_Trace_Event, __construct) {
@@ -96,13 +129,15 @@ ZEND_METHOD(Rapira_OpenTelemetry_Trace_Event, __construct) {
     Z_PARAM_LONG(dropped_attributes)
     ZEND_PARSE_PARAMETERS_END();
 
-    zend_class_entry *ce = rapira_ce_otel_event;
     zend_object *obj = Z_OBJ_P(ZEND_THIS);
-    zend_update_property_str(ce, obj, ZEND_STRL("name"), name);
-    zend_update_property_long(ce, obj, ZEND_STRL("time"), time);
-    rapira_prop_array_or_empty(ce, obj, ZEND_STRL("attributes"), attributes);
-    zend_update_property_long(ce, obj, ZEND_STRL("droppedAttributesCount"),
-                              dropped_attributes);
+    if (!rapira_readonly_str(obj, otel_event_props.name, name) ||
+        !rapira_readonly_long(obj, otel_event_props.time, time) ||
+        !rapira_readonly_array_or_empty(obj, otel_event_props.attributes,
+                                        attributes) ||
+        !rapira_readonly_long(obj, otel_event_props.dropped_attributes,
+                              dropped_attributes)) {
+        RETURN_THROWS();
+    }
 }
 
 ZEND_METHOD(Rapira_OpenTelemetry_Trace_Link, __construct) {
@@ -125,16 +160,19 @@ ZEND_METHOD(Rapira_OpenTelemetry_Trace_Link, __construct) {
     Z_PARAM_LONG(dropped_attributes)
     ZEND_PARSE_PARAMETERS_END();
 
-    zend_class_entry *ce = rapira_ce_otel_link;
     zend_object *obj = Z_OBJ_P(ZEND_THIS);
-    zend_update_property_str(ce, obj, ZEND_STRL("traceId"), trace_id);
-    zend_update_property_str(ce, obj, ZEND_STRL("spanId"), span_id);
-    zend_update_property_long(ce, obj, ZEND_STRL("traceFlags"), trace_flags);
-    zend_update_property_bool(ce, obj, ZEND_STRL("isRemote"), is_remote);
-    rapira_prop_str_or_empty(ce, obj, ZEND_STRL("traceState"), trace_state);
-    rapira_prop_array_or_empty(ce, obj, ZEND_STRL("attributes"), attributes);
-    zend_update_property_long(ce, obj, ZEND_STRL("droppedAttributesCount"),
-                              dropped_attributes);
+    if (!rapira_readonly_str(obj, otel_link_props.trace_id, trace_id) ||
+        !rapira_readonly_str(obj, otel_link_props.span_id, span_id) ||
+        !rapira_readonly_long(obj, otel_link_props.trace_flags, trace_flags) ||
+        !rapira_readonly_bool(obj, otel_link_props.is_remote, is_remote) ||
+        !rapira_readonly_str_or_empty(obj, otel_link_props.trace_state,
+                                      trace_state) ||
+        !rapira_readonly_array_or_empty(obj, otel_link_props.attributes,
+                                        attributes) ||
+        !rapira_readonly_long(obj, otel_link_props.dropped_attributes,
+                              dropped_attributes)) {
+        RETURN_THROWS();
+    }
 }
 
 ZEND_METHOD(Rapira_OpenTelemetry_Trace_Span, __construct) {
@@ -177,40 +215,48 @@ ZEND_METHOD(Rapira_OpenTelemetry_Trace_Span, __construct) {
     Z_PARAM_LONG(dropped_links)
     ZEND_PARSE_PARAMETERS_END();
 
-    zend_class_entry *ce = rapira_ce_otel_span;
     zend_object *obj = Z_OBJ_P(ZEND_THIS);
-    zend_update_property_str(ce, obj, ZEND_STRL("traceId"), trace_id);
-    zend_update_property_str(ce, obj, ZEND_STRL("spanId"), span_id);
-    rapira_prop_str_or_null(ce, obj, ZEND_STRL("parentSpanId"), parent_span_id);
-    zend_update_property_str(ce, obj, ZEND_STRL("name"), name);
-    zend_update_property(ce, obj, ZEND_STRL("kind"), kind);
-    zend_update_property_long(ce, obj, ZEND_STRL("startTime"), start_time);
-    zend_update_property_long(ce, obj, ZEND_STRL("endTime"), end_time);
-    zend_update_property(ce, obj, ZEND_STRL("scope"), scope);
+    if (!rapira_readonly_str(obj, otel_span_props.trace_id, trace_id) ||
+        !rapira_readonly_str(obj, otel_span_props.span_id, span_id) ||
+        !rapira_readonly_str_or_null(obj, otel_span_props.parent_span_id,
+                                     parent_span_id) ||
+        !rapira_readonly_str(obj, otel_span_props.name, name) ||
+        !rapira_readonly_zval(obj, otel_span_props.kind, kind) ||
+        !rapira_readonly_long(obj, otel_span_props.start_time, start_time) ||
+        !rapira_readonly_long(obj, otel_span_props.end_time, end_time) ||
+        !rapira_readonly_zval(obj, otel_span_props.scope, scope)) {
+        RETURN_THROWS();
+    }
 
-    zval default_status;
-    if (!status) {
+    zval *status_slot = rapira_readonly_slot(obj, otel_span_props.status);
+    if (UNEXPECTED(status_slot == NULL)) {
+        RETURN_THROWS();
+    }
+    if (status != NULL) {
+        ZVAL_COPY(status_slot, status);
+    } else {
+        zval default_status;
         object_init_ex(&default_status, rapira_ce_otel_status);
-        rapira_init_status(Z_OBJ_P(&default_status), NULL, NULL);
-        status = &default_status;
-    }
-    zend_update_property(ce, obj, ZEND_STRL("status"), status);
-    if (status == &default_status) {
-        zval_ptr_dtor(&default_status);
+        rapira_init_status(Z_OBJ(default_status), NULL, NULL);
+        ZVAL_COPY_VALUE(status_slot, &default_status);
     }
 
-    rapira_prop_array_or_empty(ce, obj, ZEND_STRL("attributes"), attributes);
-    rapira_prop_array_or_empty(ce, obj, ZEND_STRL("events"), events);
-    rapira_prop_array_or_empty(ce, obj, ZEND_STRL("links"), links);
-    zend_update_property_bool(ce, obj, ZEND_STRL("parentIsRemote"),
-                              parent_is_remote);
-    rapira_prop_str_or_empty(ce, obj, ZEND_STRL("traceState"), trace_state);
-    zend_update_property_long(ce, obj, ZEND_STRL("droppedAttributesCount"),
-                              dropped_attributes);
-    zend_update_property_long(ce, obj, ZEND_STRL("droppedEventsCount"),
-                              dropped_events);
-    zend_update_property_long(ce, obj, ZEND_STRL("droppedLinksCount"),
-                              dropped_links);
+    if (!rapira_readonly_array_or_empty(obj, otel_span_props.attributes,
+                                        attributes) ||
+        !rapira_readonly_array_or_empty(obj, otel_span_props.events, events) ||
+        !rapira_readonly_array_or_empty(obj, otel_span_props.links, links) ||
+        !rapira_readonly_bool(obj, otel_span_props.parent_is_remote,
+                              parent_is_remote) ||
+        !rapira_readonly_str_or_empty(obj, otel_span_props.trace_state,
+                                      trace_state) ||
+        !rapira_readonly_long(obj, otel_span_props.dropped_attributes,
+                              dropped_attributes) ||
+        !rapira_readonly_long(obj, otel_span_props.dropped_events,
+                              dropped_events) ||
+        !rapira_readonly_long(obj, otel_span_props.dropped_links,
+                              dropped_links)) {
+        RETURN_THROWS();
+    }
 }
 
 ZEND_FUNCTION(Rapira_OpenTelemetry_export_span) {
@@ -224,12 +270,85 @@ ZEND_FUNCTION(Rapira_OpenTelemetry_export_span) {
 
 void rapira_register_otel_classes(void) {
     rapira_ce_otel_scope = register_class_Rapira_OpenTelemetry_Scope();
+    otel_scope_props.name =
+        rapira_prop_info(rapira_ce_otel_scope, ZEND_STRL("name"));
+    otel_scope_props.version =
+        rapira_prop_info(rapira_ce_otel_scope, ZEND_STRL("version"));
+    otel_scope_props.schema_url =
+        rapira_prop_info(rapira_ce_otel_scope, ZEND_STRL("schemaUrl"));
+    otel_scope_props.attributes =
+        rapira_prop_info(rapira_ce_otel_scope, ZEND_STRL("attributes"));
+
     rapira_ce_otel_span_kind =
         register_class_Rapira_OpenTelemetry_Trace_SpanKind();
     rapira_ce_otel_status_code =
         register_class_Rapira_OpenTelemetry_Trace_StatusCode();
+
     rapira_ce_otel_status = register_class_Rapira_OpenTelemetry_Trace_Status();
+    otel_status_props.code =
+        rapira_prop_info(rapira_ce_otel_status, ZEND_STRL("code"));
+    otel_status_props.description =
+        rapira_prop_info(rapira_ce_otel_status, ZEND_STRL("description"));
+
     rapira_ce_otel_event = register_class_Rapira_OpenTelemetry_Trace_Event();
+    otel_event_props.name =
+        rapira_prop_info(rapira_ce_otel_event, ZEND_STRL("name"));
+    otel_event_props.time =
+        rapira_prop_info(rapira_ce_otel_event, ZEND_STRL("time"));
+    otel_event_props.attributes =
+        rapira_prop_info(rapira_ce_otel_event, ZEND_STRL("attributes"));
+    otel_event_props.dropped_attributes = rapira_prop_info(
+        rapira_ce_otel_event, ZEND_STRL("droppedAttributesCount"));
+
     rapira_ce_otel_link = register_class_Rapira_OpenTelemetry_Trace_Link();
+    otel_link_props.trace_id =
+        rapira_prop_info(rapira_ce_otel_link, ZEND_STRL("traceId"));
+    otel_link_props.span_id =
+        rapira_prop_info(rapira_ce_otel_link, ZEND_STRL("spanId"));
+    otel_link_props.trace_flags =
+        rapira_prop_info(rapira_ce_otel_link, ZEND_STRL("traceFlags"));
+    otel_link_props.is_remote =
+        rapira_prop_info(rapira_ce_otel_link, ZEND_STRL("isRemote"));
+    otel_link_props.trace_state =
+        rapira_prop_info(rapira_ce_otel_link, ZEND_STRL("traceState"));
+    otel_link_props.attributes =
+        rapira_prop_info(rapira_ce_otel_link, ZEND_STRL("attributes"));
+    otel_link_props.dropped_attributes = rapira_prop_info(
+        rapira_ce_otel_link, ZEND_STRL("droppedAttributesCount"));
+
     rapira_ce_otel_span = register_class_Rapira_OpenTelemetry_Trace_Span();
+    otel_span_props.trace_id =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("traceId"));
+    otel_span_props.span_id =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("spanId"));
+    otel_span_props.parent_span_id =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("parentSpanId"));
+    otel_span_props.name =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("name"));
+    otel_span_props.kind =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("kind"));
+    otel_span_props.start_time =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("startTime"));
+    otel_span_props.end_time =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("endTime"));
+    otel_span_props.scope =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("scope"));
+    otel_span_props.status =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("status"));
+    otel_span_props.attributes =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("attributes"));
+    otel_span_props.events =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("events"));
+    otel_span_props.links =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("links"));
+    otel_span_props.parent_is_remote =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("parentIsRemote"));
+    otel_span_props.trace_state =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("traceState"));
+    otel_span_props.dropped_attributes = rapira_prop_info(
+        rapira_ce_otel_span, ZEND_STRL("droppedAttributesCount"));
+    otel_span_props.dropped_events =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("droppedEventsCount"));
+    otel_span_props.dropped_links =
+        rapira_prop_info(rapira_ce_otel_span, ZEND_STRL("droppedLinksCount"));
 }

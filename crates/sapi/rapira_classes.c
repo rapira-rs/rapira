@@ -1,4 +1,10 @@
-#include "rapira_sapi.h"
+#include "rapira_sapi_internal.h"
+
+#include <Zend/zend_fibers.h>
+#ifdef HAVE_PHP_SESSION
+#include <ext/session/php_session.h>
+#endif
+#include <ext/standard/head.h>
 
 #include "rapira_arginfo.h"
 #include "rapira_exception_arginfo.h"
@@ -22,6 +28,23 @@ zend_class_entry *rapira_ce_inet_address;
 zend_class_entry *rapira_ce_unix_address;
 zend_class_entry *rapira_ce_tls;
 
+static struct {
+    const zend_property_info *ip;
+    const zend_property_info *port;
+} rapira_inet_props;
+
+static const zend_property_info *rapira_unix_prop_path;
+
+static struct {
+    const zend_property_info *version;
+    const zend_property_info *cipher;
+    const zend_property_info *negotiated_protocol;
+    const zend_property_info *requested_server_name;
+    const zend_property_info *cert_serial;
+    const zend_property_info *cert_organization;
+    const zend_property_info *cert_fingerprint;
+} rapira_tls_props;
+
 // This file keeps its own copies, because std_object_handlers is shared engine
 // state. A plugin's Dispatcher class gets the std handlers without clone, and
 // its DispatcherInfo class gets the rapira_dispatcher_info_obj layout.
@@ -36,6 +59,13 @@ static void rapira_unit_free(zend_object *std) {
     zval_ptr_dtor(&unit->memos[0]);
     zval_ptr_dtor(&unit->memos[1]);
     zend_object_std_dtor(std);
+}
+
+static HashTable *rapira_unit_get_gc(zend_object *std, zval **table, int *n) {
+    rapira_unit_obj *unit = rapira_unit_from(std);
+    *table = unit->memos;
+    *n = 2;
+    return NULL;
 }
 
 const rapira_plugin_hooks *rapira_plugins;
@@ -62,9 +92,10 @@ ZEND_METHOD(Rapira_InetAddress, __construct) {
     ZEND_PARSE_PARAMETERS_END();
 
     zend_object *obj = Z_OBJ_P(ZEND_THIS);
-    zend_update_property_str(rapira_ce_inet_address, obj, ZEND_STRL("ip"), ip);
-    zend_update_property_long(rapira_ce_inet_address, obj, ZEND_STRL("port"),
-                              port);
+    if (!rapira_readonly_str(obj, rapira_inet_props.ip, ip) ||
+        !rapira_readonly_long(obj, rapira_inet_props.port, port)) {
+        RETURN_THROWS();
+    }
 }
 
 ZEND_METHOD(Rapira_UnixAddress, __construct) {
@@ -73,8 +104,10 @@ ZEND_METHOD(Rapira_UnixAddress, __construct) {
     Z_PARAM_STR_OR_NULL(path)
     ZEND_PARSE_PARAMETERS_END();
 
-    rapira_prop_str_or_null(rapira_ce_unix_address, Z_OBJ_P(ZEND_THIS),
-                            ZEND_STRL("path"), path);
+    if (!rapira_readonly_str_or_null(Z_OBJ_P(ZEND_THIS), rapira_unix_prop_path,
+                                     path)) {
+        RETURN_THROWS();
+    }
 }
 
 ZEND_METHOD(Rapira_Tls, __construct) {
@@ -90,24 +123,29 @@ ZEND_METHOD(Rapira_Tls, __construct) {
     Z_PARAM_STR_OR_NULL(fingerprint)
     ZEND_PARSE_PARAMETERS_END();
 
-    zend_class_entry *ce = rapira_ce_tls;
     zend_object *obj = Z_OBJ_P(ZEND_THIS);
-    zend_update_property_str(ce, obj, ZEND_STRL("version"), version);
-    zend_update_property_str(ce, obj, ZEND_STRL("cipher"), cipher);
-    rapira_prop_str_or_null(ce, obj, ZEND_STRL("negotiatedProtocol"),
-                            negotiated);
-    rapira_prop_str_or_null(ce, obj, ZEND_STRL("requestedServerName"),
-                            server_name);
-    rapira_prop_str_or_null(ce, obj, ZEND_STRL("certSerial"), serial);
-    rapira_prop_str_or_null(ce, obj, ZEND_STRL("certOrganization"), org);
-    rapira_prop_str_or_null(ce, obj, ZEND_STRL("certFingerprint"), fingerprint);
+    if (!rapira_readonly_str(obj, rapira_tls_props.version, version) ||
+        !rapira_readonly_str(obj, rapira_tls_props.cipher, cipher) ||
+        !rapira_readonly_str_or_null(obj, rapira_tls_props.negotiated_protocol,
+                                     negotiated) ||
+        !rapira_readonly_str_or_null(
+            obj, rapira_tls_props.requested_server_name, server_name) ||
+        !rapira_readonly_str_or_null(obj, rapira_tls_props.cert_serial,
+                                     serial) ||
+        !rapira_readonly_str_or_null(obj, rapira_tls_props.cert_organization,
+                                     org) ||
+        !rapira_readonly_str_or_null(obj, rapira_tls_props.cert_fingerprint,
+                                     fingerprint)) {
+        RETURN_THROWS();
+    }
 }
 
 bool rapira_address_arg(zval *zv, uint32_t num) {
-    if (Z_TYPE_P(zv) == IS_OBJECT &&
-        (instanceof_function(Z_OBJCE_P(zv), rapira_ce_inet_address) ||
-         instanceof_function(Z_OBJCE_P(zv), rapira_ce_unix_address))) {
-        return true;
+    if (Z_TYPE_P(zv) == IS_OBJECT) {
+        zend_class_entry *ce = Z_OBJCE_P(zv);
+        if (ce == rapira_ce_inet_address || ce == rapira_ce_unix_address) {
+            return true;
+        }
     }
     zend_argument_type_error(
         num,
@@ -116,7 +154,7 @@ bool rapira_address_arg(zval *zv, uint32_t num) {
     return false;
 }
 
-void rapira_register_classes(void) {
+static void rapira_register_classes(void) {
     rapira_ce_throwable =
         register_class_Rapira_Exception_RapiraThrowable(zend_ce_throwable);
 
@@ -146,18 +184,42 @@ void rapira_register_classes(void) {
     rapira_ce_work = register_class_Rapira_Work();
     rapira_ce_dispatcher_info = register_class_Rapira_DispatcherInfo();
     rapira_ce_dispatcher = register_class_Rapira_Dispatcher();
-    rapira_ce_future = register_class_Rapira_Future();
+    zend_class_entry *ce_future = register_class_Rapira_Future();
     rapira_ce_internal_future =
-        register_class_Rapira_Internal_Future(rapira_ce_future);
+        register_class_Rapira_Internal_Future(ce_future);
     rapira_register_future_classes();
 
     rapira_ce_inet_address = register_class_Rapira_InetAddress();
-    rapira_ce_unix_address = register_class_Rapira_UnixAddress();
-    rapira_ce_tls = register_class_Rapira_Tls();
-    rapira_register_otel_classes();
+    rapira_inet_props.ip =
+        rapira_prop_info(rapira_ce_inet_address, ZEND_STRL("ip"));
+    rapira_inet_props.port =
+        rapira_prop_info(rapira_ce_inet_address, ZEND_STRL("port"));
 
-    // with clone_obj NULL, the engine throws on clone
-    // (Zend/zend_vm_def.h:6050-6056)
+    rapira_ce_unix_address = register_class_Rapira_UnixAddress();
+    rapira_unix_prop_path =
+        rapira_prop_info(rapira_ce_unix_address, ZEND_STRL("path"));
+
+    rapira_ce_tls = register_class_Rapira_Tls();
+    rapira_tls_props.version =
+        rapira_prop_info(rapira_ce_tls, ZEND_STRL("version"));
+    rapira_tls_props.cipher =
+        rapira_prop_info(rapira_ce_tls, ZEND_STRL("cipher"));
+    rapira_tls_props.negotiated_protocol =
+        rapira_prop_info(rapira_ce_tls, ZEND_STRL("negotiatedProtocol"));
+    rapira_tls_props.requested_server_name =
+        rapira_prop_info(rapira_ce_tls, ZEND_STRL("requestedServerName"));
+    rapira_tls_props.cert_serial =
+        rapira_prop_info(rapira_ce_tls, ZEND_STRL("certSerial"));
+    rapira_tls_props.cert_organization =
+        rapira_prop_info(rapira_ce_tls, ZEND_STRL("certOrganization"));
+    rapira_tls_props.cert_fingerprint =
+        rapira_prop_info(rapira_ce_tls, ZEND_STRL("certFingerprint"));
+
+    rapira_register_otel_classes();
+    rapira_dispatcher_minit();
+
+    // With clone_obj NULL, the engine throws on clone
+    // (Zend/zend_vm_def.h:6050-6056).
     rapira_dispatcher_handlers = std_object_handlers;
     rapira_dispatcher_handlers.clone_obj = NULL;
 
@@ -169,6 +231,7 @@ void rapira_register_classes(void) {
     rapira_unit_handlers.clone_obj = NULL;
     rapira_unit_handlers.offset = offsetof(rapira_unit_obj, std);
     rapira_unit_handlers.free_obj = rapira_unit_free;
+    rapira_unit_handlers.get_gc = rapira_unit_get_gc;
 }
 
 // Reflection does not skip the constructor of a final class with
@@ -185,8 +248,8 @@ void rapira_unit_wire(zend_class_entry *ce) {
     ce->default_object_handlers = &rapira_unit_handlers;
 }
 
-// the plugin classes extend the base classes, so the base classes register
-// first
+// The plugin classes extend the base classes, so the base classes register
+// first.
 PHP_MINIT_FUNCTION(rapira) {
 #if PHP_VERSION_ID >= 80500
     rapira_vfs_minit();
@@ -241,8 +304,8 @@ static void rapira_reclaim_leaked_fibers(void) {
 PHP_RSHUTDOWN_FUNCTION(rapira) {
     rapira_timer_set_rshutdown(true);
 #ifdef HAVE_PHP_SESSION
-    // the session RSHUTDOWN runs after this one (zend_collect_module_handlers),
-    // so write the session before the response leaves
+    // The session RSHUTDOWN runs after this one (zend_collect_module_handlers),
+    // so write the session before the response leaves.
     if (PS(session_status) == php_session_active) {
         zend_try { php_session_flush(true); }
         zend_end_try();

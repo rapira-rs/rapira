@@ -102,6 +102,36 @@ function checkTypesAndNoop(): string
     } catch (\Error) {
     }
 
+    $doubleChecks = [
+        ['Scope', '$name', static fn () => $scopeMin->__construct('again')],
+        ['Status', '$code', static fn () => $statusDefault->__construct(StatusCode::Ok, 'x')],
+        ['Event', '$name', static fn () => $eventNamed->__construct('again', 1)],
+        ['Link', '$traceId', static fn () => $linkNamed->__construct('00000000000000000000000000000001', '0000000000000001')],
+        ['Span', '$traceId', static fn () => $spanNamed->__construct(
+            '00000000000000000000000000000001',
+            '0000000000000001',
+            null,
+            'again',
+            SpanKind::Internal,
+            1,
+            2,
+            $scopeMin,
+        )],
+    ];
+    foreach ($doubleChecks as [$label, $prop, $fn]) {
+        try {
+            $fn();
+            return "double-construct $label allowed";
+        } catch (\Error $e) {
+            if ($e->getPrevious() !== null) {
+                return "double-construct $label chained previous: " . $e->getMessage();
+            }
+            if (!str_contains($e->getMessage(), $prop)) {
+                return "double-construct $label wrong prop: " . $e->getMessage();
+            }
+        }
+    }
+
     try {
         serialize($spanNamed);
         return 'Span allowed serialize';

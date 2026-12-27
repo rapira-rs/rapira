@@ -4,10 +4,8 @@
 // clang-format off
 #include <Zend/zend_exceptions.h>
 #include <Zend/zend_enum.h>
-#include <Zend/zend_fibers.h>
 #include <Zend/zend_interfaces.h>
 #include <main/php.h>
-#include <ext/standard/basic_functions.h>
 #include <main/php_main.h>
 #include <main/php_variables.h>
 // clang-format on
@@ -16,28 +14,21 @@
 #error "Rapira requires ZTS PHP (--enable-zts)"
 #endif
 
-#ifdef HAVE_PHP_SESSION
-#include <ext/session/php_session.h>
-#endif
-#include <Zend/zend_observer.h>
-#include <ext/json/php_json.h>
 #include <ext/spl/spl_exceptions.h>
-#include <ext/standard/head.h>
-#include <main/php_ini.h>
 
 // rapira_php_build::compile defines it
 #ifndef RAPIRA_VERSION
 #define RAPIRA_VERSION "0.0.0-dev"
 #endif
 
-// array_init_size and zend_array_is_list need C wrappers for
-// Rust.
+// array_init_size and zend_array_is_list need C wrappers for Rust.
 void rapira_array_init(zval *zv, uint32_t size);
 bool rapira_array_is_list(HashTable *ht);
 // ZVAL_OBJ_COPY is a macro; the shim looks up the case called name in the enum
-// class ce and writes it into dst with a new reference
+// class ce and writes it into dst with a new reference.
 void rapira_zval_enum_case(zval *dst, zend_class_entry *ce, const char *name);
-// ZVAL_STRINGL is a macro; the shim writes a new non-interned string into zv
+// ZVAL_STRINGL_FAST is a macro; the shim writes a string into zv using
+// interned empty and 1-byte strings when possible.
 void rapira_zval_stringl(zval *zv, const char *s, size_t len);
 // ZVAL_NEW_STR and ZVAL_EMPTY_STRING are macros; the shim writes a new string
 // of len bytes into zv and returns its buffer for the caller to fill. For len 0
@@ -105,12 +96,6 @@ bool rapira_timer_enter_rust(void);
 // Leaves the Rust FFI scope. The outermost call resumes any deferred timer
 // or invokes zend_timeout() when the timer expired during the Rust call.
 void rapira_timer_leave_rust(bool prev);
-// Resets deferred timer state after a bailout or request teardown.
-void rapira_timer_clear_deferred(void);
-// Marks that PHP_RSHUTDOWN_FUNCTION(rapira) is active after
-// php_request_shutdown called zend_unset_timeout(), so rapira_timer_pause()
-// treats the disarmed timer as unarmed instead of expired.
-void rapira_timer_set_rshutdown(bool active);
 // Defers restoring saved until rapira_timer_leave_rust*(). Must run inside a
 // deferred timer scope.
 void rapira_timer_finish_saved(const rapira_timer *saved);
@@ -124,9 +109,6 @@ void rapira_mark_timed_out(void);
 bool rapira_timed_out(void);
 // Returns true when this worker pool uses execution_clock = "cpu".
 bool rapira_is_cpu_clock(void);
-// Moves the execution timer of this thread to the CPU clock of the thread, if
-// the pool of the thread uses the cpu clock. RINIT calls it.
-void rapira_timer_use_cpu_clock(void);
 
 // The worker maps rapira_config::Mode to these values.
 enum {
@@ -145,7 +127,6 @@ typedef struct {
 bool rapira_has_execution_timers(void);
 void rapira_set_startup_ini_entry(const char *name, size_t name_len,
                                   const char *value, size_t value_len);
-void rapira_lock_timeouts(void);
 // Each PHP thread calls start before its first request and end after its last
 // request. The plugin and the name must live until the thread ends. The name
 // has name_len bytes. cpu_clock is true when the pool of the thread sets
@@ -153,9 +134,6 @@ void rapira_lock_timeouts(void);
 void rapira_thread_start(int mode, const rapira_plugin *plugin,
                          const char *name, size_t name_len, bool cpu_clock);
 void rapira_thread_end(void);
-void rapira_set_dispatcher(int mode, const rapira_plugin *plugin,
-                           const char *name, size_t name_len);
-int rapira_current_mode(void);
 // A plugin register function calls it after it assigns the classes of the
 // record. It gives the shared handlers to the Dispatcher and DispatcherInfo
 // classes.
@@ -174,7 +152,7 @@ typedef struct {
 extern const rapira_plugin_hooks *rapira_plugins;
 extern size_t rapira_plugin_count;
 
-// Return values of rapira_rs_handle_request (worker.rs);
+// Return values of rapira_rs_handle_request (worker/ffi.rs);
 // rapira_dispatcher.c reads them.
 enum {
     RAPIRA_HANDLE_STOP = 0,
@@ -183,33 +161,9 @@ enum {
 };
 
 // Return values of the request shims in module.c.
-enum { RAPIRA_OK = 0, RAPIRA_BAILOUT = 1, RAPIRA_THROW = 3 };
+enum { RAPIRA_OK = 0, RAPIRA_BAILOUT = 1, RAPIRA_THROW = 2 };
 
-// RSHUTDOWN releases the memoized plugin Dispatcher (rapira_dispatcher.c)
-void rapira_dispatcher_release(void);
-// rapira_request_shutdown calls it after each request shutdown. It clears the
-// memo without a dtor when a bailout in RSHUTDOWN skipped the release.
-void rapira_dispatcher_forget(void);
-
-// CLI execution mode (module.c)
-void rapira_set_cli_mode(bool enabled);
-// Returns whether startup locked execution timeouts off globally (module.c).
-bool rapira_are_timeouts_disabled(void);
-// Disarms the execution timer and sets max_execution_time=0 for the active
-// request on a secondary PHP thread (module.c).
-void rapira_disable_execution_timeout(void);
-void rapira_clear_had_fatal(void);
-bool rapira_take_had_fatal(void);
-bool rapira_cli_execute_script(const char *script_path);
-
-// rust glue
-// the seal of the current CGI reply (worker.rs)
-extern void rapira_rs_finish_response(bool flush_failed);
-// Seals the current CGI reply inside a nobail deferred timer scope (module.c).
-void rapira_finish_response_nobail(bool flush_failed);
 bool rapira_flush_failed(void);
-// Drops the putenv() writes of the PHP request (env.rs).
-extern void rapira_rs_env_clear(void);
 // The SAPI getenv callback (rapira_env.c). PHP reads it for ${NAME} in INI
 // text.
 #if PHP_VERSION_ID >= 80700
@@ -234,7 +188,7 @@ static zend_always_inline rapira_held *rapira_held_of(zend_object *obj) {
 }
 
 // free_obj of a unit class passes the held word of the object, and Rust
-// reclaims the unit (work.rs)
+// reclaims the unit (work.rs).
 extern void rapira_rs_held_drop(rapira_held *held);
 
 // Shared C prefix for every dispatcher unit class (HTTP Exchange, gRPC
@@ -260,13 +214,6 @@ typedef struct {
     zend_object std;
 } rapira_dispatcher_info_obj;
 
-// Outcome state of a host-created Rapira\Internal\Future object.
-enum {
-    RAPIRA_FUTURE_PENDING = 0,
-    RAPIRA_FUTURE_RESOLVED = 1,
-    RAPIRA_FUTURE_REJECTED = 2,
-};
-
 // Return codes of rapira_rs_future_await (future.rs).
 enum {
     RAPIRA_FUTURE_AWAIT_RESOLVED = 0,
@@ -281,19 +228,6 @@ typedef struct {
     void *words[2];
 } rapira_future_handle;
 
-typedef struct {
-    rapira_future_handle handle;
-    zval memo;
-    uint8_t state;
-    zend_object std;
-} rapira_future_obj;
-
-static zend_always_inline rapira_future_obj *
-rapira_future_from(zend_object *obj) {
-    return (rapira_future_obj *)((char *)obj -
-                                 offsetof(rapira_future_obj, std));
-}
-
 // Initializes rv as a pending Rapira\Internal\Future and returns its handle
 // slot for Rust to write the Arc fat pointer into.
 rapira_future_handle *rapira_future_init_pending(zval *rv);
@@ -301,29 +235,15 @@ rapira_future_handle *rapira_future_init_pending(zval *rv);
 // memo zval for the caller to populate.
 zval *rapira_future_init_resolved(zval *rv);
 
-extern bool rapira_rs_future_is_complete(const rapira_future_handle *handle);
-extern int rapira_rs_future_await(rapira_future_handle *handle,
-                                  int64_t timeout_us, zval *memo,
-                                  zend_class_entry **ex_ce);
-extern void rapira_rs_future_drop(rapira_future_handle *handle);
-
-// Class entries of the base stubs; rapira_register_classes assigns them in
-// MINIT, before the plugin classes register and before any object of these
-// classes can exist. Rust binds the entries it reads as static muts
-// (allowed_bindings.rs); the others are C-only.
+// Class entries of the base stubs shared with plugins and Rust bindgen.
+// MINIT assigns them before plugin classes register.
 extern zend_class_entry *rapira_ce_throwable;
 extern zend_class_entry *rapira_ce_work;
 extern zend_class_entry *rapira_ce_dispatcher;
 extern zend_class_entry *rapira_ce_dispatcher_info;
-extern zend_class_entry *rapira_ce_future;
-extern zend_class_entry *rapira_ce_internal_future;
-extern zend_class_entry *rapira_ce_log_level;
-extern zend_class_entry *rapira_ce_mode;
 extern zend_class_entry *rapira_ce_closed_exception;
 extern zend_class_entry *rapira_ce_timeout_exception;
 extern zend_class_entry *rapira_ce_work_discarded_exception;
-extern zend_class_entry *rapira_ce_no_dispatcher_error;
-extern zend_class_entry *rapira_ce_not_in_worker_mode_error;
 extern zend_class_entry *rapira_ce_already_finalized_error;
 extern zend_class_entry *rapira_ce_no_client_error;
 extern zend_class_entry *rapira_ce_tls;
@@ -341,16 +261,11 @@ extern zend_class_entry *rapira_ce_otel_span;
 // prefix size.
 zend_object *rapira_object_create(zend_class_entry *ce);
 
-// called from PHP_MINIT_FUNCTION
-void rapira_register_classes(void);
-void rapira_register_future_classes(void);
-void rapira_register_otel_classes(void);
-extern void rapira_rs_otel_export_span(zend_object *span);
 // Checks the Rapira\InetAddress|Rapira\UnixAddress union that arginfo cannot
 // enforce, because PHP checks the arg types of internal functions only in debug
 // builds. Returns false with a TypeError pending.
 bool rapira_address_arg(zval *zv, uint32_t num);
-// writes the string property name, or null when value is NULL
+// Writes the string property name, or null when value is NULL.
 static zend_always_inline void
 rapira_prop_str_or_null(zend_class_entry *ce, zend_object *obj,
                         const char *name, size_t name_len, zend_string *value) {
@@ -360,7 +275,7 @@ rapira_prop_str_or_null(zend_class_entry *ce, zend_object *obj,
         zend_update_property_null(ce, obj, name, name_len);
     }
 }
-// writes the zval property name, or null when value is NULL
+// Writes the zval property name, or null when value is NULL.
 static zend_always_inline void
 rapira_prop_obj_or_null(zend_class_entry *ce, zend_object *obj,
                         const char *name, size_t name_len, zval *value) {
@@ -372,8 +287,6 @@ rapira_prop_obj_or_null(zend_class_entry *ce, zend_object *obj,
 }
 // Binds create_object and the shared rapira_unit_obj handlers for a unit class.
 void rapira_unit_wire(zend_class_entry *ce);
-// Call after php_module_startup and before the first worker starts.
-void rapira_install_request_hooks(void);
 
 #if PHP_VERSION_ID >= 80500
 // In-memory VFS hooks (rapira_vfs*.c). They do nothing unless rapira_bundle
