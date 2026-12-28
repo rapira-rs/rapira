@@ -24,6 +24,10 @@ static _Atomic(const zend_object_iterator_funcs *) rapira_glob_it_ready = NULL;
 static const zend_object_iterator_funcs *orig_glob_it_funcs = NULL;
 static zend_object_iterator_funcs rapira_glob_it_funcs;
 
+static dev_t rapira_vfs_root_dev = 0;
+static ino_t rapira_vfs_root_ino = 0;
+static bool rapira_vfs_root_valid = false;
+
 const php_stream_wrapper *rapira_orig_glob_wrapper = NULL;
 
 typedef struct {
@@ -792,6 +796,12 @@ rapira_glob_get_iterator(zend_class_entry *ce, zval *object, int by_ref) {
 }
 
 void rapira_vfs_install_glob_hooks(void) {
+    struct stat root_sb;
+    if (stat("/", &root_sb) == 0) {
+        rapira_vfs_root_dev = root_sb.st_dev;
+        rapira_vfs_root_ino = root_sb.st_ino;
+        rapira_vfs_root_valid = true;
+    }
     zend_function *fn =
         zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("glob"));
     if (fn != NULL && fn->type == ZEND_INTERNAL_FUNCTION) {
