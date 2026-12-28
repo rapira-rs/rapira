@@ -106,11 +106,11 @@ protoc --include_imports --descriptor_set_out=api.binpb -I proto proto/billing/v
 
 `descriptor_set` is a path or a URL. A value that starts with `http://` or `https://` is a URL, as for a Buf image input: https://buf.build/docs/reference/inputs/#image-formats. The server downloads the set with a GET request at boot. A reload does not download it again.
 
-- The download follows up to 10 redirects. It refuses a redirect from an `https://` URL to any non-`https` URL. A response status of 400 or above fails the boot.
+- The download follows up to 10 redirects. It refuses a redirect from an `https://` URL to any non-`https` URL. Any non-2xx response status fails the boot.
 - HTTPS trusts the certificate store of the system. On Linux, `SSL_CERT_FILE` and `SSL_CERT_DIR` replace that store. On macOS, the store is the keychain, and the two variables have no effect.
 - The userinfo of the URL (`https://user:password@host/api.binpb`) goes out as HTTP Basic credentials. The log shows the URL without its userinfo and its query.
 - The download uses the proxy that `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY` names. `NO_PROXY` lists the hosts that need no proxy.
-- The connection, the response head and the body have a time limit of 30 s each. The set has a size limit of 64 MiB.
+- The connection, redirects, and the response head share one time limit of 30 s. The response body has a separate time limit of 30 s. The set has a size limit of 64 MiB.
 - The response body is the binary set. A compressed or JSON image does not decode.
 
 By default, the pool serves the services of the files that no other file of the set imports, in descriptor order. A file that another file imports is a dependency, for example `google/longrunning/operations.proto`, so its services are not served. The plugin answers `grpc.health.v1.Health` and the reflection services itself. `services` sets the list of fully qualified names, for example `["billing.v1.InvoiceService"]`. Use it when several Rapira instances share one set, or to serve a service of an imported file. The server exits with code 1 at boot for any of these errors:
