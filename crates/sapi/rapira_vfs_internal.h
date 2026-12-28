@@ -87,6 +87,9 @@ typedef struct {
 
 extern uid_t rapira_vfs_uid;
 extern gid_t rapira_vfs_gid;
+extern dev_t rapira_vfs_root_dev;
+extern ino_t rapira_vfs_root_ino;
+extern bool rapira_vfs_root_valid;
 
 extern TSRM_TLS char rapira_vfs_cwd[MAXPATHLEN];
 extern TSRM_TLS size_t rapira_vfs_cwd_len;

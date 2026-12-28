@@ -41,15 +41,20 @@ static int rapira_glob_errfunc(const char *epath, int eerrno) {
     return rapira_glob_visits < 0 ? 1 : 0;
 }
 
-static bool rapira_glob_is_root_path(const char *path) {
+static bool rapira_glob_is_root_dir(const char *path, DIR *host_dir) {
     if (strcmp(path, "/") == 0) {
         return true;
     }
     if (path[0] != '/' && rapira_vfs_cwd_len != 0) {
         return false;
     }
-    char resolved[MAXPATHLEN];
-    return VCWD_REALPATH(path, resolved) != NULL && strcmp(resolved, "/") == 0;
+    if (!rapira_vfs_root_valid) {
+        return false;
+    }
+    int fd = dirfd(host_dir);
+    struct stat sb;
+    return fd >= 0 && fstat(fd, &sb) == 0 && sb.st_dev == rapira_vfs_root_dev &&
+           sb.st_ino == rapira_vfs_root_ino;
 }
 
 static void *rapira_glob_opendir(const char *path) {
@@ -97,7 +102,7 @@ static void *rapira_glob_opendir(const char *path) {
         dir->dir.count = 0;
         dir->dir.pos = 0;
         dir->host = host_dir;
-        dir->root = rapira_glob_is_root_path(host);
+        dir->root = rapira_glob_is_root_dir(host, host_dir);
         if (dir->root) {
             memset(&dir->entry, 0, offsetof(struct dirent, d_name));
         }
@@ -370,17 +375,43 @@ done:
     return total;
 }
 
+static bool rapira_glob_is_plain_dot_next(char next, bool brace) {
+    if (next == '\0' || next == '/' || next == '.' || next == '*' ||
+        next == '?' || next == '[' || next == ']' || next == '\\') {
+        return false;
+    }
+    return !(brace && (next == '{' || next == ',' || next == '}'));
+}
+
 static bool rapira_glob_has_plain_tail(const char *s, size_t len, bool brace) {
     for (size_t i = 0; i < len; i++) {
         char c = s[i];
         if (c == '\\') {
             return false;
         }
+        if (c == '[') {
+            // Skip [...] only when ']' closes it in the same path segment.
+            // An unclosed '[' lets php_glob split on ',' or '}' inside it.
+            size_t j = i + 1;
+            while (j < len && s[j] != ']' && s[j] != '/') {
+                if (s[j] == '\\') {
+                    return false;
+                }
+                j++;
+            }
+            if (j < len && s[j] == ']') {
+                i = j;
+                continue;
+            }
+        }
         if (c == '.' && i > 0) {
             char prev = s[i - 1];
-            if (prev == '/' || prev == '[' ||
+            if (prev == '/' ||
                 (brace && (prev == '{' || prev == ',' || prev == '}'))) {
-                return false;
+                if (i + 1 >= len ||
+                    !rapira_glob_is_plain_dot_next(s[i + 1], brace)) {
+                    return false;
+                }
             }
         }
     }
@@ -394,7 +425,14 @@ static bool rapira_glob_is_plain_host(const char *pattern, size_t len,
     }
     bool brace = (flags & PHP_GLOB_BRACE) != 0;
     if (pattern[0] != '/') {
-        if (rapira_vfs_cwd_len != 0 || pattern[0] == '.' ||
+        if (rapira_vfs_cwd_len != 0) {
+            return false;
+        }
+        while (len >= 2 && pattern[0] == '.' && pattern[1] == '/') {
+            pattern += 2;
+            len -= 2;
+        }
+        if (len == 0 || pattern[0] == '/' || pattern[0] == '.' ||
             (brace && pattern[0] == '{') ||
             !rapira_glob_has_plain_tail(pattern, len, brace)) {
             return false;

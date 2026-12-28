@@ -9,9 +9,13 @@ extern int rapira_rs_vfs_lookup(const char *path, size_t len, const char *cwd,
                                 const char *open_basedir, size_t obd_len,
                                 rapira_vfs_lookup_t *out);
 
-// Process uid and gid cached once in rapira_vfs_minit().
+// Process uid, gid, and root directory identity cached once in
+// rapira_vfs_minit().
 uid_t rapira_vfs_uid = 0;
 gid_t rapira_vfs_gid = 0;
+dev_t rapira_vfs_root_dev = 0;
+ino_t rapira_vfs_root_ino = 0;
+bool rapira_vfs_root_valid = false;
 
 // Only a virtual directory needs a saved length. PHP owns the host cwd.
 TSRM_TLS char rapira_vfs_cwd[MAXPATHLEN];
@@ -685,6 +689,12 @@ void rapira_vfs_minit(void) {
     }
     rapira_vfs_uid = getuid();
     rapira_vfs_gid = getgid();
+    struct stat root_sb;
+    if (stat("/", &root_sb) == 0) {
+        rapira_vfs_root_dev = root_sb.st_dev;
+        rapira_vfs_root_ino = root_sb.st_ino;
+        rapira_vfs_root_valid = true;
+    }
     // Mix the bundle identity into zend_system_id so persistent
     // opcache.file_cache entries never cross bundle versions.
     const char *bundle_id = NULL;
