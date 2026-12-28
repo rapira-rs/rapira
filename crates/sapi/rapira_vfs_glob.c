@@ -370,10 +370,41 @@ done:
     return total;
 }
 
+static bool rapira_glob_has_plain_tail(const char *s, size_t len, bool brace) {
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (c == '\\') {
+            return false;
+        }
+        if (c == '.' && i > 0) {
+            char prev = s[i - 1];
+            if (prev == '/' || prev == '[' ||
+                (brace && (prev == '{' || prev == ',' || prev == '}'))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool rapira_glob_is_plain_host(const char *pattern, size_t len,
                                       unsigned flags) {
-    if (len == 0 || pattern[0] != '/') {
+    if (len == 0) {
         return false;
+    }
+    bool brace = (flags & PHP_GLOB_BRACE) != 0;
+    if (pattern[0] != '/') {
+        if (rapira_vfs_cwd_len != 0 || pattern[0] == '.' ||
+            (brace && pattern[0] == '{') ||
+            !rapira_glob_has_plain_tail(pattern, len, brace)) {
+            return false;
+        }
+        char cwd[MAXPATHLEN];
+        if (VCWD_GETCWD(cwd, sizeof(cwd)) == NULL) {
+            return false;
+        }
+        size_t cwd_len = strlen(cwd);
+        return cwd_len > 1 && rapira_vfs_plain_host(cwd, cwd_len);
     }
     if (len == 1) {
         return true;
@@ -398,18 +429,8 @@ static bool rapira_glob_is_plain_host(const char *pattern, size_t len,
     if (slash == NULL) {
         return true;
     }
-    bool brace = (flags & PHP_GLOB_BRACE) != 0;
-    size_t rest_len = len - (size_t)(slash - pattern);
-    for (size_t i = 0; i < rest_len; i++) {
-        char c = slash[i];
-        if (c == '\\' || (brace && c == '{')) {
-            return false;
-        }
-        if (c == '/' && i + 1 < rest_len && slash[i + 1] == '.') {
-            return false;
-        }
-    }
-    return true;
+    return rapira_glob_has_plain_tail(slash, len - (size_t)(slash - pattern),
+                                      brace);
 }
 
 static int rapira_glob_paths(const char *pattern, size_t pattern_len,

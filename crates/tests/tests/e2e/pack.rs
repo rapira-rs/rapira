@@ -1529,7 +1529,7 @@ try {
         $globWithoutErr = glob($globErrPattern);
         $globWithErr = glob($globErrPattern, GLOB_ERR);
         chmod($unreadable, 0755);
-        $globVisitBomb = glob('/app/' . str_repeat('{,}', 17), GLOB_BRACE);
+        $globVisitBomb = glob('/app/' . str_repeat('{,}', 14) . 'no-such-*', GLOB_BRACE);
         $globBraceBomb = glob('/app/' . str_repeat('{,}', 35), GLOB_BRACE);
         $globBracketBraceBomb = glob('/app/{a,[' . str_repeat('{,}', 35) . ']}', GLOB_BRACE);
         $globBracketUnclosedBomb = glob('/app/{a,[{b,' . str_repeat('{,}', 35) . ',x]}}', GLOB_BRACE);
@@ -1546,6 +1546,24 @@ try {
         chdir('/app');
         $globPlainHostPhp = glob($realHostTmp . '/plain-glob/*.php');
         $globPlainHostDirs = glob($realHostTmp . '/plain-glob/*', GLOB_ONLYDIR);
+        $globPlainHostBrace = glob($realHostTmp . '/plain-glob/*.{php,txt}', GLOB_BRACE);
+        $globPlainHostBraceDir = glob($realHostTmp . '/plain-glob/{sub,no-such}', GLOB_BRACE | GLOB_ONLYDIR);
+        chdir($realHostTmp . '/plain-glob');
+        $globRelHostPhp = glob('*.php');
+        $globRelHostBrace = glob('*.{php,txt}', GLOB_BRACE);
+        $globRelHostDirs = glob('*', GLOB_ONLYDIR);
+        $globRelBraceAbsApp = glob('{/app/public/inc.php,no-such}', GLOB_BRACE);
+        $globRelBraceEmptySlashApp = glob('{,x}/app/public/inc.php', GLOB_BRACE);
+        chdir('/usr');
+        $globRelBraceDotdotApp = glob('bin{/,}../../app/public/inc.php', GLOB_BRACE);
+        $globRelBraceLeadingDotApp = glob('{,.}./app/public/inc.php', GLOB_BRACE);
+        chdir('/');
+        $globRootRelApp = glob('app/public/inc.php');
+        chdir('/app');
+        $globAbsBraceCloseDotApp = glob('/usr/{,a}../app/public/inc.php', GLOB_BRACE);
+        $globAbsBraceOpenDotApp = glob('/usr/{.,a}./app/public/inc.php', GLOB_BRACE);
+        $globAbsBraceSlashCloseDotApp = glob('/usr/bin{/,}../../app/public/inc.php', GLOB_BRACE);
+        $globAbsDotBracketApp = glob('/usr/.[.]/app/public/inc.php');
 
         // 4. open_basedir warnings report the caller path for failed realpath and loop exits,
         // and cached host files stay blocked.
@@ -1622,6 +1640,20 @@ try {
             'glob_root_relative' => $globRootRelative,
             'glob_plain_host_php' => $globPlainHostPhp,
             'glob_plain_host_dirs' => $globPlainHostDirs,
+            'glob_plain_host_brace' => $globPlainHostBrace,
+            'glob_plain_host_brace_dir' => $globPlainHostBraceDir,
+            'glob_rel_host_php' => $globRelHostPhp,
+            'glob_rel_host_brace' => $globRelHostBrace,
+            'glob_rel_host_dirs' => $globRelHostDirs,
+            'glob_rel_brace_abs_app' => $globRelBraceAbsApp,
+            'glob_rel_brace_empty_slash_app' => $globRelBraceEmptySlashApp,
+            'glob_rel_brace_dotdot_app' => $globRelBraceDotdotApp,
+            'glob_rel_brace_leading_dot_app' => $globRelBraceLeadingDotApp,
+            'glob_root_rel_app' => $globRootRelApp,
+            'glob_abs_brace_close_dot_app' => $globAbsBraceCloseDotApp,
+            'glob_abs_brace_open_dot_app' => $globAbsBraceOpenDotApp,
+            'glob_abs_brace_slash_close_dot_app' => $globAbsBraceSlashCloseDotApp,
+            'glob_abs_dot_bracket_app' => $globAbsDotBracketApp,
             'obd_fopen' => $obdFopen,
             'obd_warn' => $warnMsg,
             'obd_missing_glob' => $obdMissingGlob,
@@ -1899,6 +1931,71 @@ try {
     assert_eq!(
         v["glob_plain_host_dirs"],
         serde_json::json!([format!("{}/plain-glob/sub", host_tmp.display())]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_plain_host_brace"],
+        serde_json::json!([
+            format!("{}/plain-glob/a.php", host_tmp.display()),
+            format!("{}/plain-glob/b.txt", host_tmp.display()),
+        ]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_plain_host_brace_dir"],
+        serde_json::json!([format!("{}/plain-glob/sub", host_tmp.display())]),
+        "{v}"
+    );
+    assert_eq!(v["glob_rel_host_php"], serde_json::json!(["a.php"]), "{v}");
+    assert_eq!(
+        v["glob_rel_host_brace"],
+        serde_json::json!(["a.php", "b.txt"]),
+        "{v}"
+    );
+    assert_eq!(v["glob_rel_host_dirs"], serde_json::json!(["sub"]), "{v}");
+    assert_eq!(
+        v["glob_rel_brace_abs_app"],
+        serde_json::json!(["/app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_rel_brace_empty_slash_app"],
+        serde_json::json!(["/app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_rel_brace_dotdot_app"],
+        serde_json::json!(["bin/../../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_rel_brace_leading_dot_app"],
+        serde_json::json!(["../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_root_rel_app"],
+        serde_json::json!(["app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_abs_brace_close_dot_app"],
+        serde_json::json!(["/usr/../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_abs_brace_open_dot_app"],
+        serde_json::json!(["/usr/../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_abs_brace_slash_close_dot_app"],
+        serde_json::json!(["/usr/bin/../../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_abs_dot_bracket_app"],
+        serde_json::json!(["/usr/../app/public/inc.php"]),
         "{v}"
     );
 
