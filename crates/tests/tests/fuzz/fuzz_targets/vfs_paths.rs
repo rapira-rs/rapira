@@ -423,8 +423,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             }
             other => panic!("re-lookup of canonical {canonical:?} failed: {other:?}"),
         }
-        if matches!(node, VfsNode::Dir { .. }) {
-            let entries = vfs.dir_entries(canonical);
+        if let VfsNode::Dir { entries, .. } = node {
             assert!(
                 entries.windows(2).all(|w| w[0].name() < w[1].name()),
                 "dir entries must be strictly sorted for {canonical:?}"
