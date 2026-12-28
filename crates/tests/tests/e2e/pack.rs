@@ -2044,11 +2044,7 @@ try {
         serde_json::json!(["/app/public/inc.php"]),
         "{v}"
     );
-    assert_eq!(
-        v["glob_many_open_brackets"],
-        serde_json::json!([]),
-        "{v}"
-    );
+    assert_eq!(v["glob_many_open_brackets"], serde_json::json!([]), "{v}");
     assert_eq!(
         v["glob_rel_dot_slash_dotdot_app"],
         serde_json::json!(["./../app/public/inc.php"]),
