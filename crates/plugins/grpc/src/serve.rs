@@ -1,6 +1,5 @@
 //! The accept loop, one connectrpc connection per socket, and the drain at the stop.
 
-use std::cell::RefCell;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,22 +14,22 @@ use connectrpc::http_body::{Body, Frame, SizeHint};
 use connectrpc::server::serve_connection;
 use connectrpc::service::DEFAULT_MAX_MESSAGE_SIZE;
 use connectrpc::{
-    Chain, CompressionRegistry, ConnectRpcBody, ConnectRpcService, ConnectionConfig,
+    Chain, CompressionRegistry, ConnectError, ConnectRpcBody, ConnectRpcService, ConnectionConfig,
     ConnectionInfo, GzipProvider, Limits, Router, http,
 };
 use connectrpc_health::Status;
 use rapira_net::{Connections, Serve};
-use rapira_otel::Otel;
+use rapira_otel::{Endpoint, Otel, SamplerHint};
 use rapira_sapi::Addr;
 use rapira_sapi::work::Intake;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Notify, watch};
-use tokio_util::io::InspectWriter;
+use tokio::sync::watch;
 use tower::Service as _;
 
 use crate::Server;
-use crate::dispatch::{PhpDispatcher, Routes, TIMED_REPLY};
-use crate::otel::ServerEndpoint;
+use crate::dispatch::{
+    CallSlot, FrameAction, PhpDispatcher, ResponseAction, Routes, is_terminal_frame,
+};
 
 /// Counts one call in flight until it drops, also when the client leaves first.
 struct InFlight(Arc<AtomicUsize>);
@@ -48,11 +47,47 @@ impl Drop for InFlight {
     }
 }
 
+fn deadline_exceeded_response(
+    req_content_type: Option<&http::HeaderValue>,
+) -> http::Response<ConnectRpcBody> {
+    let mut headers = http::HeaderMap::new();
+    if let Some(content_type) = req_content_type {
+        headers.insert(http::header::CONTENT_TYPE, content_type.clone());
+    }
+    ConnectError::deadline_exceeded("request deadline exceeded").into_http_response(&headers)
+}
+
+enum StreamSlot {
+    Timed {
+        slot: CallSlot,
+        req_content_type: Option<http::HeaderValue>,
+    },
+    SpanOnly(CallSlot),
+}
+
+impl StreamSlot {
+    fn into_call_slot(self) -> CallSlot {
+        match self {
+            Self::Timed { slot, .. } | Self::SpanOnly(slot) => slot,
+        }
+    }
+}
+
 /// Keep the call in the drain count until the transport drops the response body.
 struct ResponseBody {
     inner: ConnectRpcBody,
-    timed_stream: Option<http::HeaderValue>,
+    slot: Option<StreamSlot>,
     _call: InFlight,
+}
+
+impl Drop for ResponseBody {
+    fn drop(&mut self) {
+        // Runs before `self.inner` drops `Body`, so client disconnects are distinguishable
+        // from `DeadlineStream` dropping `Body` during `poll_frame`.
+        if let Some(slot) = self.slot.take() {
+            slot.into_call_slot().on_body_drop();
+        }
+    }
 }
 
 impl Body for ResponseBody {
@@ -64,24 +99,41 @@ impl Body for ResponseBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         let body = self.get_mut();
-        if body.timed_stream.is_none() {
-            return Pin::new(&mut body.inner).poll_frame(cx);
-        }
-        // Check only a poll that consumed a new message or end; a later poll can return the payload of an envelope whose header is already sent.
-        TIMED_REPLY.sync_scope(RefCell::new(None), || {
-            let frame = Pin::new(&mut body.inner).poll_frame(cx);
-            if let Some(reply) = TIMED_REPLY.with(RefCell::take)
-                && let Err(err) = reply.finish()
-            {
-                let mut headers = http::HeaderMap::new();
-                if let Some(content_type) = body.timed_stream.take() {
-                    headers.insert(http::header::CONTENT_TYPE, content_type);
+        let polled = Pin::new(&mut body.inner).poll_frame(cx);
+        let Poll::Ready(opt) = polled else {
+            return Poll::Pending;
+        };
+        let Some(stream_slot) = &body.slot else {
+            return Poll::Ready(opt);
+        };
+        let end_stream = opt.is_none() || body.inner.is_end_stream();
+        let frame_ref = opt.as_ref().and_then(|res| res.as_ref().ok());
+        let slot = match stream_slot {
+            StreamSlot::Timed { slot, .. } => slot,
+            StreamSlot::SpanOnly(slot) => {
+                if !end_stream && !frame_ref.is_none_or(is_terminal_frame) {
+                    return Poll::Ready(opt);
                 }
-                body.inner = err.into_http_response(&headers).into_body();
-                return Pin::new(&mut body.inner).poll_frame(cx);
+                slot
             }
-            frame
-        })
+        };
+        match slot.on_frame(frame_ref, end_stream) {
+            FrameAction::Pass => Poll::Ready(opt),
+            FrameAction::Done => {
+                body.slot = None;
+                Poll::Ready(opt)
+            }
+            FrameAction::ReplaceDeadlineExceeded => {
+                let content_type = match body.slot.take() {
+                    Some(StreamSlot::Timed {
+                        req_content_type, ..
+                    }) => req_content_type,
+                    _ => None,
+                };
+                body.inner = deadline_exceeded_response(content_type.as_ref()).into_body();
+                Pin::new(&mut body.inner).poll_frame(cx)
+            }
+        }
     }
 
     fn is_end_stream(&self) -> bool {
@@ -93,6 +145,12 @@ impl Body for ResponseBody {
     }
 }
 
+fn has_timeout(has_default_timeout: bool, headers: &http::HeaderMap) -> bool {
+    has_default_timeout
+        || headers.contains_key("grpc-timeout")
+        || headers.contains_key("connect-timeout-ms")
+}
+
 /// Everything the accept loop hands to a connection, and the drain that follows it.
 struct Serving {
     service: ConnectRpcService<Chain<Router, PhpDispatcher>>,
@@ -100,6 +158,8 @@ struct Serving {
     health: watch::Sender<Status>,
     connections: Connections,
     inflight: Arc<AtomicUsize>,
+    has_tracer: bool,
+    has_default_timeout: bool,
 }
 
 impl Serving {
@@ -109,33 +169,46 @@ impl Serving {
     {
         let mut stop = self.health.subscribe();
         let draining = stop.clone();
-        // Trigger hyper's graceful_shutdown only for HTTP/2 (whose first server write starts with the 0 byte of the initial SETTINGS frame length: https://www.rfc-editor.org/rfc/rfc9113#section-3.4).
-        // HTTP/1.1 keep-alive connections stay open to serve one final request with `Connection: close`.
-        let h2 = Arc::new(Notify::new());
-        let mut first = Some(Arc::clone(&h2));
-        let io = InspectWriter::new(io, move |bytes| {
-            if let Some(h2) = first.take()
-                && bytes.first() == Some(&0)
-            {
-                h2.notify_one();
-            }
-        });
         let inflight = Arc::clone(&self.inflight);
+        let has_tracer = self.has_tracer;
+        let has_default_timeout = self.has_default_timeout;
         let mut service = self.service.clone();
-        let service = tower::service_fn(move |req: http::Request<_>| {
+        let service = tower::service_fn(move |mut req: http::Request<_>| {
             let http1 = req.version() < http::Version::HTTP_2;
             let draining = draining.clone();
             let counted = InFlight::start(&inflight);
+            let timed = has_timeout(has_default_timeout, req.headers());
+            let (slot, req_content_type) = if has_tracer || timed {
+                let slot = CallSlot::new();
+                let content_type = timed
+                    .then(|| req.headers().get(http::header::CONTENT_TYPE).cloned())
+                    .flatten();
+                req.extensions_mut().insert(slot.clone());
+                (Some(slot), content_type)
+            } else {
+                (None, None)
+            };
             let call = service.call(req);
-            // Each RPC call has its own reply and deadline.
-            TIMED_REPLY.scope(RefCell::new(None), async move {
+            async move {
                 let mut response = call.await?;
-                let mut timed_stream = None;
-                if let Some(reply) = TIMED_REPLY.with(RefCell::take) {
-                    if let Err(err) = reply.finish() {
-                        response = err.into_http_response(response.headers());
-                    } else if matches!(response.body(), ConnectRpcBody::Streaming(_)) {
-                        timed_stream = response.headers().get(http::header::CONTENT_TYPE).cloned();
+                let mut stream_slot = None;
+                if let Some(slot) = slot {
+                    match slot.on_response() {
+                        ResponseAction::Done => {}
+                        ResponseAction::ReplaceDeadlineExceeded => {
+                            response = deadline_exceeded_response(req_content_type.as_ref());
+                        }
+                        ResponseAction::Stream { has_deadline: true } => {
+                            stream_slot = Some(StreamSlot::Timed {
+                                slot,
+                                req_content_type,
+                            });
+                        }
+                        ResponseAction::Stream {
+                            has_deadline: false,
+                        } => {
+                            stream_slot = Some(StreamSlot::SpanOnly(slot));
+                        }
                     }
                 }
                 status_in_trailers(response.headers_mut());
@@ -147,14 +220,13 @@ impl Serving {
                 }
                 Ok::<_, Infallible>(response.map(|inner| ResponseBody {
                     inner,
-                    timed_stream,
+                    slot: stream_slot,
                     _call: counted,
                 }))
-            })
+            }
         });
         let connection = serve_connection(io, info, service, self.connection.clone(), async move {
             let _ = stop.changed().await;
-            h2.notified().await;
         });
         self.connections.spawn(async move {
             let closed = connection.await;
@@ -168,7 +240,6 @@ impl Serving {
         drop(self.health);
         tracing::info!(target: "grpc", "draining open connections");
         let drained = self.connections.drain(grace).await;
-        // An HTTP/1.1 connection that stays idle until the deadline holds no call, so only a call in flight fails the drain.
         let cut = self.inflight.load(Relaxed);
         let drain_err = (!drained && cut > 0).then(|| {
             anyhow!("grpc drain timed out after {grace:?}; {cut} call(s) in flight were cut")
@@ -193,6 +264,9 @@ impl Serve for Serving {
             Ok(stream) => {
                 let mut info = ConnectionInfo::new().with_peer_addr(peer);
                 info.extensions_mut().insert(Addr::Inet(peer));
+                if self.has_tracer {
+                    info.extensions_mut().insert(Endpoint::from_addr(peer));
+                }
                 self.spawn(stream, info);
             }
             Err(e) => {
@@ -229,14 +303,21 @@ pub(crate) async fn serve(
     drain_grace: Duration,
 ) -> Result<()> {
     let inflight = Arc::new(AtomicUsize::new(0));
+    let has_tracer = otel.is_some();
+    let has_default_timeout = server.deadlines.default_timeout().is_some();
     let dispatcher = PhpDispatcher(Arc::new(Routes {
         schema: server.schema,
         intake,
         tracer: otel.as_deref().map(Otel::tracer),
-        server_addr: match server.listener.addr() {
-            rapira_net::ListenAddr::Tcp(sa) => Some(ServerEndpoint::from_addr(*sa)),
-            rapira_net::ListenAddr::Unix(_) => None,
-        },
+        sampler_hint: otel
+            .as_deref()
+            .map_or(SamplerHint::NeverRecord, Otel::sampler_hint),
+        server_addr: has_tracer
+            .then(|| match server.listener.addr() {
+                rapira_net::ListenAddr::Tcp(sa) => Some(Endpoint::from_addr(*sa)),
+                rapira_net::ListenAddr::Unix(_) => None,
+            })
+            .flatten(),
     }));
     // The plugin routes come first, so a configured service cannot hide health or reflection.
     let mut service = ConnectRpcService::new(Chain(server.router, dispatcher))
@@ -258,6 +339,8 @@ pub(crate) async fn serve(
         health: server.health,
         connections: Connections::default(),
         inflight,
+        has_tracer,
+        has_default_timeout,
     };
     let run = server.listener.run(stop, &serving).await;
     serving.drain(run, drain_grace).await
@@ -276,8 +359,11 @@ mod tests {
 
     fn test_serving(router: Router) -> (Serving, watch::Receiver<Status>, Arc<AtomicUsize>) {
         let (_queue, intake) = PoolQueue::new();
+        let pool = DescriptorPool::decode(&[]).expect("empty descriptor pool");
+        let json_plan = crate::json_budget::JsonPlan::new(&pool);
         let schema = Arc::new(Schema {
-            pool: Arc::new(DescriptorPool::decode(&[]).expect("empty descriptor pool")),
+            pool: Arc::new(pool),
+            json_plan,
             methods: HashMap::new(),
             services: Vec::new(),
         });
@@ -286,6 +372,7 @@ mod tests {
             schema,
             intake,
             tracer: None,
+            sampler_hint: SamplerHint::NeverRecord,
             server_addr: None,
         }));
         let service = ConnectRpcService::new(Chain(router, dispatcher));
@@ -296,6 +383,8 @@ mod tests {
             health: health_tx,
             connections: Connections::default(),
             inflight: Arc::clone(&inflight),
+            has_tracer: false,
+            has_default_timeout: true,
         };
         (serving, health_rx, inflight)
     }
@@ -467,41 +556,38 @@ mod tests {
         use connectrpc::handler::{FnHandler, FnStreamingHandler};
         use connectrpc::{RequestContext, Response};
 
-        use crate::dispatch::TimedReply;
-
         let make_router = || {
             Router::new()
                 .route(
                     "test.Svc",
                     "Unary",
-                    FnHandler::new(|_ctx: RequestContext, _req: DescriptorProto| async {
-                        TimedReply::stage(
-                            Some(Instant::now() - Duration::from_millis(1)),
-                            None,
-                            None,
-                        );
+                    FnHandler::new(|ctx: RequestContext, _req: DescriptorProto| async move {
+                        let slot = ctx.extensions().get::<CallSlot>().expect("CallSlot");
+                        slot.attach(Some(Instant::now() - Duration::from_millis(1)), None);
+                        slot.stage_final(None);
                         Ok(Response::new(DescriptorProto::default()))
                     }),
                 )
                 .route_server_stream(
                     "test.Svc",
                     "Stream",
-                    FnStreamingHandler::new(|_ctx: RequestContext, _req: DescriptorProto| async {
-                        TimedReply::stage(
-                            Some(Instant::now() + Duration::from_secs(60)),
-                            None,
-                            None,
-                        );
-                        let parts = futures_util::stream::once(async {
-                            TimedReply::stage(
-                                Some(Instant::now() - Duration::from_millis(1)),
-                                None,
-                                None,
-                            );
-                            Ok(DescriptorProto::default())
-                        });
-                        Ok(Response::stream(parts))
-                    }),
+                    FnStreamingHandler::new(
+                        |ctx: RequestContext, _req: DescriptorProto| async move {
+                            let slot = ctx
+                                .extensions()
+                                .get::<CallSlot>()
+                                .cloned()
+                                .expect("CallSlot");
+                            slot.attach(Some(Instant::now() + Duration::from_secs(60)), None);
+                            slot.stage_stream_head();
+                            let parts = futures_util::stream::once(async move {
+                                slot.attach(Some(Instant::now() - Duration::from_millis(1)), None);
+                                slot.mark_stream_part();
+                                Ok(DescriptorProto::default())
+                            });
+                            Ok(Response::stream(parts))
+                        },
+                    ),
                 )
         };
 
@@ -598,7 +684,8 @@ mod tests {
 
         // gRPC delivers status in HTTP/2 trailing HEADERS (Frame::trailers).
         let (mut serving, _health, inflight) = test_serving(make_router());
-        let req = http::Request::builder()
+        let slot = CallSlot::new();
+        let mut req = http::Request::builder()
             .method(http::Method::POST)
             .uri("/test.Svc/Stream")
             .header(http::header::CONTENT_TYPE, "application/grpc+proto")
@@ -606,18 +693,18 @@ mod tests {
                 Bytes::from_static(&[0, 0, 0, 0, 0]).into(),
             ))
             .unwrap();
-        let response = TIMED_REPLY
-            .scope(RefCell::new(None), serving.service.call(req))
-            .await
-            .unwrap();
-        let content_type = response
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .cloned()
-            .expect("gRPC content-type");
+        req.extensions_mut().insert(slot.clone());
+        let response = serving.service.call(req).await.unwrap();
+        assert!(matches!(
+            slot.on_response(),
+            ResponseAction::Stream { has_deadline: true }
+        ));
         let mut body = ResponseBody {
             inner: response.into_body(),
-            timed_stream: Some(content_type),
+            slot: Some(StreamSlot::Timed {
+                slot,
+                req_content_type: Some(http::HeaderValue::from_static("application/grpc+proto")),
+            }),
             _call: InFlight::start(&inflight),
         };
         let frame = futures_util::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
@@ -631,5 +718,461 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn wire_timeout_records_deadline_exceeded_even_before_wall_clock_advances() {
+        use std::sync::Mutex;
+
+        use buffa_descriptor::generated::descriptor::{
+            DescriptorProto, FileDescriptorProto, FileDescriptorSet, MethodDescriptorProto,
+            ServiceDescriptorProto,
+        };
+        use connectrpc::{DeadlinePolicy, MethodKind};
+        use rapira_otel::opentelemetry::trace::{Status as SpanStatus, TracerProvider as _};
+        use rapira_otel::opentelemetry::{InstrumentationScope, Value};
+        use rapira_otel::opentelemetry_sdk::error::OTelSdkResult;
+        use rapira_otel::opentelemetry_sdk::trace::{
+            Sampler, SdkTracerProvider, SpanData, SpanExporter,
+        };
+        use rapira_otel::opentelemetry_semantic_conventions::trace::{
+            ERROR_TYPE, RPC_RESPONSE_STATUS_CODE,
+        };
+
+        use crate::schema::Method;
+
+        #[derive(Clone, Debug)]
+        struct RecordingExporter(Arc<Mutex<Vec<SpanData>>>);
+
+        impl SpanExporter for RecordingExporter {
+            async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+                self.0.lock().unwrap().extend(batch);
+                Ok(())
+            }
+        }
+
+        let pool = DescriptorPool::new(FileDescriptorSet {
+            file: vec![FileDescriptorProto {
+                name: Some("echo.proto".into()),
+                package: Some("test.v1".into()),
+                message_type: vec![DescriptorProto {
+                    name: Some("Empty".into()),
+                    ..Default::default()
+                }],
+                service: vec![ServiceDescriptorProto {
+                    name: Some("Svc".into()),
+                    method: vec![
+                        MethodDescriptorProto {
+                            name: Some("Unary".into()),
+                            input_type: Some(".test.v1.Empty".into()),
+                            output_type: Some(".test.v1.Empty".into()),
+                            ..Default::default()
+                        },
+                        MethodDescriptorProto {
+                            name: Some("Watch".into()),
+                            input_type: Some(".test.v1.Empty".into()),
+                            output_type: Some(".test.v1.Empty".into()),
+                            server_streaming: Some(true),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let empty = pool.message_index("test.v1.Empty").unwrap();
+        let json_plan = crate::json_budget::JsonPlan::new(&pool);
+        let mut methods = HashMap::new();
+        methods.insert(
+            Arc::from("test.v1.Svc/Unary"),
+            Method {
+                input: empty,
+                output: empty,
+                idempotent: false,
+                kind: MethodKind::Unary,
+            },
+        );
+        methods.insert(
+            Arc::from("test.v1.Svc/Watch"),
+            Method {
+                input: empty,
+                output: empty,
+                idempotent: false,
+                kind: MethodKind::ServerStreaming,
+            },
+        );
+        let schema = Arc::new(Schema {
+            pool: Arc::new(pool),
+            json_plan,
+            methods,
+            services: Vec::new(),
+        });
+
+        let exported = Arc::new(Mutex::new(Vec::new()));
+        let provider = SdkTracerProvider::builder()
+            .with_sampler(Sampler::AlwaysOn)
+            .with_simple_exporter(RecordingExporter(Arc::clone(&exported)))
+            .build();
+        let tracer =
+            provider.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
+
+        let (_queue, intake) = PoolQueue::new();
+        let dispatcher = PhpDispatcher(Arc::new(Routes {
+            schema,
+            intake,
+            tracer: Some(tracer),
+            sampler_hint: SamplerHint::AlwaysRecord,
+            server_addr: None,
+        }));
+        let mut service = ConnectRpcService::new(Chain(Router::new(), dispatcher))
+            .with_deadline_policy(
+                DeadlinePolicy::new()
+                    .with_default_timeout(Duration::from_secs(5))
+                    .with_enforce_on_streams(true),
+            );
+
+        // Both unary and stream-head wire timeouts fire under Tokio's paused clock while
+        // wall-clock `std::time::Instant` has not reached the 5 s deadline.
+        for path in ["/test.v1.Svc/Unary", "/test.v1.Svc/Watch"] {
+            let slot = CallSlot::new();
+            let mut req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(path)
+                .header(http::header::CONTENT_TYPE, "application/grpc+proto")
+                .body(ConnectRpcBody::Full(
+                    Bytes::from_static(&[0, 0, 0, 0, 0]).into(),
+                ))
+                .unwrap();
+            req.extensions_mut().insert(Addr::Unix(None));
+            req.extensions_mut().insert(slot.clone());
+            let resp = service.call(req).await.unwrap();
+            assert_eq!(resp.headers()["grpc-status"], "4", "{path}");
+            assert!(matches!(slot.on_response(), ResponseAction::Done), "{path}");
+        }
+
+        let _ = provider.shutdown();
+        let spans = exported.lock().unwrap();
+        assert_eq!(spans.len(), 2, "expected unary and stream-head spans");
+        for sp in spans.iter() {
+            let attr = |key: &str| {
+                sp.attributes
+                    .iter()
+                    .find(|kv| kv.key.as_str() == key)
+                    .and_then(|kv| match &kv.value {
+                        Value::String(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+            };
+            assert_eq!(
+                attr(RPC_RESPONSE_STATUS_CODE),
+                Some("DEADLINE_EXCEEDED"),
+                "span {}",
+                sp.name
+            );
+            assert_eq!(
+                attr(ERROR_TYPE),
+                Some("DEADLINE_EXCEEDED"),
+                "span {}",
+                sp.name
+            );
+            assert!(
+                matches!(&sp.status, SpanStatus::Error { description } if description.as_ref() == "request deadline exceeded"),
+                "span {} status {:?}",
+                sp.name,
+                sp.status
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn streaming_span_finishes_on_terminal_frame_drop_across_protocols() {
+        use std::sync::Mutex;
+
+        use buffa_descriptor::generated::descriptor::DescriptorProto;
+        use connectrpc::handler::FnStreamingHandler;
+        use connectrpc::{DeadlinePolicy, ErrorCode, RequestContext, Response};
+        use rapira_otel::opentelemetry::trace::{Status as SpanStatus, TracerProvider as _};
+        use rapira_otel::opentelemetry::{InstrumentationScope, Value};
+        use rapira_otel::opentelemetry_sdk::error::OTelSdkResult;
+        use rapira_otel::opentelemetry_sdk::trace::{
+            Sampler, SdkTracerProvider, SpanData, SpanExporter,
+        };
+        use rapira_otel::opentelemetry_semantic_conventions::trace::{
+            ERROR_TYPE, RPC_RESPONSE_STATUS_CODE,
+        };
+
+        use crate::otel::GrpcSpan;
+
+        #[derive(Clone, Debug)]
+        struct RecordingExporter(Arc<Mutex<Vec<SpanData>>>);
+
+        impl SpanExporter for RecordingExporter {
+            async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+                self.0.lock().unwrap().extend(batch);
+                Ok(())
+            }
+        }
+
+        struct Case {
+            name: &'static str,
+            content_type: &'static str,
+            req_body: &'static [u8],
+            with_deadline: bool,
+            send_message: bool,
+            end_with_fail: bool,
+            /// Number of `poll_frame` calls before dropping `ResponseBody` (without polling `None`).
+            polls_before_drop: usize,
+            want_exported_before_drop: usize,
+            want_status_code: &'static str,
+            want_error_type: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "Connect proto empty stream finishes ok when dropped after terminal data frame",
+                content_type: "application/connect+proto",
+                req_body: &[0, 0, 0, 0, 0],
+                with_deadline: false,
+                send_message: false,
+                end_with_fail: false,
+                polls_before_drop: 1,
+                want_exported_before_drop: 1,
+                want_status_code: "ok",
+                want_error_type: None,
+            },
+            Case {
+                name: "Connect json batched stream finishes ok when dropped after terminal data frame",
+                content_type: "application/connect+json",
+                req_body: &[0, 0, 0, 0, 2, b'{', b'}'],
+                with_deadline: true,
+                send_message: true,
+                end_with_fail: false,
+                polls_before_drop: 2,
+                want_exported_before_drop: 1,
+                want_status_code: "ok",
+                want_error_type: None,
+            },
+            Case {
+                name: "Connect proto stream fail records staged error when dropped after terminal data frame",
+                content_type: "application/connect+proto",
+                req_body: &[0, 0, 0, 0, 0],
+                with_deadline: false,
+                send_message: false,
+                end_with_fail: true,
+                polls_before_drop: 1,
+                want_exported_before_drop: 1,
+                want_status_code: "not_found",
+                want_error_type: None,
+            },
+            Case {
+                name: "gRPC-Web empty stream finishes OK when dropped after terminal trailer data frame",
+                content_type: "application/grpc-web+proto",
+                req_body: &[0, 0, 0, 0, 0],
+                with_deadline: true,
+                send_message: false,
+                end_with_fail: false,
+                polls_before_drop: 1,
+                want_exported_before_drop: 1,
+                want_status_code: "OK",
+                want_error_type: None,
+            },
+            Case {
+                name: "gRPC-Web batched stream fail records NOT_FOUND when dropped after terminal trailer data frame",
+                content_type: "application/grpc-web+proto",
+                req_body: &[0, 0, 0, 0, 0],
+                with_deadline: false,
+                send_message: true,
+                end_with_fail: true,
+                polls_before_drop: 2,
+                want_exported_before_drop: 1,
+                want_status_code: "NOT_FOUND",
+                want_error_type: None,
+            },
+            Case {
+                name: "Connect proto batched stream dropped after message frame before terminal frame records canceled",
+                content_type: "application/connect+proto",
+                req_body: &[0, 0, 0, 0, 0],
+                with_deadline: false,
+                send_message: true,
+                end_with_fail: false,
+                polls_before_drop: 1,
+                want_exported_before_drop: 0,
+                want_status_code: "canceled",
+                want_error_type: None,
+            },
+            Case {
+                name: "gRPC-Web batched stream dropped after message frame before terminal frame records CANCELLED",
+                content_type: "application/grpc-web+proto",
+                req_body: &[0, 0, 0, 0, 0],
+                with_deadline: false,
+                send_message: true,
+                end_with_fail: false,
+                polls_before_drop: 1,
+                want_exported_before_drop: 0,
+                want_status_code: "CANCELLED",
+                want_error_type: None,
+            },
+        ];
+
+        struct TestStream {
+            slot: CallSlot,
+            has_deadline: bool,
+            send_message: bool,
+            end_with_fail: bool,
+        }
+
+        let path: Arc<str> = Arc::from("test.v1.Svc/Watch");
+        for case in cases {
+            let exported = Arc::new(Mutex::new(Vec::new()));
+            let provider = SdkTracerProvider::builder()
+                .with_sampler(Sampler::AlwaysOn)
+                .with_simple_exporter(RecordingExporter(Arc::clone(&exported)))
+                .build();
+            let tracer =
+                provider.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
+
+            let router = Router::new().route_server_stream(
+                "test.v1.Svc",
+                "Watch",
+                FnStreamingHandler::new({
+                    let tracer = tracer.clone();
+                    let path = Arc::clone(&path);
+                    let send_message = case.send_message;
+                    let end_with_fail = case.end_with_fail;
+                    move |mut ctx: RequestContext, _req: DescriptorProto| {
+                        let tracer = tracer.clone();
+                        let path = Arc::clone(&path);
+                        async move {
+                            let slot = ctx
+                                .extensions()
+                                .get::<CallSlot>()
+                                .cloned()
+                                .expect("CallSlot");
+                            let span = GrpcSpan::start(
+                                Some(&tracer),
+                                SamplerHint::AlwaysRecord,
+                                &path,
+                                &mut ctx,
+                                None,
+                            );
+                            let deadline = ctx.deadline();
+                            slot.attach(deadline, span);
+                            slot.stage_stream_head();
+                            let state = TestStream {
+                                slot,
+                                has_deadline: deadline.is_some(),
+                                send_message,
+                                end_with_fail,
+                            };
+                            let stream = futures_util::stream::try_unfold(
+                                state,
+                                |mut st: TestStream| async move {
+                                    if st.send_message {
+                                        st.send_message = false;
+                                        if st.has_deadline {
+                                            st.slot.mark_stream_part();
+                                        }
+                                        return Ok(Some((DescriptorProto::default(), st)));
+                                    }
+                                    if st.end_with_fail {
+                                        let err = ConnectError::new(ErrorCode::NotFound, "missing");
+                                        st.slot.record_stream_end(Some(&err));
+                                        return Err(err);
+                                    }
+                                    st.slot.record_stream_end(None);
+                                    Ok(None)
+                                },
+                            );
+                            Ok(Response::stream(stream))
+                        }
+                    }
+                }),
+            );
+            let mut service = ConnectRpcService::new(router);
+            if case.with_deadline {
+                service = service.with_deadline_policy(
+                    DeadlinePolicy::new()
+                        .with_default_timeout(Duration::from_secs(60))
+                        .with_enforce_on_streams(true),
+                );
+            }
+
+            let slot = CallSlot::new();
+            let mut req = http::Request::builder()
+                .method(http::Method::POST)
+                .uri("/test.v1.Svc/Watch")
+                .header(http::header::CONTENT_TYPE, case.content_type)
+                .body(ConnectRpcBody::Full(
+                    Bytes::from_static(case.req_body).into(),
+                ))
+                .unwrap();
+            req.extensions_mut().insert(slot.clone());
+
+            let resp = service.call(req).await.unwrap();
+            let stream_slot = match slot.on_response() {
+                ResponseAction::Stream { has_deadline } => {
+                    assert_eq!(has_deadline, case.with_deadline, "{}", case.name);
+                    if has_deadline {
+                        StreamSlot::Timed {
+                            slot,
+                            req_content_type: Some(http::HeaderValue::from_static(
+                                case.content_type,
+                            )),
+                        }
+                    } else {
+                        StreamSlot::SpanOnly(slot)
+                    }
+                }
+                _ => panic!("{}: expected Stream action", case.name),
+            };
+            let inflight = Arc::new(AtomicUsize::new(0));
+            let mut body = ResponseBody {
+                inner: resp.into_body(),
+                slot: Some(stream_slot),
+                _call: InFlight::start(&inflight),
+            };
+            for poll_idx in 0..case.polls_before_drop {
+                let frame = futures_util::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                    .await
+                    .unwrap_or_else(|| panic!("{}: missing frame #{poll_idx}", case.name))
+                    .unwrap();
+                assert!(
+                    frame.is_data(),
+                    "{}: expected data frame #{poll_idx}",
+                    case.name
+                );
+            }
+            assert_eq!(
+                exported.lock().unwrap().len(),
+                case.want_exported_before_drop,
+                "{}",
+                case.name
+            );
+            drop(body);
+
+            let _ = provider.shutdown();
+            let spans = exported.lock().unwrap();
+            assert_eq!(spans.len(), 1, "{}", case.name);
+            let attr = |key: &str| {
+                spans[0]
+                    .attributes
+                    .iter()
+                    .find(|kv| kv.key.as_str() == key)
+                    .and_then(|kv| match &kv.value {
+                        Value::String(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+            };
+            assert_eq!(
+                attr(RPC_RESPONSE_STATUS_CODE),
+                Some(case.want_status_code),
+                "{}",
+                case.name
+            );
+            assert_eq!(attr(ERROR_TYPE), case.want_error_type, "{}", case.name);
+            assert_eq!(spans[0].status, SpanStatus::Unset, "{}", case.name);
+        }
     }
 }

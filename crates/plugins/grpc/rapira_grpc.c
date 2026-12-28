@@ -1,9 +1,8 @@
 #include "rapira_grpc.h"
 #include "ext/spl/spl_array.h"
 #include <Zend/zend_generators.h>
-
-// rust glue (src/php/values.rs); returns false with a PHP exception pending
-extern bool rapira_rs_ctor_grpc_metadata(zend_object *obj, zval *entries);
+#include <stdio.h>
+#include <string.h>
 
 // rust glue (src/php/call.rs); each returns false with a PHP exception pending
 extern bool rapira_rs_grpc_services(zval *rv);
@@ -115,7 +114,7 @@ ZEND_METHOD(Rapira_Grpc_Status, __construct) {
 }
 
 // A PHP array key can contain NUL. Keep its full length in the exception.
-void rapira_grpc_metadata_type_error(const char *key, size_t len) {
+static void grpc_metadata_type_error(const char *key, size_t len) {
     zend_string *message =
         zend_string_concat3(ZEND_STRL("metadata key "), key, len,
                             ZEND_STRL(" must map to a list of strings"));
@@ -123,12 +122,84 @@ void rapira_grpc_metadata_type_error(const char *key, size_t len) {
     zend_string_release(message);
 }
 
-void rapira_grpc_metadata_value_error(const char *key, size_t len) {
+static void grpc_metadata_value_error(const char *key, size_t len) {
     zend_string *message =
         zend_string_concat3(ZEND_STRL("a value of metadata key "), key, len,
                             ZEND_STRL(" is not printable ASCII"));
     zend_throw_error_exception(zend_ce_value_error, message, 0, 0);
     zend_string_release(message);
+}
+
+static bool grpc_metadata_key_valid(const char *key, size_t len) {
+    if (len == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char b = (unsigned char)key[i];
+        if (b >= 0x80 || (b >= 'A' && b <= 'Z')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool grpc_metadata_printable(const char *val, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char b = (unsigned char)val[i];
+        if (b < 0x20 || b > 0x7e) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Throws and returns false on the first entry that breaks the Metadata rules.
+static bool grpc_metadata_valid(HashTable *ht) {
+    zend_ulong num_key;
+    zend_string *str_key;
+    zval *list;
+    ZEND_HASH_FOREACH_KEY_VAL(ht, num_key, str_key, list) {
+        char num_buf[32];
+        const char *key;
+        size_t key_len;
+        if (str_key) {
+            key = ZSTR_VAL(str_key);
+            key_len = ZSTR_LEN(str_key);
+        } else {
+            int n = snprintf(num_buf, sizeof(num_buf), ZEND_LONG_FMT,
+                             (zend_long)num_key);
+            key = num_buf;
+            key_len = (size_t)n;
+        }
+        if (!grpc_metadata_key_valid(key, key_len)) {
+            zend_value_error(
+                "a metadata key must be non-empty lower-case ASCII");
+            return false;
+        }
+        ZVAL_DEREF(list);
+        if (Z_TYPE_P(list) != IS_ARRAY ||
+            !zend_array_is_list(Z_ARRVAL_P(list))) {
+            grpc_metadata_type_error(key, key_len);
+            return false;
+        }
+        bool binary = key_len >= 4 && memcmp(key + key_len - 4, "-bin", 4) == 0;
+        zval *item;
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(list), item) {
+            ZVAL_DEREF(item);
+            if (Z_TYPE_P(item) != IS_STRING) {
+                grpc_metadata_type_error(key, key_len);
+                return false;
+            }
+            if (!binary &&
+                !grpc_metadata_printable(Z_STRVAL_P(item), Z_STRLEN_P(item))) {
+                grpc_metadata_value_error(key, key_len);
+                return false;
+            }
+        }
+        ZEND_HASH_FOREACH_END();
+    }
+    ZEND_HASH_FOREACH_END();
+    return true;
 }
 
 ZEND_METHOD(Rapira_Grpc_Metadata, __construct) {
@@ -140,9 +211,11 @@ ZEND_METHOD(Rapira_Grpc_Metadata, __construct) {
     Z_PARAM_ARRAY(entries)
     ZEND_PARSE_PARAMETERS_END();
 
-    RAPIRA_RETURN_THROWS_UNLESS(
-        rapira_rs_ctor_grpc_metadata(Z_OBJ_P(ZEND_THIS), entries),
-        "Metadata construction");
+    if (!grpc_metadata_valid(Z_ARRVAL_P(entries))) {
+        RETURN_THROWS();
+    }
+    zend_object *obj = Z_OBJ_P(ZEND_THIS);
+    zend_update_property(obj->ce, obj, ZEND_STRL("entries"), entries);
 }
 
 ZEND_METHOD(Rapira_Grpc_Metadata, values) {
@@ -354,9 +427,9 @@ static bool grpc_run_generator(zend_object *generator,
         }
         zval discarded;
         object_init_ex(&discarded, rapira_ce_work_discarded_exception);
-        zend_update_property_string(rapira_ce_work_discarded_exception,
+        zend_update_property_string(zend_get_exception_base(Z_OBJ(discarded)),
                                     Z_OBJ(discarded), ZEND_STRL("message"),
-                                    "the host closed the work first");
+                                    "the host closed the call first");
         zend_call_method_with_1_params(generator, zend_ce_generator, NULL,
                                        "throw", NULL, &discarded);
         zval_ptr_dtor(&discarded);

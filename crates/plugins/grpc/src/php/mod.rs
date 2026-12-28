@@ -3,7 +3,6 @@
 use rapira_sapi::{rapira_plugin, zend_class_entry};
 
 mod call;
-mod values;
 
 // Class entries of the grpc stub; rapira_grpc_register_classes assigns them in MINIT (rapira_grpc.h).
 unsafe extern "C" {

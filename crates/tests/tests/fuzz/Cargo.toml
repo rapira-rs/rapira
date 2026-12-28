@@ -28,6 +28,7 @@ rapira_http = { path = "../../../plugins/http" }
 rapira_http_middleware = { path = "../../../http_middleware" }
 rapira_otel = { path = "../../../otel" }
 rapira_sapi = { path = "../../../sapi" }
+serde = "1"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [[bin]]

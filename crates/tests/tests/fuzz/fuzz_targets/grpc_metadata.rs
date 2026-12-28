@@ -5,7 +5,9 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
-use rapira_grpc::call::{MetadataField, context_metadata, validate_response_field};
+use rapira_grpc::call::{
+    MetadataField, decode_context_bin, for_each_context_field, validate_response_field,
+};
 
 /// The transport-reserved names of `Context::$metadata`: https://github.com/rapira-rs/contract/blob/master/src/Grpc/Call/Context.php
 const RESERVED_PREFIXES: [&str; 4] = ["grpc-", "connect-", "content-", "trailer-"];
@@ -86,5 +88,13 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             });
         }
     }
-    assert_eq!(context_metadata(&headers), want);
+    let bin = decode_context_bin(&headers);
+    let mut got = Vec::new();
+    for_each_context_field(&headers, &bin, |key, values| {
+        got.push(MetadataField {
+            name: http::HeaderName::from_bytes(key.as_bytes()).expect("valid header name"),
+            values: values.map(<[u8]>::to_vec).collect(),
+        });
+    });
+    assert_eq!(got, want);
 });

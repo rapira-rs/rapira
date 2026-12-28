@@ -407,6 +407,65 @@ fn otel_http_json_and_grpc_transports_export_php_spans() {
 }
 
 #[test]
+fn otel_toml_headers_override_env_headers_on_collision() {
+    struct Case {
+        name: &'static str,
+        collector_proto: CollectorProto,
+        protocol: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "http/protobuf",
+            collector_proto: CollectorProto::Http,
+            protocol: "http/protobuf",
+        },
+        Case {
+            name: "grpc",
+            collector_proto: CollectorProto::Grpc,
+            protocol: "grpc",
+        },
+    ];
+
+    for case in cases {
+        let collector = MockCollector::start(case.collector_proto);
+        let srv = Spawn::http(Mode::Dispatcher, fixture("otel/dispatcher.php"))
+            .env("OTEL_BSP_SCHEDULE_DELAY", "100")
+            .env(
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+                "x-shared=from-env,x-env-only=from-env",
+            )
+            .toml(&format!(
+                "[otel]\nendpoint = \"http://{}\"\nprotocol = \"{}\"\n\
+                 [otel.headers]\nx-shared = \"from-toml\"\nx-toml-only = \"100%safe\"\n",
+                collector.addr, case.protocol
+            ))
+            .spawn();
+        let resp = get(srv.addr, "/export-one");
+        assert_eq!(resp.status(), 200, "{}: {}", case.name, diagnostics(&srv));
+        let exports = wait_spans(&srv, &collector, 2);
+        let headers = &exports[0].headers;
+        assert_eq!(
+            headers.get("x-shared").and_then(|v| v.to_str().ok()),
+            Some("from-toml"),
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            headers.get("x-env-only").and_then(|v| v.to_str().ok()),
+            Some("from-env"),
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            headers.get("x-toml-only").and_then(|v| v.to_str().ok()),
+            Some("100%safe"),
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[test]
 fn otel_classic_mode_and_shutdown_flush() {
     let collector = MockCollector::start(CollectorProto::Http);
     let mut srv = Spawn::http(Mode::Classic, fixture("otel/classic.php"))

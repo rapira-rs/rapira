@@ -36,6 +36,12 @@ pub struct Section {
     pub pool: PoolSection,
 }
 
+/// One resolved interceptor in configured chain order.
+#[derive(Debug)]
+pub enum InterceptorSettings {
+    Auth(rapira_grpc_auth::Settings),
+}
+
 #[derive(Debug)]
 pub struct Settings {
     pub listen: ListenAddr,
@@ -52,8 +58,7 @@ pub struct Settings {
     /// The wait for the PING ACK before the listener closes the connection.
     pub keepalive_timeout: Duration,
     /// The configured order. The first interceptor runs first.
-    pub interceptors: Vec<String>,
-    pub auth: Option<rapira_grpc_auth::Settings>,
+    pub interceptors: Vec<InterceptorSettings>,
     pub pool: PoolSettings,
 }
 
@@ -65,7 +70,7 @@ pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
 }
 
 /// The settings of `section`. Reads no file.
-pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
+pub(crate) fn settings(section: Section, dir: &Path) -> Result<Settings> {
     let listen = parse_listen(
         dir,
         "grpc",
@@ -108,7 +113,7 @@ pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
         section.keepalive_timeout_secs.unwrap_or(10),
     )?;
 
-    let auth = section
+    let mut auth = section
         .auth
         .map(|s| rapira_grpc_auth::resolve(s, dir))
         .transpose()?;
@@ -123,6 +128,17 @@ pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
             requires_table: true,
         }],
     )?;
+    let interceptors = section
+        .interceptors
+        .iter()
+        .map(|name| match name.as_str() {
+            "auth" => InterceptorSettings::Auth(
+                auth.take()
+                    .expect("check_stages requires [grpc.auth] when \"auth\" is listed"),
+            ),
+            other => unreachable!("check_stages rejected unknown interceptor `{other}`"),
+        })
+        .collect();
 
     let pool = resolve_pool(section.pool, "grpc.pool", dir)?;
     if pool.mode != Mode::Dispatcher {
@@ -141,8 +157,7 @@ pub fn settings(section: Section, dir: &Path) -> Result<Settings> {
         max_timeout,
         keepalive_interval,
         keepalive_timeout,
-        interceptors: section.interceptors,
-        auth,
+        interceptors,
         pool,
     })
 }
@@ -155,20 +170,14 @@ fn optional_timeout(key: &str, secs: Option<u64>) -> Result<Option<Duration>> {
 impl Server {
     /// Loads the schema and the interceptors, binds the listener and prepares the routes before PHP starts.
     pub fn from_settings(settings: Settings) -> Result<Self> {
-        let mut interceptors: Vec<Arc<dyn connectrpc::Interceptor>> =
-            Vec::with_capacity(settings.interceptors.len());
-        let mut auth = settings.auth;
-        for name in &settings.interceptors {
-            match name.as_str() {
-                "auth" => {
-                    let cfg = auth
-                        .take()
-                        .context("grpc.interceptors lists \"auth\" but [grpc.auth] is missing")?;
-                    interceptors.push(Arc::new(rapira_grpc_auth::Auth::load(&cfg)?));
-                }
-                other => bail!("unknown grpc interceptor `{other}`"),
-            }
-        }
+        let interceptors: Vec<Arc<dyn connectrpc::Interceptor>> = settings
+            .interceptors
+            .iter()
+            .map(|cfg| match cfg {
+                InterceptorSettings::Auth(auth) => rapira_grpc_auth::Auth::load(auth)
+                    .map(|a| Arc::new(a) as Arc<dyn connectrpc::Interceptor>),
+            })
+            .collect::<Result<_>>()?;
         let schema = Arc::new(Schema::load(
             &settings.descriptor_set,
             settings.services.as_deref(),
@@ -497,14 +506,8 @@ mod tests {
                     let files: Vec<PathBuf> = g
                         .interceptors
                         .iter()
-                        .map(|name| match name.as_str() {
-                            "auth" => g
-                                .auth
-                                .as_ref()
-                                .expect("auth configured")
-                                .tokens_file
-                                .clone(),
-                            other => panic!("unexpected interceptor {other}"),
+                        .map(|cfg| match cfg {
+                            InterceptorSettings::Auth(auth) => auth.tokens_file.clone(),
                         })
                         .collect();
                     let want: Vec<PathBuf> = want.iter().map(PathBuf::from).collect();

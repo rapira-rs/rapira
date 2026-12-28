@@ -1,6 +1,8 @@
 //! Normalization of PHP-submitted spans per the `Rapira\OpenTelemetry` contract.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::NumBuffer;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,9 +11,16 @@ use opentelemetry::trace::{
 };
 use opentelemetry::{Array, InstrumentationScope, KeyValue, StringValue, Value};
 use opentelemetry_sdk::trace::{SpanData, SpanEvents, SpanLinks};
+use serde::ser::{SerializeMap, SerializeSeq};
+use serde::{Serialize, Serializer};
 
 /// Recursion limit for nested PHP attribute arrays to guard the stack and break cycles.
-const MAX_ARRAY_DEPTH: usize = 64;
+///
+/// Depth is 1-based at the top-level attribute array, so 63 nested arrays succeed and 64 drop.
+pub const MAX_ARRAY_DEPTH: usize = 64;
+
+/// Attribute lists up to this length deduplicate linearly without allocating a `HashMap`.
+const SMALL_ATTR_MAP_LIMIT: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawSpanKind {
@@ -30,79 +39,79 @@ pub enum RawStatusCode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawStatus {
+pub struct RawStatus<'a> {
     pub code: RawStatusCode,
-    pub description: Vec<u8>,
+    pub description: &'a [u8],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RawAttrKey {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawAttrKey<'a> {
     Int(i64),
-    Bytes(Vec<u8>),
+    Bytes(&'a [u8]),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum RawAttrValue {
+pub enum RawAttrValue<'a> {
     Null,
     Bool(bool),
     Int(i64),
     Float(f64),
-    Bytes(Vec<u8>),
-    Array(Vec<(RawAttrKey, RawAttrValue)>),
+    Bytes(&'a [u8]),
+    Array(Vec<(RawAttrKey<'a>, RawAttrValue<'a>)>),
     Unsupported,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct RawAttr {
-    pub key: RawAttrKey,
-    pub value: RawAttrValue,
+pub struct RawAttr<'a> {
+    pub key: RawAttrKey<'a>,
+    pub value: RawAttrValue<'a>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct RawScope {
-    pub name: Vec<u8>,
-    pub version: Option<Vec<u8>>,
-    pub schema_url: Option<Vec<u8>>,
-    pub attributes: Vec<RawAttr>,
+pub struct RawScope<'a> {
+    pub name: &'a [u8],
+    pub version: Option<&'a [u8]>,
+    pub schema_url: Option<&'a [u8]>,
+    pub attributes: Vec<RawAttr<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct RawEvent {
-    pub name: Vec<u8>,
+pub struct RawEvent<'a> {
+    pub name: &'a [u8],
     pub time_ns: i64,
-    pub attributes: Vec<RawAttr>,
+    pub attributes: Vec<RawAttr<'a>>,
     pub dropped_attributes_count: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct RawLink {
-    pub trace_id: Vec<u8>,
-    pub span_id: Vec<u8>,
+pub struct RawLink<'a> {
+    pub trace_id: &'a [u8],
+    pub span_id: &'a [u8],
     pub trace_flags: i64,
     pub is_remote: bool,
-    pub trace_state: Vec<u8>,
-    pub attributes: Vec<RawAttr>,
+    pub trace_state: &'a [u8],
+    pub attributes: Vec<RawAttr<'a>>,
     pub dropped_attributes_count: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct RawSpan {
-    pub trace_id: Vec<u8>,
-    pub span_id: Vec<u8>,
-    pub parent_span_id: Option<Vec<u8>>,
-    pub name: Vec<u8>,
+pub struct RawSpan<'a> {
+    pub trace_id: &'a [u8],
+    pub span_id: &'a [u8],
+    pub parent_span_id: Option<&'a [u8]>,
+    pub name: &'a [u8],
     pub kind: RawSpanKind,
     pub start_time_ns: i64,
     pub end_time_ns: i64,
-    pub scope: RawScope,
-    pub status: RawStatus,
-    pub attributes: Vec<RawAttr>,
+    pub scope: RawScope<'a>,
+    pub status: RawStatus<'a>,
+    pub attributes: Vec<RawAttr<'a>>,
     /// `None` represents a non-`Event` array item dropped and counted by the host.
-    pub events: Vec<Option<RawEvent>>,
+    pub events: Vec<Option<RawEvent<'a>>>,
     /// `None` represents a non-`Link` array item dropped and counted by the host.
-    pub links: Vec<Option<RawLink>>,
+    pub links: Vec<Option<RawLink<'a>>>,
     pub parent_is_remote: bool,
-    pub trace_state: Vec<u8>,
+    pub trace_state: &'a [u8],
     pub dropped_attributes_count: i64,
     pub dropped_events_count: i64,
     pub dropped_links_count: i64,
@@ -114,57 +123,76 @@ pub enum InvalidSpan {
     SpanId,
 }
 
+struct NormalizedParent {
+    span_id: SpanId,
+    is_remote: bool,
+}
+
+struct NormalizedAttrs {
+    attrs: Vec<KeyValue>,
+    dropped: u64,
+}
+
 /// Normalizes a PHP span into an OpenTelemetry `SpanData` record without rejecting attributes or counts.
-pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
-    let Some(trace_id) = parse_hex_trace_id(&raw.trace_id, false) else {
+pub fn normalize_span(raw: RawSpan<'_>) -> Result<SpanData, InvalidSpan> {
+    let Some(trace_id) = parse_hex_trace_id(raw.trace_id, false) else {
         tracing::warn!(
             target: "otel",
-            trace_id = %String::from_utf8_lossy(&raw.trace_id),
+            trace_id = %String::from_utf8_lossy(raw.trace_id),
             "dropping PHP span with invalid traceId"
         );
         return Err(InvalidSpan::TraceId);
     };
-    let Some(span_id) = parse_hex_span_id(&raw.span_id, false) else {
+    let Some(span_id) = parse_hex_span_id(raw.span_id, false) else {
         tracing::warn!(
             target: "otel",
-            span_id = %String::from_utf8_lossy(&raw.span_id),
+            span_id = %String::from_utf8_lossy(raw.span_id),
             "dropping PHP span with invalid spanId"
         );
         return Err(InvalidSpan::SpanId);
     };
 
-    let (parent_span_id, parent_span_is_remote) = match raw.parent_span_id.as_deref() {
-        None => (SpanId::INVALID, false),
+    let parent = match raw.parent_span_id {
+        None => NormalizedParent {
+            span_id: SpanId::INVALID,
+            is_remote: false,
+        },
         Some(bytes) => match parse_hex_span_id(bytes, false) {
-            Some(id) => (id, raw.parent_is_remote),
+            Some(id) => NormalizedParent {
+                span_id: id,
+                is_remote: raw.parent_is_remote,
+            },
             None => {
                 tracing::warn!(
                     target: "otel",
                     parent_span_id = %String::from_utf8_lossy(bytes),
                     "ignoring invalid or all-zero parentSpanId; exporting span as root"
                 );
-                (SpanId::INVALID, false)
+                NormalizedParent {
+                    span_id: SpanId::INVALID,
+                    is_remote: false,
+                }
             }
         },
     };
 
-    let trace_state = parse_trace_state(&raw.trace_state);
+    let trace_state = parse_trace_state(raw.trace_state);
     let span_context = SpanContext::new(trace_id, span_id, TraceFlags::SAMPLED, false, trace_state);
 
-    let (attributes, dropped_attr_host) = normalize_attributes(raw.attributes, true);
-    let dropped_attributes_count = add_dropped(raw.dropped_attributes_count, dropped_attr_host);
+    let span_attrs = normalize_attributes(&raw.attributes, true);
+    let dropped_attributes_count = add_dropped(raw.dropped_attributes_count, span_attrs.dropped);
 
     let mut events_vec = Vec::with_capacity(raw.events.len());
     let mut dropped_events_host = 0u64;
-    for entry in raw.events {
+    for entry in &raw.events {
         match entry {
             Some(ev) => {
-                let (ev_attrs, ev_dropped) = normalize_attributes(ev.attributes, true);
+                let ev_attrs = normalize_attributes(&ev.attributes, true);
                 events_vec.push(Event::new(
-                    into_lossy_string(ev.name),
+                    bytes_to_string(ev.name),
                     nanos_to_system_time(ev.time_ns),
-                    ev_attrs,
-                    add_dropped(ev.dropped_attributes_count, ev_dropped),
+                    ev_attrs.attrs,
+                    add_dropped(ev.dropped_attributes_count, ev_attrs.dropped),
                 ));
             }
             None => dropped_events_host += 1,
@@ -176,14 +204,14 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
 
     let mut links_vec = Vec::with_capacity(raw.links.len());
     let mut dropped_links_host = 0u64;
-    for entry in raw.links {
+    for entry in &raw.links {
         let Some(link) = entry else {
             dropped_links_host += 1;
             continue;
         };
         let (Some(l_tid), Some(l_sid)) = (
-            parse_hex_trace_id(&link.trace_id, true),
-            parse_hex_span_id(&link.span_id, true),
+            parse_hex_trace_id(link.trace_id, true),
+            parse_hex_span_id(link.span_id, true),
         ) else {
             dropped_links_host += 1;
             continue;
@@ -193,13 +221,13 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
             l_sid,
             TraceFlags::new(link.trace_flags as u8),
             link.is_remote,
-            parse_trace_state(&link.trace_state),
+            parse_trace_state(link.trace_state),
         );
-        let (l_attrs, l_dropped) = normalize_attributes(link.attributes, true);
+        let l_attrs = normalize_attributes(&link.attributes, true);
         links_vec.push(Link::new(
             l_sc,
-            l_attrs,
-            add_dropped(link.dropped_attributes_count, l_dropped),
+            l_attrs.attrs,
+            add_dropped(link.dropped_attributes_count, l_attrs.dropped),
         ));
     }
     let mut links = SpanLinks::default();
@@ -209,25 +237,25 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
     let status = match raw.status.code {
         RawStatusCode::Unset => Status::Unset,
         RawStatusCode::Ok => Status::Ok,
-        RawStatusCode::Error => Status::error(into_lossy_string(raw.status.description)),
+        RawStatusCode::Error => Status::error(bytes_to_string(raw.status.description)),
     };
 
-    let (scope_attrs, _) = normalize_attributes(raw.scope.attributes, false);
-    let mut scope = InstrumentationScope::builder(into_lossy_string(raw.scope.name));
+    let scope_attrs = normalize_attributes(&raw.scope.attributes, false);
+    let mut scope = InstrumentationScope::builder(bytes_to_string(raw.scope.name));
     if let Some(version) = raw.scope.version {
-        scope = scope.with_version(into_lossy_string(version));
+        scope = scope.with_version(bytes_to_string(version));
     }
     if let Some(schema_url) = raw.scope.schema_url {
-        scope = scope.with_schema_url(into_lossy_string(schema_url));
+        scope = scope.with_schema_url(bytes_to_string(schema_url));
     }
-    if !scope_attrs.is_empty() {
-        scope = scope.with_attributes(scope_attrs);
+    if !scope_attrs.attrs.is_empty() {
+        scope = scope.with_attributes(scope_attrs.attrs);
     }
 
     Ok(SpanData {
         span_context,
-        parent_span_id,
-        parent_span_is_remote,
+        parent_span_id: parent.span_id,
+        parent_span_is_remote: parent.is_remote,
         span_kind: match raw.kind {
             RawSpanKind::Internal => SpanKind::Internal,
             RawSpanKind::Server => SpanKind::Server,
@@ -235,10 +263,10 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
             RawSpanKind::Producer => SpanKind::Producer,
             RawSpanKind::Consumer => SpanKind::Consumer,
         },
-        name: into_lossy_string(raw.name).into(),
+        name: bytes_to_string(raw.name).into(),
         start_time: nanos_to_system_time(raw.start_time_ns),
         end_time: nanos_to_system_time(raw.end_time_ns),
-        attributes,
+        attributes: span_attrs.attrs,
         dropped_attributes_count,
         events,
         links,
@@ -247,11 +275,8 @@ pub fn normalize_span(raw: RawSpan) -> Result<SpanData, InvalidSpan> {
     })
 }
 
-fn into_lossy_string(bytes: Vec<u8>) -> String {
-    match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    }
+fn bytes_to_string(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 fn nanos_to_system_time(ns: i64) -> SystemTime {
@@ -270,11 +295,10 @@ fn parse_trace_state(raw: &[u8]) -> TraceState {
     if raw.is_empty() {
         return TraceState::NONE;
     }
-    let s = match std::str::from_utf8(raw) {
-        Ok(s) => std::borrow::Cow::Borrowed(s),
-        Err(_) => String::from_utf8_lossy(raw),
+    let Ok(s) = std::str::from_utf8(raw) else {
+        return TraceState::NONE;
     };
-    TraceState::from_str(&s).unwrap_or(TraceState::NONE)
+    TraceState::from_str(s).unwrap_or(TraceState::NONE)
 }
 
 fn parse_hex_nibble(b: u8) -> Option<u8> {
@@ -314,16 +338,33 @@ fn parse_hex_span_id(raw: &[u8], allow_zero: bool) -> Option<SpanId> {
     Some(SpanId::from_bytes(bytes))
 }
 
-fn normalize_attributes(raw: Vec<RawAttr>, count_drops: bool) -> (Vec<KeyValue>, u64) {
-    let mut slots: Vec<Option<KeyValue>> = Vec::with_capacity(raw.len());
-    let mut index: HashMap<String, usize> = HashMap::with_capacity(raw.len());
+fn attr_key_str<'a>(key: RawAttrKey<'a>, buf: &'a mut NumBuffer<i64>) -> Cow<'a, str> {
+    match key {
+        RawAttrKey::Int(n) => Cow::Borrowed(n.format_into(buf)),
+        RawAttrKey::Bytes(b) => String::from_utf8_lossy(b),
+    }
+}
+
+fn normalize_attributes(raw: &[RawAttr<'_>], count_drops: bool) -> NormalizedAttrs {
+    if raw.is_empty() {
+        return NormalizedAttrs {
+            attrs: Vec::new(),
+            dropped: 0,
+        };
+    }
+    if raw.len() <= SMALL_ATTR_MAP_LIMIT {
+        return normalize_attributes_small(raw, count_drops);
+    }
+    normalize_attributes_indexed(raw, count_drops)
+}
+
+fn normalize_attributes_small(raw: &[RawAttr<'_>], count_drops: bool) -> NormalizedAttrs {
+    let mut attrs: Vec<KeyValue> = Vec::with_capacity(raw.len());
     let mut dropped = 0u64;
 
     for attr in raw {
-        let key = match attr.key {
-            RawAttrKey::Int(n) => n.to_string(),
-            RawAttrKey::Bytes(b) => into_lossy_string(b),
-        };
+        let mut buf = NumBuffer::new();
+        let key = attr_key_str(attr.key, &mut buf);
         if key.is_empty() {
             if count_drops {
                 dropped += 1;
@@ -331,238 +372,299 @@ fn normalize_attributes(raw: Vec<RawAttr>, count_drops: bool) -> (Vec<KeyValue>,
             continue;
         }
         if matches!(attr.value, RawAttrValue::Null) {
-            if let Some(slot) = index.remove(&key) {
-                slots[slot] = None;
+            if let Some(pos) = attrs.iter().position(|kv| kv.key.as_str() == key.as_ref()) {
+                attrs.remove(pos);
             }
             continue;
         }
-        let Ok(value) = normalize_attr_value(attr.value) else {
+        let Ok(value) = normalize_attr_value(&attr.value) else {
             if count_drops {
                 dropped += 1;
             }
             continue;
         };
-        if let Some(&slot) = index.get(&key) {
-            slots[slot] = Some(KeyValue::new(key, value));
+        if let Some(existing) = attrs.iter_mut().find(|kv| kv.key.as_str() == key.as_ref()) {
+            existing.value = value;
             if count_drops {
                 dropped += 1;
             }
         } else {
-            let slot = slots.len();
-            index.insert(key.clone(), slot);
-            slots.push(Some(KeyValue::new(key, value)));
+            attrs.push(KeyValue::new(key.into_owned(), value));
         }
     }
 
-    (slots.into_iter().flatten().collect(), dropped)
+    NormalizedAttrs { attrs, dropped }
 }
 
-fn is_list(entries: &[(RawAttrKey, RawAttrValue)]) -> bool {
+fn normalize_attributes_indexed(raw: &[RawAttr<'_>], count_drops: bool) -> NormalizedAttrs {
+    let mut slots: Vec<Option<KeyValue>> = Vec::with_capacity(raw.len());
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(raw.len());
+    let mut dropped = 0u64;
+
+    for attr in raw {
+        let mut buf = NumBuffer::new();
+        let key = attr_key_str(attr.key, &mut buf);
+        if key.is_empty() {
+            if count_drops {
+                dropped += 1;
+            }
+            continue;
+        }
+        if matches!(attr.value, RawAttrValue::Null) {
+            if let Some(slot) = index.remove(key.as_ref()) {
+                slots[slot] = None;
+            }
+            continue;
+        }
+        let Ok(value) = normalize_attr_value(&attr.value) else {
+            if count_drops {
+                dropped += 1;
+            }
+            continue;
+        };
+        if let Some(&slot) = index.get(key.as_ref()) {
+            if let Some(existing) = slots[slot].as_mut() {
+                existing.value = value;
+            }
+            if count_drops {
+                dropped += 1;
+            }
+        } else {
+            let owned = key.into_owned();
+            let slot = slots.len();
+            index.insert(owned.clone(), slot);
+            slots.push(Some(KeyValue::new(owned, value)));
+        }
+    }
+
+    NormalizedAttrs {
+        attrs: slots.into_iter().flatten().collect(),
+        dropped,
+    }
+}
+
+fn is_list(entries: &[(RawAttrKey<'_>, RawAttrValue<'_>)]) -> bool {
     entries
         .iter()
         .enumerate()
         .all(|(i, (k, _))| matches!(k, RawAttrKey::Int(n) if *n == i as i64))
 }
 
-#[derive(Clone, Copy)]
-enum ListKind {
-    Bool,
-    Int,
-    Float,
-    Bytes,
-    Mixed,
+enum HomogeneousList {
+    Bool(Vec<bool>),
+    Int(Vec<i64>),
+    Float(Vec<f64>),
+    String(Vec<StringValue>),
 }
 
-fn classify_array(entries: &[(RawAttrKey, RawAttrValue)]) -> (bool, ListKind) {
-    let mut kind: Option<ListKind> = None;
+enum ArrayShape {
+    Scalar(Array),
+    JsonList,
+    JsonMap,
+}
+
+fn classify_or_collect_array(entries: &[(RawAttrKey<'_>, RawAttrValue<'_>)]) -> ArrayShape {
+    if entries.is_empty() {
+        return ArrayShape::Scalar(Array::String(Vec::new()));
+    }
+    let mut list: Option<HomogeneousList> = None;
     for (i, (k, v)) in entries.iter().enumerate() {
         if !matches!(k, RawAttrKey::Int(n) if *n == i as i64) {
-            return (false, ListKind::Mixed);
+            return ArrayShape::JsonMap;
         }
-        let next = match (kind, v) {
-            (None, RawAttrValue::Bool(_)) | (Some(ListKind::Bool), RawAttrValue::Bool(_)) => {
-                ListKind::Bool
+        match (&mut list, v) {
+            (None, RawAttrValue::Bool(b)) => {
+                let mut items = Vec::with_capacity(entries.len());
+                items.push(*b);
+                list = Some(HomogeneousList::Bool(items));
             }
-            (None, RawAttrValue::Int(_)) | (Some(ListKind::Int), RawAttrValue::Int(_)) => {
-                ListKind::Int
+            (Some(HomogeneousList::Bool(items)), RawAttrValue::Bool(b)) => items.push(*b),
+            (None, RawAttrValue::Int(n)) => {
+                let mut items = Vec::with_capacity(entries.len());
+                items.push(*n);
+                list = Some(HomogeneousList::Int(items));
             }
-            (None, RawAttrValue::Float(_))
-            | (Some(ListKind::Int | ListKind::Float), RawAttrValue::Float(_))
-            | (Some(ListKind::Float), RawAttrValue::Int(_)) => ListKind::Float,
-            (None, RawAttrValue::Bytes(_)) | (Some(ListKind::Bytes), RawAttrValue::Bytes(_)) => {
-                ListKind::Bytes
+            (Some(HomogeneousList::Int(items)), RawAttrValue::Int(n)) => items.push(*n),
+            (None, RawAttrValue::Float(f)) => {
+                let mut items = Vec::with_capacity(entries.len());
+                items.push(*f);
+                list = Some(HomogeneousList::Float(items));
+            }
+            (Some(HomogeneousList::Float(items)), RawAttrValue::Float(f)) => items.push(*f),
+            (Some(HomogeneousList::Float(items)), RawAttrValue::Int(n)) => {
+                items.push(*n as f64);
+            }
+            (Some(HomogeneousList::Int(ints)), RawAttrValue::Float(f)) => {
+                let mut floats = Vec::with_capacity(entries.len());
+                floats.extend(ints.iter().map(|&n| n as f64));
+                floats.push(*f);
+                list = Some(HomogeneousList::Float(floats));
+            }
+            (None, RawAttrValue::Bytes(b)) => {
+                let mut items = Vec::with_capacity(entries.len());
+                items.push(StringValue::from(bytes_to_string(b)));
+                list = Some(HomogeneousList::String(items));
+            }
+            (Some(HomogeneousList::String(items)), RawAttrValue::Bytes(b)) => {
+                items.push(StringValue::from(bytes_to_string(b)));
             }
             _ => {
-                let rest_list = entries[i + 1..].iter().enumerate().all(
+                let rest_is_list = entries[i + 1..].iter().enumerate().all(
                     |(j, (rk, _))| matches!(rk, RawAttrKey::Int(n) if *n == (i + 1 + j) as i64),
                 );
-                return (rest_list, ListKind::Mixed);
+                return if rest_is_list {
+                    ArrayShape::JsonList
+                } else {
+                    ArrayShape::JsonMap
+                };
             }
-        };
-        kind = Some(next);
+        }
     }
-    (true, kind.unwrap_or(ListKind::Mixed))
+    match list {
+        Some(HomogeneousList::Bool(items)) => ArrayShape::Scalar(Array::Bool(items)),
+        Some(HomogeneousList::Int(items)) => ArrayShape::Scalar(Array::I64(items)),
+        Some(HomogeneousList::Float(items)) => ArrayShape::Scalar(Array::F64(items)),
+        Some(HomogeneousList::String(items)) => ArrayShape::Scalar(Array::String(items)),
+        None => ArrayShape::Scalar(Array::String(Vec::new())),
+    }
 }
 
-fn normalize_attr_value(val: RawAttrValue) -> Result<Value, ()> {
+fn normalize_attr_value(val: &RawAttrValue<'_>) -> Result<Value, ()> {
     match val {
         RawAttrValue::Null | RawAttrValue::Unsupported => Err(()),
-        RawAttrValue::Bool(b) => Ok(Value::Bool(b)),
-        RawAttrValue::Int(i) => Ok(Value::I64(i)),
-        RawAttrValue::Float(f) => Ok(Value::F64(f)),
-        RawAttrValue::Bytes(b) => Ok(Value::String(StringValue::from(into_lossy_string(b)))),
+        RawAttrValue::Bool(b) => Ok(Value::Bool(*b)),
+        RawAttrValue::Int(i) => Ok(Value::I64(*i)),
+        RawAttrValue::Float(f) => Ok(Value::F64(*f)),
+        RawAttrValue::Bytes(b) => Ok(Value::String(StringValue::from(bytes_to_string(b)))),
         RawAttrValue::Array(entries) => normalize_array(entries),
     }
 }
 
-fn normalize_array(entries: Vec<(RawAttrKey, RawAttrValue)>) -> Result<Value, ()> {
-    if entries.is_empty() {
-        return Ok(Value::Array(Array::String(Vec::new())));
-    }
-    let (list, kind) = classify_array(&entries);
-    if list {
-        match kind {
-            ListKind::Bool => {
-                let mut items = Vec::with_capacity(entries.len());
-                for (_, v) in entries {
-                    let RawAttrValue::Bool(b) = v else {
-                        unreachable!();
-                    };
-                    items.push(b);
-                }
-                return Ok(Value::Array(Array::Bool(items)));
-            }
-            ListKind::Int => {
-                let mut items = Vec::with_capacity(entries.len());
-                for (_, v) in entries {
-                    let RawAttrValue::Int(i) = v else {
-                        unreachable!();
-                    };
-                    items.push(i);
-                }
-                return Ok(Value::Array(Array::I64(items)));
-            }
-            ListKind::Float => {
-                let mut items = Vec::with_capacity(entries.len());
-                for (_, v) in entries {
-                    items.push(match v {
-                        RawAttrValue::Int(i) => i as f64,
-                        RawAttrValue::Float(f) => f,
-                        _ => unreachable!(),
-                    });
-                }
-                return Ok(Value::Array(Array::F64(items)));
-            }
-            ListKind::Bytes => {
-                let mut items = Vec::with_capacity(entries.len());
-                for (_, v) in entries {
-                    let RawAttrValue::Bytes(b) = v else {
-                        unreachable!();
-                    };
-                    items.push(StringValue::from(into_lossy_string(b)));
-                }
-                return Ok(Value::Array(Array::String(items)));
-            }
-            ListKind::Mixed => {}
-        }
-    }
-
-    let json_val = array_to_json_with_kind(entries, 1, list)?;
-    let encoded = serde_json::to_string(&json_val).map_err(|_| ())?;
+fn normalize_array(entries: &[(RawAttrKey<'_>, RawAttrValue<'_>)]) -> Result<Value, ()> {
+    let is_list = match classify_or_collect_array(entries) {
+        ArrayShape::Scalar(array) => return Ok(Value::Array(array)),
+        ArrayShape::JsonList => true,
+        ArrayShape::JsonMap => false,
+    };
+    let encoded = serde_json::to_string(&JsonArray {
+        entries,
+        depth: 1,
+        is_list,
+    })
+    .map_err(|_| ())?;
     Ok(Value::String(StringValue::from(encoded)))
 }
 
-fn value_to_json(val: RawAttrValue, depth: usize) -> Result<serde_json::Value, ()> {
-    match val {
-        RawAttrValue::Null => Ok(serde_json::Value::Null),
-        RawAttrValue::Bool(b) => Ok(serde_json::Value::Bool(b)),
-        RawAttrValue::Int(i) => Ok(serde_json::Value::Number(i.into())),
-        RawAttrValue::Float(f) => {
-            if f.is_nan() {
-                Ok(serde_json::Value::String("NaN".to_owned()))
-            } else if f == f64::INFINITY {
-                Ok(serde_json::Value::String("Infinity".to_owned()))
-            } else if f == f64::NEG_INFINITY {
-                Ok(serde_json::Value::String("-Infinity".to_owned()))
-            } else {
-                Ok(serde_json::Value::Number(
-                    serde_json::Number::from_f64(f).expect("finite float converts to JSON"),
-                ))
+struct JsonArray<'a> {
+    entries: &'a [(RawAttrKey<'a>, RawAttrValue<'a>)],
+    depth: usize,
+    is_list: bool,
+}
+
+struct JsonValue<'a> {
+    val: &'a RawAttrValue<'a>,
+    depth: usize,
+}
+
+impl Serialize for JsonArray<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.depth >= MAX_ARRAY_DEPTH {
+            return Err(serde::ser::Error::custom("max array depth exceeded"));
+        }
+        if self.is_list {
+            let mut seq = serializer.serialize_seq(Some(self.entries.len()))?;
+            for (_, val) in self.entries {
+                seq.serialize_element(&JsonValue {
+                    val,
+                    depth: self.depth + 1,
+                })?;
             }
+            seq.end()
+        } else {
+            let mut map = serializer.serialize_map(Some(self.entries.len()))?;
+            for (key, val) in self.entries {
+                let mut buf = NumBuffer::new();
+                let key_str = attr_key_str(*key, &mut buf);
+                map.serialize_entry(
+                    key_str.as_ref(),
+                    &JsonValue {
+                        val,
+                        depth: self.depth + 1,
+                    },
+                )?;
+            }
+            map.end()
         }
-        RawAttrValue::Bytes(b) => Ok(serde_json::Value::String(into_lossy_string(b))),
-        RawAttrValue::Array(entries) => {
-            let list = is_list(&entries);
-            array_to_json_with_kind(entries, depth, list)
-        }
-        RawAttrValue::Unsupported => Err(()),
     }
 }
 
-fn array_to_json_with_kind(
-    entries: Vec<(RawAttrKey, RawAttrValue)>,
-    depth: usize,
-    list: bool,
-) -> Result<serde_json::Value, ()> {
-    if depth >= MAX_ARRAY_DEPTH {
-        return Err(());
-    }
-    if list {
-        let mut out = Vec::with_capacity(entries.len());
-        for (_, v) in entries {
-            out.push(value_to_json(v, depth + 1)?);
+impl Serialize for JsonValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.val {
+            RawAttrValue::Null => serializer.serialize_unit(),
+            RawAttrValue::Bool(b) => serializer.serialize_bool(*b),
+            RawAttrValue::Int(i) => serializer.serialize_i64(*i),
+            RawAttrValue::Float(f) => {
+                if f.is_nan() {
+                    serializer.serialize_str("NaN")
+                } else if *f == f64::INFINITY {
+                    serializer.serialize_str("Infinity")
+                } else if *f == f64::NEG_INFINITY {
+                    serializer.serialize_str("-Infinity")
+                } else {
+                    serializer.serialize_f64(*f)
+                }
+            }
+            RawAttrValue::Bytes(b) => serializer.serialize_str(&String::from_utf8_lossy(b)),
+            RawAttrValue::Array(entries) => JsonArray {
+                entries,
+                depth: self.depth,
+                is_list: is_list(entries),
+            }
+            .serialize(serializer),
+            RawAttrValue::Unsupported => Err(serde::ser::Error::custom("unsupported value")),
         }
-        return Ok(serde_json::Value::Array(out));
     }
-    let mut map = serde_json::Map::with_capacity(entries.len());
-    for (k, v) in entries {
-        let key = match k {
-            RawAttrKey::Int(i) => i.to_string(),
-            RawAttrKey::Bytes(b) => into_lossy_string(b),
-        };
-        map.insert(key, value_to_json(v, depth + 1)?);
-    }
-    Ok(serde_json::Value::Object(map))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn base_span() -> RawSpan {
+    fn base_span() -> RawSpan<'static> {
         RawSpan {
-            trace_id: b"4bf92f3577b34da6a3ce929d0e0e4736".to_vec(),
-            span_id: b"00f067aa0ba902b7".to_vec(),
-            parent_span_id: Some(b"1122334455667788".to_vec()),
-            name: b"GET /users".to_vec(),
+            trace_id: b"4bf92f3577b34da6a3ce929d0e0e4736",
+            span_id: b"00f067aa0ba902b7",
+            parent_span_id: Some(b"1122334455667788"),
+            name: b"GET /users",
             kind: RawSpanKind::Server,
             start_time_ns: 1_000,
             end_time_ns: 2_000,
             scope: RawScope {
-                name: b"io.opentelemetry.contrib.php".to_vec(),
-                version: Some(b"1.0.0".to_vec()),
-                schema_url: Some(b"https://opentelemetry.io/schemas/1.42.0".to_vec()),
+                name: b"io.opentelemetry.contrib.php",
+                version: Some(b"1.0.0"),
+                schema_url: Some(b"https://opentelemetry.io/schemas/1.42.0"),
                 attributes: Vec::new(),
             },
             status: RawStatus {
                 code: RawStatusCode::Unset,
-                description: b"ignored unless error".to_vec(),
+                description: b"ignored unless error",
             },
             attributes: Vec::new(),
             events: Vec::new(),
             links: Vec::new(),
             parent_is_remote: true,
-            trace_state: b"rojo=1".to_vec(),
+            trace_state: b"rojo=1",
             dropped_attributes_count: 0,
             dropped_events_count: 0,
             dropped_links_count: 0,
         }
     }
 
-    fn attr_str(k: &str, v: &str) -> RawAttr {
+    fn attr_str<'a>(k: &'a str, v: &'a str) -> RawAttr<'a> {
         RawAttr {
-            key: RawAttrKey::Bytes(k.as_bytes().to_vec()),
-            value: RawAttrValue::Bytes(v.as_bytes().to_vec()),
+            key: RawAttrKey::Bytes(k.as_bytes()),
+            value: RawAttrValue::Bytes(v.as_bytes()),
         }
     }
 
@@ -570,7 +672,7 @@ mod tests {
     fn trace_and_span_id_validation_drops_invalid_and_degrades_parent() {
         struct Case {
             name: &'static str,
-            mutate: fn(&mut RawSpan),
+            mutate: fn(&mut RawSpan<'static>),
             want_err: Option<InvalidSpan>,
             want_parent: Option<&'static str>,
             want_parent_remote: bool,
@@ -585,56 +687,56 @@ mod tests {
             },
             Case {
                 name: "uppercase traceId is dropped",
-                mutate: |s| s.trace_id = b"4BF92F3577B34DA6A3CE929D0E0E4736".to_vec(),
+                mutate: |s| s.trace_id = b"4BF92F3577B34DA6A3CE929D0E0E4736",
                 want_err: Some(InvalidSpan::TraceId),
                 want_parent: None,
                 want_parent_remote: false,
             },
             Case {
                 name: "all-zero traceId is dropped",
-                mutate: |s| s.trace_id = vec![b'0'; 32],
+                mutate: |s| s.trace_id = b"00000000000000000000000000000000",
                 want_err: Some(InvalidSpan::TraceId),
                 want_parent: None,
                 want_parent_remote: false,
             },
             Case {
                 name: "short spanId is dropped",
-                mutate: |s| s.span_id = b"00f067aa".to_vec(),
+                mutate: |s| s.span_id = b"00f067aa",
                 want_err: Some(InvalidSpan::SpanId),
                 want_parent: None,
                 want_parent_remote: false,
             },
             Case {
                 name: "all-zero spanId is dropped",
-                mutate: |s| s.span_id = vec![b'0'; 16],
+                mutate: |s| s.span_id = b"0000000000000000",
                 want_err: Some(InvalidSpan::SpanId),
                 want_parent: None,
                 want_parent_remote: false,
             },
             Case {
                 name: "uppercase spanId is dropped",
-                mutate: |s| s.span_id = b"00F067AA0BA902B7".to_vec(),
+                mutate: |s| s.span_id = b"00F067AA0BA902B7",
                 want_err: Some(InvalidSpan::SpanId),
                 want_parent: None,
                 want_parent_remote: false,
             },
             Case {
                 name: "all-zero parentSpanId degrades to root and clears remote flag",
-                mutate: |s| s.parent_span_id = Some(vec![b'0'; 16]),
+                mutate: |s| s.parent_span_id = Some(b"0000000000000000"),
                 want_err: None,
                 want_parent: None,
                 want_parent_remote: false,
             },
             Case {
                 name: "malformed parentSpanId degrades to root and clears remote flag",
-                mutate: |s| s.parent_span_id = Some(b"not-hex".to_vec()),
+                mutate: |s| s.parent_span_id = Some(b"not-hex"),
                 want_err: None,
                 want_parent: None,
                 want_parent_remote: false,
             },
             Case {
                 name: "uppercase parentSpanId degrades to root",
-                mutate: |s| s.parent_span_id = Some(b"112233445566778A".to_vec()),
+                mutate: |s| s.parent_span_id = Some(b"112233445566778A"),
                 want_err: None,
                 want_parent: None,
                 want_parent_remote: false,
@@ -675,20 +777,20 @@ mod tests {
     #[test]
     fn scalars_times_status_tracestate_links_events_and_saturation() {
         let mut raw = base_span();
-        raw.name = Vec::new();
+        raw.name = b"";
         raw.start_time_ns = -50;
         raw.end_time_ns = -10;
-        raw.trace_state = b"bad tracestate without equals".to_vec();
+        raw.trace_state = b"bad tracestate without equals";
         raw.status = RawStatus {
             code: RawStatusCode::Ok,
-            description: b"should drop".to_vec(),
+            description: b"should drop",
         };
         raw.dropped_attributes_count = i64::MAX;
         raw.dropped_events_count = -3;
         raw.dropped_links_count = 2;
         raw.events = vec![
             Some(RawEvent {
-                name: b"evt\xff".to_vec(),
+                name: b"evt\xff",
                 time_ns: -1,
                 attributes: vec![attr_str("", "empty-key-dropped")],
                 dropped_attributes_count: -5,
@@ -697,20 +799,20 @@ mod tests {
         ];
         raw.links = vec![
             Some(RawLink {
-                trace_id: vec![b'0'; 32],
-                span_id: vec![b'0'; 16],
+                trace_id: b"00000000000000000000000000000000",
+                span_id: b"0000000000000000",
                 trace_flags: -1, // low 8 bits = 0xff
                 is_remote: true,
-                trace_state: b"bad tracestate without equals".to_vec(),
+                trace_state: b"rojo=\xff",
                 attributes: vec![],
                 dropped_attributes_count: 1,
             }),
             Some(RawLink {
-                trace_id: b"BAD".to_vec(),
-                span_id: vec![b'0'; 16],
+                trace_id: b"BAD",
+                span_id: b"0000000000000000",
                 trace_flags: 0,
                 is_remote: false,
-                trace_state: Vec::new(),
+                trace_state: b"",
                 attributes: vec![],
                 dropped_attributes_count: 0,
             }),
@@ -746,7 +848,7 @@ mod tests {
         let mut err_raw = base_span();
         err_raw.status = RawStatus {
             code: RawStatusCode::Error,
-            description: b"boom\x80".to_vec(),
+            description: b"boom\x80",
         };
         let err_span = normalize_span(err_raw).unwrap();
         assert_eq!(err_span.status, Status::error("boom\u{FFFD}"));
@@ -801,16 +903,16 @@ mod tests {
         raw.attributes = vec![
             // Null removes prior colliding key without counting as dropped.
             RawAttr {
-                key: RawAttrKey::Bytes(b"\xff".to_vec()),
+                key: RawAttrKey::Bytes(b"\xff"),
                 value: RawAttrValue::Int(10),
             },
             RawAttr {
-                key: RawAttrKey::Bytes(b"\xfe".to_vec()),
+                key: RawAttrKey::Bytes(b"\xfe"),
                 value: RawAttrValue::Null,
             },
             // Unseen null also does not count.
             RawAttr {
-                key: RawAttrKey::Bytes(b"missing".to_vec()),
+                key: RawAttrKey::Bytes(b"missing"),
                 value: RawAttrValue::Null,
             },
             // Empty key drops and counts.
@@ -822,21 +924,21 @@ mod tests {
             },
             // Key collision keeps last value and counts 1 dropped.
             RawAttr {
-                key: RawAttrKey::Bytes(b"dup\xff".to_vec()),
-                value: RawAttrValue::Bytes(b"first".to_vec()),
+                key: RawAttrKey::Bytes(b"dup\xff"),
+                value: RawAttrValue::Bytes(b"first"),
             },
             RawAttr {
-                key: RawAttrKey::Bytes(b"dup\xfe".to_vec()),
-                value: RawAttrValue::Bytes(b"second\xff".to_vec()),
+                key: RawAttrKey::Bytes(b"dup\xfe"),
+                value: RawAttrValue::Bytes(b"second\xff"),
             },
             // Homogeneous empty list.
             RawAttr {
-                key: RawAttrKey::Bytes(b"empty_list".to_vec()),
+                key: RawAttrKey::Bytes(b"empty_list"),
                 value: RawAttrValue::Array(vec![]),
             },
             // Homogeneous int + float promotes to f64.
             RawAttr {
-                key: RawAttrKey::Bytes(b"nums".to_vec()),
+                key: RawAttrKey::Bytes(b"nums"),
                 value: RawAttrValue::Array(vec![
                     (RawAttrKey::Int(0), RawAttrValue::Int(1)),
                     (RawAttrKey::Int(1), RawAttrValue::Float(2.5)),
@@ -844,38 +946,38 @@ mod tests {
             },
             // Map, nested structure, slashes, unicode, NaN/Inf/-Inf -> JSON string.
             RawAttr {
-                key: RawAttrKey::Bytes(b"meta".to_vec()),
+                key: RawAttrKey::Bytes(b"meta"),
                 value: RawAttrValue::Array(vec![
                     (
-                        RawAttrKey::Bytes(b"url".to_vec()),
-                        RawAttrValue::Bytes(b"https://rapira.rs/docs/\xc3\xa9".to_vec()),
+                        RawAttrKey::Bytes(b"url"),
+                        RawAttrValue::Bytes(b"https://rapira.rs/docs/\xc3\xa9"),
                     ),
                     (RawAttrKey::Int(7), RawAttrValue::Float(f64::NAN)),
                     (
-                        RawAttrKey::Bytes(b"inf".to_vec()),
+                        RawAttrKey::Bytes(b"inf"),
                         RawAttrValue::Float(f64::INFINITY),
                     ),
                     (
-                        RawAttrKey::Bytes(b"ninf".to_vec()),
+                        RawAttrKey::Bytes(b"ninf"),
                         RawAttrValue::Float(f64::NEG_INFINITY),
                     ),
                     (
-                        RawAttrKey::Bytes(b"mix".to_vec()),
+                        RawAttrKey::Bytes(b"mix"),
                         RawAttrValue::Array(vec![
                             (RawAttrKey::Int(0), RawAttrValue::Int(1)),
                             (RawAttrKey::Int(1), RawAttrValue::Null),
-                            (RawAttrKey::Int(2), RawAttrValue::Bytes(b"x\xff".to_vec())),
+                            (RawAttrKey::Int(2), RawAttrValue::Bytes(b"x\xff")),
                         ]),
                     ),
                 ]),
             },
             // Nested unencodable drops the entire attribute and counts.
             RawAttr {
-                key: RawAttrKey::Bytes(b"bad_nested".to_vec()),
+                key: RawAttrKey::Bytes(b"bad_nested"),
                 value: RawAttrValue::Array(vec![(
                     RawAttrKey::Int(0),
                     RawAttrValue::Array(vec![(
-                        RawAttrKey::Bytes(b"obj".to_vec()),
+                        RawAttrKey::Bytes(b"obj"),
                         RawAttrValue::Unsupported,
                     )]),
                 )]),
@@ -887,7 +989,7 @@ mod tests {
             attr_str("k", "1"),
             attr_str("k", "2"),
             RawAttr {
-                key: RawAttrKey::Bytes(b"bad".to_vec()),
+                key: RawAttrKey::Bytes(b"bad"),
                 value: RawAttrValue::Unsupported,
             },
         ];
@@ -913,10 +1015,76 @@ mod tests {
             span.attributes[4],
             KeyValue::new(
                 "meta",
-                "{\"7\":\"NaN\",\"inf\":\"Infinity\",\"mix\":[1,null,\"x\u{FFFD}\"],\"ninf\":\"-Infinity\",\"url\":\"https://rapira.rs/docs/é\"}",
+                "{\"url\":\"https://rapira.rs/docs/é\",\"7\":\"NaN\",\"inf\":\"Infinity\",\"ninf\":\"-Infinity\",\"mix\":[1,null,\"x\u{FFFD}\"]}",
             )
         );
         let scope_attrs: Vec<_> = span.instrumentation_scope.attributes().cloned().collect();
         assert_eq!(scope_attrs, vec![KeyValue::new("k", "2")]);
+    }
+
+    #[test]
+    fn nested_array_depth_limit_and_large_attribute_map() {
+        let mut depth_ok = RawAttrValue::Int(1);
+        for _ in 0..(MAX_ARRAY_DEPTH - 1) {
+            depth_ok = RawAttrValue::Array(vec![(RawAttrKey::Int(0), depth_ok)]);
+        }
+        let depth_drop = RawAttrValue::Array(vec![(RawAttrKey::Int(0), depth_ok.clone())]);
+
+        let mut raw = base_span();
+        raw.attributes = vec![
+            RawAttr {
+                key: RawAttrKey::Bytes(b"depth_ok"),
+                value: depth_ok,
+            },
+            RawAttr {
+                key: RawAttrKey::Bytes(b"depth_drop"),
+                value: depth_drop,
+            },
+        ];
+        // Push past SMALL_ATTR_MAP_LIMIT to cover indexed deduplication and null removal.
+        let keys: Vec<String> = (0..20).map(|i| format!("k{i}")).collect();
+        for key in &keys {
+            raw.attributes.push(RawAttr {
+                key: RawAttrKey::Bytes(key.as_bytes()),
+                value: RawAttrValue::Int(1),
+            });
+        }
+        raw.attributes.push(RawAttr {
+            key: RawAttrKey::Bytes(b"k0"),
+            value: RawAttrValue::Null,
+        });
+        raw.attributes.push(RawAttr {
+            key: RawAttrKey::Bytes(b"k1"),
+            value: RawAttrValue::Int(2),
+        });
+
+        let span = normalize_span(raw).unwrap();
+        // Dropped: depth_drop (1) + k1 collision (1) = 2.
+        assert_eq!(span.dropped_attributes_count, 2);
+        assert_eq!(
+            span.attributes[0],
+            KeyValue::new(
+                "depth_ok",
+                format!(
+                    "{}1{}",
+                    "[".repeat(MAX_ARRAY_DEPTH - 1),
+                    "]".repeat(MAX_ARRAY_DEPTH - 1)
+                )
+            )
+        );
+        assert!(
+            !span
+                .attributes
+                .iter()
+                .any(|kv| kv.key.as_str() == "depth_drop")
+        );
+        assert!(!span.attributes.iter().any(|kv| kv.key.as_str() == "k0"));
+        assert_eq!(
+            span.attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == "k1")
+                .map(|kv| &kv.value),
+            Some(&Value::I64(2))
+        );
     }
 }

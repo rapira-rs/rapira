@@ -71,6 +71,7 @@ enum Sender {
 /// One client connection.
 pub struct Conn {
     sender: Sender,
+    closed: Option<tokio::task::JoinHandle<()>>,
     /// The remote address that the server sees for this client. None is an unnamed unix socket.
     pub peer: Option<SocketAddr>,
 }
@@ -118,20 +119,35 @@ impl Conn {
             }
         };
         let io = TokioIo::new(io);
-        let sender = match wire {
+        let (sender, closed) = match wire {
             Wire::H2 => {
                 let (send, conn) =
                     hyper::client::conn::http2::handshake(TokioExecutor::new(), io).await?;
-                tokio::spawn(conn);
-                Sender::H2(send)
+                let task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                (Sender::H2(send), task)
             }
             Wire::Http1 => {
                 let (send, conn) = hyper::client::conn::http1::handshake(io).await?;
-                tokio::spawn(conn);
-                Sender::Http1(send)
+                let task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                (Sender::Http1(send), task)
             }
         };
-        Ok(Conn { sender, peer })
+        Ok(Conn {
+            sender,
+            closed: Some(closed),
+            peer,
+        })
+    }
+
+    /// Waits until the peer closes the connection while keeping the client sender open.
+    pub async fn closed(&mut self) {
+        if let Some(task) = self.closed.take() {
+            let _ = task.await;
+        }
     }
 
     pub async fn send(

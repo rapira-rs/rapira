@@ -3,6 +3,7 @@
 
 #![no_main]
 
+use std::str::FromStr as _;
 use std::sync::OnceLock;
 
 use http::header::{HeaderName, HeaderValue};
@@ -15,7 +16,7 @@ use rapira_http::php::uri_abs;
 use rapira_http_middleware::{Peer, PeerAddr, RequestCtx};
 use rapira_otel::opentelemetry::InstrumentationScope;
 use rapira_otel::opentelemetry::trace::{
-    SpanBuilder, SpanKind, TraceContextExt as _, Tracer as _, TracerProvider as _,
+    SpanBuilder, SpanKind, TraceContextExt as _, TraceState, Tracer as _, TracerProvider as _,
 };
 use rapira_otel::opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
 use rapira_sapi::types::{BodyView, CgiBody, Chunks, Request, cgi_method};
@@ -49,6 +50,57 @@ fn header_values(headers: &HeaderMap, name: &str) -> Vec<Vec<u8>> {
         .iter()
         .map(|v| v.as_bytes().to_vec())
         .collect()
+}
+
+struct ExpectedTraceparent<'a> {
+    trace_id: &'a str,
+    span_id: &'a str,
+    sampled: bool,
+}
+
+fn expected_w3c_traceparent(raw: &HeaderValue) -> Option<ExpectedTraceparent<'_>> {
+    let s = raw.to_str().ok()?.trim();
+    let mut parts = s.split('-');
+    let version = parts.next()?;
+    let tid = parts.next()?;
+    let sid = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if version != "00" || tid.len() != 32 || sid.len() != 16 || flags.len() != 2 {
+        return None;
+    }
+    let lower_hex = |p: &str| p.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !lower_hex(tid) || !lower_hex(sid) || !lower_hex(flags) {
+        return None;
+    }
+    if tid.bytes().all(|b| b == b'0') || sid.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    let flag_byte = u8::from_str_radix(flags, 16).ok()?;
+    Some(ExpectedTraceparent {
+        trace_id: tid,
+        span_id: sid,
+        sampled: (flag_byte & 1) != 0,
+    })
+}
+
+fn expected_tracestate(headers: &HeaderMap) -> TraceState {
+    let mut joined = String::new();
+    for (i, val) in headers.get_all("tracestate").iter().enumerate() {
+        let Ok(s) = val.to_str() else {
+            return TraceState::default();
+        };
+        if i > 0 {
+            joined.push(',');
+        }
+        joined.push_str(s);
+    }
+    if joined.is_empty() {
+        return TraceState::default();
+    }
+    TraceState::from_str(&joined).unwrap_or_default()
 }
 
 fn check_otel_and_server_addr(parts: &http::request::Parts, flags: u8) {
@@ -130,7 +182,31 @@ fn check_otel_and_server_addr(parts: &http::request::Parts, flags: u8) {
     assert_eq!(segs[3], if sampled { "01" } else { "00" });
 
     let parent_sc = parent_cx.span().span_context().clone();
+    let orig_traceparents: Vec<&HeaderValue> =
+        parts.headers.get_all("traceparent").iter().collect();
+    if orig_traceparents.len() != 1 {
+        assert!(
+            !parent_sc.is_valid(),
+            "extract_parent must reject {} traceparent headers",
+            orig_traceparents.len()
+        );
+        assert!(
+            parent_sc.trace_state().header().is_empty(),
+            "extract_parent must drop tracestate when traceparent count != 1"
+        );
+    } else if let Some(want) = expected_w3c_traceparent(orig_traceparents[0]) {
+        assert!(parent_sc.is_valid(), "valid W3C traceparent must extract");
+        assert_eq!(parent_sc.trace_id().to_string(), want.trace_id);
+        assert_eq!(parent_sc.span_id().to_string(), want.span_id);
+        assert_eq!(parent_sc.is_sampled(), want.sampled);
+        assert!(parent_sc.is_remote());
+    }
     if parent_sc.is_valid() {
+        assert_eq!(
+            parent_sc.trace_state().header(),
+            expected_tracestate(&parts.headers).header(),
+            "tracestate must combine multiple headers in order with commas"
+        );
         assert_eq!(segs[1], parent_sc.trace_id().to_string());
         assert_ne!(segs[2], parent_sc.span_id().to_string());
     }

@@ -225,12 +225,16 @@ fn context_metadata_filters_and_decodes() {
         },
     ];
     for c in CASES {
-        assert_eq!(
-            context_metadata(&map(c.headers)),
-            owned(c.expected),
-            "{}",
-            c.name
-        );
+        let headers = map(c.headers);
+        let bin = decode_context_bin(&headers);
+        let mut got = Vec::new();
+        for_each_context_field(&headers, &bin, |key, values| {
+            got.push(MetadataField {
+                name: HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                values: values.map(<[u8]>::to_vec).collect(),
+            });
+        });
+        assert_eq!(got, owned(c.expected), "{}", c.name);
     }
 }
 

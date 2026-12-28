@@ -40,8 +40,7 @@
     // instanceof_function is inline; only its slow path is exported
     "instanceof_function_slow", "zend_zval_value_name", "IS_OBJECT",
     "zend_hash_index_update",
-    // the EG(fake_scope) swap inside zend_update_property initializes readonly props
-    "object_init_ex", "zend_update_property",
+    "object_init_ex",
     // SG, EG, PG and CG are macros that read a thread-local struct on ZTS, so wrapper.c has accessors
     "rapira_sg", "rapira_eg", "rapira_pg", "rapira_cg",
     // A park pauses the execution timer through these functions (rapira_timer.c). rapira_timer is the native timer type of the build.
@@ -51,8 +50,6 @@
     "rapira_mark_timed_out", "rapira_timed_out", "rapira_is_cpu_clock",
     // array_init_size is a macro, so wrapper.c has the rapira_array_init shim
     "rapira_array_init",
-    // zend_array_is_list is inline, so wrapper.c has the rapira_array_is_list shim
-    "rapira_array_is_list",
     // ZVAL_OBJ_COPY is a macro, so wrapper.c has the rapira_zval_enum_case shim
     "rapira_zval_enum_case",
     // zend_hash_str_find_ptr is inline; prop_offset (zend.rs) calls its exported half

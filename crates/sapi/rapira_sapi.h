@@ -21,9 +21,8 @@
 #define RAPIRA_VERSION "0.0.0-dev"
 #endif
 
-// array_init_size and zend_array_is_list need C wrappers for Rust.
+// array_init_size needs a C wrapper for Rust.
 void rapira_array_init(zval *zv, uint32_t size);
-bool rapira_array_is_list(HashTable *ht);
 // ZVAL_OBJ_COPY is a macro; the shim looks up the case called name in the enum
 // class ce and writes it into dst with a new reference.
 void rapira_zval_enum_case(zval *dst, zend_class_entry *ce, const char *name);

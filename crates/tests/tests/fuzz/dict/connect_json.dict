@@ -34,6 +34,7 @@
 "\x22value\x22"
 "\x22type.googleapis.com/rapira.test.fuzz.v1.Inner\x22"
 "\x22type.googleapis.com/google.protobuf.Value\x22"
+"\x22type.googleapis.com/google.protobuf.FieldMask\x22"
 "\x22id\x22"
 "\x22label\x22"
 "\x22int32_value\x22"

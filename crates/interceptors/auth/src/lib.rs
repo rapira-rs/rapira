@@ -1,4 +1,4 @@
-//! The auth interceptor of the grpc plugin. A call needs one authorization value with a configured bearer token. The health service needs none.
+//! The auth interceptor of the grpc plugin. A call needs one authorization value with a configured bearer token. The Health Check and Watch methods need none.
 
 mod config;
 
@@ -11,8 +11,9 @@ use connectrpc::{ConnectError, Interceptor, RequestHead};
 use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
 
-/// The gRPC health service. Kubernetes gRPC probes cannot send metadata, so it needs no token.
-const HEALTH: &str = "/grpc.health.v1.Health/";
+/// The gRPC health check methods. Kubernetes gRPC probes cannot send metadata, so they need no token.
+const HEALTH_CHECK: &str = "/grpc.health.v1.Health/Check";
+const HEALTH_WATCH: &str = "/grpc.health.v1.Health/Watch";
 
 /// Accepts a call that carries one of the configured bearer tokens.
 pub struct Auth {
@@ -53,7 +54,7 @@ impl Auth {
 #[connectrpc::async_trait]
 impl Interceptor for Auth {
     async fn intercept_head(&self, head: &mut RequestHead<'_>) -> Result<(), ConnectError> {
-        if head.path().starts_with(HEALTH) || self.accepts(head.headers()) {
+        if matches!(head.path(), HEALTH_CHECK | HEALTH_WATCH) || self.accepts(head.headers()) {
             return Ok(());
         }
         // A 401 must carry a challenge. See https://www.rfc-editor.org/rfc/rfc9110#section-15.5.2
@@ -73,7 +74,7 @@ fn bearer_token(value: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let spaces = rest.iter().take_while(|&&b| b == b' ').count();
-    (spaces > 0).then_some(&rest[spaces..])
+    (spaces > 0 && spaces < rest.len()).then_some(&rest[spaces..])
 }
 
 /// `1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"="`. https://www.rfc-editor.org/rfc/rfc6750#section-2.1
@@ -305,6 +306,69 @@ mod tests {
                 );
             }
             assert_eq!(auth.accepts(&headers), case.accepted, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn bearer_token_rejects_empty_token_after_spaces() {
+        assert_eq!(bearer_token(b"Bearer "), None);
+        assert_eq!(bearer_token(b"Bearer   "), None);
+        assert_eq!(bearer_token(b"Bearer a"), Some(&b"a"[..]));
+    }
+
+    #[test]
+    fn health_bypass_matches_only_check_and_watch() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        struct Case {
+            name: &'static str,
+            path: &'static str,
+            want_ok: bool,
+        }
+        let cases = [
+            Case {
+                name: "Health Check skips auth",
+                path: "/grpc.health.v1.Health/Check",
+                want_ok: true,
+            },
+            Case {
+                name: "Health Watch skips auth",
+                path: "/grpc.health.v1.Health/Watch",
+                want_ok: true,
+            },
+            Case {
+                name: "Health List requires auth",
+                path: "/grpc.health.v1.Health/List",
+                want_ok: false,
+            },
+            Case {
+                name: "unknown Health method requires auth",
+                path: "/grpc.health.v1.Health/Unknown",
+                want_ok: false,
+            },
+            Case {
+                name: "Health Check suffix requires auth",
+                path: "/grpc.health.v1.Health/CheckExtra",
+                want_ok: false,
+            },
+        ];
+
+        let auth = Auth {
+            digests: vec![token_digest(b"alpha")],
+        };
+        let headers = HeaderMap::new();
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        for case in cases {
+            let mut ext = connectrpc::http::Extensions::new();
+            let mut head = RequestHead::new(case.path, &headers, &mut ext);
+            let mut fut = auth.intercept_head(&mut head);
+            let Poll::Ready(res) = Pin::new(&mut fut).poll(&mut cx) else {
+                panic!("{}: intercept_head must resolve immediately", case.name);
+            };
+            assert_eq!(res.is_ok(), case.want_ok, "{}", case.name);
         }
     }
 }

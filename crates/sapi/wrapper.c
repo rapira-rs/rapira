@@ -25,8 +25,6 @@ zend_compiler_globals *rapira_cg(void) {
 
 void rapira_array_init(zval *zv, uint32_t size) { array_init_size(zv, size); }
 
-bool rapira_array_is_list(HashTable *ht) { return zend_array_is_list(ht); }
-
 void rapira_zval_enum_case(zval *dst, zend_class_entry *ce, const char *name) {
     ZVAL_OBJ_COPY(dst, zend_enum_get_case_cstr(ce, name));
 }
