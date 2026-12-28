@@ -282,19 +282,23 @@ fn raw_body_buf_coalesces_small_frames_and_preserves_order() {
     struct Case {
         name: &'static str,
         frames: Vec<Vec<u8>>,
+        want_part_lens: &'static [usize],
     }
     let cases = [
         Case {
             name: "empty body",
             frames: vec![],
+            want_part_lens: &[],
         },
         Case {
             name: "single small frame stays inline",
             frames: vec![b"hello".to_vec()],
+            want_part_lens: &[5],
         },
         Case {
             name: "small frames below threshold coalesce",
             frames: vec![b"abc".to_vec(), b"def".to_vec(), b"ghi".to_vec()],
+            want_part_lens: &[9],
         },
         Case {
             name: "small frames crossing threshold flush and continue",
@@ -303,6 +307,12 @@ fn raw_body_buf_coalesces_small_frames_and_preserves_order() {
                 b"bcde".to_vec(),
                 b"tail".to_vec(),
             ],
+            want_part_lens: &[COALESCE_MAX + 2, 4],
+        },
+        Case {
+            name: "small frame followed by large frame stays separate",
+            frames: vec![b"head".to_vec(), vec![b'x'; COALESCE_MAX]],
+            want_part_lens: &[4, COALESCE_MAX],
         },
         Case {
             name: "mixed large and small frames preserve exact byte order",
@@ -312,6 +322,7 @@ fn raw_body_buf_coalesces_small_frames_and_preserves_order() {
                 vec![b'2'; COALESCE_MAX],
                 b"end".to_vec(),
             ],
+            want_part_lens: &[COALESCE_MAX + 1, 3, COALESCE_MAX, 3],
         },
     ];
     for case in cases {
@@ -322,10 +333,29 @@ fn raw_body_buf_coalesces_small_frames_and_preserves_order() {
         }
         let chunks = buf.into_chunks();
         assert_eq!(chunks.len(), want.len(), "{}", case.name);
+        let got_part_lens: Vec<usize> = chunks.parts().iter().map(|p| p.len()).collect();
+        assert_eq!(got_part_lens, case.want_part_lens, "{}", case.name);
         let mut got = Vec::with_capacity(want.len());
         for slice in chunks.parts() {
             got.extend_from_slice(slice);
         }
         assert_eq!(got, want, "{}", case.name);
     }
+
+    let first = Bytes::from(b"head".to_vec());
+    let first_ptr = first.as_ptr();
+    let second = Bytes::from(vec![b'x'; COALESCE_MAX]);
+    let second_ptr = second.as_ptr();
+    let mut buf = RawBodyBuf::default();
+    buf.push(first);
+    buf.push(second);
+    let chunks = buf.into_chunks();
+    let parts = chunks.parts();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        parts[0].as_ptr(),
+        first_ptr,
+        "small first frame must move without copy when second frame is large"
+    );
+    assert_eq!(parts[1].as_ptr(), second_ptr);
 }

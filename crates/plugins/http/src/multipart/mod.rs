@@ -244,6 +244,34 @@ enum State {
     Done,
 }
 
+/// Buffered spool writer that discards unwritten bytes on drop unless flushed explicitly.
+struct SpoolWriter(Option<io::BufWriter<File>>);
+
+impl SpoolWriter {
+    fn new(file: File) -> Self {
+        Self(Some(io::BufWriter::with_capacity(SPOOL_BUF_BYTES, file)))
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.0.as_mut().expect("open spool writer").write_all(bytes)
+    }
+
+    fn flush(mut self) -> io::Result<()> {
+        let mut out = self.0.take().expect("open spool writer");
+        let res = out.flush();
+        let _ = out.into_parts();
+        res
+    }
+}
+
+impl Drop for SpoolWriter {
+    fn drop(&mut self) {
+        if let Some(out) = self.0.take() {
+            let _ = out.into_parts();
+        }
+    }
+}
+
 /// The target of the content bytes.
 enum Sink {
     /// The preamble, or no open part.
@@ -251,7 +279,7 @@ enum Sink {
     /// Append to the last field in the body.
     Field,
     /// Buffered writer for the last upload in the body.
-    File(io::BufWriter<File>),
+    File(SpoolWriter),
 }
 
 /// Parses a body while the transport delivers it. `feed` takes the body bytes in order, in pieces of any size, and `finish` ends the body. A file part goes to its spool file piece by piece, so the parser never holds the body.
@@ -568,7 +596,7 @@ impl Parser {
             Sink::None => {}
             _ if bare => return Err(StatusCode::BAD_REQUEST),
             Sink::Field => {}
-            Sink::File(mut out) => {
+            Sink::File(out) => {
                 if out.flush().is_err() {
                     self.body.files.pop();
                     return Err(StatusCode::INTERNAL_SERVER_ERROR);
@@ -711,8 +739,5 @@ fn open_part(
         file,
         size: 0,
     });
-    Ok(Sink::File(io::BufWriter::with_capacity(
-        SPOOL_BUF_BYTES,
-        out,
-    )))
+    Ok(Sink::File(SpoolWriter::new(out)))
 }

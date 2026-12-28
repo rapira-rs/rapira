@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use body::{StreamBody, encode};
 
-/// The blocking pool encodes complete bodies above this size.
+/// The blocking pool encodes complete bodies and interactive chunks above this size.
 const INLINE_ENCODE_MAX: usize = 128 << 10;
 
 pub(crate) use body::ResponseBody;

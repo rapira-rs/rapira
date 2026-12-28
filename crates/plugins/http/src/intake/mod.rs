@@ -249,7 +249,12 @@ impl RawBodyBuf {
                 self.first = Some(data);
                 return;
             };
-            self.push_multi(prev);
+            if prev.len() < COALESCE_MAX && data.len() < COALESCE_MAX {
+                self.small.reserve(prev.len() + data.len());
+                self.small.extend_from_slice(&prev);
+            } else {
+                self.parts.push(prev);
+            }
         }
         self.push_multi(data);
     }

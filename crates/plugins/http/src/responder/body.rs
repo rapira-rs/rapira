@@ -159,6 +159,13 @@ struct EncodedChunk {
     last: bool,
 }
 
+struct NextEncode {
+    chunk: Bytes,
+    mode: FlushMode,
+    last: bool,
+    offload: bool,
+}
+
 enum StreamSource {
     Php {
         rx: mpsc::Receiver<Chunk>,
@@ -432,7 +439,7 @@ impl Body for StreamBody {
         }
 
         loop {
-            if let Some(handle) = &mut this.in_flight_encode {
+            let (wire, last) = if let Some(handle) = &mut this.in_flight_encode {
                 let out = ready!(Pin::new(handle).poll(cx));
                 this.in_flight_encode = None;
                 let Ok(EncodedChunk {
@@ -446,81 +453,69 @@ impl Body for StreamBody {
                 if !last {
                     this.encoder = Some(encoder);
                 }
-                let wire = match result {
-                    Ok(bytes) => bytes,
+                match result {
+                    Ok(bytes) => (bytes, last),
                     Err(_) => return this.trigger_abort(cx),
+                }
+            } else {
+                let next = match ready!(this.source.poll_next(cx)) {
+                    StreamEvent::Chunk(StreamChunk { bytes, interactive }) => {
+                        this.sent_raw += bytes.len() as u64;
+                        let last = this.declared_len == Some(this.sent_raw);
+                        let mode = if last {
+                            FlushMode::Finish
+                        } else if interactive {
+                            FlushMode::Sync
+                        } else {
+                            FlushMode::None
+                        };
+                        let offload = !interactive
+                            || this.offload_finish
+                            || bytes.len() > super::INLINE_ENCODE_MAX;
+                        this.offload_finish = mode == FlushMode::None;
+                        NextEncode {
+                            chunk: bytes,
+                            mode,
+                            last,
+                            offload,
+                        }
+                    }
+                    StreamEvent::End => {
+                        if this.declared_len.is_some_and(|cl| this.sent_raw < cl) {
+                            return this.trigger_abort(cx);
+                        }
+                        NextEncode {
+                            chunk: Bytes::new(),
+                            mode: FlushMode::Finish,
+                            last: true,
+                            offload: this.offload_finish,
+                        }
+                    }
+                    StreamEvent::Abort => return this.trigger_abort(cx),
                 };
-                if last {
-                    this.source.stop();
-                    this.finished = true;
-                }
-                if !wire.is_empty() {
-                    return Poll::Ready(Some(Ok(Frame::data(wire))));
-                }
-                if last {
-                    return Poll::Ready(None);
-                }
-                continue;
-            }
 
-            let (chunk, mode, last, offload) = match ready!(this.source.poll_next(cx)) {
-                StreamEvent::Chunk(StreamChunk { bytes, interactive }) => {
-                    this.sent_raw += bytes.len() as u64;
-                    let last = this.declared_len == Some(this.sent_raw);
-                    let mode = if last {
-                        FlushMode::Finish
-                    } else if interactive {
-                        FlushMode::Sync
-                    } else {
-                        FlushMode::None
-                    };
-                    let offload = !interactive || bytes.len() > super::INLINE_ENCODE_MAX;
-                    if !interactive {
-                        this.offload_finish = true;
+                if !this.encoded {
+                    (next.chunk, next.last)
+                } else if next.offload {
+                    let mut encoder = this.encoder.take().expect("encoded stream holds encoder");
+                    this.in_flight_encode = Some(tokio::task::spawn_blocking(move || {
+                        let result = encode(encoder.as_mut(), &next.chunk, next.mode);
+                        EncodedChunk {
+                            encoder,
+                            result,
+                            last: next.last,
+                        }
+                    }));
+                    continue;
+                } else {
+                    let encoder = this.encoder.as_mut().expect("encoded stream holds encoder");
+                    match encode(encoder.as_mut(), &next.chunk, next.mode) {
+                        Ok(bytes) => (bytes, next.last),
+                        Err(_) => return this.trigger_abort(cx),
                     }
-                    (bytes, mode, last, offload)
                 }
-                StreamEvent::End => {
-                    if this.declared_len.is_some_and(|cl| this.sent_raw < cl) {
-                        return this.trigger_abort(cx);
-                    }
-                    (Bytes::new(), FlushMode::Finish, true, this.offload_finish)
-                }
-                StreamEvent::Abort => return this.trigger_abort(cx),
             };
 
-            if !this.encoded {
-                if last {
-                    this.source.stop();
-                    this.finished = true;
-                }
-                if !chunk.is_empty() {
-                    return Poll::Ready(Some(Ok(Frame::data(chunk))));
-                }
-                if last {
-                    return Poll::Ready(None);
-                }
-                continue;
-            }
-
-            if offload {
-                let mut encoder = this.encoder.take().expect("encoded stream holds encoder");
-                this.in_flight_encode = Some(tokio::task::spawn_blocking(move || {
-                    let result = encode(encoder.as_mut(), &chunk, mode);
-                    EncodedChunk {
-                        encoder,
-                        result,
-                        last,
-                    }
-                }));
-                continue;
-            }
-
-            let encoder = this.encoder.as_mut().expect("encoded stream holds encoder");
-            let wire = match encode(encoder.as_mut(), &chunk, mode) {
-                Ok(bytes) => bytes,
-                Err(_) => return this.trigger_abort(cx),
-            };
             if last {
                 this.encoder = None;
                 this.source.stop();
@@ -578,5 +573,78 @@ impl Body for ResponseBody {
             },
             Self::Stream(s) => Pin::new(s.as_mut()).poll_frame(cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::thread::ThreadId;
+
+    use super::*;
+
+    struct EncodeCall {
+        mode: FlushMode,
+        tid: ThreadId,
+    }
+
+    struct RecordingEncoder(Arc<Mutex<Vec<EncodeCall>>>);
+
+    impl BodyEncoder for RecordingEncoder {
+        fn encode(&mut self, chunk: &[u8], mode: FlushMode, out: &mut Vec<u8>) -> io::Result<()> {
+            self.0.lock().unwrap().push(EncodeCall {
+                mode,
+                tid: std::thread::current().id(),
+            });
+            out.extend_from_slice(chunk);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn interactive_flush_after_unflushed_file_chunk_offloads_then_returns_inline() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send(Chunk::Data(Bytes::from_static(b"tail1")))
+            .unwrap();
+        tx.try_send(Chunk::Data(Bytes::from_static(b"tail2")))
+            .unwrap();
+        tx.try_send(Chunk::End).unwrap();
+
+        let mut body = StreamBody::php(
+            rx,
+            Some(Box::new(RecordingEncoder(Arc::clone(&calls)))),
+            None,
+        );
+        // Simulate a prior non-interactive FlushMode::None file chunk leaving buffered encoder state.
+        body.offload_finish = true;
+
+        let mut got = Vec::new();
+        while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+        {
+            let data = frame
+                .expect("stream frame ok")
+                .into_data()
+                .expect("data frame");
+            got.extend_from_slice(&data);
+        }
+        assert_eq!(got, b"tail1tail2");
+
+        let current = std::thread::current().id();
+        let recorded = calls.lock().unwrap();
+        let modes: Vec<FlushMode> = recorded.iter().map(|c| c.mode).collect();
+        assert_eq!(modes, [FlushMode::Sync, FlushMode::Sync, FlushMode::Finish]);
+        assert_ne!(
+            recorded[0].tid, current,
+            "first flush after FlushMode::None must offload buffered compression"
+        );
+        assert_eq!(
+            recorded[1].tid, current,
+            "subsequent small interactive chunk returns inline after flush"
+        );
+        assert_eq!(
+            recorded[2].tid, current,
+            "final empty finish stays inline after sync flush"
+        );
     }
 }
