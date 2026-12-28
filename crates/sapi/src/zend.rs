@@ -3,11 +3,11 @@ use std::ffi::{CStr, c_char};
 use crate::types::Chunks;
 use crate::{
     HashPosition, HashTable, IS_DOUBLE, IS_LONG, IS_NULL, IS_PROP_REINITABLE, IS_PROP_UNINIT,
-    IS_REFERENCE, IS_STRING, rapira_eg, rapira_zval_string_alloc, rapira_zval_stringl,
-    zend_class_entry, zend_hash_get_current_data_ex, zend_hash_get_current_key_ex,
+    IS_REFERENCE, IS_STRING, rapira_zval_string_alloc, rapira_zval_stringl, zend_class_entry,
+    zend_hash_get_current_data_ex, zend_hash_get_current_key_ex,
     zend_hash_internal_pointer_reset_ex, zend_hash_move_forward_ex, zend_object,
     zend_property_info, zend_string, zend_throw_error, zend_throw_exception, zend_ulong,
-    zend_update_property, zend_value_error, zval,
+    zend_value_error, zval,
 };
 
 pub fn ptr_or_empty(bytes: &[u8]) -> *const c_char {
@@ -16,18 +16,6 @@ pub fn ptr_or_empty(bytes: &[u8]) -> *const c_char {
     } else {
         bytes.as_ptr().cast()
     }
-}
-
-/// `zend_update_property` addrefs `zv`; the caller keeps its ref and releases it.
-/// # Safety
-/// `ce` is a registered class, `obj` is alive, `ce` declares the property, and `zv` is initialized.
-pub unsafe fn prop_zval(
-    ce: *mut zend_class_entry,
-    obj: *mut zend_object,
-    name: &CStr,
-    zv: *mut zval,
-) {
-    unsafe { zend_update_property(ce, obj, name.as_ptr(), name.count_bytes(), zv) }
 }
 
 /// The slot offset of the property `name` declared on `ce`. Panics when `ce` declares no such property.
@@ -125,12 +113,6 @@ pub unsafe fn slot_double(obj: *mut zend_object, offset: u32, d: f64) {
         v.u1.type_info = IS_DOUBLE;
         slot_init(obj, offset, &v);
     }
-}
-
-/// # Safety
-/// The engine is started on this thread.
-pub unsafe fn exception_pending() -> bool {
-    unsafe { !(*rapira_eg()).exception.is_null() }
 }
 
 /// instanceof_function is inline, so this function repeats its two halves: the identity check and the exported slow path.
