@@ -303,6 +303,61 @@ impl Budget<'_> {
             },
         })
     }
+
+    fn map_plan<E: de::Error>(&self, target: Target, depth: u32) -> Result<MapPlan, E> {
+        Ok(match target {
+            Target::Message(msg_idx) => MapPlan {
+                charge: MSG_BYTES,
+                kind: MapKind::Message {
+                    msg_idx,
+                    next: Cell::new(Target::Ignore),
+                },
+                depth,
+            },
+            Target::DynamicValue => MapPlan {
+                charge: DYNAMIC_CONTAINER_BYTES,
+                kind: MapKind::Retained {
+                    val_target: Target::DynamicValue,
+                    val_descend: 1,
+                },
+                depth: descend(depth, 1)?,
+            },
+            Target::DynamicStruct => MapPlan {
+                charge: MSG_BYTES,
+                kind: MapKind::Retained {
+                    val_target: Target::DynamicValue,
+                    val_descend: 1,
+                },
+                depth,
+            },
+            Target::MapMsg(child) => MapPlan {
+                charge: VALUE_BYTES,
+                kind: MapKind::Retained {
+                    val_target: self.plan.target_for_message(child),
+                    val_descend: 1,
+                },
+                depth,
+            },
+            Target::MapScalar => MapPlan {
+                charge: VALUE_BYTES,
+                kind: MapKind::Retained {
+                    val_target: Target::Scalar,
+                    val_descend: 0,
+                },
+                depth,
+            },
+            Target::Ignore => MapPlan {
+                charge: 0,
+                kind: MapKind::Ignore,
+                depth,
+            },
+            _ => MapPlan {
+                charge: VALUE_BYTES,
+                kind: MapKind::Ignore,
+                depth,
+            },
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -518,63 +573,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for BudgetVisitor<'_, V> {
             charge_any_map(self.budget, &obj, resolved.depth)?;
             return obj.deserialize_map(self.inner).map_err(de::Error::custom);
         }
-        let plan = match resolved.target {
-            Target::Message(msg_idx) => MapPlan {
-                charge: MSG_BYTES,
-                kind: MapKind::Message {
-                    msg_idx,
-                    next: Cell::new(Target::Ignore),
-                },
-                depth: resolved.depth,
-            },
-            Target::DynamicValue => MapPlan {
-                charge: DYNAMIC_CONTAINER_BYTES,
-                kind: MapKind::Retained {
-                    val_target: Target::DynamicValue,
-                    val_descend: 1,
-                },
-                depth: descend(resolved.depth, 1)?,
-            },
-            Target::DynamicStruct => MapPlan {
-                charge: MSG_BYTES,
-                kind: MapKind::Retained {
-                    val_target: Target::DynamicValue,
-                    val_descend: 1,
-                },
-                depth: resolved.depth,
-            },
-            Target::MapMsg(child) => MapPlan {
-                charge: VALUE_BYTES,
-                kind: MapKind::Retained {
-                    val_target: self.budget.plan.target_for_message(child),
-                    val_descend: 1,
-                },
-                depth: resolved.depth,
-            },
-            Target::MapScalar => MapPlan {
-                charge: VALUE_BYTES,
-                kind: MapKind::Retained {
-                    val_target: Target::Scalar,
-                    val_descend: 0,
-                },
-                depth: resolved.depth,
-            },
-            Target::Empty => MapPlan {
-                charge: VALUE_BYTES,
-                kind: MapKind::Ignore,
-                depth: resolved.depth,
-            },
-            Target::Ignore => MapPlan {
-                charge: 0,
-                kind: MapKind::Ignore,
-                depth: resolved.depth,
-            },
-            _ => MapPlan {
-                charge: VALUE_BYTES,
-                kind: MapKind::Ignore,
-                depth: resolved.depth,
-            },
-        };
+        let plan = self.budget.map_plan(resolved.target, resolved.depth)?;
         self.budget.charge(plan.charge)?;
         self.inner.visit_map(BudgetMapAccess {
             inner: map,
@@ -720,6 +719,7 @@ fn charge_any_map<E: de::Error>(
     match inner_target {
         Target::Empty => budget.charge(VALUE_BYTES),
         Target::Message(msg_idx) => {
+            budget.charge(MSG_BYTES)?;
             charge_json_message_entries(budget, msg_idx, inner_depth, obj, true)
         }
         _ => Ok(()),
@@ -733,7 +733,6 @@ fn charge_json_message_entries<E: de::Error>(
     obj: &serde_json::Map<String, serde_json::Value>,
     skip_type_tag: bool,
 ) -> Result<(), E> {
-    budget.charge(MSG_BYTES)?;
     for (key, val) in obj {
         if skip_type_tag && key == "@type" {
             continue;
@@ -800,52 +799,34 @@ fn charge_json_value<E: de::Error>(
             }
             Ok(())
         }
-        serde_json::Value::Object(map) => match target {
-            Target::Any => charge_any_map(budget, map, depth),
-            Target::Message(msg_idx) => {
-                charge_json_message_entries(budget, msg_idx, depth, map, false)
+        serde_json::Value::Object(map) => {
+            if matches!(target, Target::Any) {
+                return charge_any_map(budget, map, depth);
             }
-            Target::DynamicValue => {
-                budget.charge(DYNAMIC_CONTAINER_BYTES)?;
-                let map_depth = descend(depth, 1)?;
-                for (k, v) in map {
-                    budget.charge(MAP_ENTRY_BYTES.saturating_add(k.len()))?;
-                    let val_depth = descend(map_depth, 1)?;
-                    charge_json_value(budget, Target::DynamicValue, val_depth, v)?;
+            let plan = budget.map_plan(target, depth)?;
+            budget.charge(plan.charge)?;
+            match plan.kind {
+                MapKind::Message { msg_idx, .. } => {
+                    charge_json_message_entries(budget, msg_idx, plan.depth, map, false)
                 }
-                Ok(())
-            }
-            Target::DynamicStruct => {
-                budget.charge(MSG_BYTES)?;
-                for (k, v) in map {
-                    budget.charge(MAP_ENTRY_BYTES.saturating_add(k.len()))?;
-                    let val_depth = descend(depth, 1)?;
-                    charge_json_value(budget, Target::DynamicValue, val_depth, v)?;
+                MapKind::Retained {
+                    val_target,
+                    val_descend,
+                } => {
+                    for (k, v) in map {
+                        budget.charge(MAP_ENTRY_BYTES.saturating_add(k.len()))?;
+                        let val_depth = if val_descend > 0 {
+                            descend(plan.depth, val_descend)?
+                        } else {
+                            plan.depth
+                        };
+                        charge_json_value(budget, val_target, val_depth, v)?;
+                    }
+                    Ok(())
                 }
-                Ok(())
+                MapKind::Ignore => Ok(()),
             }
-            Target::MapMsg(child) => {
-                budget.charge(VALUE_BYTES)?;
-                let val_target = budget.plan.target_for_message(child);
-                for (k, v) in map {
-                    budget.charge(MAP_ENTRY_BYTES.saturating_add(k.len()))?;
-                    let val_depth = descend(depth, 1)?;
-                    charge_json_value(budget, val_target, val_depth, v)?;
-                }
-                Ok(())
-            }
-            Target::MapScalar => {
-                budget.charge(VALUE_BYTES)?;
-                for (k, v) in map {
-                    budget.charge(MAP_ENTRY_BYTES.saturating_add(k.len()))?;
-                    charge_json_value(budget, Target::Scalar, depth, v)?;
-                }
-                Ok(())
-            }
-            Target::Empty => budget.charge(VALUE_BYTES),
-            Target::Ignore => Ok(()),
-            _ => budget.charge(VALUE_BYTES),
-        },
+        }
     }
 }
 
