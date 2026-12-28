@@ -129,7 +129,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_lookup(
         }
         VfsResolve::NotFound => {
             if let Some(dirs) = obd {
-                res.obd_blocked = !vfs.check_open_basedir_bytes(raw, dirs, cwd);
+                res.obd_blocked = !vfs.check_open_basedir_missing_bytes(raw, dirs, cwd);
             }
             RAPIRA_VFS_NOT_FOUND
         }
@@ -152,8 +152,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_lookup(
                             !vfs.check_open_basedir_resolved(canonical.as_bytes(), dirs, cwd);
                     }
                 }
-                VfsNode::Dir { .. } => {
-                    let entries = vfs.dir_entries(canonical);
+                VfsNode::Dir { entries, .. } => {
                     res.entries = entries.as_ptr();
                     res.entries_count = entries.len();
                     if let Some(dirs) = obd {

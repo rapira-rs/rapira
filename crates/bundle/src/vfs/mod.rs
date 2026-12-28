@@ -61,17 +61,26 @@ impl PartialEq for DirEntry {
 
 impl Eq for DirEntry {}
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum VfsNode {
-    File { data: Bytes, meta: VfsMeta },
-    Dir { meta: VfsMeta },
-    Symlink { target: String, meta: VfsMeta },
+    File {
+        data: Bytes,
+        meta: VfsMeta,
+    },
+    Dir {
+        meta: VfsMeta,
+        entries: Box<[DirEntry]>,
+    },
+    Symlink {
+        target: String,
+        meta: VfsMeta,
+    },
 }
 
 impl VfsNode {
     pub fn meta(&self) -> VfsMeta {
         match self {
-            Self::File { meta, .. } | Self::Dir { meta } | Self::Symlink { meta, .. } => *meta,
+            Self::File { meta, .. } | Self::Dir { meta, .. } | Self::Symlink { meta, .. } => *meta,
         }
     }
 }
@@ -116,7 +125,6 @@ pub struct Vfs {
     config_path: String,
     php_ini_path: Option<String>,
     nodes: HashMap<String, VfsNode>,
-    children: HashMap<String, Box<[DirEntry]>>,
     // Backing buffer for all `DirEntry::name_ptr` pointers.
     _dir_names: Arc<[u8]>,
     has_symlinks: bool,
@@ -138,11 +146,16 @@ fn dir_node(mode: u32, mtime: u64, ino: u64) -> VfsNode {
             mtime,
             ino,
         },
+        entries: Box::new([]),
     }
 }
 
 enum WalkMode {
-    Strict(ResolveOpts),
+    Strict {
+        opts: ResolveOpts,
+        raw_offset: usize,
+        base_prefix_len: usize,
+    },
     LexicalOpenBasedir,
 }
 
@@ -157,12 +170,6 @@ enum WalkResult<'a> {
     NotFound,
     Loop,
     Lexical(Vec<u8>),
-}
-
-struct JoinedPath<'a> {
-    bytes: Cow<'a, [u8]>,
-    raw_offset: usize,
-    base_prefix_len: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -316,7 +323,6 @@ impl Vfs {
         }
         let dir_names: Arc<[u8]> = Arc::from(name_buf);
         let base_ptr = dir_names.as_ptr();
-        let mut children = HashMap::with_capacity(pending.len());
         for (dir, list) in pending {
             let entries: Box<[DirEntry]> = list
                 .into_iter()
@@ -331,7 +337,9 @@ impl Vfs {
                     }
                 })
                 .collect();
-            children.insert(dir, entries);
+            if let Some(VfsNode::Dir { entries: slot, .. }) = nodes.get_mut(&dir) {
+                *slot = entries;
+            }
         }
 
         Self {
@@ -339,7 +347,6 @@ impl Vfs {
             config_path,
             php_ini_path,
             nodes,
-            children,
             _dir_names: dir_names,
             has_symlinks,
         }
@@ -359,7 +366,10 @@ impl Vfs {
 
     /// Returns directory entries for a canonical directory path.
     pub fn dir_entries(&self, canonical: &str) -> &[DirEntry] {
-        self.children.get(canonical).map(Box::as_ref).unwrap_or(&[])
+        match self.nodes.get(canonical) {
+            Some(VfsNode::Dir { entries, .. }) => entries,
+            _ => &[],
+        }
     }
 
     /// Returns `true` when `(raw, cwd)` resolves inside `/app`, even if no entry exists.
@@ -381,7 +391,27 @@ impl Vfs {
         if open_basedir.is_empty() {
             return true;
         }
-        let Some(target) = self.resolve_for_open_basedir_bytes(path, cwd, true) else {
+        let target = match self.lookup_bytes(path, cwd, true) {
+            VfsLookup::Found { canonical, .. } => Cow::Borrowed(canonical.as_bytes()),
+            VfsLookup::Loop => return false,
+            VfsLookup::NotFound | VfsLookup::Outside => {
+                return self.check_open_basedir_missing_bytes(path, open_basedir, cwd);
+            }
+        };
+        self.check_open_basedir_resolved(&target, open_basedir, cwd)
+    }
+
+    /// Checks a path that does not resolve to a VFS entry or loop against `open_basedir`.
+    pub fn check_open_basedir_missing_bytes(
+        &self,
+        path: &[u8],
+        open_basedir: &[u8],
+        cwd: Option<&[u8]>,
+    ) -> bool {
+        if open_basedir.is_empty() {
+            return true;
+        }
+        let Some(target) = self.resolve_open_basedir_lexical(path, cwd, true) else {
             return false;
         };
         self.check_open_basedir_resolved(&target, open_basedir, cwd)
@@ -406,7 +436,7 @@ impl Vfs {
                     matches!(node, VfsNode::Dir { .. }) || entry.ends_with(b"/"),
                 ),
                 VfsLookup::Loop => continue,
-                VfsLookup::NotFound | VfsLookup::Outside => {
+                VfsLookup::NotFound => {
                     if entry.ends_with(b"/") {
                         let trimmed = trim_trailing_slashes_bytes(entry);
                         if matches!(
@@ -416,7 +446,14 @@ impl Vfs {
                             continue;
                         }
                     }
-                    let Some(resolved) = self.resolve_for_open_basedir_bytes(entry, cwd, false)
+                    let Some(resolved) = self.resolve_open_basedir_lexical(entry, cwd, false)
+                    else {
+                        continue;
+                    };
+                    (resolved, true)
+                }
+                VfsLookup::Outside => {
+                    let Some(resolved) = self.resolve_open_basedir_lexical(entry, cwd, false)
                     else {
                         continue;
                     };
@@ -438,23 +475,24 @@ impl Vfs {
         false
     }
 
-    /// Resolves symlinks (including dangling targets) lexically before checking `open_basedir`.
-    fn resolve_for_open_basedir_bytes(
+    /// Resolves symlinks (including dangling targets) lexically without repeating `lookup_bytes`.
+    fn resolve_open_basedir_lexical<'a>(
         &self,
-        path: &[u8],
+        path: &'a [u8],
         cwd: Option<&[u8]>,
         require_abs_cwd: bool,
-    ) -> Option<Cow<'_, [u8]>> {
-        match self.lookup_bytes(path, cwd, true) {
-            VfsLookup::Found { canonical, .. } => {
-                return Some(Cow::Borrowed(canonical.as_bytes()));
-            }
-            VfsLookup::Loop => return None,
-            VfsLookup::NotFound | VfsLookup::Outside => {}
-        }
+    ) -> Option<Cow<'a, [u8]>> {
         let stripped = strip_file_scheme_bytes(path)?;
         if stripped.is_empty() {
             return None;
+        }
+        if stripped == b"/"
+            || (stripped.starts_with(b"/")
+                && !is_mount_path_bytes(stripped)
+                && !stripped.ends_with(b"/")
+                && !stripped.windows(2).any(|w| w == b"//" || w == b"/."))
+        {
+            return Some(Cow::Borrowed(stripped));
         }
         let joined = join_path_bytes(stripped, cwd, require_abs_cwd)?;
         match self.walk_bytes(&joined, WalkMode::LexicalOpenBasedir) {
@@ -582,12 +620,7 @@ impl Vfs {
         if let Ok(candidate_str) = std::str::from_utf8(bytes) {
             return self.lookup_absolute(candidate_str, raw_offset, base_prefix_len, opts);
         }
-        let joined = JoinedPath {
-            bytes: Cow::Borrowed(bytes),
-            raw_offset,
-            base_prefix_len,
-        };
-        self.strict_walk(&joined, opts)
+        self.strict_walk(bytes, raw_offset, base_prefix_len, opts)
     }
 
     /// The manifest requires directory parents. A matching key is canonical.
@@ -598,14 +631,7 @@ impl Vfs {
         base_prefix_len: usize,
         opts: ResolveOpts,
     ) -> VfsResolve<'_> {
-        let walk = || {
-            let joined = JoinedPath {
-                bytes: Cow::Borrowed(candidate.as_bytes()),
-                raw_offset,
-                base_prefix_len,
-            };
-            self.strict_walk(&joined, opts)
-        };
+        let walk = || self.strict_walk(candidate.as_bytes(), raw_offset, base_prefix_len, opts);
         let Some(rest) = strip_mount_prefix(candidate) else {
             // A leading extra slash or a dot component can lead to /app.
             if candidate.starts_with("//") || candidate.as_bytes().windows(2).any(|p| p == b"/.") {
@@ -647,8 +673,19 @@ impl Vfs {
         VfsResolve::NotFound
     }
 
-    fn strict_walk(&self, joined: &JoinedPath<'_>, opts: ResolveOpts) -> VfsResolve<'_> {
-        match self.walk_bytes(joined, WalkMode::Strict(opts)) {
+    fn strict_walk(
+        &self,
+        full: &[u8],
+        raw_offset: usize,
+        base_prefix_len: usize,
+        opts: ResolveOpts,
+    ) -> VfsResolve<'_> {
+        let mode = WalkMode::Strict {
+            opts,
+            raw_offset,
+            base_prefix_len,
+        };
+        match self.walk_bytes(full, mode) {
             WalkResult::Found { canonical, node } => VfsResolve::Found { canonical, node },
             WalkResult::Outside { host_exit_offset } => VfsResolve::Outside { host_exit_offset },
             WalkResult::NotFound => VfsResolve::NotFound,
@@ -657,8 +694,7 @@ impl Vfs {
         }
     }
 
-    fn walk_bytes(&self, joined: &JoinedPath<'_>, mode: WalkMode) -> WalkResult<'_> {
-        let full = joined.bytes.as_ref();
+    fn walk_bytes(&self, full: &[u8], mode: WalkMode) -> WalkResult<'_> {
         let mut cursor = 0usize;
         let mut target_parts: Vec<&[u8]> = Vec::new();
         let mut cur: Vec<u8> = Vec::with_capacity(full.len());
@@ -690,7 +726,7 @@ impl Vfs {
         let has_more_full = |pos: usize| full[pos..].iter().any(|&b| b != b'/');
 
         let mut strict_must_be_dir = match mode {
-            WalkMode::Strict(opts) => opts.must_be_dir,
+            WalkMode::Strict { opts, .. } => opts.must_be_dir,
             WalkMode::LexicalOpenBasedir => false,
         };
 
@@ -713,12 +749,19 @@ impl Vfs {
                     if let Some(slash) = cur.iter().rposition(|&b| b == b'/') {
                         cur.truncate(slash);
                     }
-                    if !from_symlink && at_mount_root {
+                    if !from_symlink
+                        && at_mount_root
+                        && let WalkMode::Strict {
+                            opts,
+                            raw_offset,
+                            base_prefix_len,
+                        } = mode
+                    {
                         let exit_offset = end_pos
-                            .checked_sub(joined.base_prefix_len)
-                            .map(|rel| joined.raw_offset + rel);
+                            .checked_sub(base_prefix_len)
+                            .map(|rel| raw_offset + rel);
                         last_exit_offset = exit_offset;
-                        if matches!(mode, WalkMode::Strict(opts) if opts.stop_on_mount_exit) {
+                        if opts.stop_on_mount_exit {
                             return WalkResult::Outside {
                                 host_exit_offset: exit_offset,
                             };
@@ -742,7 +785,7 @@ impl Vfs {
                 .and_then(|s| self.nodes.get_key_value(s));
 
             match mode {
-                WalkMode::Strict(opts) => {
+                WalkMode::Strict { opts, .. } => {
                     let Some((canonical, node)) = found else {
                         return WalkResult::NotFound;
                     };
@@ -803,7 +846,7 @@ impl Vfs {
                 }
                 WalkResult::Lexical(cur)
             }
-            WalkMode::Strict(_) => {
+            WalkMode::Strict { .. } => {
                 if !is_mount_path_bytes(&cur) {
                     return WalkResult::Outside {
                         host_exit_offset: last_exit_offset,
@@ -840,13 +883,9 @@ fn join_path_bytes<'a>(
     raw: &'a [u8],
     cwd: Option<&[u8]>,
     require_abs_cwd: bool,
-) -> Option<JoinedPath<'a>> {
+) -> Option<Cow<'a, [u8]>> {
     if raw.starts_with(b"/") {
-        return Some(JoinedPath {
-            bytes: Cow::Borrowed(raw),
-            raw_offset: 0,
-            base_prefix_len: 0,
-        });
+        return Some(Cow::Borrowed(raw));
     }
     let base = cwd.filter(|c| {
         if require_abs_cwd {
@@ -856,16 +895,11 @@ fn join_path_bytes<'a>(
         }
     })?;
     let base = trim_trailing_slashes_bytes(base);
-    let base_prefix_len = base.len() + 1;
-    let mut joined = Vec::with_capacity(base_prefix_len + raw.len());
+    let mut joined = Vec::with_capacity(base.len() + 1 + raw.len());
     joined.extend_from_slice(base);
     joined.push(b'/');
     joined.extend_from_slice(raw);
-    Some(JoinedPath {
-        bytes: Cow::Owned(joined),
-        raw_offset: 0,
-        base_prefix_len,
-    })
+    Some(Cow::Owned(joined))
 }
 
 // PHP accepts an empty authority or localhost for a local file.
@@ -1588,6 +1622,101 @@ mod tests {
             None
         ));
         assert!(!vfs.check_open_basedir_bytes(b"/app/src/other", b"/app/src/dangling_out", None));
+    }
+
+    #[test]
+    fn open_basedir_fast_path_and_missing_entry_cases() {
+        let vfs = mem_vfs(&[
+            Spec::File("rapira.toml", b""),
+            Spec::File("file:", b"literal"),
+            Spec::Dir("src"),
+            Spec::Dir("secret"),
+            Spec::Link("src/dangling_out", "../secret/missing.txt"),
+            Spec::Link("src/dangling_in", "missing.txt"),
+        ]);
+
+        struct Case {
+            name: &'static str,
+            raw: &'static [u8],
+            open_basedir: &'static [u8],
+            cwd: Option<&'static [u8]>,
+            want: bool,
+        }
+        let cases = [
+            Case {
+                name: "root open_basedir allows virtual file",
+                raw: b"/app/file:",
+                open_basedir: b"/",
+                cwd: None,
+                want: true,
+            },
+            Case {
+                name: "canonical host entry does not match virtual file",
+                raw: b"/app/file:",
+                open_basedir: b"/tmp",
+                cwd: None,
+                want: false,
+            },
+            Case {
+                name: "file url host entry does not skip unrelated /app/file:",
+                raw: b"/app/src/missing.php",
+                open_basedir: b"file:///:/app/src",
+                cwd: None,
+                want: true,
+            },
+            Case {
+                name: "non-mount /app2 entry matches exact host target only",
+                raw: b"/app2/a.php",
+                open_basedir: b"/app2",
+                cwd: None,
+                want: true,
+            },
+            Case {
+                name: "missing /app path allowed under matching subdir",
+                raw: b"/app/src/missing.php",
+                open_basedir: b"/tmp:/app/src",
+                cwd: None,
+                want: true,
+            },
+            Case {
+                name: "missing /app path blocked outside subdir",
+                raw: b"/app/secret/missing.php",
+                open_basedir: b"/tmp:/app/src",
+                cwd: None,
+                want: false,
+            },
+            Case {
+                name: "host entry with trailing slash allows host subpath",
+                raw: b"/tmp/a.php",
+                open_basedir: b"/tmp/",
+                cwd: None,
+                want: true,
+            },
+            Case {
+                name: "host entry with double slash normalizes",
+                raw: b"/tmp/a.php",
+                open_basedir: b"/tmp//",
+                cwd: None,
+                want: true,
+            },
+            Case {
+                name: "host entry with dot segment normalizes",
+                raw: b"/tmp/a.php",
+                open_basedir: b"/var/../tmp",
+                cwd: None,
+                want: true,
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                vfs.check_open_basedir_missing_bytes(case.raw, case.open_basedir, case.cwd),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+        assert!(vfs.check_open_basedir_missing_bytes(b"/app/src/dangling_in", b"/app/src", None));
+        assert!(!vfs.check_open_basedir_missing_bytes(b"/app/src/dangling_out", b"/app/src", None));
     }
 
     #[test]
