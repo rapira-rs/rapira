@@ -43,14 +43,9 @@ pub struct Endpoint {
 impl Endpoint {
     /// Builds an endpoint from a socket address.
     pub fn from_addr(sa: SocketAddr) -> Self {
-        Self::from_host_port(sa.ip().to_string(), sa.port())
-    }
-
-    /// Builds an endpoint from a host name or IP string and port.
-    pub fn from_host_port(host: impl Into<Arc<str>>, port: u16) -> Self {
         Self {
-            addr: StringValue::from(host.into()),
-            port: i64::from(port),
+            addr: StringValue::from(Arc::<str>::from(sa.ip().to_string())),
+            port: i64::from(sa.port()),
         }
     }
 }
@@ -61,7 +56,6 @@ pub enum SamplerHint {
     AlwaysRecord,
     NeverRecord,
     ParentBased { root_likely: bool },
-    Ratio { likely: bool },
 }
 
 impl SamplerHint {
@@ -70,7 +64,6 @@ impl SamplerHint {
         match self {
             Self::AlwaysRecord => true,
             Self::NeverRecord => false,
-            Self::Ratio { likely } => likely,
             Self::ParentBased { root_likely } => {
                 if parent_cx.has_active_span() {
                     parent_cx.span().span_context().is_sampled()
@@ -101,14 +94,10 @@ fn parse_sampler_ratio(sampler_name: &str, arg: Option<&str>) -> f64 {
 }
 
 fn ratio_hint(ratio: f64) -> SamplerHint {
-    if ratio >= 1.0 {
+    if ratio >= 0.5 {
         SamplerHint::AlwaysRecord
-    } else if ratio.is_nan() || ratio <= 0.0 {
-        SamplerHint::NeverRecord
     } else {
-        SamplerHint::Ratio {
-            likely: ratio >= 0.5,
-        }
+        SamplerHint::NeverRecord
     }
 }
 
@@ -630,10 +619,6 @@ mod tests {
         let v6 = Endpoint::from_addr(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 8443)));
         assert_eq!(v6.addr.as_str(), "::1");
         assert_eq!(v6.port, 8443);
-
-        let host = Endpoint::from_host_port("api.example.com", 443);
-        assert_eq!(host.addr.as_str(), "api.example.com");
-        assert_eq!(host.port, 443);
     }
 
     #[test]
@@ -684,16 +669,16 @@ mod tests {
                 want_hint: SamplerHint::NeverRecord,
             },
             EnvCase {
-                name: "traceidratio 0.1 is Ratio unlikely",
+                name: "traceidratio 0.1 is NeverRecord",
                 sampler: Some("traceidratio"),
                 arg: Some("0.1"),
-                want_hint: SamplerHint::Ratio { likely: false },
+                want_hint: SamplerHint::NeverRecord,
             },
             EnvCase {
-                name: "traceidratio 0.5 is Ratio likely",
+                name: "traceidratio 0.5 is AlwaysRecord",
                 sampler: Some("traceidratio"),
                 arg: Some("0.5"),
-                want_hint: SamplerHint::Ratio { likely: true },
+                want_hint: SamplerHint::AlwaysRecord,
             },
             EnvCase {
                 name: "traceidratio 1.0 is AlwaysRecord",
@@ -792,18 +777,6 @@ mod tests {
             PredictCase {
                 name: "NeverRecord ignores sampled parent",
                 hint: SamplerHint::NeverRecord,
-                cx: &sampled_parent,
-                want: false,
-            },
-            PredictCase {
-                name: "Ratio likely true",
-                hint: SamplerHint::Ratio { likely: true },
-                cx: &unsampled_parent,
-                want: true,
-            },
-            PredictCase {
-                name: "Ratio likely false",
-                hint: SamplerHint::Ratio { likely: false },
                 cx: &sampled_parent,
                 want: false,
             },

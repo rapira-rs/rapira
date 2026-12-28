@@ -449,9 +449,9 @@ mod tests {
                 want_error_msg: None,
             },
             Case {
-                name: "gRPC lazy path (unlikely hint on AlwaysOn) exports identical span",
+                name: "gRPC lazy path (NeverRecord hint on AlwaysOn) exports identical span",
                 sampler: Sampler::AlwaysOn,
-                hint: SamplerHint::Ratio { likely: false },
+                hint: SamplerHint::NeverRecord,
                 protocol: Protocol::Grpc,
                 deadline_offset_secs: None,
                 want_exported: 1,
