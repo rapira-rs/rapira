@@ -245,22 +245,13 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             "expected host_exit_offset Some(2) for relative {body:?}, got {resolve:?}"
         );
     }
-    if body.starts_with(b"/app/") && !has_parent_seg(body) {
-        assert!(
-            !matches!(lookup_bytes, VfsLookup::Outside),
-            "path under /app without .. must not escape mount: {body:?}"
-        );
-    }
-    if body
-        .get(..7)
-        .is_some_and(|s| s.eq_ignore_ascii_case(b"file://"))
-        && let Some(local) = local_file_path(body)
+    if let Some(local) = local_file_path(body)
         && local.starts_with(b"/app/")
         && !has_parent_seg(local)
     {
         assert!(
             !matches!(lookup_bytes, VfsLookup::Outside),
-            "file:// path under /app without .. must not escape mount: {body:?}"
+            "path under /app without .. must not escape mount: {body:?}"
         );
     }
     if let VfsLookup::Found { canonical, node } = lookup_bytes {
@@ -395,94 +386,68 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             vfs.check_open_basedir_bytes(body, b"/", cwd_bytes),
             "check_open_basedir_missing_bytes(/) disagreed with check_open_basedir_bytes for {body:?}"
         );
-        if matches!(lookup_bytes_follow, VfsLookup::NotFound)
-            && let Some(local) = local_file_path(body)
-        {
-            let mut trimmed = local;
-            while let Some(rest) = trimmed.strip_suffix(b"/") {
-                trimmed = rest;
+        if matches!(lookup_bytes_follow, VfsLookup::NotFound) {
+            let is_plain_name = |name: &[u8]| {
+                !name.is_empty() && !name.contains(&b'/') && !matches!(name, b"." | b"..")
+            };
+            let (parent, name): (&[u8], &[u8]) = match local_file_path(body) {
+                Some(local) => {
+                    let mut trimmed = local;
+                    while let Some(rest) = trimmed.strip_suffix(b"/") {
+                        trimmed = rest;
+                    }
+                    match trimmed.iter().rposition(|&b| b == b'/') {
+                        Some(slash) => (&trimmed[..slash], &trimmed[slash + 1..]),
+                        None => (b"", b""),
+                    }
+                }
+                None if is_plain_name(body) => (cwd_bytes.unwrap_or_default(), body),
+                None => (b"", b""),
+            };
+            match (parent, name) {
+                (b"/app/public", b"dangling_out" | b"outside" | b"escape") => {
+                    assert!(
+                        !vfs.check_open_basedir_missing_bytes(body, b"/app/public", cwd_bytes),
+                        "{name:?} must be rejected under /app/public: {body:?}"
+                    );
+                    assert_eq!(
+                        vfs.check_open_basedir_missing_bytes(body, b"/", cwd_bytes),
+                        name != b"outside",
+                        "{name:?} root open_basedir mismatch: {body:?}"
+                    );
+                }
+                (b"/app/public", name) if is_plain_name(name) => {
+                    assert!(
+                        vfs.check_open_basedir_missing_bytes(body, b"/app/public", cwd_bytes),
+                        "missing child under /app/public must be allowed: {body:?}"
+                    );
+                    assert!(
+                        vfs.check_open_basedir_missing_bytes(body, b"/", cwd_bytes),
+                        "missing child under /app/public must be allowed under /: {body:?}"
+                    );
+                    assert!(
+                        !vfs.check_open_basedir_missing_bytes(body, b"/tmp", cwd_bytes),
+                        "missing child under /app/public must be rejected under /tmp: {body:?}"
+                    );
+                }
+                (b"/app/secret", name) if is_plain_name(name) => {
+                    assert!(
+                        !vfs.check_open_basedir_missing_bytes(body, b"/app/public", cwd_bytes),
+                        "missing child under /app/secret must be rejected under /app/public: {body:?}"
+                    );
+                    assert!(
+                        vfs.check_open_basedir_missing_bytes(body, b"/app/secret", cwd_bytes),
+                        "missing child under /app/secret must be allowed under /app/secret: {body:?}"
+                    );
+                }
+                (b"/app/public2", name) if is_plain_name(name) => {
+                    assert!(
+                        !vfs.check_open_basedir_missing_bytes(body, b"/app/public", cwd_bytes),
+                        "missing child under /app/public2 must be rejected under /app/public: {body:?}"
+                    );
+                }
+                _ => {}
             }
-            if trimmed == b"/app/public/dangling_in" {
-                assert!(
-                    vfs.check_open_basedir_missing_bytes(body, b"/app/public", cwd_bytes),
-                    "dangling_in must be allowed under /app/public: {body:?}"
-                );
-                assert!(
-                    vfs.check_open_basedir_missing_bytes(body, b"/", cwd_bytes),
-                    "dangling_in must be allowed under /: {body:?}"
-                );
-            } else if trimmed == b"/app/public/outside" {
-                assert!(
-                    !vfs.check_open_basedir_missing_bytes(body, b"/app/public", cwd_bytes),
-                    "outside must be rejected under /app/public: {body:?}"
-                );
-                assert!(
-                    !vfs.check_open_basedir_missing_bytes(body, b"/", cwd_bytes),
-                    "outside must be rejected under /: {body:?}"
-                );
-            } else if matches!(trimmed, b"/app/public/dangling_out" | b"/app/public/escape") {
-                assert!(
-                    !vfs.check_open_basedir_missing_bytes(body, b"/app/public", cwd_bytes),
-                    "{trimmed:?} must be rejected under /app/public: {body:?}"
-                );
-                assert!(
-                    vfs.check_open_basedir_missing_bytes(body, b"/", cwd_bytes),
-                    "{trimmed:?} must be allowed under /: {body:?}"
-                );
-            } else if let Some(name) = trimmed.strip_prefix(b"/app/public/")
-                && !name.is_empty()
-                && !name.contains(&b'/')
-                && name != b"."
-                && name != b".."
-            {
-                assert!(
-                    vfs.check_open_basedir_missing_bytes(body, b"/app/public", cwd_bytes),
-                    "missing child under /app/public must be allowed: {body:?}"
-                );
-                assert!(
-                    !vfs.check_open_basedir_missing_bytes(body, b"/tmp", cwd_bytes),
-                    "missing child under /app/public must be rejected under /tmp: {body:?}"
-                );
-            } else if let Some(name) = trimmed.strip_prefix(b"/app/secret/")
-                && !name.is_empty()
-                && !name.contains(&b'/')
-                && name != b"."
-                && name != b".."
-            {
-                assert!(
-                    !vfs.check_open_basedir_missing_bytes(body, b"/app/public", cwd_bytes),
-                    "missing child under /app/secret must be rejected under /app/public: {body:?}"
-                );
-                assert!(
-                    vfs.check_open_basedir_missing_bytes(body, b"/app/secret", cwd_bytes),
-                    "missing child under /app/secret must be allowed under /app/secret: {body:?}"
-                );
-            } else if let Some(name) = trimmed.strip_prefix(b"/app/public2/")
-                && !name.is_empty()
-                && !name.contains(&b'/')
-                && name != b"."
-                && name != b".."
-            {
-                assert!(
-                    !vfs.check_open_basedir_missing_bytes(body, b"/app/public", cwd_bytes),
-                    "missing child under /app/public2 must be rejected under /app/public: {body:?}"
-                );
-            }
-        }
-        if matches!(lookup_bytes_follow, VfsLookup::NotFound)
-            && cwd_bytes == Some(b"/app/public")
-            && !body.is_empty()
-            && !body.contains(&b'/')
-            && body != b"."
-            && body != b".."
-            && !body.windows(3).any(|w| w == b"://")
-        {
-            let want = !matches!(body, b"dangling_out" | b"outside" | b"escape");
-            assert_eq!(
-                vfs.check_open_basedir_missing_bytes(body, b"/app/public", cwd_bytes),
-                want,
-                "relative missing child in /app/public mismatch for {body:?}"
-            );
         }
     }
     if matches!(lookup_bytes_follow, VfsLookup::Loop) {
