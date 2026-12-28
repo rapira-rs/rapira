@@ -7,26 +7,47 @@ ARG PHP_IMAGE=docker.io/library/php:8.6-cli-trixie
 # Distroless Debian 13 matches the Debian 13 PHP stage ABI and provides libc6, libgcc_s, libstdc++, OpenSSL 3.5, zlib, zstd, ca-certificates, and tzdata. https://github.com/GoogleContainerTools/distroless
 ARG DISTROLESS_IMAGE=gcr.io/distroless/cc-debian13:nonroot
 
-# The tag moves to each stable Rust release, as rust-toolchain.toml and the CI workflows do.
-ARG RUST_IMAGE=docker.io/library/rust:1-trixie
+# Install Rust from official static.rust-lang.org archives to match rust-toolchain.toml and CI.
+# CI passes an exact release version so all targets share one toolchain and refresh the cache on new releases.
+ARG RUST_VERSION=stable
 
 # Keep this stage empty by default so local builds pass without flags. CI replaces it with build-contexts: pgo=<dir>.
 FROM scratch AS pgo
 
-FROM ${RUST_IMAGE} AS rust
-
 FROM ${PHP_IMAGE} AS builder
-
-COPY --from=rust /usr/local/rustup /usr/local/rustup
-COPY --from=rust /usr/local/cargo /usr/local/cargo
-ENV RUSTUP_HOME=/usr/local/rustup \
-    CARGO_HOME=/usr/local/cargo \
-    PATH=/usr/local/cargo/bin:$PATH
 
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends clang libclang-dev; \
     rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+
+ARG RUST_VERSION
+
+# Install rustup-init from official static.rust-lang.org archives and verify its SHA-256 checksum. https://rust-lang.github.io/rustup/installation/other.html
+RUN set -eux; \
+    : "${RUST_VERSION:?RUST_VERSION must be set}"; \
+    rustup_version='1.29.4'; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+        amd64) rust_arch='x86_64-unknown-linux-gnu'; rustup_sha256='dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13' ;; \
+        arm64) rust_arch='aarch64-unknown-linux-gnu'; rustup_sha256='62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125' ;; \
+        *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+        "https://static.rust-lang.org/rustup/archive/${rustup_version}/${rust_arch}/rustup-init" \
+        -o /tmp/rustup-init; \
+    echo "${rustup_sha256}  /tmp/rustup-init" | sha256sum -c -; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" --default-host "${rust_arch}"; \
+    rm -f /tmp/rustup-init; \
+    rustc --version --verbose; \
+    cargo --version
+
+ENV RUSTUP_AUTO_INSTALL=0
 
 WORKDIR /src
 COPY . .

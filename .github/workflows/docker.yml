@@ -67,6 +67,7 @@ jobs:
             php: ${{ steps.base.outputs.php }}
             distroless_name: ${{ steps.base.outputs.distroless_name }}
             distroless_digest: ${{ steps.base.outputs.distroless_digest }}
+            rust_version: ${{ steps.base.outputs.rust_version }}
             rust_name: ${{ steps.base.outputs.rust_name }}
             rust_digest: ${{ steps.base.outputs.rust_digest }}
             rust_alpine_name: ${{ steps.base.outputs.rust_alpine_name }}
@@ -82,12 +83,29 @@ jobs:
                       alpine.Dockerfile
                       docker-bake.hcl
                   sparse-checkout-cone-mode: false
+            - id: rust_detect
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  RUST_CHANNEL=$(sed -n 's/^ARG RUST_VERSION=//p' Dockerfile | head -n 1)
+                  if [ -n "$RUST_CHANNEL" ]; then
+                      if [[ ! "$RUST_CHANNEL" =~ ^(stable|[0-9]+\.[0-9]+(\.[0-9]+)?)$ ]]; then
+                          echo "::error::invalid RUST_VERSION '$RUST_CHANNEL' in Dockerfile"
+                          exit 1
+                      fi
+                      echo "channel=$RUST_CHANNEL" >> "$GITHUB_OUTPUT"
+                  fi
+            - if: steps.rust_detect.outputs.channel != ''
+              uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+              with:
+                  toolchain: ${{ steps.rust_detect.outputs.channel }}
             - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
             - id: base
               shell: bash
               env:
                   MINORS: ${{ inputs.php }}
                   PGO_MODE: ${{ inputs.pgo }}
+                  RUST_CHANNEL: ${{ steps.rust_detect.outputs.channel }}
               run: |
                   set -euo pipefail
                   set -f
@@ -175,43 +193,70 @@ jobs:
                       } >> "$GITHUB_OUTPUT"
                   fi
 
-                  RUST=$(sed -n 's/^ARG RUST_IMAGE=//p' Dockerfile)
-                  if [ -n "$RUST" ]; then
-                      RUST_DIGEST=$(docker buildx imagetools inspect "$RUST" --format '{{json .Manifest}}' | jq -er .digest)
-                      echo "rust: $RUST@$RUST_DIGEST"
-                      {
-                          echo "rust_name=$RUST"
-                          echo "rust_digest=$RUST_DIGEST"
-                      } >> "$GITHUB_OUTPUT"
-                      if [ "$PGO_MODE" != "off" ] && grep -q '^FROM scratch AS pgo$' Dockerfile; then
-                          if RUSTC_VV=$(docker run --rm "$RUST@$RUST_DIGEST" rustc -vV) && [ -n "$RUSTC_VV" ]; then
-                              EOF_MARKER="RUSTC_VV_$(openssl rand -hex 8)"
-                              {
-                                  echo "rustc_vv<<$EOF_MARKER"
-                                  printf '%s\n' "$RUSTC_VV"
-                                  echo "$EOF_MARKER"
-                              } >> "$GITHUB_OUTPUT"
-                          elif [ "$PGO_MODE" = "required" ]; then
-                              echo "::error::failed to read rustc -vV from $RUST@$RUST_DIGEST"
-                              exit 1
-                          else
-                              echo "::warning::failed to read rustc -vV from $RUST@$RUST_DIGEST; falling back to non-PGO build"
-                          fi
-                      fi
-                  fi
-
-                  if [ "$HAS_BAKE" = "true" ]; then
-                      RUST_ALPINE=$(sed -n 's/^ARG RUST_IMAGE=//p' alpine.Dockerfile)
-                      if [ -z "$RUST_ALPINE" ]; then
-                          echo "::error::alpine.Dockerfile must set RUST_IMAGE."
+                  if [ -n "$RUST_CHANNEL" ]; then
+                      RUSTC_VV=$(rustc +"$RUST_CHANNEL" -vV)
+                      if [ -z "$RUSTC_VV" ]; then
+                          echo "::error::failed to read rustc -vV for channel '$RUST_CHANNEL'"
                           exit 1
                       fi
-                      RUST_ALPINE_DIGEST=$(docker buildx imagetools inspect "$RUST_ALPINE" --format '{{json .Manifest}}' | jq -er .digest)
-                      echo "rust-alpine: $RUST_ALPINE@$RUST_ALPINE_DIGEST"
-                      {
-                          echo "rust_alpine_name=$RUST_ALPINE"
-                          echo "rust_alpine_digest=$RUST_ALPINE_DIGEST"
-                      } >> "$GITHUB_OUTPUT"
+                      RUST_VERSION=$(awk '/^release:/ { print $2 }' <<< "$RUSTC_VV")
+                      if [[ ! "$RUST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                          echo "::error::invalid resolved Rust version '$RUST_VERSION'"
+                          exit 1
+                      fi
+                      echo "rust: $RUST_VERSION"
+                      echo "rust_version=$RUST_VERSION" >> "$GITHUB_OUTPUT"
+                      if [ "$PGO_MODE" != "off" ] && grep -q '^FROM scratch AS pgo$' Dockerfile; then
+                          EOF_MARKER="RUSTC_VV_$(openssl rand -hex 8)"
+                          {
+                              echo "rustc_vv<<$EOF_MARKER"
+                              printf '%s\n' "$RUSTC_VV"
+                              echo "$EOF_MARKER"
+                          } >> "$GITHUB_OUTPUT"
+                      fi
+                      if [ "$HAS_BAKE" = "true" ] && ! grep -q '^ARG RUST_VERSION=' alpine.Dockerfile; then
+                          echo "::error::alpine.Dockerfile must set RUST_VERSION."
+                          exit 1
+                      fi
+                  else
+                      RUST=$(sed -n 's/^ARG RUST_IMAGE=//p' Dockerfile)
+                      if [ -n "$RUST" ]; then
+                          RUST_DIGEST=$(docker buildx imagetools inspect "$RUST" --format '{{json .Manifest}}' | jq -er .digest)
+                          echo "rust: $RUST@$RUST_DIGEST"
+                          {
+                              echo "rust_name=$RUST"
+                              echo "rust_digest=$RUST_DIGEST"
+                          } >> "$GITHUB_OUTPUT"
+                          if [ "$PGO_MODE" != "off" ] && grep -q '^FROM scratch AS pgo$' Dockerfile; then
+                              if RUSTC_VV=$(docker run --rm "$RUST@$RUST_DIGEST" rustc -vV) && [ -n "$RUSTC_VV" ]; then
+                                  EOF_MARKER="RUSTC_VV_$(openssl rand -hex 8)"
+                                  {
+                                      echo "rustc_vv<<$EOF_MARKER"
+                                      printf '%s\n' "$RUSTC_VV"
+                                      echo "$EOF_MARKER"
+                                  } >> "$GITHUB_OUTPUT"
+                              elif [ "$PGO_MODE" = "required" ]; then
+                                  echo "::error::failed to read rustc -vV from $RUST@$RUST_DIGEST"
+                                  exit 1
+                              else
+                                  echo "::warning::failed to read rustc -vV from $RUST@$RUST_DIGEST; falling back to non-PGO build"
+                              fi
+                          fi
+                      fi
+
+                      if [ "$HAS_BAKE" = "true" ]; then
+                          RUST_ALPINE=$(sed -n 's/^ARG RUST_IMAGE=//p' alpine.Dockerfile)
+                          if [ -z "$RUST_ALPINE" ]; then
+                              echo "::error::alpine.Dockerfile must set RUST_IMAGE."
+                              exit 1
+                          fi
+                          RUST_ALPINE_DIGEST=$(docker buildx imagetools inspect "$RUST_ALPINE" --format '{{json .Manifest}}' | jq -er .digest)
+                          echo "rust-alpine: $RUST_ALPINE@$RUST_ALPINE_DIGEST"
+                          {
+                              echo "rust_alpine_name=$RUST_ALPINE"
+                              echo "rust_alpine_digest=$RUST_ALPINE_DIGEST"
+                          } >> "$GITHUB_OUTPUT"
+                      fi
                   fi
 
     build:
@@ -236,6 +281,7 @@ jobs:
             PHP_TRIXIE_IMAGE: ${{ matrix.image.name }}@${{ matrix.image.digest }}
             PHP_ALPINE_IMAGE: ${{ matrix.image.alpine_digest != '' && format('{0}@{1}', matrix.image.alpine_name, matrix.image.alpine_digest) || '' }}
             DISTROLESS_IMAGE: ${{ needs.resolve.outputs.distroless_digest != '' && format('{0}@{1}', needs.resolve.outputs.distroless_name, needs.resolve.outputs.distroless_digest) || '' }}
+            RUST_VERSION: ${{ needs.resolve.outputs.rust_version }}
             RUST_TRIXIE_IMAGE: ${{ needs.resolve.outputs.rust_digest != '' && format('{0}@{1}', needs.resolve.outputs.rust_name, needs.resolve.outputs.rust_digest) || '' }}
             RUST_ALPINE_IMAGE: ${{ needs.resolve.outputs.rust_alpine_digest != '' && format('{0}@{1}', needs.resolve.outputs.rust_alpine_name, needs.resolve.outputs.rust_alpine_digest) || '' }}
             SOURCE_DATE_EPOCH: ${{ needs.resolve.outputs.source_date_epoch }}
@@ -261,7 +307,7 @@ jobs:
                   RUSTC_VV: ${{ needs.resolve.outputs.rustc_vv }}
               run: |
                   set -euo pipefail
-                  if [ -z "$RUST_DIGEST" ] || [ ! -f .github/fetch-pgo.py ]; then
+                  if { [ -z "$RUST_VERSION" ] && [ -z "$RUST_DIGEST" ]; } || [ ! -f .github/fetch-pgo.py ]; then
                     if [ "$PGO_MODE" = "required" ]; then
                       echo "::error::PGO build support is missing from ref"
                       exit 1
