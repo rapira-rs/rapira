@@ -207,6 +207,12 @@ while (\Rapira\handle_request(static function () use ($store): bool {
         return true;
     }
 
+    if ($uri === '/cluster-clear') {
+        $store->clear()->await();
+        echo 'cleared';
+        return true;
+    }
+
     if (str_starts_with($uri, '/kv-get')) {
         $key = $_GET['key'] ?? 'k';
         $target = isset($_GET['timeout']) ? $store->withTimeout((int) $_GET['timeout']) : $store;

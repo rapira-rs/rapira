@@ -11,6 +11,8 @@ static inline temporal_obj *temporal_obj_from(zend_object *std) {
 }
 
 void rapira_temporal_register_classes(void);
+void rapira_temporal_rshutdown(void);
+void rapira_temporal_forget(void);
 
 extern void *rapira_temporal_rs_runtime_default(char *err_buf, size_t err_cap);
 extern void *rapira_temporal_rs_runtime_create(char *err_buf, size_t err_cap);
@@ -22,6 +24,9 @@ static zend_class_entry *temporal_ce_rpc_exception;
 static zend_class_entry *temporal_ce_runtime;
 
 static zend_object_handlers temporal_runtime_handlers;
+
+// Per-cycle memoized default Runtime. RSHUTDOWN releases it.
+ZEND_TLS zval rapira_temporal_runtime_memo;
 
 static void temporal_throw_bridge_error(const char *err, const char *fallback) {
     if (err[0] != '\0') {
@@ -43,22 +48,21 @@ static void temporal_runtime_free(zend_object *std) {
 
 // Allocate the PHP object before calling Rust so a Zend OOM bailout never
 // leaks an unattached native handle.
-static void temporal_runtime_init(INTERNAL_FUNCTION_PARAMETERS,
-                                  void *(*init_fn)(char *, size_t),
+static bool temporal_runtime_init(zval *dst, void *(*init_fn)(char *, size_t),
                                   const char *fallback) {
-    ZEND_PARSE_PARAMETERS_NONE();
-    object_init_ex(return_value, temporal_ce_runtime);
+    object_init_ex(dst, temporal_ce_runtime);
 
     char err[512];
     err[0] = '\0';
     void *ptr = init_fn(err, sizeof(err));
     if (ptr == NULL) {
-        zval_ptr_dtor(return_value);
-        ZVAL_UNDEF(return_value);
+        zval_ptr_dtor(dst);
+        ZVAL_UNDEF(dst);
         temporal_throw_bridge_error(err, fallback);
-        RETURN_THROWS();
+        return false;
     }
-    temporal_obj_from(Z_OBJ_P(return_value))->ptr = ptr;
+    temporal_obj_from(Z_OBJ_P(dst))->ptr = ptr;
+    return true;
 }
 
 ZEND_METHOD(Temporal_Internal_Bridge_RpcException, __construct) {
@@ -113,27 +117,36 @@ ZEND_METHOD(Temporal_Internal_Bridge_RpcException, __construct) {
 }
 
 ZEND_METHOD(Temporal_Internal_Bridge_Runtime, default) {
-    temporal_runtime_init(INTERNAL_FUNCTION_PARAM_PASSTHRU,
-                          rapira_temporal_rs_runtime_default,
-                          "Temporal Runtime::default");
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (Z_ISUNDEF(rapira_temporal_runtime_memo)) {
+        if (!temporal_runtime_init(&rapira_temporal_runtime_memo,
+                                   rapira_temporal_rs_runtime_default,
+                                   "Temporal Runtime::default")) {
+            RETURN_THROWS();
+        }
+    }
+    RETURN_COPY(&rapira_temporal_runtime_memo);
 }
 
 ZEND_METHOD(Temporal_Internal_Bridge_Runtime, create) {
-    temporal_runtime_init(INTERNAL_FUNCTION_PARAM_PASSTHRU,
-                          rapira_temporal_rs_runtime_create,
-                          "Temporal Runtime::create");
+    ZEND_PARSE_PARAMETERS_NONE();
+    if (!temporal_runtime_init(return_value, rapira_temporal_rs_runtime_create,
+                               "Temporal Runtime::create")) {
+        RETURN_THROWS();
+    }
 }
 
 ZEND_METHOD(Temporal_Internal_Bridge_Runtime, isShutdownRequested) {
     ZEND_PARSE_PARAMETERS_NONE();
-    temporal_obj *obj = temporal_obj_from(Z_OBJ_P(ZEND_THIS));
-    if (obj->ptr == NULL) {
-        zend_throw_exception(temporal_ce_bridge_exception,
-                             "Runtime is not initialized", 0);
-        RETURN_THROWS();
-    }
     RETURN_BOOL(rapira_temporal_rs_runtime_is_shutdown_requested());
 }
+
+void rapira_temporal_rshutdown(void) {
+    zval_ptr_dtor(&rapira_temporal_runtime_memo);
+    ZVAL_UNDEF(&rapira_temporal_runtime_memo);
+}
+
+void rapira_temporal_forget(void) { ZVAL_UNDEF(&rapira_temporal_runtime_memo); }
 
 void rapira_temporal_register_classes(void) {
     temporal_ce_bridge_exception =

@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 anyhow = { workspace = true }
 futures-util = { workspace = true, features = ["alloc"] }
+rapira_config = { workspace = true }
 rapira_kv_driver = { workspace = true }
 redis = { workspace = true }
 serde = { workspace = true }

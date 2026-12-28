@@ -1,25 +1,5 @@
 #include "rapira_sapi_internal.h"
 
-// Outcome state of a host-created Rapira\Internal\Future object.
-enum {
-    RAPIRA_FUTURE_PENDING = 0,
-    RAPIRA_FUTURE_RESOLVED = 1,
-    RAPIRA_FUTURE_REJECTED = 2,
-};
-
-typedef struct {
-    rapira_future_handle handle;
-    zval memo;
-    uint8_t state;
-    zend_object std;
-} rapira_future_obj;
-
-static zend_always_inline rapira_future_obj *
-rapira_future_from(zend_object *obj) {
-    return (rapira_future_obj *)((char *)obj -
-                                 offsetof(rapira_future_obj, std));
-}
-
 extern bool rapira_rs_future_is_complete(const rapira_future_handle *handle);
 extern int rapira_rs_future_await(rapira_future_handle *handle,
                                   int64_t timeout_us, zval *memo,
@@ -29,6 +9,12 @@ extern void rapira_rs_future_drop(rapira_future_handle *handle);
 zend_class_entry *rapira_ce_internal_future;
 
 static zend_object_handlers rapira_future_handlers;
+
+static zend_always_inline rapira_future_obj *
+rapira_future_from(zend_object *obj) {
+    return (rapira_future_obj *)((char *)obj -
+                                 offsetof(rapira_future_obj, std));
+}
 
 static void rapira_future_free(zend_object *std) {
     rapira_future_obj *obj = rapira_future_from(std);
@@ -56,9 +42,9 @@ void rapira_register_future_classes(void) {
         &rapira_future_handlers;
 }
 
-rapira_future_handle *rapira_future_init_pending(zval *rv) {
+rapira_future_obj *rapira_future_init_pending(zval *rv) {
     object_init_ex(rv, rapira_ce_internal_future);
-    return &rapira_future_from(Z_OBJ_P(rv))->handle;
+    return rapira_future_from(Z_OBJ_P(rv));
 }
 
 zval *rapira_future_init_resolved(zval *rv) {

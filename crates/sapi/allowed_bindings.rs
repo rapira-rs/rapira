@@ -15,7 +15,6 @@
     "rapira_ce_timeout_exception", "rapira_ce_closed_exception",
     "RAPIRA_FUTURE_AWAIT_RESOLVED", "RAPIRA_FUTURE_AWAIT_REJECTED",
     "RAPIRA_FUTURE_AWAIT_TIMEOUT", "RAPIRA_FUTURE_AWAIT_INTERRUPTED",
-    "rapira_future_init_pending", "rapira_future_init_resolved",
     "zend_argument_type_error",
     "rapira_ce_work_discarded_exception",
     "rapira_ce_otel_scope",

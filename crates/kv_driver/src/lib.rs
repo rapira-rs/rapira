@@ -1,9 +1,8 @@
 //! Key-value storage driver contract for Rapira.
 //!
-//! Mirrors `rapira_http_middleware`: driver crates depend only on this crate, with no PHP or SAPI
-//! dependency. Each operation returns `KvStep<T>` so instant local drivers (`memory`) complete
-//! inline without touching Tokio while async network (`redis`) and blocking disk drivers run on
-//! the host runtime.
+//! Driver crates depend only on this crate, with no PHP or SAPI dependency. Each operation
+//! returns `KvStep<T>` so instant local drivers (`memory`) complete inline without touching Tokio
+//! while async network (`redis`) and blocking disk drivers run on the host runtime.
 
 use std::borrow::Borrow;
 use std::fmt;
@@ -20,105 +19,96 @@ use bytes::Bytes;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-/// Maximum byte length stored inline in `KvKey` without heap allocation (fits 36-byte UUIDs in 40 B).
-pub const KV_KEY_INLINE_CAP: usize = 38;
+/// Maximum byte length stored inline in `KvBytes` without heap allocation (fits 36-byte UUIDs in 40 B).
+const INLINE_CAP: usize = 38;
 
-/// Maximum byte length stored inline in `KvBytes` without heap allocation or atomic refcounting.
-pub const KV_BYTES_INLINE_CAP: usize = 64;
+/// Owned byte buffer: inline up to 38 bytes without heap allocation or atomic refcounting,
+/// falling back to refcounted `Bytes` for larger payloads.
+pub struct KvBytes(KvBytesRepr);
 
-/// Owned byte buffer: inline up to `N` bytes with zero heap allocation or atomic refcounting,
-/// falling back to refcounted `Bytes` above `N`.
-#[derive(Clone)]
-pub struct InlineBytes<const N: usize>(InlineBytesRepr<N>);
+/// Owned KV key buffer.
+pub type KvKey = KvBytes;
 
-/// Owned KV key buffer (inline up to 38 bytes).
-pub type KvKey = InlineBytes<KV_KEY_INLINE_CAP>;
-
-/// Owned KV value buffer (inline up to 64 bytes).
-pub type KvBytes = InlineBytes<KV_BYTES_INLINE_CAP>;
-
-#[derive(Clone)]
-enum InlineBytesRepr<const N: usize> {
-    Inline { len: u8, buf: [MaybeUninit<u8>; N] },
+enum KvBytesRepr {
+    Inline {
+        len: u8,
+        buf: [MaybeUninit<u8>; INLINE_CAP],
+    },
     Shared(Bytes),
 }
 
-impl<const N: usize> InlineBytes<N> {
-    /// Returns an empty inline buffer with no heap allocation.
-    #[inline]
-    pub const fn empty() -> Self {
-        const {
-            assert!(N <= u8::MAX as usize, "InlineBytes capacity must fit in u8");
-        }
-        Self(InlineBytesRepr::Inline {
-            len: 0,
-            buf: [MaybeUninit::uninit(); N],
-        })
-    }
+const _: () = assert!(size_of::<KvBytes>() == 40);
 
-    /// Copies `src` inline when `src.len() <= N`, or into a shared `Bytes` buffer.
+impl KvBytes {
+    /// Copies `src` inline when `src.len() <= 38`, or into a shared `Bytes` buffer.
     #[inline]
     pub fn copy_from_slice(src: &[u8]) -> Self {
-        const {
-            assert!(N <= u8::MAX as usize, "InlineBytes capacity must fit in u8");
-        }
-        if src.len() <= N {
-            let mut out = Self(InlineBytesRepr::Inline {
-                len: src.len() as u8,
-                buf: [MaybeUninit::uninit(); N],
-            });
-            if let InlineBytesRepr::Inline { buf, .. } = &mut out.0 {
-                // SAFETY: `src.len() <= N`, `src` and `buf` do not overlap, and `buf` holds `N` bytes.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        src.as_ptr(),
-                        buf.as_mut_ptr().cast::<u8>(),
-                        src.len(),
-                    );
-                }
+        if src.len() <= INLINE_CAP {
+            let mut buf = [MaybeUninit::uninit(); INLINE_CAP];
+            // SAFETY: `src.len() <= INLINE_CAP`, buffers do not overlap, and `buf` holds `INLINE_CAP` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    buf.as_mut_ptr().cast::<u8>(),
+                    src.len(),
+                );
             }
-            out
+            Self(KvBytesRepr::Inline {
+                len: src.len() as u8,
+                buf,
+            })
         } else {
-            Self(InlineBytesRepr::Shared(Bytes::copy_from_slice(src)))
+            Self(KvBytesRepr::Shared(Bytes::copy_from_slice(src)))
         }
     }
 
     /// Returns true when the bytes live inline without a heap allocation.
     #[inline]
     pub fn is_inline(&self) -> bool {
-        matches!(self.0, InlineBytesRepr::Inline { .. })
+        matches!(self.0, KvBytesRepr::Inline { .. })
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match &self.0 {
-            InlineBytesRepr::Inline { len, buf } => {
-                // SAFETY: `empty` sets `len` to 0 and `copy_from_slice` initializes `buf[..len]` with `len <= N`.
+            KvBytesRepr::Inline { len, buf } => {
+                // SAFETY: `copy_from_slice` and `Clone` initialize `buf[..len]` with `len <= INLINE_CAP`.
                 unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), usize::from(*len)) }
             }
-            InlineBytesRepr::Shared(bytes) => bytes.as_ref(),
+            KvBytesRepr::Shared(bytes) => bytes.as_ref(),
         }
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
-impl<const N: usize> AsRef<[u8]> for InlineBytes<N> {
+impl Clone for KvBytes {
+    #[inline]
+    fn clone(&self) -> Self {
+        match &self.0 {
+            KvBytesRepr::Inline { len, buf } => {
+                let n = usize::from(*len);
+                let mut out = [MaybeUninit::uninit(); INLINE_CAP];
+                // SAFETY: `buf[..n]` is initialized and `n <= INLINE_CAP`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), out.as_mut_ptr(), n);
+                }
+                Self(KvBytesRepr::Inline {
+                    len: *len,
+                    buf: out,
+                })
+            }
+            KvBytesRepr::Shared(bytes) => Self(KvBytesRepr::Shared(bytes.clone())),
+        }
+    }
+}
+
+impl AsRef<[u8]> for KvBytes {
     #[inline]
     fn as_ref(&self) -> &[u8] {
         self.as_slice()
     }
 }
 
-impl<const N: usize> Deref for InlineBytes<N> {
+impl Deref for KvBytes {
     type Target = [u8];
 
     #[inline]
@@ -127,46 +117,39 @@ impl<const N: usize> Deref for InlineBytes<N> {
     }
 }
 
-impl<const N: usize> Borrow<[u8]> for InlineBytes<N> {
+impl Borrow<[u8]> for KvBytes {
     #[inline]
     fn borrow(&self) -> &[u8] {
         self.as_slice()
     }
 }
 
-impl<const N: usize> PartialEq for InlineBytes<N> {
+impl PartialEq for KvBytes {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.as_slice() == other.as_slice()
     }
 }
 
-impl<const N: usize> Eq for InlineBytes<N> {}
+impl Eq for KvBytes {}
 
-impl<const N: usize> Hash for InlineBytes<N> {
+impl Hash for KvBytes {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_slice().hash(state);
     }
 }
 
-impl<const N: usize> fmt::Debug for InlineBytes<N> {
+impl fmt::Debug for KvBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.as_slice().fmt(f)
     }
 }
 
-impl<const N: usize> From<Bytes> for InlineBytes<N> {
-    #[inline]
-    fn from(bytes: Bytes) -> Self {
-        Self(InlineBytesRepr::Shared(bytes))
-    }
-}
-
-impl<const N: usize> From<Vec<u8>> for InlineBytes<N> {
+impl From<Vec<u8>> for KvBytes {
     #[inline]
     fn from(vec: Vec<u8>) -> Self {
-        Self(InlineBytesRepr::Shared(Bytes::from(vec)))
+        Self(KvBytesRepr::Shared(Bytes::from(vec)))
     }
 }
 
@@ -192,16 +175,21 @@ pub enum KvStep<T> {
 
 /// Backend failure mapped to `Rapira\Kv\Exception\StorageException` on `Future::await()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KvError {
-    Timeout(String),
-    Backend(String),
+pub struct KvError(String);
+
+impl KvError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    pub fn into_message(self) -> String {
+        self.0
+    }
 }
 
 impl fmt::Display for KvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Timeout(msg) | Self::Backend(msg) => f.write_str(msg),
-        }
+        f.write_str(&self.0)
     }
 }
 
@@ -209,14 +197,13 @@ impl std::error::Error for KvError {}
 
 /// One configured key-value storage backend.
 ///
-/// The nine data operations (`get` through `clear`) accept `timeout: Option<Duration>`; `limits()`
-/// and `shutdown()` do not. `Some(d)` replaces the storage's configured timeout for that call,
-/// whether shorter or longer; drivers must not cap it at the configured timeout. `None` uses the
-/// configured timeout.
+/// The nine data operations (`get` through `clear`) accept `timeout: Option<Duration>`. `Some(d)`
+/// replaces the storage's configured timeout for that call, whether shorter or longer; drivers
+/// must not cap it at the configured timeout. `None` uses the configured timeout.
 ///
 /// Waiting drivers start the deadline at method invocation (before the returned `KvStep::Pending`
 /// future is first polled), cover connection wait, reconnect, and the backend reply, and return
-/// `KvError::Timeout` on expiry. Inline `KvStep::Ready` drivers may ignore `timeout`.
+/// `KvError` on expiry. Inline `KvStep::Ready` drivers may ignore `timeout`.
 ///
 /// A write (`set`, `set_many`, `delete`, `delete_many`, `set_ttl`, `clear`) that fails with
 /// `KvError` leaves an unknown outcome because the backend may have applied it in full or in part.
@@ -241,15 +228,10 @@ pub trait KvDriver: Send + Sync + 'static {
         ttl: Option<Duration>,
     ) -> KvStep<()>;
     fn delete(&self, timeout: Option<Duration>, key: &[u8]) -> KvStep<()>;
-    fn delete_many(&self, timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<()>;
+    fn delete_many(&self, timeout: Option<Duration>, keys: &[&[u8]]) -> KvStep<()>;
     fn set_ttl(&self, timeout: Option<Duration>, key: &[u8], ttl: Option<Duration>)
     -> KvStep<bool>;
     fn clear(&self, timeout: Option<Duration>) -> KvStep<()>;
-
-    /// Optional graceful shutdown hook (for example flushing local disk storage or closing pools).
-    fn shutdown(&self) -> KvStep<()> {
-        KvStep::Ready(Ok(()))
-    }
 }
 
 /// Validated storage configuration ready to start once the Tokio IO runtime is built.
@@ -262,7 +244,7 @@ pub trait PreparedStorage: Send + 'static {
     ) -> anyhow::Result<Arc<dyn KvDriver>>;
 }
 
-/// Factory for one KV driver registered with `rapira_kv` (bundled or supplied by an embedding binary).
+/// Factory for one KV driver registered with `rapira_kv`.
 pub trait KvDriverFactory: Send + Sync + 'static {
     /// Value of `driver = "..."` in `rapira.toml`.
     fn driver_name(&self) -> &'static str;
@@ -293,39 +275,33 @@ mod tests {
 
     #[test]
     fn kv_bytes_inline_and_shared_match_slice_eq_and_hash() {
-        let empty = KvBytes::empty();
+        let empty = KvBytes::copy_from_slice(b"");
         assert!(empty.is_inline());
-        assert!(empty.is_empty());
-        assert_eq!(empty.clone(), KvBytes::copy_from_slice(b""));
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.clone(), KvBytes::from(Vec::new()));
 
-        let short_key = KvKey::copy_from_slice(b"short-key");
-        assert!(short_key.is_inline());
-        assert_eq!(short_key.clone().as_slice(), b"short-key");
+        let short = KvKey::copy_from_slice(b"short-key");
+        assert!(short.is_inline());
+        assert_eq!(short.clone().as_slice(), b"short-key");
 
-        let exact_key_slice = vec![b'k'; KV_KEY_INLINE_CAP];
-        let exact_key = KvKey::copy_from_slice(&exact_key_slice);
-        assert!(exact_key.is_inline());
-        assert_eq!(exact_key.as_slice(), exact_key_slice.as_slice());
-
-        let long_key_slice = vec![b'k'; KV_KEY_INLINE_CAP + 1];
-        let long_key = KvKey::copy_from_slice(&long_key_slice);
-        assert!(!long_key.is_inline());
-        assert_eq!(long_key.as_slice(), long_key_slice.as_slice());
-
-        let small_slice = vec![b'a'; KV_BYTES_INLINE_CAP];
-        let inline = KvBytes::copy_from_slice(&small_slice);
-        let shared = KvBytes::from(Bytes::copy_from_slice(&small_slice));
-        assert!(inline.is_inline());
+        let exact_slice = vec![b'k'; INLINE_CAP];
+        let exact = KvBytes::copy_from_slice(&exact_slice);
+        let shared = KvBytes::from(exact_slice.clone());
+        assert!(exact.is_inline());
         assert!(!shared.is_inline());
-        assert_eq!(inline, shared);
-        assert_eq!(inline.clone(), shared);
-        assert_eq!(hash_one(&inline), hash_one(&shared));
-        assert_eq!(hash_one(&inline), hash_one(small_slice.as_slice()));
+        assert_eq!(exact, shared);
+        assert_eq!(exact.clone(), shared);
+        assert_eq!(hash_one(&exact), hash_one(&shared));
+        assert_eq!(hash_one(&exact), hash_one(exact_slice.as_slice()));
 
-        let large_slice = vec![b'z'; KV_BYTES_INLINE_CAP + 1];
+        let large_slice = vec![b'z'; INLINE_CAP + 1];
         let large = KvBytes::copy_from_slice(&large_slice);
         assert!(!large.is_inline());
         assert_eq!(large.clone().as_slice(), large_slice.as_slice());
         assert_eq!(hash_one(&large), hash_one(large_slice.as_slice()));
+
+        let err = KvError::new("backend failed");
+        assert_eq!(err.to_string(), "backend failed");
+        assert_eq!(err.into_message(), "backend failed");
     }
 }

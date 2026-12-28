@@ -3,6 +3,7 @@
 mod config;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,10 +15,29 @@ use rapira_kv_driver::{
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-pub use config::{Section, Settings};
+use config::{Section, Settings};
 
-/// Fixed per-entry accounting overhead in bytes so empty keys/values still have non-zero weight.
+/// Fixed per-entry accounting overhead in bytes so empty keys and values keep non-zero weight.
 pub(crate) const ENTRY_OVERHEAD: u64 = 128;
+
+/// No finite-TTL entries are known to exist, so the sweeper skips shard scans.
+const SWEEP_CLEAN: u8 = 0;
+/// At least one finite-TTL entry may exist, so the next sweep tick scans shards.
+const SWEEP_DIRTY: u8 = 1;
+/// A background sweep is scanning shards. Writers that finish during the scan set `SWEEP_DIRTY`.
+const SWEEP_SWEEPING: u8 = 2;
+
+/// Marks the cache dirty for background TTL sweeps without bouncing the shared cache line once dirty.
+#[inline]
+fn mark_expiring(sweep_state: &AtomicU8) {
+    // Pairs with `sweep_shards`'s `SeqCst` transition to `SWEEP_SWEEPING` before `cache.retain()`.
+    // Any writer that locks a shard after `retain()` visited it observes `SWEEP_SWEEPING` or
+    // `SWEEP_CLEAN` and writes `SWEEP_DIRTY`.
+    fence(Ordering::SeqCst);
+    if sweep_state.load(Ordering::Relaxed) != SWEEP_DIRTY {
+        sweep_state.store(SWEEP_DIRTY, Ordering::Release);
+    }
+}
 
 #[inline]
 fn duration_to_ns(d: Duration) -> u64 {
@@ -119,6 +139,7 @@ impl PreparedStorage for PreparedMemory {
         if let Some(interval) = sweep_interval {
             spawn_sweeper(
                 Arc::downgrade(&driver.cache),
+                Arc::clone(&driver.sweep_state),
                 driver.epoch,
                 interval,
                 io,
@@ -138,8 +159,46 @@ impl PreparedStorage for PreparedMemory {
     }
 }
 
+/// Scans all shards to remove expired entries and resets `sweep_state` to `SWEEP_CLEAN` when no
+/// finite-TTL entries remain and no concurrent writer marked the cache dirty during the scan.
+fn sweep_shards(cache: &InnerCache, sweep_state: &AtomicU8, now: u64) {
+    if sweep_state
+        .compare_exchange(
+            SWEEP_DIRTY,
+            SWEEP_SWEEPING,
+            Ordering::SeqCst,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let has_remaining = std::cell::Cell::new(false);
+    cache.retain(|_, v| {
+        if v.is_expired(now) {
+            false
+        } else {
+            if v.expires_at_ns != 0 {
+                has_remaining.set(true);
+            }
+            true
+        }
+    });
+    if has_remaining.get() {
+        sweep_state.store(SWEEP_DIRTY, Ordering::Release);
+    } else {
+        let _ = sweep_state.compare_exchange(
+            SWEEP_SWEEPING,
+            SWEEP_CLEAN,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+}
+
 fn spawn_sweeper(
     cache: Weak<InnerCache>,
+    sweep_state: Arc<AtomicU8>,
     epoch: Instant,
     interval: Duration,
     io: &Handle,
@@ -150,9 +209,6 @@ fn spawn_sweeper(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ticker.tick().await;
         loop {
-            // Simple fixed-interval sweeper: scans every shard on each tick.
-            // Future optimization: track the earliest entry expiry deadline, compute the delta
-            // to the sweep tick, and skip the cycle when no entry can expire before that tick.
             tokio::select! {
                 biased;
                 changed = stop.changed() => {
@@ -161,12 +217,16 @@ fn spawn_sweeper(
                     }
                 }
                 _ = ticker.tick() => {
+                    if sweep_state.load(Ordering::Acquire) != SWEEP_DIRTY {
+                        continue;
+                    }
                     let Some(cache) = cache.upgrade() else {
                         break;
                     };
+                    let state = Arc::clone(&sweep_state);
                     let _ = tokio::task::spawn_blocking(move || {
                         let now = instant_to_ns(epoch, Instant::now());
-                        cache.retain(|_, v| !v.is_expired(now));
+                        sweep_shards(&cache, &state, now);
                     })
                     .await;
                 }
@@ -176,14 +236,16 @@ fn spawn_sweeper(
 }
 
 /// Process-wide in-memory KV backend shared across all ZTS workers.
-pub struct MemoryDriver {
+pub(crate) struct MemoryDriver {
     cache: Arc<InnerCache>,
+    /// Three-state sweep coordination (`SWEEP_CLEAN`, `SWEEP_DIRTY`, `SWEEP_SWEEPING`).
+    sweep_state: Arc<AtomicU8>,
     epoch: Instant,
     limits: StorageLimits,
 }
 
 impl MemoryDriver {
-    pub fn new(settings: Settings) -> Self {
+    pub(crate) fn new(settings: Settings) -> Self {
         let options = OptionsBuilder::new()
             .shards(settings.shards)
             .estimated_items_capacity((settings.shards * 16).max(1024))
@@ -198,6 +260,7 @@ impl MemoryDriver {
         );
         Self {
             cache: Arc::new(cache),
+            sweep_state: Arc::new(AtomicU8::new(SWEEP_CLEAN)),
             epoch: Instant::now(),
             limits: settings.limits,
         }
@@ -230,8 +293,12 @@ impl MemoryDriver {
     }
 
     fn set_ttl_checked(&self, key: &[u8], ttl: Option<Duration>, now: &mut Option<u64>) -> bool {
+        // Avoid allocating and dropping a quick_cache placeholder under two write locks on misses.
+        if !self.cache.contains_key(key) {
+            return false;
+        }
         let lookup = KvKey::copy_from_slice(key);
-        matches!(
+        let retained = matches!(
             self.cache.entry(&lookup, None, |_k, entry| {
                 if entry.expires_at_ns != 0 {
                     let t = *now.get_or_insert_with(|| instant_to_ns(self.epoch, Instant::now()));
@@ -250,7 +317,11 @@ impl MemoryDriver {
                 EntryAction::Retain(())
             }),
             EntryResult::Retained(())
-        )
+        );
+        if retained && ttl.is_some() {
+            mark_expiring(&self.sweep_state);
+        }
+        retained
     }
 }
 
@@ -295,6 +366,9 @@ impl KvDriver for MemoryDriver {
                 expires_at_ns,
             },
         );
+        if expires_at_ns != 0 {
+            mark_expiring(&self.sweep_state);
+        }
         KvStep::Ready(Ok(()))
     }
 
@@ -304,6 +378,7 @@ impl KvDriver for MemoryDriver {
         entries: Vec<KvEntry>,
         ttl: Option<Duration>,
     ) -> KvStep<()> {
+        let count = entries.len();
         let expires_at_ns = ttl.map_or(0, |d| deadline_ns(self.epoch, Instant::now(), d));
         for entry in entries {
             self.cache.insert(
@@ -314,6 +389,9 @@ impl KvDriver for MemoryDriver {
                 },
             );
         }
+        if expires_at_ns != 0 && count > 0 {
+            mark_expiring(&self.sweep_state);
+        }
         KvStep::Ready(Ok(()))
     }
 
@@ -322,9 +400,9 @@ impl KvDriver for MemoryDriver {
         KvStep::Ready(Ok(()))
     }
 
-    fn delete_many(&self, _timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<()> {
+    fn delete_many(&self, _timeout: Option<Duration>, keys: &[&[u8]]) -> KvStep<()> {
         for key in keys {
-            self.cache.remove(key.as_slice());
+            self.cache.remove(*key);
         }
         KvStep::Ready(Ok(()))
     }
@@ -381,7 +459,7 @@ mod tests {
         unwrap_ready(drv.set(Some(Duration::from_micros(1)), b"empty", b"", None));
         assert_eq!(
             unwrap_ready(drv.get(Some(Duration::from_micros(1)), b"empty")),
-            Some(KvBytes::empty())
+            Some(KvBytes::copy_from_slice(b""))
         );
         assert!(unwrap_ready(drv.has(None, b"empty")));
 
@@ -428,17 +506,11 @@ mod tests {
         unwrap_ready(drv.delete(None, b"never-existed"));
         assert!(!unwrap_ready(drv.has(None, b"k1")));
 
-        unwrap_ready(drv.delete_many(
-            None,
-            vec![
-                KvKey::copy_from_slice(b"k2"),
-                KvKey::copy_from_slice(b"absent"),
-            ],
-        ));
+        unwrap_ready(drv.delete_many(None, &[b"k2", b"absent"]));
         assert!(!unwrap_ready(drv.has(None, b"k2")));
         assert!(unwrap_ready(drv.has(None, b"k3")));
 
-        // Rapid set + clear must be immediately visible.
+        // Rapid set and clear must be immediately visible.
         unwrap_ready(drv.set(None, b"hot", b"1", None));
         unwrap_ready(drv.clear(None));
         assert_eq!(unwrap_ready(drv.get(None, b"hot")), None);
@@ -454,6 +526,8 @@ mod tests {
         let sec = |s: u64| t0 + s * 1_000_000_000;
 
         assert!(!drv.set_ttl_checked(key, Some(Duration::from_secs(10)), &mut Some(t0)));
+        assert!(drv.cache.is_empty());
+        assert_eq!(drv.sweep_state.load(Ordering::Acquire), SWEEP_CLEAN);
 
         drv.cache.insert(
             KvKey::copy_from_slice(key),
@@ -480,7 +554,6 @@ mod tests {
         );
         // Setting finite TTL on persistent key and letting it expire.
         assert!(drv.set_ttl_checked(key, Some(Duration::from_secs(2)), &mut Some(sec(1_000))));
-        // Call set_ttl_checked first on the fresh expired entry before any get/has lazily evicts it.
         assert!(!drv.set_ttl_checked(key, Some(Duration::from_secs(10)), &mut Some(sec(1_002))));
         assert!(!drv.has_checked(key, &mut Some(sec(1_002))));
         assert_eq!(drv.get_checked(key, &mut Some(sec(1_002))), None);
@@ -496,6 +569,128 @@ mod tests {
         );
         assert!(!drv.has_checked(expired_for_has, &mut Some(sec(1))));
         assert_eq!(drv.get_checked(expired_for_has, &mut Some(sec(1))), None);
+    }
+
+    #[test]
+    fn sweep_state_reconciles_across_sweeps_clear_and_concurrent_writes() {
+        let drv = driver_with_mb(4);
+        unwrap_ready(drv.set(None, b"persist", b"p", None));
+        assert_eq!(drv.sweep_state.load(Ordering::Acquire), SWEEP_CLEAN);
+
+        let t0 = instant_to_ns(drv.epoch, Instant::now());
+        unwrap_ready(drv.set(None, b"short", b"s", Some(Duration::from_secs(1))));
+        assert_eq!(drv.sweep_state.load(Ordering::Acquire), SWEEP_DIRTY);
+
+        // Sweep before expiry keeps the entry and leaves sweep_state dirty.
+        sweep_shards(&drv.cache, &drv.sweep_state, t0);
+        assert_eq!(drv.sweep_state.load(Ordering::Acquire), SWEEP_DIRTY);
+        assert!(unwrap_ready(drv.has(None, b"short")));
+
+        // Sweep after expiry removes only the expired entry and transitions to clean.
+        let future_ns = t0 + 10 * 1_000_000_000;
+        sweep_shards(&drv.cache, &drv.sweep_state, future_ns);
+        assert_eq!(drv.sweep_state.load(Ordering::Acquire), SWEEP_CLEAN);
+        assert!(!unwrap_ready(drv.has(None, b"short")));
+        assert_eq!(
+            unwrap_ready(drv.get(None, b"persist")),
+            Some(KvBytes::copy_from_slice(b"p"))
+        );
+
+        // A writer finishing while a sweep is active resets state from SWEEP_SWEEPING to SWEEP_DIRTY.
+        drv.sweep_state.store(SWEEP_SWEEPING, Ordering::Release);
+        unwrap_ready(drv.clear(None));
+        assert_eq!(drv.sweep_state.load(Ordering::Acquire), SWEEP_SWEEPING);
+        unwrap_ready(drv.set_many(
+            None,
+            vec![
+                KvEntry {
+                    key: KvKey::copy_from_slice(b"e1"),
+                    value: KvBytes::copy_from_slice(b"1"),
+                },
+                KvEntry {
+                    key: KvKey::copy_from_slice(b"e2"),
+                    value: KvBytes::copy_from_slice(b"2"),
+                },
+            ],
+            Some(Duration::from_secs(60)),
+        ));
+        assert_eq!(drv.sweep_state.load(Ordering::Acquire), SWEEP_DIRTY);
+
+        // clear() discards entries without blocking, and the next sweep returns state to clean.
+        unwrap_ready(drv.clear(None));
+        assert!(!unwrap_ready(drv.has(None, b"e1")));
+        assert!(!unwrap_ready(drv.has(None, b"e2")));
+        sweep_shards(&drv.cache, &drv.sweep_state, future_ns);
+        assert_eq!(drv.sweep_state.load(Ordering::Acquire), SWEEP_CLEAN);
+    }
+
+    #[test]
+    fn concurrent_writers_clear_and_sweeper_never_lose_expiring_sweep() {
+        let drv = Arc::new(MemoryDriver::new(Settings {
+            memory_limit_bytes: 1024 * 1024,
+            shards: 4,
+            limits: StorageLimits {
+                max_key_len: 64,
+                max_value_len: 1024,
+            },
+            sweep_interval: None,
+        }));
+        let rounds = 24usize;
+        let t0 = instant_to_ns(drv.epoch, Instant::now());
+
+        std::thread::scope(|scope| {
+            for worker in 0..2usize {
+                let drv = Arc::clone(&drv);
+                scope.spawn(move || {
+                    for i in 0..rounds {
+                        let key = format!("w{worker}-k{i}");
+                        unwrap_ready(drv.set(
+                            None,
+                            key.as_bytes(),
+                            b"v",
+                            Some(Duration::from_secs(60)),
+                        ));
+                        if i % 7 == 0 {
+                            unwrap_ready(drv.clear(None));
+                        }
+                    }
+                });
+            }
+            let sweeper = Arc::clone(&drv);
+            scope.spawn(move || {
+                for _ in 0..rounds {
+                    sweep_shards(&sweeper.cache, &sweeper.sweep_state, t0);
+                }
+            });
+        });
+
+        let mut remaining_live = false;
+        for worker in 0..2usize {
+            for i in 0..rounds {
+                let key = format!("w{worker}-k{i}");
+                if unwrap_ready(drv.has(None, key.as_bytes())) {
+                    remaining_live = true;
+                }
+            }
+        }
+        if remaining_live {
+            assert_eq!(
+                drv.sweep_state.load(Ordering::Acquire),
+                SWEEP_DIRTY,
+                "live TTL entries must keep sweep_state dirty"
+            );
+            sweep_shards(&drv.cache, &drv.sweep_state, u64::MAX);
+        } else if drv.sweep_state.load(Ordering::Acquire) == SWEEP_DIRTY {
+            sweep_shards(&drv.cache, &drv.sweep_state, u64::MAX);
+        }
+
+        assert_eq!(drv.sweep_state.load(Ordering::Acquire), SWEEP_CLEAN);
+        for worker in 0..2usize {
+            for i in 0..rounds {
+                let key = format!("w{worker}-k{i}");
+                assert!(!unwrap_ready(drv.has(None, key.as_bytes())));
+            }
+        }
     }
 
     #[test]

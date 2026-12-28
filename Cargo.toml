@@ -69,7 +69,7 @@ rapira_observability = { path = "crates/observability" }
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1.1", features = ["preserve_order"] }
 quick_cache = "0.8"
-redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "cluster-async", "sentinel", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "cluster-async", "tokio-rustls-comp", "tls-rustls-insecure"] }
 tokio = { version = "1", features = ["sync"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }

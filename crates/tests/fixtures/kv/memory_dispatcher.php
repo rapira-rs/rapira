@@ -58,6 +58,10 @@ while (true) {
         $checks['empty_get_many'] = $zeta->getMany([])->await();
         $checks['empty_set_many'] = $zeta->setMany([])->await();
         $checks['empty_del_many'] = $zeta->deleteMany([])->await();
+        $checks['assoc_get_many'] = $zeta->getMany(['ignored_a' => 'first', 'ignored_b' => 'second'])->await();
+        $zeta->set('assoc_del', 'v')->await();
+        $zeta->deleteMany(['ignored_k' => 'assoc_del'])->await();
+        $checks['assoc_del_gone'] = !$zeta->has('assoc_del')->await();
 
         // delete + deleteMany (absent keys are not errors).
         $zeta->delete('first')->await();
@@ -168,6 +172,7 @@ while (true) {
             'empty_get_many_item' => static fn() => $zeta->getMany(['ok', '']),
             'empty_set_many_key' => static fn() => $zeta->setMany(['' => 'v']),
             'bad_await_timeout' => static fn() => $fSet->await(-2),
+            'oversized_key' => static fn() => $zeta->get(str_repeat('k', 5000)),
             'oversized_value' => static fn() => $zeta->set('big', str_repeat('a', 2 * 1024 * 1024)),
             'wt_zero' => static fn() => $zeta->withTimeout(0),
             'wt_neg' => static fn() => $zeta->withTimeout(-1),

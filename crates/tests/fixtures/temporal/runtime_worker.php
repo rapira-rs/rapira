@@ -9,7 +9,12 @@ use Temporal\Internal\Bridge\Runtime;
 
 class CustomRpcException extends RpcException {}
 
-$handler = static function (): void {
+$cycleToken = bin2hex(random_bytes(8));
+$cycleReq = 0;
+$firstCycleDefault = null;
+
+$handler = static function () use ($cycleToken, &$cycleReq, &$firstCycleDefault): void {
+    $cycleReq++;
     $prev = new \RuntimeException('root');
     $rpc = new RpcException(14, 'unavailable', "\x08\x0e", $prev);
     $rpcDefaults = new RpcException(4);
@@ -33,7 +38,12 @@ $handler = static function (): void {
     $deadlock = new DeadlockError('deadlock');
 
     $defaultRuntime = Runtime::default();
+    $defaultRuntimeAgain = Runtime::default();
+    if ($firstCycleDefault === null) {
+        $firstCycleDefault = $defaultRuntime;
+    }
     $createdRuntime = Runtime::create();
+    $createdRuntimeAgain = Runtime::create();
 
     $privateCtorBlocked = false;
     try {
@@ -66,6 +76,10 @@ $handler = static function (): void {
     header('Content-Type: application/json');
     echo json_encode([
         'uri' => $_SERVER['REQUEST_URI'] ?? '',
+        'cycle_token' => $cycleToken,
+        'cycle_req' => $cycleReq,
+        'default_object_id' => spl_object_id($defaultRuntime),
+        'default_same_as_first_in_cycle' => $defaultRuntime === $firstCycleDefault,
         'bridge_is_runtime' => $bridge instanceof \RuntimeException,
         'rpc_is_bridge' => $rpc instanceof BridgeException,
         'rpc_code' => $rpc->grpcCode,
@@ -83,6 +97,8 @@ $handler = static function (): void {
         'deadlock_is_error' => $deadlock instanceof \Error && !($deadlock instanceof \Exception),
         'default_shutdown' => $defaultRuntime->isShutdownRequested(),
         'created_shutdown' => $createdRuntime->isShutdownRequested(),
+        'default_memoized' => $defaultRuntime === $defaultRuntimeAgain,
+        'created_distinct' => $createdRuntime !== $defaultRuntime && $createdRuntime !== $createdRuntimeAgain,
         'private_ctor_blocked' => $privateCtorBlocked,
         'clone_blocked' => $cloneBlocked,
         'serialize_blocked' => $serializeBlocked,

@@ -1,11 +1,8 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
-use temporalio_common::protos::temporal::api::worker::v1::environment_info::{
-    Runtime, runtime::RuntimeType,
-};
 use temporalio_sdk_core::{CoreRuntime, RuntimeOptions};
 
-static DEFAULT_RUNTIME: Mutex<Option<Arc<CoreRuntime>>> = Mutex::new(None);
+static DEFAULT_RUNTIME: OnceLock<Arc<CoreRuntime>> = OnceLock::new();
 
 /// Creates a new unshared `CoreRuntime` backed by `rapira serve`'s shared IO runtime.
 pub(crate) fn create() -> Result<Arc<CoreRuntime>, String> {
@@ -13,38 +10,41 @@ pub(crate) fn create() -> Result<Arc<CoreRuntime>, String> {
         "Temporal Runtime is not available before server IO runtime initialization".to_owned()
     })?;
 
-    let version = format!(
-        "rapira/{}; php/{}",
-        env!("CARGO_PKG_VERSION"),
-        rapira_sapi::linked_php_version(),
-    );
-    let options = RuntimeOptions::default().with_runtimes(vec![Runtime {
-        r#type: RuntimeType::Native as i32,
-        version,
-    }]);
+    // Disable automatic environment probes so Runtime creation never performs
+    // synchronous OS or filesystem checks on a PHP worker thread.
+    let options = RuntimeOptions::builder()
+        .disable_environment_info(true)
+        .build()
+        .map_err(|err| format!("building Temporal RuntimeOptions: {err}"))?;
 
     let _entered = ctx.io().enter();
     let core = CoreRuntime::new_assume_tokio(options)
         .map_err(|err| format!("initializing Temporal CoreRuntime: {err}"))?;
+
+    // CoreRuntime::Drop clears the current thread's tracing subscriber guard.
+    // Require no installed subscriber here so dropping a Runtime on a PHP
+    // worker thread cannot clear another handle's subscriber.
+    assert!(
+        core.telemetry().trace_subscriber().is_none(),
+        "Temporal CoreRuntime must not install a thread-local tracing subscriber"
+    );
+
     Ok(Arc::new(core))
 }
 
 /// Returns the shared process-wide default `CoreRuntime`.
 pub(crate) fn shared_default() -> Result<Arc<CoreRuntime>, String> {
-    let mut slot = DEFAULT_RUNTIME
-        .lock()
-        .map_err(|_| "default Temporal runtime lock poisoned".to_owned())?;
-    if let Some(core) = slot.as_ref() {
+    if let Some(core) = DEFAULT_RUNTIME.get() {
         return Ok(Arc::clone(core));
     }
     let core = create()?;
-    *slot = Some(Arc::clone(&core));
-    Ok(core)
+    let shared = DEFAULT_RUNTIME.get_or_init(|| core);
+    Ok(Arc::clone(shared))
 }
 
 /// Returns `true` when the `rapira serve` shutdown signal has been triggered.
 pub(crate) fn is_shutdown_requested() -> bool {
-    rapira_sapi::runtime_context().is_some_and(|ctx| *ctx.shutdown().borrow())
+    rapira_sapi::runtime_context().is_some_and(rapira_sapi::RuntimeContext::is_shutdown_requested)
 }
 
 #[cfg(test)]
@@ -66,6 +66,7 @@ mod tests {
             "Temporal Runtime is not available before server IO runtime initialization"
         );
         assert_eq!(default_err, create_err);
-        assert!(DEFAULT_RUNTIME.lock().expect("lock").is_none());
+        assert!(DEFAULT_RUNTIME.get().is_none());
+        assert!(!is_shutdown_requested());
     }
 }

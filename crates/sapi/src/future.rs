@@ -56,19 +56,32 @@ impl FutureOutput for bool {
 #[derive(Debug)]
 pub struct FutureError {
     /// Tracing target for unawaited failure logs (for example `"kv"`).
-    pub target: &'static str,
+    target: &'static str,
     /// MINIT-registered PHP exception class entry thrown by `Future::await()`.
-    pub ce: *mut zend_class_entry,
+    ce: *mut zend_class_entry,
     /// Human-readable error message (sanitized of NUL bytes before passing to Zend).
-    pub message: String,
+    message: String,
 }
 
-// SAFETY: `ce` points to a MINIT-registered Zend class entry that stays immutable for the process lifetime.
+// SAFETY: `ce` is private and only set through `FutureError::new` or internal null paths,
+// so it is always null or points to an immutable MINIT-registered Zend class entry.
 unsafe impl Send for FutureError {}
 // SAFETY: same immutable MINIT lifetime guarantee as `Send`.
 unsafe impl Sync for FutureError {}
 
 impl FutureError {
+    /// Creates a failure outcome for a client plugin future.
+    /// # Safety
+    /// `ce` must be null or point to a MINIT-registered `zend_class_entry` that stays
+    /// valid and immutable for the lifetime of the process.
+    pub unsafe fn new(target: &'static str, ce: *mut zend_class_entry, message: String) -> Self {
+        Self {
+            target,
+            ce,
+            message,
+        }
+    }
+
     fn sanitize(mut self) -> Self {
         if self.message.contains('\0') {
             self.message = self.message.replace('\0', "\u{FFFD}");
@@ -244,30 +257,10 @@ const _: () = assert!(
         .is_none()
 );
 
-/// Initializes `rv` as an already-resolved `Rapira\Internal\Future` from a borrowed output.
-/// # Safety
-/// The PHP engine is active on this thread, `rv` is writable, and the caller keeps `val` in
-/// host-owned storage if `T` owns heap allocations so a Zend OOM bailout cannot leak it.
-pub unsafe fn return_resolved<T: FutureOutput>(val: &T, rv: *mut zval) {
-    // SAFETY: `rapira_future_init_resolved` returns the object's uninitialized `memo` slot.
-    unsafe {
-        let memo = crate::rapira_future_init_resolved(rv);
-        val.write_zval(memo);
-    }
-}
-
-/// Allocates a pending `Rapira\Internal\Future` in `rv` and returns its handle slot.
-/// Call this before pulling owned futures or errors onto the stack so an OOM bailout leaks nothing.
-/// # Safety
-/// The PHP engine is active on this thread and `rv` points to the return value slot.
-pub unsafe fn alloc_pending(rv: *mut zval) -> *mut FuturePtr {
-    unsafe { crate::rapira_future_init_pending(rv).cast::<FuturePtr>() }
-}
-
 /// Attaches an already-failed `FutureError` to a pre-allocated pending handle slot.
 /// Keeps the error in a settled `FutureSlot` so an unawaited failure still logs on drop.
 /// # Safety
-/// `handle` was returned by `alloc_pending` and holds `None`.
+/// `handle` belongs to a `rapira_future_obj` returned by `rapira_future_init_pending` and holds `None`.
 pub unsafe fn attach_rejected(handle: *mut FuturePtr, err: FutureError) {
     let slot = Arc::new(FutureSlot::<()>::new());
     slot.complete(Err(err));
@@ -281,7 +274,7 @@ pub unsafe fn attach_rejected(handle: *mut FuturePtr, err: FutureError) {
 /// Spawns `fut` onto the shared Tokio IO runtime and attaches its slot to a pre-allocated handle.
 /// A `PanicGuard` completes the slot with an error if the spawned task panics or aborts.
 /// # Safety
-/// `handle` was returned by `alloc_pending` and holds `None`.
+/// `handle` belongs to a `rapira_future_obj` returned by `rapira_future_init_pending` and holds `None`.
 pub unsafe fn attach_spawned<T, F>(handle: *mut FuturePtr, ctx: &'static RuntimeContext, fut: F)
 where
     T: FutureOutput,

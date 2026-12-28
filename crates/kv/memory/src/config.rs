@@ -19,20 +19,20 @@ const MIN_DEFAULT_SHARD_ADMIT: u64 = MIB;
 /// Driver-specific keys of a `[kv.<name>]` table with `driver = "memory"`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Section {
-    pub memory_limit_mb: Option<NonZero<usize>>,
-    pub key_limit_bytes: Option<NonZero<usize>>,
-    pub value_limit_mb: Option<NonZero<usize>>,
-    pub sweep_interval_sec: Option<u64>,
+pub(crate) struct Section {
+    pub(crate) memory_limit_mb: Option<NonZero<usize>>,
+    pub(crate) key_limit_bytes: Option<NonZero<usize>>,
+    pub(crate) value_limit_mb: Option<NonZero<usize>>,
+    pub(crate) sweep_interval_sec: Option<u64>,
 }
 
 /// Resolved settings for one in-memory KV storage.
 #[derive(Debug, Clone)]
-pub struct Settings {
-    pub memory_limit_bytes: u64,
-    pub shards: usize,
-    pub limits: StorageLimits,
-    pub sweep_interval: Option<Duration>,
+pub(crate) struct Settings {
+    pub(crate) memory_limit_bytes: u64,
+    pub(crate) shards: usize,
+    pub(crate) limits: StorageLimits,
+    pub(crate) sweep_interval: Option<Duration>,
 }
 
 fn shard_admit_cap(memory_limit_bytes: u64, shards: usize) -> u64 {
@@ -41,7 +41,7 @@ fn shard_admit_cap(memory_limit_bytes: u64, shards: usize) -> u64 {
     (shard_cap / 100) * 95
 }
 
-pub fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
+pub(crate) fn resolve(storage_name: &str, section: Section) -> Result<Settings> {
     let table = format!("kv.{storage_name}");
     let memory_limit_mb = section
         .memory_limit_mb

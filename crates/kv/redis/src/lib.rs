@@ -1,49 +1,44 @@
 //! Redis and Valkey KV storage driver backed by `redis` (`redis-rs`).
 
+mod clear;
+mod cluster;
 mod config;
+mod sentinel;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use futures_util::future::{select_ok, try_join_all};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use rapira_kv_driver::{
-    KV_KEY_INLINE_CAP, KvBytes, KvDriver, KvDriverFactory, KvEntry, KvError, KvKey, KvStep,
-    PreparedStorage, StorageLimits,
+    KvBytes, KvDriver, KvDriverFactory, KvEntry, KvError, KvKey, KvStep, PreparedStorage,
+    StorageLimits,
 };
-use redis::aio::{ConnectionLike, ConnectionManager, ConnectionManagerConfig};
-use redis::cluster::ClusterClientBuilder;
-use redis::cluster_async::ClusterConnection;
-use redis::cluster_routing::{
-    MultipleNodeRoutingInfo, ResponsePolicy, RoutingInfo, SingleNodeRoutingInfo, Slot,
-};
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::cluster_routing::Slot;
 use redis::io::tcp::TcpSettings;
-use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo, SentinelServerType};
-use redis::{
-    Client, Cmd, ConnectionAddr, ConnectionInfo, ErrorKind, ProtocolVersion, RedisConnectionInfo,
-    RedisError, RedisResult, ServerErrorKind, Value,
-};
+use redis::{Client, Cmd, RedisError, RedisResult};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::watch;
 
-pub use config::{Section, Settings, Topology};
+use clear::{
+    build_slot_unlink_cmds, clear_cluster, clear_standalone_with_prefix, run_cluster_unlink_cmds,
+};
+use cluster::{ClusterConn, ClusterSeedConfig};
+use config::{Section, Settings, Topology};
+use sentinel::{SentinelConn, SentinelConnectConfig};
 
-const SCAN_COUNT: usize = 500;
-const CLUSTER_SLOTS: usize = 16_384;
-const SENTINEL_REFRESH_COOLDOWN: Duration = Duration::from_millis(500);
-const CLUSTER_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
 const MIN_TCP_KEEPIDLE_SECS: u64 = 1;
 const MAX_TCP_KEEPIDLE_SECS: u64 = 32_767;
 const TCP_KEEPALIVE_INTERVAL_SECS: u64 = 1;
 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
 const TCP_KEEPALIVE_PROBES_TOLERATED: u64 = 3;
 const STACK_KEY_CAP: usize = 256;
+/// Keeps concurrent per-slot batch tasks below `ClusterConnection`'s 100-slot command channel.
+pub(crate) const MAX_CLUSTER_BATCH_CONCURRENCY: usize = 32;
 
 /// Factory for `driver = "redis"`.
 pub struct RedisDriverFactory;
@@ -117,124 +112,7 @@ impl PreparedStorage for PreparedRedis {
     }
 }
 
-struct SentinelState {
-    manager: ConnectionManager,
-    primary_addr: ConnectionAddr,
-    generation: u64,
-}
-
-struct SentinelLease {
-    manager: ConnectionManager,
-    generation: u64,
-}
-
-struct SentinelRefreshTask {
-    active: bool,
-    running_force_gen: Option<u64>,
-    pending_force_gen: Option<u64>,
-    last_lookup: Option<Instant>,
-    last_reconnect: Option<Instant>,
-}
-
-struct SentinelRefreshOutcome {
-    did_lookup: bool,
-    did_reconnect: bool,
-    addr_changed: bool,
-}
-
-struct ClusterState {
-    conn: Option<ClusterConnection>,
-    generation: u64,
-}
-
-struct ClusterLease {
-    conn: ClusterConnection,
-    generation: u64,
-}
-
-struct ClusterRefreshGuard {
-    active: bool,
-    last_attempt: Option<Instant>,
-}
-
-enum ClusterRefreshStart {
-    InFlight(watch::Receiver<u64>),
-    Skipped,
-}
-
-struct ClusterSeedConfig {
-    nodes: Vec<ConnectionInfo>,
-    database_id: i64,
-    username: Option<String>,
-    password: Option<String>,
-    resp3: Option<bool>,
-    connect_timeout: Duration,
-}
-
-struct ClusterConn {
-    state: RwLock<ClusterState>,
-    generation: AtomicU64,
-    refresh: std::sync::Mutex<ClusterRefreshGuard>,
-    recovery_tx: watch::Sender<u64>,
-    seeds: ClusterSeedConfig,
-    io: Handle,
-}
-
-struct ClusterRefreshActive<'a>(&'a ClusterConn);
-
-impl Drop for ClusterRefreshActive<'_> {
-    fn drop(&mut self) {
-        {
-            let mut guard = self.0.refresh.lock().unwrap_or_else(|e| e.into_inner());
-            guard.active = false;
-            guard.last_attempt = Some(Instant::now());
-        }
-        self.0
-            .recovery_tx
-            .send_modify(|seq| *seq = seq.wrapping_add(1));
-    }
-}
-
-struct SentinelTaskGuard<'a> {
-    conn: &'a SentinelConn,
-    armed: bool,
-}
-
-impl Drop for SentinelTaskGuard<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let mut task = self.conn.task.lock().unwrap_or_else(|e| e.into_inner());
-        task.active = false;
-        task.running_force_gen = None;
-    }
-}
-
-struct SentinelConn {
-    state: RwLock<SentinelState>,
-    generation: AtomicU64,
-    refresh_client: Mutex<SentinelClient>,
-    task: std::sync::Mutex<SentinelRefreshTask>,
-    config: ConnectionManagerConfig,
-    connect_timeout: Duration,
-    io: Handle,
-}
-
-fn is_sentinel_failover_error(err: &RedisError) -> bool {
-    err.is_unrecoverable_error()
-        || err.is_timeout()
-        || matches!(
-            err.kind(),
-            ErrorKind::Server(ServerErrorKind::ReadOnly | ServerErrorKind::MasterDown)
-        )
-}
-
-fn is_cluster_recovery_error(err: &RedisError) -> bool {
-    err.kind() == ErrorKind::ClusterConnectionNotFound || err.is_unrecoverable_error()
-}
-
-fn should_skip_refresh(
+pub(crate) fn should_skip_refresh(
     current_gen: u64,
     failed_gen: u64,
     last_attempt: Option<Instant>,
@@ -243,370 +121,6 @@ fn should_skip_refresh(
 ) -> bool {
     current_gen != failed_gen
         || last_attempt.is_some_and(|at| now.saturating_duration_since(at) < cooldown)
-}
-
-impl ClusterSeedConfig {
-    async fn connect_seed(&self, node: ConnectionInfo) -> Result<ClusterConnection> {
-        // Omit response_timeout so RedisDriver::run() enforces the effective deadline without
-        // early cutoffs or silent redis-rs retries on longer withTimeout() values. Keepalive
-        // and Linux TCP_USER_TIMEOUT detect dead peers during topology recovery.
-        let builder = ClusterClientBuilder::new([node])
-            .connection_timeout(self.connect_timeout)
-            .tcp_settings(redis_tcp_settings(self.connect_timeout))
-            .database_id(self.database_id);
-        config::apply_cluster_auth_and_protocol(
-            builder,
-            self.username.as_deref(),
-            self.password.as_deref(),
-            self.resp3,
-        )
-        .build()
-        .context("building Redis Cluster client")?
-        .get_async_connection()
-        .await
-        .context("opening Redis Cluster connection")
-    }
-
-    async fn connect(&self) -> Result<ClusterConnection> {
-        if self.nodes.len() == 1 {
-            return self.connect_seed(self.nodes[0].clone()).await;
-        }
-        let pending: Vec<_> = self
-            .nodes
-            .iter()
-            .cloned()
-            .map(|node| Box::pin(self.connect_seed(node)))
-            .collect();
-        // Dropping losing futures aborts their background ClusterConnection setup tasks.
-        select_ok(pending).await.map(|(conn, _remaining)| conn)
-    }
-}
-
-impl ClusterConn {
-    async fn get(self: &Arc<Self>) -> Result<ClusterLease, KvError> {
-        {
-            let state = self.state.read().await;
-            if let Some(conn) = &state.conn {
-                return Ok(ClusterLease {
-                    conn: conn.clone(),
-                    generation: state.generation,
-                });
-            }
-            let generation = state.generation;
-            drop(state);
-            match self.trigger_refresh(generation) {
-                ClusterRefreshStart::InFlight(mut rx) => {
-                    let _ = rx.changed().await;
-                }
-                ClusterRefreshStart::Skipped => {}
-            }
-        }
-        let state = self.state.read().await;
-        if let Some(conn) = &state.conn {
-            return Ok(ClusterLease {
-                conn: conn.clone(),
-                generation: state.generation,
-            });
-        }
-        Err(KvError::Backend(
-            "Redis cluster connection recovery in progress".to_owned(),
-        ))
-    }
-
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    fn maybe_refresh(self: &Arc<Self>, failed_gen: u64, err: &RedisError) {
-        if is_cluster_recovery_error(err) {
-            let _ = self.trigger_refresh(failed_gen);
-        }
-    }
-
-    /// Checks generation and cooldown before spawning at most one background cluster rebuild.
-    fn trigger_refresh(self: &Arc<Self>, failed_gen: u64) -> ClusterRefreshStart {
-        let rx = {
-            let mut guard = self.refresh.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.active {
-                return ClusterRefreshStart::InFlight(self.recovery_tx.subscribe());
-            }
-            let current_gen = self.generation.load(Ordering::Acquire);
-            if should_skip_refresh(
-                current_gen,
-                failed_gen,
-                guard.last_attempt,
-                Instant::now(),
-                CLUSTER_REFRESH_COOLDOWN,
-            ) {
-                return ClusterRefreshStart::Skipped;
-            }
-            guard.active = true;
-            self.recovery_tx.subscribe()
-        };
-        let this = Arc::clone(self);
-        self.io.spawn(async move {
-            let _guard = ClusterRefreshActive(&this);
-            this.refresh_connection(failed_gen).await;
-        });
-        ClusterRefreshStart::InFlight(rx)
-    }
-
-    async fn clear_if_wedged(&self, failed_gen: u64) {
-        let existing = {
-            let state = self.state.read().await;
-            if state.generation != failed_gen {
-                return;
-            }
-            state.conn.clone()
-        };
-        let Some(mut conn) = existing else {
-            return;
-        };
-        let probe_timeout = self.seeds.connect_timeout.min(Duration::from_millis(500));
-        let alive = tokio::time::timeout(
-            probe_timeout,
-            conn.route_command(
-                redis::cmd("PING"),
-                RoutingInfo::MultiNode((
-                    MultipleNodeRoutingInfo::AllMasters,
-                    Some(ResponsePolicy::OneSucceeded),
-                )),
-            ),
-        )
-        .await;
-        if matches!(alive, Ok(Ok(_))) {
-            return;
-        }
-        let mut state = self.state.write().await;
-        if state.generation == failed_gen {
-            state.conn = None;
-        }
-    }
-
-    async fn refresh_connection(&self, failed_gen: u64) {
-        let existing = {
-            let state = self.state.read().await;
-            if state.generation != failed_gen {
-                return;
-            }
-            state.conn.clone()
-        };
-        let timeout = self.seeds.connect_timeout;
-        if let Some(mut conn) = existing {
-            let healthy = tokio::time::timeout(
-                timeout,
-                conn.route_command(
-                    redis::cmd("PING"),
-                    RoutingInfo::MultiNode((
-                        MultipleNodeRoutingInfo::AllMasters,
-                        Some(ResponsePolicy::AllSucceeded),
-                    )),
-                ),
-            )
-            .await;
-            if matches!(healthy, Ok(Ok(_))) {
-                return;
-            }
-        }
-        match tokio::time::timeout(timeout, self.seeds.connect()).await {
-            Ok(Ok(fresh)) => {
-                let mut state = self.state.write().await;
-                state.conn = Some(fresh);
-                state.generation = state.generation.wrapping_add(1);
-                self.generation.store(state.generation, Ordering::Release);
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(target: "kv", "redis cluster connection refresh failed: {e:#}");
-                self.clear_if_wedged(failed_gen).await;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    target: "kv",
-                    "redis cluster connection refresh timed out after {}",
-                    format_timeout_duration(timeout)
-                );
-                self.clear_if_wedged(failed_gen).await;
-            }
-        }
-    }
-}
-
-impl SentinelConn {
-    async fn get(&self) -> SentinelLease {
-        let state = self.state.read().await;
-        SentinelLease {
-            manager: state.manager.clone(),
-            generation: state.generation,
-        }
-    }
-
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    fn maybe_refresh(self: &Arc<Self>, failed_gen: u64, err: &RedisError) {
-        if is_sentinel_failover_error(err) {
-            self.trigger_refresh(failed_gen, true);
-        }
-    }
-
-    /// Spawns at most one background primary lookup outside the caller's command timeout.
-    fn trigger_refresh(self: &Arc<Self>, failed_gen: u64, force_reconnect: bool) {
-        {
-            let mut task = self.task.lock().unwrap_or_else(|e| e.into_inner());
-            let current_gen = self.generation.load(Ordering::Acquire);
-            if current_gen != failed_gen {
-                return;
-            }
-            if task.active {
-                if force_reconnect && task.running_force_gen != Some(failed_gen) {
-                    task.pending_force_gen = Some(failed_gen);
-                }
-                return;
-            }
-            let last_attempt = if force_reconnect {
-                task.last_reconnect
-            } else {
-                task.last_lookup
-            };
-            if should_skip_refresh(
-                current_gen,
-                failed_gen,
-                last_attempt,
-                Instant::now(),
-                SENTINEL_REFRESH_COOLDOWN,
-            ) {
-                return;
-            }
-            task.active = true;
-            task.running_force_gen = force_reconnect.then_some(failed_gen);
-        }
-        let this = Arc::clone(self);
-        self.io.spawn(async move {
-            let mut guard = SentinelTaskGuard {
-                conn: &this,
-                armed: true,
-            };
-            let mut target_gen = failed_gen;
-            let mut force = force_reconnect;
-            loop {
-                let outcome = this.refresh_primary(target_gen, force).await;
-                let finished_at = Instant::now();
-                let mut task = this.task.lock().unwrap_or_else(|e| e.into_inner());
-                if outcome.did_lookup {
-                    task.last_lookup = Some(finished_at);
-                }
-                if outcome.addr_changed {
-                    task.last_reconnect = None;
-                } else if outcome.did_reconnect {
-                    task.last_reconnect = Some(finished_at);
-                }
-                let current_gen = this.generation.load(Ordering::Acquire);
-                if let Some(pending_gen) = task.pending_force_gen.take()
-                    && !should_skip_refresh(
-                        current_gen,
-                        pending_gen,
-                        task.last_reconnect,
-                        finished_at,
-                        SENTINEL_REFRESH_COOLDOWN,
-                    )
-                {
-                    target_gen = pending_gen;
-                    force = true;
-                    task.running_force_gen = Some(pending_gen);
-                    continue;
-                }
-                task.active = false;
-                task.running_force_gen = None;
-                guard.armed = false;
-                break;
-            }
-        });
-    }
-
-    async fn refresh_primary(
-        &self,
-        failed_gen: u64,
-        force_reconnect: bool,
-    ) -> SentinelRefreshOutcome {
-        let mut outcome = SentinelRefreshOutcome {
-            did_lookup: false,
-            did_reconnect: false,
-            addr_changed: false,
-        };
-        let mut client_guard = self.refresh_client.lock().await;
-        let (current_gen, current_addr, current_manager) = {
-            let state = self.state.read().await;
-            (
-                state.generation,
-                state.primary_addr.clone(),
-                state.manager.clone(),
-            )
-        };
-        if current_gen != failed_gen {
-            return outcome;
-        }
-        outcome.did_lookup = true;
-        let timeout = self.connect_timeout;
-        let client = match tokio::time::timeout(timeout, client_guard.async_get_client()).await {
-            Ok(Ok(client)) => client,
-            Ok(Err(e)) => {
-                tracing::warn!(
-                    target: "kv",
-                    "redis sentinel primary refresh failed: resolving Redis primary from Sentinel: {e:#}"
-                );
-                return outcome;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    target: "kv",
-                    "redis sentinel primary refresh timed out after {}",
-                    format_timeout_duration(timeout)
-                );
-                return outcome;
-            }
-        };
-        let addr = client.get_connection_info().addr().clone();
-        if !force_reconnect && addr == current_addr {
-            let mut probe = current_manager;
-            let alive =
-                tokio::time::timeout(timeout, redis::cmd("PING").query_async::<()>(&mut probe))
-                    .await;
-            if matches!(alive, Ok(Ok(()))) {
-                return outcome;
-            }
-        }
-        outcome.did_reconnect = true;
-        match tokio::time::timeout(
-            timeout,
-            ConnectionManager::new_with_config(client, self.config.clone()),
-        )
-        .await
-        {
-            Ok(Ok(fresh)) => {
-                let mut state = self.state.write().await;
-                outcome.addr_changed = state.primary_addr != addr;
-                state.manager = fresh;
-                state.primary_addr = addr;
-                state.generation = state.generation.wrapping_add(1);
-                self.generation.store(state.generation, Ordering::Release);
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(
-                    target: "kv",
-                    "redis sentinel primary refresh failed: connecting to Redis Sentinel primary: {e:#}"
-                );
-            }
-            Err(_) => {
-                tracing::warn!(
-                    target: "kv",
-                    "redis sentinel primary refresh timed out after {}",
-                    format_timeout_duration(timeout)
-                );
-            }
-        }
-        outcome
-    }
 }
 
 #[derive(Clone)]
@@ -623,7 +137,7 @@ fn keepalive_idle_secs(connect_timeout: Duration) -> u64 {
     ) as u64
 }
 
-fn redis_tcp_settings(connect_timeout: Duration) -> TcpSettings {
+pub(crate) fn redis_tcp_settings(connect_timeout: Duration) -> TcpSettings {
     let idle_secs = keepalive_idle_secs(connect_timeout);
     let settings = TcpSettings::default();
     #[cfg(not(target_family = "wasm"))]
@@ -675,22 +189,8 @@ async fn connect_backend(settings: &Settings, io: Handle) -> Result<RedisBackend
                 resp3: *resp3,
                 connect_timeout: settings.connect_timeout,
             };
-            let conn = seeds.connect().await?;
-            let (recovery_tx, _) = watch::channel(0u64);
-            Ok(RedisBackend::Cluster(Arc::new(ClusterConn {
-                state: RwLock::new(ClusterState {
-                    conn: Some(conn),
-                    generation: 0,
-                }),
-                generation: AtomicU64::new(0),
-                refresh: std::sync::Mutex::new(ClusterRefreshGuard {
-                    active: false,
-                    last_attempt: None,
-                }),
-                recovery_tx,
-                seeds,
-                io,
-            })))
+            let conn = ClusterConn::connect(seeds, io).await?;
+            Ok(RedisBackend::Cluster(conn))
         }
         Topology::Sentinel {
             sentinels,
@@ -701,63 +201,28 @@ async fn connect_backend(settings: &Settings, io: Handle) -> Result<RedisBackend
             resp3,
             tls_mode,
         } => {
-            let mut redis_info = RedisConnectionInfo::default().set_db(*db);
-            if let Some(u) = username {
-                redis_info = redis_info.set_username(u);
-            }
-            if let Some(p) = password {
-                redis_info = redis_info.set_password(p);
-            }
-            if *resp3 {
-                redis_info = redis_info.set_protocol(ProtocolVersion::RESP3);
-            }
-            let mut node_info = SentinelNodeConnectionInfo::default()
-                .set_redis_connection_info(redis_info)
-                .set_tcp_settings(redis_tcp_settings(settings.connect_timeout));
-            if let Some(mode) = *tls_mode {
-                node_info = node_info.set_tls_mode(mode);
-            }
-            let mut sentinel = SentinelClient::build(
-                sentinels.clone(),
-                service_name.clone(),
-                Some(node_info),
-                SentinelServerType::Master,
-            )
-            .context("building Redis Sentinel client")?;
-            let client = sentinel
-                .async_get_client()
-                .await
-                .context("resolving Redis primary from Sentinel")?;
-            let primary_addr = client.get_connection_info().addr().clone();
-            let cfg = manager_config(settings);
-            let mgr = ConnectionManager::new_with_config(client, cfg.clone())
-                .await
-                .context("connecting to Redis Sentinel primary")?;
-            Ok(RedisBackend::Sentinel(Arc::new(SentinelConn {
-                state: RwLock::new(SentinelState {
-                    manager: mgr,
-                    primary_addr,
-                    generation: 0,
-                }),
-                generation: AtomicU64::new(0),
-                refresh_client: Mutex::new(sentinel),
-                task: std::sync::Mutex::new(SentinelRefreshTask {
-                    active: false,
-                    running_force_gen: None,
-                    pending_force_gen: None,
-                    last_lookup: None,
-                    last_reconnect: None,
-                }),
-                config: cfg,
-                connect_timeout: settings.connect_timeout,
+            let conn = SentinelConn::connect(
+                SentinelConnectConfig {
+                    sentinels,
+                    service_name: service_name.clone(),
+                    username: username.as_deref(),
+                    password: password.as_deref(),
+                    db: *db,
+                    resp3: *resp3,
+                    tls_mode: *tls_mode,
+                    connect_timeout: settings.connect_timeout,
+                },
+                manager_config(settings),
                 io,
-            })))
+            )
+            .await?;
+            Ok(RedisBackend::Sentinel(conn))
         }
     }
 }
 
 /// Redis / Valkey KV storage backend.
-pub struct RedisDriver {
+pub(crate) struct RedisDriver {
     backend: RedisBackend,
     prefix: Arc<[u8]>,
     timeout: Duration,
@@ -781,8 +246,13 @@ enum RefreshTarget {
     Cluster(Arc<ClusterConn>),
 }
 
+struct ArmedRefresh {
+    target: RefreshTarget,
+    generation: u64,
+}
+
 fn timeout_error(timeout: Duration) -> KvError {
-    KvError::Timeout(format!(
+    KvError::new(format!(
         "Redis operation timed out after {}",
         format_timeout_duration(timeout)
     ))
@@ -801,7 +271,7 @@ where
             RefreshTarget::Sentinel { conn, .. } => conn.generation(),
             RefreshTarget::Cluster(conn) => conn.generation(),
         };
-        (target, generation)
+        ArmedRefresh { target, generation }
     });
     KvStep::Pending(Box::pin(async move {
         if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
@@ -814,14 +284,14 @@ where
         match result {
             Ok(res) => res,
             Err(_) => {
-                if let Some((target, generation)) = armed {
-                    match target {
+                if let Some(armed) = armed {
+                    match armed.target {
                         RefreshTarget::Sentinel {
                             conn,
                             force_reconnect,
-                        } => conn.trigger_refresh(generation, force_reconnect),
+                        } => conn.trigger_refresh(armed.generation, force_reconnect),
                         RefreshTarget::Cluster(conn) => {
-                            let _ = conn.trigger_refresh(generation);
+                            let _ = conn.trigger_refresh(armed.generation);
                         }
                     }
                 }
@@ -851,11 +321,7 @@ impl RedisDriver {
 }
 
 fn map_redis_error(err: RedisError) -> KvError {
-    if err.is_timeout() || err.kind() == ErrorKind::Io && err.to_string().contains("timed out") {
-        KvError::Timeout(err.to_string())
-    } else {
-        KvError::Backend(err.to_string())
-    }
+    KvError::new(err.to_string())
 }
 
 /// Rounds a positive microsecond TTL up to whole milliseconds (never 0, which deletes in Redis).
@@ -865,7 +331,7 @@ pub(crate) fn ttl_to_px_ms(ttl: Duration) -> u64 {
 }
 
 /// Passes `prefix + key` to `f`, using a stack buffer up to `STACK_KEY_CAP` bytes to avoid heap allocation.
-fn with_prefixed_key<R>(prefix: &[u8], key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
+pub(crate) fn with_prefixed_key<R>(prefix: &[u8], key: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     if prefix.is_empty() {
         return f(key);
     }
@@ -883,73 +349,49 @@ fn with_prefixed_key<R>(prefix: &[u8], key: &[u8], f: impl FnOnce(&[u8]) -> R) -
     }
 }
 
-pub(crate) fn prefix_key(prefix: &[u8], key: &KvKey) -> KvKey {
-    if prefix.is_empty() {
-        return key.clone();
-    }
-    let total = prefix.len() + key.len();
-    if total <= KV_KEY_INLINE_CAP {
-        let mut buf = [0u8; KV_KEY_INLINE_CAP];
-        buf[..prefix.len()].copy_from_slice(prefix);
-        buf[prefix.len()..total].copy_from_slice(key.as_slice());
-        KvKey::copy_from_slice(&buf[..total])
-    } else {
-        let mut buf = Vec::with_capacity(total);
-        buf.extend_from_slice(prefix);
-        buf.extend_from_slice(key.as_slice());
-        KvKey::from(buf)
-    }
+enum Query {
+    Cmd(Cmd),
+    Pipe(redis::Pipeline),
 }
 
-/// Escapes Redis `SCAN MATCH` glob metacharacters (`\`, `*`, `?`, `[`, `]`) in `prefix` and appends `*`.
-pub(crate) fn escape_glob_prefix(prefix: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(prefix.len() + 1);
-    for &b in prefix {
-        if matches!(b, b'\\' | b'*' | b'?' | b'[' | b']') {
-            out.push(b'\\');
+impl Query {
+    async fn run_manager<T: redis::FromRedisValue>(
+        self,
+        conn: &mut ConnectionManager,
+    ) -> RedisResult<T> {
+        match self {
+            // Call send_packed_command directly to avoid ConnectionLike's extra boxed future.
+            Self::Cmd(cmd) => {
+                let value = conn.send_packed_command(&cmd).await?.extract_error()?;
+                Ok(redis::from_redis_value(value)?)
+            }
+            Self::Pipe(pipe) => pipe.query_async(conn).await,
         }
-        out.push(b);
     }
-    out.push(b'*');
-    out
+
+    async fn run_cluster<T: redis::FromRedisValue>(
+        self,
+        conn: &mut redis::cluster_async::ClusterConnection,
+    ) -> RedisResult<T> {
+        match self {
+            Self::Cmd(cmd) => cmd.query_async(conn).await,
+            Self::Pipe(pipe) => pipe.query_async(conn).await,
+        }
+    }
 }
 
-/// Groups prefixed entries by Redis Cluster hash slot (`crc16::XMODEM % 16384`).
-pub(crate) fn group_by_slot(entries: Vec<KvEntry>) -> HashMap<Slot, Vec<KvEntry>> {
-    let mut groups: HashMap<Slot, Vec<KvEntry>> = HashMap::new();
-    for entry in entries {
-        groups
-            .entry(Slot::for_key(&entry.key))
-            .or_default()
-            .push(entry);
-    }
-    groups
-}
-
-/// Groups prefixed keys by Redis Cluster hash slot so every batch targets one primary.
-pub(crate) fn group_keys_by_slot<K: AsRef<[u8]>>(keys: Vec<K>) -> HashMap<Slot, Vec<K>> {
-    let mut groups: HashMap<Slot, Vec<K>> = HashMap::new();
-    for key in keys {
-        groups
-            .entry(Slot::for_key(key.as_ref()))
-            .or_default()
-            .push(key);
-    }
-    groups
-}
-
-async fn exec_cmd<T>(backend: &RedisBackend, cmd: Cmd) -> Result<T, KvError>
+async fn exec<T>(backend: &RedisBackend, query: Query) -> Result<T, KvError>
 where
     T: redis::FromRedisValue,
 {
     match backend {
         RedisBackend::Standalone(mgr) => {
             let mut conn = mgr.clone();
-            cmd.query_async(&mut conn).await.map_err(map_redis_error)
+            query.run_manager(&mut conn).await.map_err(map_redis_error)
         }
         RedisBackend::Sentinel(s) => {
-            let mut lease = s.get().await;
-            match cmd.query_async(&mut lease.manager).await {
+            let mut lease = s.get();
+            match query.run_manager(&mut lease.manager).await {
                 Ok(val) => Ok(val),
                 Err(err) => {
                     s.maybe_refresh(lease.generation, &err);
@@ -959,7 +401,7 @@ where
         }
         RedisBackend::Cluster(cluster) => {
             let mut lease = cluster.get().await?;
-            match cmd.query_async(&mut lease.conn).await {
+            match query.run_cluster(&mut lease.conn).await {
                 Ok(val) => Ok(val),
                 Err(err) => {
                     cluster.maybe_refresh(lease.generation, &err);
@@ -970,298 +412,44 @@ where
     }
 }
 
-async fn exec_pipeline<T>(backend: &RedisBackend, pipe: redis::Pipeline) -> Result<T, KvError>
-where
-    T: redis::FromRedisValue,
-{
-    match backend {
-        RedisBackend::Standalone(mgr) => {
-            let mut conn = mgr.clone();
-            pipe.query_async(&mut conn).await.map_err(map_redis_error)
-        }
-        RedisBackend::Sentinel(s) => {
-            let mut lease = s.get().await;
-            match pipe.query_async(&mut lease.manager).await {
-                Ok(val) => Ok(val),
-                Err(err) => {
-                    s.maybe_refresh(lease.generation, &err);
-                    Err(map_redis_error(err))
-                }
-            }
-        }
-        RedisBackend::Cluster(cluster) => {
-            let mut lease = cluster.get().await?;
-            match pipe.query_async(&mut lease.conn).await {
-                Ok(val) => Ok(val),
-                Err(err) => {
-                    cluster.maybe_refresh(lease.generation, &err);
-                    Err(map_redis_error(err))
-                }
-            }
-        }
-    }
-}
-
-async fn clear_standalone_with_prefix<C: ConnectionLike>(
-    conn: &mut C,
+fn build_cluster_set_batch(
     prefix: &[u8],
-) -> RedisResult<()> {
-    let pattern = escape_glob_prefix(prefix);
-    let mut cursor = b"0".to_vec();
-    loop {
-        let (next_cursor, keys): (Vec<u8>, Vec<Vec<u8>>) = redis::cmd("SCAN")
-            .arg(&cursor)
-            .arg("MATCH")
-            .arg(&pattern)
-            .arg("COUNT")
-            .arg(SCAN_COUNT)
-            .query_async(conn)
-            .await?;
-        if !keys.is_empty() {
-            let mut del = redis::cmd("UNLINK");
-            for key in &keys {
-                del.arg(key);
+    entries: &[KvEntry],
+    ttl: Option<Duration>,
+) -> Vec<Query> {
+    match ttl {
+        None => {
+            let mut by_slot: HashMap<Slot, Cmd> = HashMap::new();
+            for entry in entries {
+                with_prefixed_key(prefix, entry.key.as_slice(), |pk| {
+                    by_slot
+                        .entry(Slot::for_key(pk))
+                        .or_insert_with(|| redis::cmd("MSET"))
+                        .arg(pk)
+                        .arg(entry.value.as_slice());
+                });
             }
-            let _: i64 = del.query_async(conn).await?;
+            by_slot.into_values().map(Query::Cmd).collect()
         }
-        if next_cursor == b"0" {
-            break;
-        }
-        cursor = next_cursor;
-    }
-    Ok(())
-}
-
-fn build_scan_cmd(cursor: &[u8], pattern: Option<&[u8]>) -> Cmd {
-    let mut cmd = redis::cmd("SCAN");
-    cmd.arg(cursor);
-    if let Some(pat) = pattern {
-        cmd.arg("MATCH").arg(pat);
-    }
-    cmd.arg("COUNT").arg(SCAN_COUNT);
-    cmd
-}
-
-struct NodeEndpoint<'a> {
-    host: &'a str,
-    port: u16,
-}
-
-fn unexpected_reply(msg: &'static str) -> RedisError {
-    (ErrorKind::UnexpectedReturnType, msg).into()
-}
-
-fn split_node_addr(addr: &str) -> RedisResult<NodeEndpoint<'_>> {
-    let (host, port_str) = addr
-        .rsplit_once(':')
-        .ok_or_else(|| unexpected_reply("malformed cluster node address"))?;
-    if host.is_empty() {
-        return Err(unexpected_reply("malformed cluster node address"));
-    }
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| unexpected_reply("malformed cluster node port"))?;
-    Ok(NodeEndpoint { host, port })
-}
-
-fn parse_slot_index(val: &Value, msg: &'static str) -> RedisResult<usize> {
-    let Value::Int(raw) = val else {
-        return Err(unexpected_reply(msg));
-    };
-    let idx = usize::try_from(*raw).map_err(|_| unexpected_reply(msg))?;
-    if idx >= CLUSTER_SLOTS {
-        return Err(unexpected_reply("CLUSTER SLOTS range out of bounds"));
-    }
-    Ok(idx)
-}
-
-fn parse_primary_addr(node: Value, answering_host: &str) -> RedisResult<String> {
-    let Value::Array(mut parts) = node else {
-        return Err(unexpected_reply("malformed CLUSTER SLOTS primary entry"));
-    };
-    if parts.len() < 2 {
-        return Err(unexpected_reply("malformed CLUSTER SLOTS primary entry"));
-    }
-    let host_raw = match parts.remove(0) {
-        Value::BulkString(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Value::SimpleString(s) => s,
-        Value::Nil => String::new(),
-        _ => return Err(unexpected_reply("malformed CLUSTER SLOTS primary host")),
-    };
-    if host_raw == "?" {
-        return Err((
-            ErrorKind::ClusterConnectionNotFound,
-            "cluster slot range has unknown primary",
-        )
-            .into());
-    }
-    let host = if host_raw.is_empty() || host_raw == "0.0.0.0" || host_raw == "::" {
-        answering_host
-    } else {
-        host_raw.trim_start_matches('[').trim_end_matches(']')
-    };
-    if host.is_empty() {
-        return Err(unexpected_reply("empty CLUSTER SLOTS primary host"));
-    }
-    let Value::Int(port_raw) = parts.remove(0) else {
-        return Err(unexpected_reply("malformed CLUSTER SLOTS primary port"));
-    };
-    let port = u16::try_from(port_raw)
-        .ok()
-        .filter(|&p| p != 0)
-        .ok_or_else(|| unexpected_reply("invalid CLUSTER SLOTS primary port"))?;
-    Ok(format!("{host}:{port}"))
-}
-
-/// Parses `CLUSTER SLOTS` into the set of primary `host:port` keys matching `redis-rs`'s `AllMasters`
-/// map keys, verifying full coverage of all 16384 slots so `clear()` never silently skips a shard.
-fn parse_cluster_slot_primaries(
-    slots_val: Value,
-    answering_host: &str,
-) -> RedisResult<HashSet<String>> {
-    let Value::Array(ranges) = slots_val else {
-        return Err(unexpected_reply("unexpected CLUSTER SLOTS response shape"));
-    };
-    let mut covered = [false; CLUSTER_SLOTS];
-    let mut primaries = HashSet::new();
-    for range in ranges {
-        let Value::Array(mut items) = range else {
-            return Err(unexpected_reply("malformed CLUSTER SLOTS range entry"));
-        };
-        if items.len() < 3 {
-            return Err(unexpected_reply("malformed CLUSTER SLOTS range entry"));
-        }
-        let start = parse_slot_index(&items[0], "invalid CLUSTER SLOTS range start")?;
-        let end = parse_slot_index(&items[1], "invalid CLUSTER SLOTS range end")?;
-        if start > end {
-            return Err(unexpected_reply("CLUSTER SLOTS range out of bounds"));
-        }
-        primaries.insert(parse_primary_addr(items.swap_remove(2), answering_host)?);
-        covered[start..=end].fill(true);
-    }
-    if !covered.iter().all(|&c| c) {
-        return Err((
-            ErrorKind::ClusterConnectionNotFound,
-            "cluster slot coverage is incomplete",
-        )
-            .into());
-    }
-    Ok(primaries)
-}
-
-async fn cluster_expected_primaries(conn: &mut ClusterConnection) -> RedisResult<HashSet<String>> {
-    let reply = conn
-        .route_command(
-            redis::cmd("CLUSTER").arg("SLOTS").clone(),
-            RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
-        )
-        .await?;
-    let Value::Map(entries) = reply else {
-        return Err(unexpected_reply("unexpected CLUSTER SLOTS response shape"));
-    };
-    let Some((addr_val, slots_val)) = entries.into_iter().next() else {
-        return Err((
-            ErrorKind::ClusterConnectionNotFound,
-            "no reachable cluster primaries for CLUSTER SLOTS",
-        )
-            .into());
-    };
-    let addr_str: String = redis::from_redis_value(addr_val)?;
-    let answering = split_node_addr(&addr_str)?;
-    let slots_val = slots_val.extract_error()?;
-    parse_cluster_slot_primaries(slots_val, answering.host)
-}
-
-/// Sends one single-slot `UNLINK` per hash slot concurrently so an unreachable primary always errors.
-async fn unlink_cluster_keys<K: AsRef<[u8]>>(
-    cluster: &ClusterConnection,
-    keys: Vec<K>,
-) -> RedisResult<()> {
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let groups = group_keys_by_slot(keys);
-    let futs = groups.into_values().map(|batch| {
-        let mut conn = cluster.clone();
-        async move {
-            let mut del = redis::cmd("UNLINK");
-            for key in &batch {
-                del.arg(key.as_ref());
+        Some(ttl) => {
+            let ms = ttl_to_px_ms(ttl);
+            let mut by_slot: HashMap<Slot, redis::Pipeline> = HashMap::new();
+            for entry in entries {
+                with_prefixed_key(prefix, entry.key.as_slice(), |pk| {
+                    by_slot
+                        .entry(Slot::for_key(pk))
+                        .or_default()
+                        .cmd("SET")
+                        .arg(pk)
+                        .arg(entry.value.as_slice())
+                        .arg("PX")
+                        .arg(ms)
+                        .ignore();
+                });
             }
-            let _: i64 = del.query_async(&mut conn).await?;
-            Ok::<(), RedisError>(())
-        }
-    });
-    try_join_all(futs).await?;
-    Ok(())
-}
-
-struct ScannedNode {
-    addr: String,
-    reply: Value,
-}
-
-async fn clear_cluster(conn: &mut ClusterConnection, prefix: &[u8]) -> RedisResult<()> {
-    let expected = cluster_expected_primaries(conn).await?;
-    let pattern = (!prefix.is_empty()).then(|| escape_glob_prefix(prefix));
-    let initial = conn
-        .route_command(
-            build_scan_cmd(b"0", pattern.as_deref()),
-            RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
-        )
-        .await?;
-
-    let Value::Map(nodes) = initial else {
-        return Err((
-            ErrorKind::UnexpectedReturnType,
-            "unexpected cluster SCAN response shape",
-        )
-            .into());
-    };
-
-    let mut seen = HashSet::with_capacity(nodes.len());
-    let mut scanned = Vec::with_capacity(nodes.len());
-    for (addr_val, resp_val) in nodes {
-        let reply = resp_val.extract_error()?;
-        let addr: String = redis::from_redis_value(addr_val)?;
-        seen.insert(addr.clone());
-        scanned.push(ScannedNode { addr, reply });
-    }
-    if !expected.iter().all(|addr| seen.contains(addr)) {
-        return Err((
-            ErrorKind::ClusterConnectionNotFound,
-            "cluster primary is unreachable during clear",
-        )
-            .into());
-    }
-
-    for node in scanned {
-        let (mut cursor, keys): (Vec<u8>, Vec<Vec<u8>>) = redis::from_redis_value(node.reply)?;
-        unlink_cluster_keys(conn, keys).await?;
-
-        if cursor == b"0" {
-            continue;
-        }
-        let endpoint = split_node_addr(&node.addr)?;
-
-        while cursor != b"0" {
-            let next = conn
-                .route_command(
-                    build_scan_cmd(&cursor, pattern.as_deref()),
-                    RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
-                        host: endpoint.host.to_owned(),
-                        port: endpoint.port,
-                    }),
-                )
-                .await?
-                .extract_error()?;
-            let (next_cursor, keys): (Vec<u8>, Vec<Vec<u8>>) = redis::from_redis_value(next)?;
-            unlink_cluster_keys(conn, keys).await?;
-            cursor = next_cursor;
+            by_slot.into_values().map(Query::Pipe).collect()
         }
     }
-
-    Ok(())
 }
 
 impl KvDriver for RedisDriver {
@@ -1276,7 +464,7 @@ impl KvDriver for RedisDriver {
             cmd.arg(pk);
         });
         self.run(timeout, async move {
-            let val: Option<Vec<u8>> = exec_cmd(&backend, cmd).await?;
+            let val: Option<Vec<u8>> = exec(&backend, Query::Cmd(cmd)).await?;
             Ok(val.map(KvBytes::from))
         })
     }
@@ -1293,7 +481,7 @@ impl KvDriver for RedisDriver {
             });
         }
         self.run(timeout, async move {
-            let values: Vec<Option<Vec<u8>>> = exec_cmd(&backend, cmd).await?;
+            let values: Vec<Option<Vec<u8>>> = exec(&backend, Query::Cmd(cmd)).await?;
             let mut out = Vec::with_capacity(values.len());
             for (key, maybe_val) in keys.into_iter().zip(values) {
                 if let Some(val) = maybe_val {
@@ -1314,7 +502,7 @@ impl KvDriver for RedisDriver {
             cmd.arg(pk);
         });
         self.run(timeout, async move {
-            let count: i64 = exec_cmd(&backend, cmd).await?;
+            let count: i64 = exec(&backend, Query::Cmd(cmd)).await?;
             Ok(count > 0)
         })
     }
@@ -1336,7 +524,7 @@ impl KvDriver for RedisDriver {
             cmd.arg("PX").arg(ttl_to_px_ms(ttl));
         }
         self.run(timeout, async move {
-            let _: () = exec_cmd(&backend, cmd).await?;
+            let _: () = exec(&backend, Query::Cmd(cmd)).await?;
             Ok(())
         })
     }
@@ -1352,81 +540,55 @@ impl KvDriver for RedisDriver {
         }
         let backend = self.backend.clone();
         match &backend {
-            RedisBackend::Standalone(_) | RedisBackend::Sentinel(_) => match ttl {
-                None => {
-                    let mut cmd = redis::cmd("MSET");
-                    for entry in &entries {
-                        with_prefixed_key(&self.prefix, entry.key.as_slice(), |pk| {
-                            cmd.arg(pk);
-                        });
-                        cmd.arg(entry.value.as_slice());
+            RedisBackend::Standalone(_) | RedisBackend::Sentinel(_) => {
+                let query = match ttl {
+                    None => {
+                        let mut cmd = redis::cmd("MSET");
+                        for entry in &entries {
+                            with_prefixed_key(&self.prefix, entry.key.as_slice(), |pk| {
+                                cmd.arg(pk);
+                            });
+                            cmd.arg(entry.value.as_slice());
+                        }
+                        Query::Cmd(cmd)
                     }
-                    self.run(timeout, async move {
-                        let _: () = exec_cmd(&backend, cmd).await?;
-                        Ok(())
-                    })
-                }
-                Some(ttl) => {
-                    let ms = ttl_to_px_ms(ttl);
-                    let mut pipe = redis::pipe();
-                    for entry in &entries {
-                        with_prefixed_key(&self.prefix, entry.key.as_slice(), |pk| {
-                            pipe.cmd("SET")
-                                .arg(pk)
-                                .arg(entry.value.as_slice())
-                                .arg("PX")
-                                .arg(ms)
-                                .ignore();
-                        });
+                    Some(ttl) => {
+                        let ms = ttl_to_px_ms(ttl);
+                        let mut pipe = redis::pipe();
+                        for entry in &entries {
+                            with_prefixed_key(&self.prefix, entry.key.as_slice(), |pk| {
+                                pipe.cmd("SET")
+                                    .arg(pk)
+                                    .arg(entry.value.as_slice())
+                                    .arg("PX")
+                                    .arg(ms)
+                                    .ignore();
+                            });
+                        }
+                        Query::Pipe(pipe)
                     }
-                    self.run(timeout, async move {
-                        let _: () = exec_pipeline(&backend, pipe).await?;
-                        Ok(())
-                    })
-                }
-            },
+                };
+                self.run(timeout, async move {
+                    let _: () = exec(&backend, query).await?;
+                    Ok(())
+                })
+            }
             RedisBackend::Cluster(cluster) => {
                 let cluster = Arc::clone(cluster);
-                let prefix = Arc::clone(&self.prefix);
+                let queries = build_cluster_set_batch(&self.prefix, &entries, ttl);
                 self.run(timeout, async move {
                     let lease = cluster.get().await?;
-                    let prefixed: Vec<KvEntry> = entries
-                        .into_iter()
-                        .map(|entry| KvEntry {
-                            key: prefix_key(&prefix, &entry.key),
-                            value: entry.value,
-                        })
-                        .collect();
-                    let groups = group_by_slot(prefixed);
-                    let px_ms = ttl.map(ttl_to_px_ms);
-                    let futs = groups.into_values().map(|batch| {
+                    let res = stream::iter(queries.into_iter().map(|query| {
                         let mut conn = lease.conn.clone();
                         async move {
-                            match px_ms {
-                                None => {
-                                    let mut cmd = redis::cmd("MSET");
-                                    for entry in &batch {
-                                        cmd.arg(entry.key.as_slice()).arg(entry.value.as_slice());
-                                    }
-                                    let _: () = cmd.query_async(&mut conn).await?;
-                                }
-                                Some(ms) => {
-                                    let mut pipe = redis::pipe();
-                                    for entry in &batch {
-                                        pipe.cmd("SET")
-                                            .arg(entry.key.as_slice())
-                                            .arg(entry.value.as_slice())
-                                            .arg("PX")
-                                            .arg(ms)
-                                            .ignore();
-                                    }
-                                    let _: () = pipe.query_async(&mut conn).await?;
-                                }
-                            }
+                            let _: () = query.run_cluster(&mut conn).await?;
                             Ok::<(), RedisError>(())
                         }
-                    });
-                    if let Err(err) = try_join_all(futs).await {
+                    }))
+                    .buffer_unordered(MAX_CLUSTER_BATCH_CONCURRENCY)
+                    .try_for_each(|()| async { Ok(()) })
+                    .await;
+                    if let Err(err) = res {
                         cluster.maybe_refresh(lease.generation, &err);
                         return Err(map_redis_error(err));
                     }
@@ -1443,12 +605,12 @@ impl KvDriver for RedisDriver {
             cmd.arg(pk);
         });
         self.run(timeout, async move {
-            let _: i64 = exec_cmd(&backend, cmd).await?;
+            let _: i64 = exec(&backend, Query::Cmd(cmd)).await?;
             Ok(())
         })
     }
 
-    fn delete_many(&self, timeout: Option<Duration>, keys: Vec<KvKey>) -> KvStep<()> {
+    fn delete_many(&self, timeout: Option<Duration>, keys: &[&[u8]]) -> KvStep<()> {
         if keys.is_empty() {
             return KvStep::Ready(Ok(()));
         }
@@ -1456,24 +618,22 @@ impl KvDriver for RedisDriver {
         match &backend {
             RedisBackend::Standalone(_) | RedisBackend::Sentinel(_) => {
                 let mut cmd = redis::cmd("UNLINK");
-                for key in &keys {
-                    with_prefixed_key(&self.prefix, key.as_slice(), |pk| {
+                for key in keys {
+                    with_prefixed_key(&self.prefix, key, |pk| {
                         cmd.arg(pk);
                     });
                 }
                 self.run(timeout, async move {
-                    let _: i64 = exec_cmd(&backend, cmd).await?;
+                    let _: i64 = exec(&backend, Query::Cmd(cmd)).await?;
                     Ok(())
                 })
             }
             RedisBackend::Cluster(cluster) => {
                 let cluster = Arc::clone(cluster);
-                let prefix = Arc::clone(&self.prefix);
+                let cmds = build_slot_unlink_cmds(keys.iter().copied(), &self.prefix);
                 self.run(timeout, async move {
                     let lease = cluster.get().await?;
-                    let prefixed: Vec<KvKey> =
-                        keys.iter().map(|k| prefix_key(&prefix, k)).collect();
-                    if let Err(err) = unlink_cluster_keys(&lease.conn, prefixed).await {
+                    if let Err(err) = run_cluster_unlink_cmds(&lease.conn, cmds).await {
                         cluster.maybe_refresh(lease.generation, &err);
                         return Err(map_redis_error(err));
                     }
@@ -1498,7 +658,7 @@ impl KvDriver for RedisDriver {
                 });
                 cmd.arg(ttl_to_px_ms(ttl));
                 self.run(timeout, async move {
-                    let updated: i64 = exec_cmd(&backend, cmd).await?;
+                    let updated: i64 = exec(&backend, Query::Cmd(cmd)).await?;
                     Ok(updated == 1)
                 })
             }
@@ -1510,7 +670,8 @@ impl KvDriver for RedisDriver {
                     pipe.atomic().cmd("EXISTS").arg(pk).cmd("PERSIST").arg(pk);
                 });
                 self.run(timeout, async move {
-                    let (exists, _persisted): (i64, i64) = exec_pipeline(&backend, pipe).await?;
+                    let (exists, _persisted): (i64, i64) =
+                        exec(&backend, Query::Pipe(pipe)).await?;
                     Ok(exists > 0)
                 })
             }
@@ -1538,7 +699,7 @@ impl KvDriver for RedisDriver {
                     Ok(())
                 }
                 RedisBackend::Sentinel(s) => {
-                    let mut lease = s.get().await;
+                    let mut lease = s.get();
                     let res = if prefix.is_empty() {
                         redis::cmd("FLUSHDB")
                             .arg("ASYNC")
@@ -1555,7 +716,10 @@ impl KvDriver for RedisDriver {
                 }
                 RedisBackend::Cluster(cluster) => {
                     let mut lease = cluster.get().await?;
-                    if let Err(err) = clear_cluster(&mut lease.conn, &prefix).await {
+                    let primary_hint = cluster.primary_hint();
+                    if let Err(err) =
+                        clear_cluster(&mut lease.conn, primary_hint.as_ref(), &prefix).await
+                    {
                         cluster.maybe_refresh(lease.generation, &err);
                         return Err(map_redis_error(err));
                     }
@@ -1568,7 +732,13 @@ impl KvDriver for RedisDriver {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use redis::{ErrorKind, ServerErrorKind};
+
     use super::*;
+    use crate::cluster::{CLUSTER_REFRESH_COOLDOWN, is_cluster_recovery_error};
+    use crate::sentinel::{SENTINEL_REFRESH_COOLDOWN, is_sentinel_failover_error};
 
     #[test]
     fn ttl_rounds_up_to_at_least_one_millisecond() {
@@ -1601,32 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_glob_prefix_escapes_scan_match_metacharacters() {
-        struct Case {
-            prefix: &'static [u8],
-            want: &'static [u8],
-        }
-        let cases = [
-            Case {
-                prefix: b"sess:",
-                want: b"sess:*",
-            },
-            Case {
-                prefix: b"a*b?c[d]e\\f:",
-                want: br"a\*b\?c\[d\]e\\f:*",
-            },
-            Case {
-                prefix: b"",
-                want: b"*",
-            },
-        ];
-        for case in cases {
-            assert_eq!(escape_glob_prefix(case.prefix), case.want);
-        }
-    }
-
-    #[test]
-    fn group_by_slot_keeps_hash_tagged_keys_in_one_slot() {
+    fn cluster_batch_builders_group_hash_tagged_keys_into_one_command() {
         let entries = vec![
             KvEntry {
                 key: KvKey::copy_from_slice(b"{tenant}:a"),
@@ -1641,75 +786,23 @@ mod tests {
                 value: KvBytes::copy_from_slice(b"3"),
             },
         ];
-        let groups = group_by_slot(entries);
-        let tenant_slot = Slot::for_key(b"{tenant}:a");
-        assert_eq!(groups[&tenant_slot].len(), 2);
-        let total: usize = groups.values().map(Vec::len).sum();
-        assert_eq!(total, 3);
+        let mset_queries = build_cluster_set_batch(b"", &entries, None);
+        assert_eq!(mset_queries.len(), 2);
+        assert!(mset_queries.iter().all(|q| matches!(q, Query::Cmd(_))));
 
-        let key_groups = group_keys_by_slot(vec![
-            KvKey::copy_from_slice(b"{tenant}:a"),
-            KvKey::copy_from_slice(b"{tenant}:b"),
-            KvKey::copy_from_slice(b"{other}:c"),
-        ]);
-        assert_eq!(key_groups[&tenant_slot].len(), 2);
-    }
+        let pipe_queries = build_cluster_set_batch(b"p:", &entries, Some(Duration::from_secs(1)));
+        assert_eq!(pipe_queries.len(), 2);
+        assert!(pipe_queries.iter().all(|q| matches!(q, Query::Pipe(_))));
 
-    #[test]
-    fn split_node_addr_handles_ipv4_ipv6_and_rejects_malformed() {
-        let v4 = split_node_addr("127.0.0.1:6379").unwrap();
-        assert_eq!(v4.host, "127.0.0.1");
-        assert_eq!(v4.port, 6379);
-
-        let v6 = split_node_addr("dead::beef:30001").unwrap();
-        assert_eq!(v6.host, "dead::beef");
-        assert_eq!(v6.port, 30001);
-
-        assert!(split_node_addr("no-port").is_err());
-        assert!(split_node_addr(":6379").is_err());
-        assert!(split_node_addr("127.0.0.1:bad").is_err());
-    }
-
-    #[test]
-    fn parse_cluster_slot_primaries_validates_full_coverage_and_hosts() {
-        fn slot_range(start: i64, end: i64, host: Value, port: i64) -> Value {
-            Value::Array(vec![
-                Value::Int(start),
-                Value::Int(end),
-                Value::Array(vec![host, Value::Int(port)]),
-            ])
-        }
-
-        let complete = Value::Array(vec![
-            slot_range(0, 5460, Value::BulkString(b"10.0.0.1".to_vec()), 7001),
-            slot_range(5461, 10922, Value::BulkString(b"0.0.0.0".to_vec()), 7002),
-            slot_range(10923, 16383, Value::BulkString(b"[::1]".to_vec()), 7003),
-        ]);
-        let primaries = parse_cluster_slot_primaries(complete, "10.0.0.9").unwrap();
-        assert_eq!(
-            primaries,
-            HashSet::from([
-                "10.0.0.1:7001".to_owned(),
-                "10.0.0.9:7002".to_owned(),
-                "::1:7003".to_owned(),
-            ])
+        let unlink_cmds = build_slot_unlink_cmds(
+            [
+                b"{tenant}:a".as_slice(),
+                b"{tenant}:b".as_slice(),
+                b"{other}:c".as_slice(),
+            ],
+            b"",
         );
-
-        let incomplete = Value::Array(vec![slot_range(
-            0,
-            10000,
-            Value::BulkString(b"10.0.0.1".to_vec()),
-            7001,
-        )]);
-        assert!(parse_cluster_slot_primaries(incomplete, "10.0.0.9").is_err());
-
-        let unknown_primary = Value::Array(vec![slot_range(
-            0,
-            16383,
-            Value::BulkString(b"?".to_vec()),
-            7001,
-        )]);
-        assert!(parse_cluster_slot_primaries(unknown_primary, "10.0.0.9").is_err());
+        assert_eq!(unlink_cmds.len(), 2);
     }
 
     #[test]
@@ -1910,9 +1003,7 @@ mod tests {
         tokio::time::advance(Duration::from_millis(30)).await;
         assert_eq!(
             call_time_fut.await,
-            Err(KvError::Timeout(
-                "Redis operation timed out after 50ms".to_owned()
-            ))
+            Err(KvError::new("Redis operation timed out after 50ms"))
         );
         assert_eq!(start.elapsed(), Duration::from_millis(50));
 
@@ -1929,9 +1020,7 @@ mod tests {
         tokio::time::advance(Duration::from_millis(60)).await;
         assert_eq!(
             pre_expired_fut.await,
-            Err(KvError::Timeout(
-                "Redis operation timed out after 50ms".to_owned()
-            ))
+            Err(KvError::new("Redis operation timed out after 50ms"))
         );
         assert!(!polled.load(Ordering::Acquire));
 
@@ -1945,9 +1034,7 @@ mod tests {
         };
         assert_eq!(
             sub_ms_fut.await,
-            Err(KvError::Timeout(
-                "Redis operation timed out after 500us".to_owned()
-            ))
+            Err(KvError::new("Redis operation timed out after 500us"))
         );
         assert!(sub_start.elapsed() < Duration::from_millis(5));
 
