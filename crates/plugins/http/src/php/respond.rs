@@ -227,7 +227,7 @@ pub(super) fn finish_one_shot(
     st: &mut ExchangeState,
     accepted_len: u64,
     no_transform: bool,
-    send: impl FnOnce(&mut HttpResponder, ResponseHead, bool, bool) -> Result<(), ()>,
+    send: impl FnOnce(&mut HttpResponder, ResponseHead, bool) -> Result<(), ()>,
 ) -> Verb {
     st.unlink_spools();
     let (mut head, needs_hop_strip) = match std::mem::replace(&mut st.phase, Phase::Open) {
@@ -244,7 +244,7 @@ pub(super) fn finish_one_shot(
         discard_unit(st);
         return Verb::Discarded;
     };
-    if send(&mut responder, head, st.bodiless, needs_hop_strip).is_err() {
+    if send(&mut responder, head, needs_hop_strip).is_err() {
         st.phase = Phase::Discarded;
         Outcome::Failure.record();
         return Verb::Discarded;
@@ -260,10 +260,7 @@ fn send_complete(st: &mut ExchangeState, body: &[u8], accepted_len: u64) -> Verb
         st,
         accepted_len,
         false,
-        |responder, head, bodiless, needs_hop_strip| {
-            let wire_body = if bodiless { &[] } else { body };
-            responder.write_complete(head, wire_body, needs_hop_strip)
-        },
+        |responder, head, needs_hop_strip| responder.write_complete(head, body, needs_hop_strip),
     )
 }
 

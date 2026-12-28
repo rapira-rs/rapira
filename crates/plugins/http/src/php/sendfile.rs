@@ -270,18 +270,12 @@ fn send_file_one_shot(st: &mut ExchangeState, file: FileSlice, offset: u64) -> V
         st,
         len,
         is_slice,
-        |responder, head, bodiless, needs_hop_strip| {
-            if bodiless || len == 0 {
-                responder.write_complete_bytes(head, bytes::Bytes::new(), needs_hop_strip)
-            } else {
-                match source {
-                    SendSource::Memory(bytes) => {
-                        responder.write_complete_bytes(head, bytes, needs_hop_strip)
-                    }
-                    SendSource::Disk(disk_file) => {
-                        responder.write_file(head, disk_file, offset, len, needs_hop_strip)
-                    }
-                }
+        |responder, head, needs_hop_strip| match source {
+            SendSource::Memory(bytes) => {
+                responder.write_complete_bytes(head, bytes, needs_hop_strip)
+            }
+            SendSource::Disk(disk_file) => {
+                responder.write_file(head, disk_file, offset, len, needs_hop_strip)
             }
         },
     )
