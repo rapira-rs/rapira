@@ -1,10 +1,8 @@
 use std::sync::{Arc, OnceLock};
 
 use temporalio_sdk_core::{CoreRuntime, RuntimeOptions};
-use tokio::sync::watch;
 
 static DEFAULT_RUNTIME: OnceLock<Arc<CoreRuntime>> = OnceLock::new();
-static SHUTDOWN_RX: OnceLock<watch::Receiver<bool>> = OnceLock::new();
 
 /// Creates a new unshared `CoreRuntime` backed by `rapira serve`'s shared IO runtime.
 pub(crate) fn create() -> Result<Arc<CoreRuntime>, String> {
@@ -46,14 +44,7 @@ pub(crate) fn shared_default() -> Result<Arc<CoreRuntime>, String> {
 
 /// Returns `true` when the `rapira serve` shutdown signal has been triggered.
 pub(crate) fn is_shutdown_requested() -> bool {
-    if let Some(rx) = SHUTDOWN_RX.get() {
-        return *rx.borrow();
-    }
-    let Some(ctx) = rapira_sapi::runtime_context() else {
-        return false;
-    };
-    let rx = SHUTDOWN_RX.get_or_init(|| ctx.shutdown());
-    *rx.borrow()
+    rapira_sapi::runtime_context().is_some_and(rapira_sapi::RuntimeContext::is_shutdown_requested)
 }
 
 #[cfg(test)]
@@ -77,6 +68,5 @@ mod tests {
         assert_eq!(default_err, create_err);
         assert!(DEFAULT_RUNTIME.get().is_none());
         assert!(!is_shutdown_requested());
-        assert!(SHUTDOWN_RX.get().is_none());
     }
 }

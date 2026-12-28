@@ -56,9 +56,13 @@ echo json_encode([
 
 #[test]
 fn temporal_bridge_exceptions_and_runtime_in_serve_http() -> anyhow::Result<()> {
-    let srv = Spawn::http(Mode::Worker, fixture("temporal/runtime_worker.php")).spawn();
+    // max_requests = 1 is a quota of 2, so requests 1 and 2 share cycle 1 and request 3 runs after RSHUTDOWN in cycle 2.
+    let mut srv = Spawn::http(Mode::Worker, fixture("temporal/runtime_worker.php"))
+        .http_pool("max_requests = 1")
+        .spawn();
 
-    for path in ["/", "/second"] {
+    let mut responses = Vec::new();
+    for path in ["/", "/second", "/third"] {
         let StatusBody { status, body } = drain(submit(srv.addr, req(path))?);
         assert_eq!(status, 200, "path={path} body={body:?}");
         let data: Value = serde_json::from_str(&body)?;
@@ -78,12 +82,28 @@ fn temporal_bridge_exceptions_and_runtime_in_serve_http() -> anyhow::Result<()> 
         assert_eq!(data["default_shutdown"], false);
         assert_eq!(data["created_shutdown"], false);
         assert_eq!(data["default_memoized"], true);
+        assert_eq!(data["default_same_as_first_in_cycle"], true);
         assert_eq!(data["created_distinct"], true);
         assert_eq!(data["private_ctor_blocked"], true);
         assert_eq!(data["clone_blocked"], true);
         assert_eq!(data["serialize_blocked"], true);
         assert_eq!(data["reflection_blocked"], true);
+        responses.push(data);
     }
 
+    // Requests 1 and 2 run in cycle 1 and reuse the same memoized Runtime::default() instance.
+    assert_eq!(responses[0]["cycle_req"], 1);
+    assert_eq!(responses[1]["cycle_req"], 2);
+    assert_eq!(responses[0]["cycle_token"], responses[1]["cycle_token"]);
+    assert_eq!(
+        responses[0]["default_object_id"],
+        responses[1]["default_object_id"]
+    );
+
+    // Request 3 runs in cycle 2 after RSHUTDOWN resets the per-cycle Runtime::default() memo.
+    assert_eq!(responses[2]["cycle_req"], 1);
+    assert_ne!(responses[2]["cycle_token"], responses[0]["cycle_token"]);
+
+    srv.stop();
     Ok(())
 }

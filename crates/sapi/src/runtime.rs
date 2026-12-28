@@ -34,8 +34,8 @@ impl RuntimeContext {
         &self.io
     }
 
-    pub fn shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.shutdown.clone()
+    pub fn is_shutdown_requested(&self) -> bool {
+        *self.shutdown.borrow()
     }
 
     /// Waits for all in-flight spawned client futures to finish within `timeout`.
