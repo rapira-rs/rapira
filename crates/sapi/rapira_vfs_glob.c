@@ -42,11 +42,11 @@ static bool rapira_glob_is_root_path(const char *path) {
     if (strcmp(path, "/") == 0) {
         return true;
     }
-    if (strcmp(path, ".") == 0 && rapira_vfs_cwd_len == 0) {
-        char cwd[MAXPATHLEN];
-        return VCWD_GETCWD(cwd, sizeof(cwd)) != NULL && strcmp(cwd, "/") == 0;
+    if (path[0] != '/' && rapira_vfs_cwd_len != 0) {
+        return false;
     }
-    return false;
+    char resolved[MAXPATHLEN];
+    return VCWD_REALPATH(path, resolved) != NULL && strcmp(resolved, "/") == 0;
 }
 
 static void *rapira_glob_opendir(const char *path) {
@@ -59,34 +59,47 @@ static void *rapira_glob_opendir(const char *path) {
     rapira_vfs_lookup_t res;
     int rc = rapira_vfs_lookup_path(path, strlen(path), true, false, false,
                                     host_buf, &host, &res);
-    if (rc != RAPIRA_VFS_OUTSIDE && !rapira_glob_visit()) {
-        errno = ENOMEM;
-        return NULL;
-    }
-    rapira_glob_dir *dir = calloc(1, sizeof(*dir));
-    if (dir == NULL) {
-        rapira_glob_visits = -1;
+    if ((rc != RAPIRA_VFS_OUTSIDE || host != path) && !rapira_glob_visit()) {
         errno = ENOMEM;
         return NULL;
     }
     if (rc == RAPIRA_VFS_FOUND && res.stat.is_dir) {
+        rapira_glob_dir *dir = malloc(sizeof(*dir));
+        if (dir == NULL) {
+            rapira_glob_visits = -1;
+            errno = ENOMEM;
+            return NULL;
+        }
         dir->dir.entries = res.entries;
         dir->dir.count = res.entries_count;
         dir->dir.pos = 0;
+        dir->host = NULL;
+        dir->root = false;
+        memset(&dir->entry, 0, offsetof(struct dirent, d_name));
         return dir;
     }
     if (rc == RAPIRA_VFS_OUTSIDE) {
-        dir->host = host[0] == '/' ? opendir(host) : VCWD_OPENDIR(host);
-        if (dir->host != NULL) {
-            dir->root = rapira_glob_is_root_path(host);
-            return dir;
+        DIR *host_dir = host[0] == '/' ? opendir(host) : VCWD_OPENDIR(host);
+        if (host_dir == NULL) {
+            return NULL;
         }
-        int saved_errno = errno;
-        free(dir);
-        errno = saved_errno;
-        return NULL;
+        rapira_glob_dir *dir = malloc(sizeof(*dir));
+        if (dir == NULL) {
+            closedir(host_dir);
+            rapira_glob_visits = -1;
+            errno = ENOMEM;
+            return NULL;
+        }
+        dir->dir.entries = NULL;
+        dir->dir.count = 0;
+        dir->dir.pos = 0;
+        dir->host = host_dir;
+        dir->root = rapira_glob_is_root_path(host);
+        if (dir->root) {
+            memset(&dir->entry, 0, offsetof(struct dirent, d_name));
+        }
+        return dir;
     }
-    free(dir);
     errno = rc != RAPIRA_VFS_FOUND ? rapira_vfs_errno(rc) : ENOTDIR;
     return NULL;
 }
@@ -146,15 +159,16 @@ static int rapira_glob_stat_path(const char *path, zend_stat_t *sb, bool follow,
     rapira_vfs_lookup_t res;
     int rc = rapira_vfs_lookup_path(path, strlen(path), follow, false, false,
                                     host_buf, &host, &res);
+    if (count_visits && (rc != RAPIRA_VFS_OUTSIDE || host != path) &&
+        !rapira_glob_visit()) {
+        errno = ENOMEM;
+        return -1;
+    }
     if (rc == RAPIRA_VFS_OUTSIDE) {
         if (host[0] == '/') {
             return follow ? stat(host, sb) : lstat(host, sb);
         }
         return follow ? VCWD_STAT(host, sb) : VCWD_LSTAT(host, sb);
-    }
-    if (count_visits && !rapira_glob_visit()) {
-        errno = ENOMEM;
-        return -1;
     }
     if (rc != RAPIRA_VFS_FOUND) {
         errno = rapira_vfs_errno(rc);
@@ -196,6 +210,155 @@ static int rapira_glob_vcwd_stat(const char *path, zend_stat_t *sb) {
     return rapira_glob_vcwd_fits(path) ? rapira_glob_stat(path, sb) : -1;
 }
 
+typedef struct {
+    size_t sum;
+    size_t prod;
+} rapira_brace_frame_t;
+
+static inline size_t rapira_sat_add(size_t a, size_t b, size_t cap) {
+    return a >= cap || b >= cap - a ? cap : a + b;
+}
+
+static inline size_t rapira_sat_mul(size_t a, size_t b, size_t cap) {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    return a > cap / b ? cap : a * b;
+}
+
+// Counts GLOB_BRACE alternatives in O(len) time and saturates at cap.
+static size_t rapira_glob_brace_count(const char *pattern, size_t len,
+                                      bool noescape, bool scan_brackets,
+                                      size_t cap) {
+    rapira_brace_frame_t stack_buf[128];
+    rapira_brace_frame_t *stack = stack_buf;
+    size_t stack_cap = sizeof(stack_buf) / sizeof(stack_buf[0]);
+    size_t depth = 0;
+    size_t sum = 0;
+    size_t prod = 1;
+    bool unclosed_bracket = !scan_brackets;
+    size_t total = 1;
+
+    for (size_t i = 0; i < len; i++) {
+        char c = pattern[i];
+        if (c == '\\' && !noescape) {
+            if (i + 1 < len) {
+                i++;
+            }
+            continue;
+        }
+        if (c == '[' && depth > 0 && !unclosed_bracket) {
+            size_t j = i + 1;
+            bool closed = false;
+            while (j < len) {
+                if (pattern[j] == ']') {
+                    closed = true;
+                    break;
+                }
+                if (pattern[j] == '\\' && !noescape && j + 1 < len) {
+                    j++;
+                }
+                j++;
+            }
+            if (closed) {
+                // php_glob re-expands braces inside bracket expressions after
+                // the enclosing brace group finishes.
+                size_t inner = rapira_glob_brace_count(
+                    pattern + i + 1, j - i - 1, noescape, false, cap);
+                prod = rapira_sat_mul(prod, inner, cap);
+                i = j;
+                continue;
+            }
+            unclosed_bracket = true;
+            continue;
+        }
+        if (c == '{') {
+            if (depth == stack_cap) {
+                size_t next_cap = stack_cap * 2;
+                rapira_brace_frame_t *next =
+                    (stack == stack_buf)
+                        ? malloc(next_cap * sizeof(*next))
+                        : realloc(stack, next_cap * sizeof(*next));
+                if (next == NULL) {
+                    total = cap;
+                    goto done;
+                }
+                if (stack == stack_buf) {
+                    memcpy(next, stack_buf, depth * sizeof(*next));
+                }
+                stack = next;
+                stack_cap = next_cap;
+            }
+            stack[depth++] = (rapira_brace_frame_t){.sum = sum, .prod = prod};
+            sum = 0;
+            prod = 1;
+        } else if (c == ',' && depth > 0) {
+            sum = rapira_sat_add(sum, prod, cap);
+            prod = 1;
+        } else if (c == '}' && depth > 0) {
+            size_t group = rapira_sat_add(sum, prod, cap);
+            depth--;
+            sum = stack[depth].sum;
+            prod = rapira_sat_mul(stack[depth].prod, group, cap);
+            if (depth == 0 && prod >= cap) {
+                total = cap;
+                goto done;
+            }
+        }
+    }
+
+    // An unclosed '{' causes php_glob to truncate at that '{'.
+    total = depth > 0 ? stack[0].prod : prod;
+
+done:
+    if (stack != stack_buf) {
+        free(stack);
+    }
+    return total;
+}
+
+static bool rapira_glob_is_plain_host(const char *pattern, size_t len,
+                                      unsigned flags) {
+    if (len == 0 || pattern[0] != '/') {
+        return false;
+    }
+    if (len == 1) {
+        return true;
+    }
+    if (pattern[1] == '/') {
+        return false;
+    }
+    const char *seg = pattern + 1;
+    const char *slash = memchr(seg, '/', len - 1);
+    size_t seg_len = slash != NULL ? (size_t)(slash - seg) : len - 1;
+    if ((seg_len == 3 && memcmp(seg, "app", 3) == 0) ||
+        (seg_len == 1 && seg[0] == '.') ||
+        (seg_len == 2 && seg[0] == '.' && seg[1] == '.')) {
+        return false;
+    }
+    for (size_t i = 0; i < seg_len; i++) {
+        char c = seg[i];
+        if (c == '\\' || c == '*' || c == '?' || c == '[' || c == '{') {
+            return false;
+        }
+    }
+    if (slash == NULL) {
+        return true;
+    }
+    bool brace = (flags & PHP_GLOB_BRACE) != 0;
+    size_t rest_len = len - (size_t)(slash - pattern);
+    for (size_t i = 0; i < rest_len; i++) {
+        char c = slash[i];
+        if (c == '\\' || (brace && c == '{')) {
+            return false;
+        }
+        if (c == '/' && i + 1 < rest_len && slash[i + 1] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int rapira_glob_paths(const char *pattern, size_t pattern_len,
                              unsigned flags, unsigned options,
                              zval *return_value) {
@@ -210,9 +373,14 @@ static int rapira_glob_paths(const char *pattern, size_t pattern_len,
     if (pattern_len == 0) {
         return RAPIRA_VFS_OUTSIDE;
     }
-    if (rapira_vfs_plain_host(pattern, pattern_len) &&
-        !strpbrk(pattern, "\\*?[{")) {
+    if (rapira_glob_is_plain_host(pattern, pattern_len, flags)) {
         return RAPIRA_VFS_OUTSIDE;
+    }
+    if ((flags & PHP_GLOB_BRACE) != 0 &&
+        rapira_glob_brace_count(
+            pattern, pattern_len, (flags & PHP_GLOB_NOESCAPE) != 0, true,
+            RAPIRA_GLOB_MAX_VISITS + 1) > RAPIRA_GLOB_MAX_VISITS) {
+        return RAPIRA_VFS_NOT_FOUND;
     }
 
     // ZTS glob() selects virtual_cwd callbacks before expanding braces.
