@@ -1,18 +1,23 @@
 name: Bench dispatch
 on:
     workflow_run:
-        workflows: [Nightly]
+        workflows: [Release, Nightly]
         types: [completed]
         branches: [main]
 
-permissions:
-    contents: read
+permissions: {}
 
 jobs:
-    dispatch:
-        if: github.event.workflow_run.conclusion == 'success'
+    dispatch-release:
+        if: >-
+            github.event.workflow_run.name == 'Release' &&
+            github.event.workflow_run.conclusion == 'success' &&
+            github.event.workflow_run.head_repository.full_name == github.repository &&
+            (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
         runs-on: ubuntu-26.04
         timeout-minutes: 5
+        permissions:
+            contents: read
         steps:
             - shell: bash
               env:
@@ -22,4 +27,94 @@ jobs:
               run: |
                   set -euo pipefail
                   CARGO_VER=$(GH_TOKEN="$REPO_TOKEN" gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/contents/.release-please-manifest.json?ref=${SHA}" | jq -er '.["."]')
-                  gh workflow run bench.yml -R rapira-rs/benchmarks -f sha="$SHA" -f version="${CARGO_VER}-nightly.${SHA:0:7}"
+                  TAG="v${CARGO_VER}"
+                  TAG_SHA=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq '.sha' 2>/dev/null || true)
+                  if [ "$TAG_SHA" != "$SHA" ]; then
+                      echo "Skipping release benchmark: tag ${TAG} points to '${TAG_SHA}', not ${SHA}."
+                      exit 0
+                  fi
+                  RELEASE_FILE="${RUNNER_TEMP}/release.json"
+                  HTTP_CODE=$(curl -sS --retry 3 -H "Authorization: Bearer ${REPO_TOKEN}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" -o "$RELEASE_FILE" -w '%{http_code}' "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")
+                  if [ "$HTTP_CODE" = "404" ]; then
+                      echo "Skipping release benchmark: no published release exists for tag ${TAG}."
+                      exit 0
+                  fi
+                  if [ "$HTTP_CODE" != "200" ]; then
+                      echo "::error::unexpected HTTP ${HTTP_CODE} fetching release ${TAG}"
+                      exit 1
+                  fi
+                  IS_DRAFT=$(jq -r '.draft' "$RELEASE_FILE")
+                  if [ "$IS_DRAFT" != "false" ]; then
+                      echo "Skipping release benchmark: release ${TAG} is still a draft."
+                      exit 0
+                  fi
+                  WANT_ASSET="rapira-v${CARGO_VER}-php8.6-linux-x86_64.tar.gz"
+                  if ! jq -er --arg want "$WANT_ASSET" '.assets[].name | select(. == $want)' "$RELEASE_FILE" >/dev/null; then
+                      echo "::error::published release ${TAG} is missing ${WANT_ASSET}"
+                      exit 1
+                  fi
+                  gh workflow run bench.yml -R rapira-rs/benchmarks -f tag="$TAG" -f sha="$SHA" -f version="$CARGO_VER"
+
+    dispatch-nightly-pgo:
+        if: >-
+            github.event.workflow_run.name == 'Nightly' &&
+            github.event.workflow_run.conclusion == 'success' &&
+            github.event.workflow_run.head_repository.full_name == github.repository &&
+            (github.event.workflow_run.event == 'workflow_run' || github.event.workflow_run.event == 'workflow_dispatch') &&
+            github.event.workflow_run.head_sha == github.sha
+        runs-on: ubuntu-26.04
+        timeout-minutes: 10
+        permissions:
+            actions: read
+            contents: read
+        steps:
+            - id: preflight
+              shell: bash
+              env:
+                  REPO_TOKEN: ${{ github.token }}
+                  RUN_ID: ${{ github.event.workflow_run.id }}
+                  SHA: ${{ github.event.workflow_run.head_sha }}
+              run: |
+                  set -euo pipefail
+                  GUARD_CONCLUSION=$(GH_TOKEN="$REPO_TOKEN" gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100" | jq -r '[.[].jobs[] | select(.name == "guard") | .conclusion] | first // ""')
+                  if [ "$GUARD_CONCLUSION" != "success" ]; then
+                      echo "Skipping nightly PGO dispatch: Nightly guard job conclusion is '${GUARD_CONCLUSION}'."
+                      echo "run=false" >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
+                  NIGHTLY_SHA=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/commits/nightly" --jq '.sha' 2>/dev/null || true)
+                  if [ "$NIGHTLY_SHA" != "$SHA" ]; then
+                      echo "Skipping nightly PGO dispatch: nightly tag points to '${NIGHTLY_SHA}', not ${SHA}."
+                      echo "run=false" >> "$GITHUB_OUTPUT"
+                      exit 0
+                  fi
+                  echo "run=true" >> "$GITHUB_OUTPUT"
+            - if: steps.preflight.outputs.run == 'true'
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ github.event.workflow_run.head_sha }}
+                  persist-credentials: false
+                  sparse-checkout: .github/fetch-pgo.py
+                  sparse-checkout-cone-mode: false
+            - if: steps.preflight.outputs.run == 'true'
+              uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+            - if: steps.preflight.outputs.run == 'true'
+              shell: bash
+              env:
+                  GH_TOKEN: ${{ secrets.BENCH_DISPATCH_TOKEN }}
+                  REPO_TOKEN: ${{ github.token }}
+                  SHA: ${{ github.event.workflow_run.head_sha }}
+              run: |
+                  set -euo pipefail
+                  CHECK_RC=0
+                  python3 .github/fetch-pgo.py --check-index || CHECK_RC=$?
+                  case "$CHECK_RC" in
+                      0) exit 0 ;;
+                      10) ;;
+                      *)
+                          echo "::error::failed to inspect PGO index (exit ${CHECK_RC})"
+                          exit "$CHECK_RC"
+                          ;;
+                  esac
+                  CARGO_VER=$(GH_TOKEN="$REPO_TOKEN" gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/contents/.release-please-manifest.json?ref=${SHA}" | jq -er '.["."]')
+                  gh workflow run bench.yml -R rapira-rs/benchmarks -f sha="$SHA" -f version="${CARGO_VER}-nightly.${SHA:0:7}" -f pgo_only=true
