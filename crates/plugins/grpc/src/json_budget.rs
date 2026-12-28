@@ -1689,6 +1689,7 @@ mod tests {
 
     #[test]
     fn any_dom_budget_charges_btreemap_leaf_and_vec_initial_capacity() {
+        const TEST_LIMIT: usize = 16 * 1024;
         let pool = test_pool();
         let plan = JsonPlan::new(&pool);
         let mixed = pool.message_index("test.v1.MixedReq").expect("MixedReq");
@@ -1701,17 +1702,15 @@ mod tests {
             r#"{{"a":{{"@type":"type.googleapis.com/test.v1.Inner","x":{}}}}}"#,
             nested_one_element_array(10)
         );
-        // 60,000 1-entry BTreeMaps allocate ~38.4 MiB of leaf nodes (> 32 MiB budget)
-        // at depth 102 (< MAX_ANY_DOM_DEPTH = 128).
+        // 30 nested 1-entry BTreeMaps charge 19,920 bytes (> 14,749 remaining DOM budget) at depth 32 (< MAX_ANY_DOM_DEPTH = 128).
         let nested_objs_over_budget = format!(
-            r#"{{"a":{{"@type":"type.googleapis.com/test.v1.Inner","x":[{}]}}}}"#,
-            repeat_joined(&nested_one_entry_object(100), 600)
+            r#"{{"a":{{"@type":"type.googleapis.com/test.v1.Inner","x":{}}}}}"#,
+            nested_one_entry_object(30)
         );
-        // 300,000 1-element Vecs allocate ~38.4 MiB of capacity-4 buffers (> 32 MiB budget)
-        // at depth 102 (< MAX_ANY_DOM_DEPTH = 128).
+        // 150 nested 1-element Vecs inside a 3-element array charge 19,392 bytes (> 14,749 remaining DOM budget) at depth 52 (< MAX_ANY_DOM_DEPTH = 128).
         let nested_arrs_over_budget = format!(
             r#"{{"a":{{"@type":"type.googleapis.com/test.v1.Inner","x":[{}]}}}}"#,
-            repeat_joined(&nested_one_element_array(100), 3_000)
+            repeat_joined(&nested_one_element_array(50), 3)
         );
 
         struct Case<'a> {
@@ -1731,25 +1730,19 @@ mod tests {
                 want_ok: true,
             },
             Case {
-                name: "nested 1-entry Any objects exceeding 32 MiB BTreeMap leaf budget fail",
+                name: "nested 1-entry Any objects exceeding 16 KiB BTreeMap leaf budget fail",
                 json: &nested_objs_over_budget,
                 want_ok: false,
             },
             Case {
-                name: "nested 1-element Any arrays exceeding 32 MiB Vec capacity budget fail",
+                name: "nested 1-element Any arrays exceeding 16 KiB Vec capacity budget fail",
                 json: &nested_arrs_over_budget,
                 want_ok: false,
             },
         ];
 
         for case in cases {
-            let res = decode_json_bounded(
-                Arc::clone(&pool),
-                &plan,
-                mixed,
-                case.json,
-                buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
-            );
+            let res = decode_json_bounded(Arc::clone(&pool), &plan, mixed, case.json, TEST_LIMIT);
             if case.want_ok {
                 assert!(res.is_ok(), "{}: got {:?}", case.name, res.err());
             } else {
