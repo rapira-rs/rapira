@@ -154,24 +154,9 @@ async fn a_stopping_server_closes_idle_and_finishes_inflight_grpc_http1_connecti
         ("fresh idle", &mut idle_fresh),
         ("keep-alive idle", &mut idle_used),
     ] {
-        let res = tokio::time::timeout(
-            READ,
-            conn.send(
-                http::Method::POST,
-                tests::grpc::ECHO_PATH,
-                &[
-                    ("content-type", "application/proto"),
-                    ("connect-protocol-version", "1"),
-                ],
-                tests::grpc::HI,
-            ),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("{name} connection stalled during drain"));
-        assert!(
-            res.is_err(),
-            "{name} connection must close on stop, got {res:?}"
-        );
+        tokio::time::timeout(READ, conn.closed())
+            .await
+            .unwrap_or_else(|_| panic!("{name} connection did not close during drain"));
     }
 
     // Release the in-flight HTTP/1.1 call; it finishes cleanly with `connection: close`.

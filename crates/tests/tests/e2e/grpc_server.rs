@@ -1438,13 +1438,11 @@ async fn drain_ends_health_watch_streams() {
     let started = Instant::now();
     signal(srv.pid(), libc::SIGQUIT);
     assert!(wait_log_contains(&srv, "draining open connections", grace));
-    let idle_res = idle.send(
-        Method::POST,
-        "/grpc.health.v1.Health/Watch",
-        &[("content-type", "application/connect+proto")],
-        b"\0\0\0\0\0",
+    let (srv, rest, idle_closed) = tokio::join!(
+        exited(srv),
+        body.collect(),
+        tokio::time::timeout(grace, idle.closed()),
     );
-    let (srv, rest, idle_res) = tokio::join!(exited(srv), body.collect(), idle_res);
     assert_eq!(plugin_error(&srv), None);
     assert!(
         started.elapsed() < grace / 2,
@@ -1459,10 +1457,7 @@ async fn drain_ends_health_watch_streams() {
         "{trailers:?}"
     );
     assert_eq!(&rest.to_bytes()[..], b"\0\0\0\0\x02\x08\x02", "NOT_SERVING");
-    assert!(
-        idle_res.is_err(),
-        "idle HTTP/1.1 connection closes on stop, got {idle_res:?}"
-    );
+    idle_closed.expect("idle HTTP/1.1 connection closes on stop");
 }
 
 enum Next {

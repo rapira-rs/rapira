@@ -52,7 +52,13 @@ fn header_values(headers: &HeaderMap, name: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn expected_w3c_traceparent(raw: &HeaderValue) -> Option<(&str, &str, bool)> {
+struct ExpectedTraceparent<'a> {
+    trace_id: &'a str,
+    span_id: &'a str,
+    sampled: bool,
+}
+
+fn expected_w3c_traceparent(raw: &HeaderValue) -> Option<ExpectedTraceparent<'_>> {
     let s = raw.to_str().ok()?.trim();
     let mut parts = s.split('-');
     let version = parts.next()?;
@@ -73,7 +79,11 @@ fn expected_w3c_traceparent(raw: &HeaderValue) -> Option<(&str, &str, bool)> {
         return None;
     }
     let flag_byte = u8::from_str_radix(flags, 16).ok()?;
-    Some((tid, sid, (flag_byte & 1) != 0))
+    Some(ExpectedTraceparent {
+        trace_id: tid,
+        span_id: sid,
+        sampled: (flag_byte & 1) != 0,
+    })
 }
 
 fn expected_tracestate(headers: &HeaderMap) -> TraceState {
@@ -184,13 +194,11 @@ fn check_otel_and_server_addr(parts: &http::request::Parts, flags: u8) {
             parent_sc.trace_state().header().is_empty(),
             "extract_parent must drop tracestate when traceparent count != 1"
         );
-    } else if let Some((want_tid, want_sid, want_sampled)) =
-        expected_w3c_traceparent(orig_traceparents[0])
-    {
+    } else if let Some(want) = expected_w3c_traceparent(orig_traceparents[0]) {
         assert!(parent_sc.is_valid(), "valid W3C traceparent must extract");
-        assert_eq!(parent_sc.trace_id().to_string(), want_tid);
-        assert_eq!(parent_sc.span_id().to_string(), want_sid);
-        assert_eq!(parent_sc.is_sampled(), want_sampled);
+        assert_eq!(parent_sc.trace_id().to_string(), want.trace_id);
+        assert_eq!(parent_sc.span_id().to_string(), want.span_id);
+        assert_eq!(parent_sc.is_sampled(), want.sampled);
         assert!(parent_sc.is_remote());
     }
     if parent_sc.is_valid() {

@@ -237,7 +237,7 @@ fn gen_attr_value(u: &mut Unstructured<'_>, depth: usize) -> arbitrary::Result<O
 }
 
 fn gen_attrs(u: &mut Unstructured<'_>) -> arbitrary::Result<Vec<OwnedAttr>> {
-    let len = u.int_in_range(0..=10)?;
+    let len = u.int_in_range(0..=24)?;
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
         out.push(OwnedAttr {
