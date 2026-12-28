@@ -28,6 +28,7 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 ARCHIVE_MEMBERS = frozenset({"merged.profdata", "pgo.json"})
 FETCH_ERRORS = (http.client.HTTPException, OSError)
+MISSING_PGO_EXIT = 10
 
 
 class ProfileUnavailableError(RuntimeError):
@@ -327,16 +328,65 @@ def resolve_pgo(
     }
 
 
+def check_index(
+    *,
+    index_url: str = DEFAULT_INDEX_URL,
+    targets: frozenset[str] = LINUX_TARGETS,
+    rustc_info: tuple[str, str, str] | None = None,
+    fetcher=fetch_bytes,
+) -> list[str]:
+    _, rustc_release, llvm_version = rustc_info or detect_rustc()
+    try:
+        raw_index = fetcher(index_url)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            print(f"PGO index returned HTTP 404 at {index_url}.")
+            return sorted(targets)
+        raise
+    index = json.loads(raw_index.decode("utf-8"))
+    return [
+        target
+        for target in sorted(targets)
+        if select_profile(
+            index,
+            target=target,
+            rustc_release=rustc_release,
+            llvm_version=llvm_version,
+        )
+        is None
+    ]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Resolve and verify a Linux PGO profile for release builds.")
-    parser.add_argument("--mode", required=True, choices=("required", "auto", "off"))
-    parser.add_argument("--target", required=True)
-    parser.add_argument("--out-root", required=True)
+    parser.add_argument("--check-index", action="store_true")
+    parser.add_argument("--mode", default=None, choices=("required", "auto", "off"))
+    parser.add_argument("--target", default="")
+    parser.add_argument("--out-root", default="")
     parser.add_argument("--index-url", default=DEFAULT_INDEX_URL)
     parser.add_argument("--release-base-url", default=DEFAULT_RELEASE_BASE)
     parser.add_argument("--rustc-vv-file", default="")
     parser.add_argument("--github-output", default="")
     args = parser.parse_args(argv)
+
+    if args.check_index:
+        if args.mode is not None or args.target or args.out_root or args.github_output:
+            parser.error("--check-index cannot be combined with --mode, --target, --out-root, or --github-output")
+        try:
+            rustc_info = load_rustc_vv(args.rustc_vv_file) if args.rustc_vv_file else detect_rustc()
+            missing = check_index(index_url=args.index_url, rustc_info=rustc_info)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"::error::{exc}", file=sys.stderr)
+            return 1
+        _, rustc_release, llvm_version = rustc_info
+        if missing:
+            print(f"Missing PGO profiles for rustc {rustc_release} / LLVM {llvm_version}: {', '.join(missing)}")
+            return MISSING_PGO_EXIT
+        print(f"PGO profiles already exist for rustc {rustc_release} / LLVM {llvm_version}.")
+        return 0
+
+    if args.mode is None or not args.target or not args.out_root:
+        parser.error("--mode, --target, and --out-root are required unless --check-index is set")
 
     try:
         rustc_info = load_rustc_vv(args.rustc_vv_file) if args.rustc_vv_file and args.mode != "off" else None
