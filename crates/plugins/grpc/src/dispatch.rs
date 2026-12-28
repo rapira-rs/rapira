@@ -94,6 +94,11 @@ struct CallSlotInner {
     phase: CallPhase,
 }
 
+struct FrameStep {
+    at_boundary: bool,
+    stream_ended: bool,
+}
+
 impl CallSlot {
     pub(crate) fn new() -> Self {
         Self(Arc::new(Mutex::new(CallSlotInner {
@@ -195,7 +200,7 @@ impl CallSlot {
     /// Reconciles streaming deadline and span state after `ResponseBody::poll_frame` yields a frame or EOF.
     pub(crate) fn on_frame(&self, frame: Option<&Frame<Bytes>>, end_stream: bool) -> FrameAction {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let (at_boundary, stream_ended) = match inner.phase {
+        let step = match inner.phase {
             CallPhase::StreamDroppedEarly => {
                 inner.phase = CallPhase::Done;
                 if let Some(span) = inner.span.take() {
@@ -206,22 +211,31 @@ impl CallSlot {
             CallPhase::Done | CallPhase::Unattached => return FrameAction::Done,
             CallPhase::Streaming { step_polled } => {
                 inner.phase = CallPhase::Streaming { step_polled: false };
-                (step_polled, false)
+                FrameStep {
+                    at_boundary: step_polled,
+                    stream_ended: false,
+                }
             }
             CallPhase::StreamEnded { step_polled } => {
                 inner.phase = CallPhase::StreamEnded { step_polled: false };
-                (step_polled || frame.is_some(), true)
+                FrameStep {
+                    at_boundary: step_polled || frame.is_some(),
+                    stream_ended: true,
+                }
             }
-            CallPhase::Attached | CallPhase::Final | CallPhase::StreamHead => (false, false),
+            CallPhase::Attached | CallPhase::Final | CallPhase::StreamHead => FrameStep {
+                at_boundary: false,
+                stream_ended: false,
+            },
         };
-        if at_boundary && expired(inner.deadline) {
+        if step.at_boundary && expired(inner.deadline) {
             inner.phase = CallPhase::Done;
             if let Some(span) = inner.span.take() {
                 span.finish_deadline_exceeded();
             }
             return FrameAction::ReplaceDeadlineExceeded;
         }
-        if stream_ended && (end_stream || frame.is_none_or(is_terminal_frame)) {
+        if step.stream_ended && (end_stream || frame.is_none_or(is_terminal_frame)) {
             inner.phase = CallPhase::Done;
             if let Some(span) = inner.span.take() {
                 span.finish();
