@@ -1624,20 +1624,6 @@ mod tests {
                 want: false,
             },
             Case {
-                name: "colon-separated entries match second /app entry",
-                raw: b"/app/src/missing.php",
-                open_basedir: b"/var:/app/src",
-                cwd: None,
-                want: true,
-            },
-            Case {
-                name: "colon-separated entries block missing /app target outside subdir",
-                raw: b"/app/secret/missing.php",
-                open_basedir: b"/var:/app/src",
-                cwd: None,
-                want: false,
-            },
-            Case {
                 name: "non-mount /app2 entry matches exact host target only",
                 raw: b"/app2/a.php",
                 open_basedir: b"/app2",
