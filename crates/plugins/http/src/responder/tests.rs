@@ -917,7 +917,8 @@ async fn stream_body_offloads_file_streams_and_selects_flush_modes() {
     }
 
     enum StreamKind {
-        Middleware,
+        MiddlewareKnownLen,
+        MiddlewareUnknownLen,
         PhpSmall,
         PhpLarge,
     }
@@ -929,9 +930,15 @@ async fn stream_body_offloads_file_streams_and_selects_flush_modes() {
     }
     let cases = [
         Case {
-            name: "middleware file stream offloads and avoids mid-stream sync flushes",
-            kind: StreamKind::Middleware,
+            name: "middleware file stream with known length offloads and finishes on final chunk",
+            kind: StreamKind::MiddlewareKnownLen,
             want_modes: &[FlushMode::None, FlushMode::Finish],
+            want_offloaded: true,
+        },
+        Case {
+            name: "middleware stream with unknown length offloads chunks and trailing finish",
+            kind: StreamKind::MiddlewareUnknownLen,
+            want_modes: &[FlushMode::None, FlushMode::None, FlushMode::Finish],
             want_offloaded: true,
         },
         Case {
@@ -955,13 +962,14 @@ async fn stream_body_offloads_file_streams_and_selects_flush_modes() {
             calls: Arc::clone(&calls),
         })]);
         let (resp, expected) = match case.kind {
-            StreamKind::Middleware => {
+            StreamKind::MiddlewareKnownLen | StreamKind::MiddlewareUnknownLen => {
                 let first = Bytes::from(vec![b'a'; 64]);
                 let second = Bytes::from(vec![b'b'; 64]);
                 let mut expected = first.to_vec();
                 expected.extend_from_slice(&second);
                 let mut head = ResponseHead::new(200);
-                head.known_len = Some(expected.len() as u64);
+                head.known_len = matches!(case.kind, StreamKind::MiddlewareKnownLen)
+                    .then_some(expected.len() as u64);
                 let resp = build_short_response(
                     &chain,
                     false,
@@ -1030,7 +1038,7 @@ async fn stream_body_offloads_file_streams_and_selects_flush_modes() {
         let got_modes: Vec<FlushMode> = recorded.iter().map(|c| c.mode).collect();
         assert_eq!(got_modes, case.want_modes, "{}", case.name);
         match case.kind {
-            StreamKind::Middleware => {
+            StreamKind::MiddlewareKnownLen | StreamKind::MiddlewareUnknownLen => {
                 assert!(
                     recorded
                         .iter()

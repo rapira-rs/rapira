@@ -602,22 +602,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn interactive_flush_after_unflushed_file_chunk_offloads_then_returns_inline() {
+    async fn unflushed_chunk_arms_offload_finish_for_stream_end() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let (tx, rx) = mpsc::channel(4);
-        tx.try_send(Chunk::Data(Bytes::from_static(b"tail1")))
-            .unwrap();
-        tx.try_send(Chunk::Data(Bytes::from_static(b"tail2")))
-            .unwrap();
-        tx.try_send(Chunk::End).unwrap();
-
-        let mut body = StreamBody::php(
-            rx,
+        let mut body = StreamBody::new(
+            StreamSource::Middleware {
+                first: Some(Bytes::from_static(b"filedata")),
+                rest: None,
+            },
             Some(Box::new(RecordingEncoder(Arc::clone(&calls)))),
             None,
+            false,
         );
-        // Simulate a prior non-interactive FlushMode::None file chunk leaving buffered encoder state.
-        body.offload_finish = true;
 
         let mut got = Vec::new();
         while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
@@ -628,22 +623,91 @@ mod tests {
                 .expect("data frame");
             got.extend_from_slice(&data);
         }
-        assert_eq!(got, b"tail1tail2");
+        assert_eq!(got, b"filedata");
 
         let current = std::thread::current().id();
         let recorded = calls.lock().unwrap();
         let modes: Vec<FlushMode> = recorded.iter().map(|c| c.mode).collect();
-        assert_eq!(modes, [FlushMode::Sync, FlushMode::Sync, FlushMode::Finish]);
+        assert_eq!(modes, [FlushMode::None, FlushMode::Finish]);
         assert_ne!(
             recorded[0].tid, current,
-            "first flush after FlushMode::None must offload buffered compression"
+            "non-interactive chunk must offload"
         );
-        assert_eq!(
+        assert_ne!(
             recorded[1].tid, current,
-            "subsequent small interactive chunk returns inline after flush"
+            "StreamEvent::End must offload after FlushMode::None arms offload_finish"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn interactive_flush_after_unflushed_chunk_offloads_then_returns_inline() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut body = StreamBody::new(
+            StreamSource::Middleware {
+                first: Some(Bytes::from_static(b"filedata")),
+                rest: None,
+            },
+            Some(Box::new(RecordingEncoder(Arc::clone(&calls)))),
+            None,
+            false,
+        );
+
+        let mut got = Vec::new();
+        let first = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .expect("first frame")
+            .expect("first frame ok")
+            .into_data()
+            .expect("data frame");
+        got.extend_from_slice(&first);
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send(Chunk::Data(Bytes::from_static(b"tail1")))
+            .unwrap();
+        tx.try_send(Chunk::Data(Bytes::from_static(b"tail2")))
+            .unwrap();
+        tx.try_send(Chunk::End).unwrap();
+        body.source = StreamSource::Php {
+            rx,
+            active_file: None,
+        };
+
+        while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+        {
+            let data = frame
+                .expect("stream frame ok")
+                .into_data()
+                .expect("data frame");
+            got.extend_from_slice(&data);
+        }
+        assert_eq!(got, b"filedatatail1tail2");
+
+        let current = std::thread::current().id();
+        let recorded = calls.lock().unwrap();
+        let modes: Vec<FlushMode> = recorded.iter().map(|c| c.mode).collect();
+        assert_eq!(
+            modes,
+            [
+                FlushMode::None,
+                FlushMode::Sync,
+                FlushMode::Sync,
+                FlushMode::Finish,
+            ]
+        );
+        assert_ne!(
+            recorded[0].tid, current,
+            "non-interactive chunk must offload"
+        );
+        assert_ne!(
+            recorded[1].tid, current,
+            "first interactive flush after FlushMode::None must offload buffered compression"
         );
         assert_eq!(
             recorded[2].tid, current,
+            "second small interactive chunk returns inline after sync flush"
+        );
+        assert_eq!(
+            recorded[3].tid, current,
             "final empty finish stays inline after sync flush"
         );
     }
