@@ -31,7 +31,6 @@ enum StaticDir {
 /// Pass missing and inaccessible files to the application.
 pub struct StaticFiles {
     dir: StaticDir,
-    root: Arc<Path>,
     forbid: Arc<[String]>,
 }
 
@@ -102,12 +101,13 @@ impl StaticFiles {
             Some(vfs) if root.to_str().is_some_and(|s| vfs.is_under_mount(s, None)) => {
                 StaticDir::Vfs(VfsBackend::new(vfs, &root, Arc::clone(&forbid)))
             }
-            _ => StaticDir::Disk(CachingBackend::new(Arc::clone(&root), Arc::clone(&forbid))),
+            _ => StaticDir::Disk(CachingBackend::new(root, Arc::clone(&forbid))),
         };
-        Self { dir, root, forbid }
+        Self { dir, forbid }
     }
 
-    fn relative_path<'a>(&self, path: &'a str) -> Option<Cow<'a, str>> {
+    /// Decodes the URL path once and returns the allowed path relative to the static root.
+    pub fn relative_path<'a>(&self, path: &'a str) -> Option<Cow<'a, str>> {
         if path.ends_with('/') {
             return None;
         }
@@ -126,12 +126,6 @@ impl StaticFiles {
             }
         };
         cache::is_allowed_target(Path::new(rel.as_ref()), &self.forbid).then_some(rel)
-    }
-
-    /// Decode the URL once. A decoded leading slash would replace the root on join.
-    pub fn file_path(&self, path: &str) -> Option<PathBuf> {
-        self.relative_path(path)
-            .map(|rel| self.root.join(rel.as_ref()))
     }
 }
 
@@ -174,15 +168,13 @@ impl Middleware for StaticFiles {
                 }
                 let rel = PathBuf::from(rel.into_owned());
                 RequestStep::Async(Box::pin(async move {
-                    match dir.open(rel).await {
-                        Ok(file) => match respond(req, file).await {
-                            Ok(res) => Some(res),
-                            Err(err) if is_miss(&err) => None,
-                            Err(err) => {
-                                tracing::error!(target: "http", "static file read failed for {}: {err}", req.uri.path());
-                                Some(ShortResponse::full(ResponseHead::new(500), Bytes::new()))
-                            }
-                        },
+                    let res = async {
+                        let file = dir.open(rel).await?;
+                        respond(req, file).await
+                    }
+                    .await;
+                    match res {
+                        Ok(res) => Some(res),
                         Err(err) if is_miss(&err) => None,
                         Err(err) => {
                             tracing::error!(target: "http", "static file read failed for {}: {err}", req.uri.path());
@@ -527,7 +519,7 @@ mod tests {
         let files = StaticFiles::new(PathBuf::from("/"), vec![".TaR.gZ".into(), ".LOG".into()]);
         for case in cases {
             assert_eq!(
-                files.file_path(case.path).is_some(),
+                files.relative_path(case.path).is_some(),
                 case.eligible,
                 "{}",
                 case.name
@@ -539,7 +531,7 @@ mod tests {
     #[test]
     fn an_undecodable_path_is_never_eligible() {
         let st = StaticFiles::new(PathBuf::from("/"), vec![".php".into()]);
-        assert!(st.file_path("/%FF.css").is_none());
+        assert!(st.relative_path("/%FF.css").is_none());
     }
 
     #[test]
@@ -599,7 +591,7 @@ mod tests {
         let st = StaticFiles::new(PathBuf::from("/"), vec![".php".into()]);
         for case in cases {
             assert_eq!(
-                st.file_path(case.path).is_some(),
+                st.relative_path(case.path).is_some(),
                 case.eligible,
                 "{}",
                 case.name

@@ -10,7 +10,6 @@ use rapira_http_middleware::{
 };
 use rapira_static_files::{Selection, StaticFiles, select};
 use std::io::Read as _;
-use std::path::Path;
 use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -55,13 +54,9 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
 
     let files = StaticFiles::new("/public".into(), vec![".php".into()]);
     if let Ok(path) = std::str::from_utf8(path)
-        && let Some(file) = files.file_path(path)
+        && let Some(rel) = files.relative_path(path)
     {
-        let rel = file
-            .strip_prefix(Path::new("/public"))
-            .unwrap()
-            .to_str()
-            .unwrap();
+        assert!(!rel.starts_with('/'));
         assert!(!rel.split('/').any(|p| p.starts_with('.')));
         assert!(!rel.to_ascii_lowercase().ends_with(".php"));
     }

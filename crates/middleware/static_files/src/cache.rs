@@ -115,6 +115,12 @@ struct Entry {
 }
 
 impl Entry {
+    fn mark_referenced(&self) {
+        if !self.referenced.load(Ordering::Relaxed) {
+            self.referenced.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn file(&self) -> CachedFile {
         CachedFile {
             meta: self.meta,
@@ -269,9 +275,11 @@ impl Store {
         }
         while !self.fits(path, body) {
             if !self.evict_one(now) {
+                self.compact_slots();
                 return false;
             }
         }
+        self.compact_slots();
         true
     }
 
@@ -281,7 +289,7 @@ impl Store {
         match self.map.get_mut(path) {
             Some(entry) if &entry.meta == meta => {
                 entry.checked = now;
-                entry.referenced.store(true, Ordering::Relaxed);
+                *entry.referenced.get_mut() = true;
                 self.next_expiry = Some(self.next_expiry.map_or(now + TTL, |e| e.min(now + TTL)));
                 Some(entry.file())
             }
@@ -506,7 +514,7 @@ impl CachingBackend {
         let store = read_store(&self.store);
         match store.lookup(rel, now) {
             Lookup::Fresh(entry) => {
-                entry.referenced.store(true, Ordering::Relaxed);
+                entry.mark_referenced();
                 Some(entry.file())
             }
             Lookup::Stale(_) | Lookup::Absent => None,
@@ -516,7 +524,7 @@ impl CachingBackend {
     pub(super) async fn open(&self, mut rel: PathBuf) -> io::Result<CachedFile> {
         let mut stale_meta = match read_store(&self.store).lookup(&rel, Instant::now()) {
             Lookup::Fresh(entry) => {
-                entry.referenced.store(true, Ordering::Relaxed);
+                entry.mark_referenced();
                 return Ok(entry.file());
             }
             Lookup::Stale(entry) => Some(entry.meta),
@@ -848,6 +856,56 @@ mod tests {
         assert_eq!(store.slots.len(), 5);
         assert!(store.free.is_empty());
         assert_store_invariants(&store, "post compaction");
+    }
+
+    #[test]
+    fn clock_eviction_compacts_sparse_slots_before_expiry() {
+        let anchor = Instant::now();
+        let small_len = 32 * 1024;
+        let small_body = Bytes::from(vec![b's'; small_len]);
+        let small_meta = CachedMeta {
+            changed: ChangeTime { secs: 0, nsec: 0 },
+            modified: Some(UNIX_EPOCH),
+            len: small_len as u64,
+            dev: 0,
+            ino: 1,
+        };
+        let small_file = test_file(small_body.clone(), small_meta);
+        let mut store = Store::default();
+        for i in 0..500 {
+            store.put(
+                PathBuf::from(format!("s{i:03}.bin")),
+                &small_file,
+                small_body.clone(),
+                anchor,
+            );
+        }
+        assert_eq!(store.map.len(), 500);
+        assert_eq!(store.slots.len(), 500);
+
+        let large_body = Bytes::from(vec![b'l'; MAX_FILE as usize]);
+        let large_meta = CachedMeta {
+            len: MAX_FILE,
+            ino: 2,
+            ..small_meta
+        };
+        let large_file = test_file(large_body.clone(), large_meta);
+        let now = anchor + Duration::from_millis(100);
+        for i in 0..63 {
+            store.put(
+                PathBuf::from(format!("l{i:02}.bin")),
+                &large_file,
+                large_body.clone(),
+                now,
+            );
+        }
+        assert!(
+            store.slots.len() <= store.map.len() * 4,
+            "slots stayed sparse after CLOCK eviction: {} slots for {} entries",
+            store.slots.len(),
+            store.map.len()
+        );
+        assert_store_invariants(&store, "post clock eviction compaction");
     }
 
     /// httpdate formats a time from the epoch up to the end of year 9999 and panics outside
