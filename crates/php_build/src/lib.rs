@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, bail};
@@ -12,56 +12,79 @@ pub enum LinkKind {
     Static,
 }
 
-/// Linker search path or library directive emitted for static `libphp.a` builds.
+/// Library directive emitted for static `libphp.a` builds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LinkDirective {
-    SearchNative(String),
-    SearchFramework(String),
+enum LinkLib {
     Lib(String),
     Verbatim(String),
     Framework(String),
 }
 
+/// Parsed linker search paths and library order for static `libphp.a` builds.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LinkPlan {
+    native_search_dirs: Vec<String>,
+    framework_search_dirs: Vec<String>,
+    libs: Vec<LinkLib>,
+}
+
+struct LibLayout {
+    lib_dirs: Vec<String>,
+    link_kind: LinkKind,
+}
+
 /// What the build scripts need from `php-config`.
 pub struct Php {
     pub includes: Vec<String>,
-    pub lib_dirs: Vec<String>,
+    lib_dirs: Vec<String>,
     pub version: PhpVersion,
-    pub link_kind: LinkKind,
-    pub link_directives: Vec<LinkDirective>,
+    link_kind: LinkKind,
+    link_plan: LinkPlan,
 }
 
 /// The PHP version from `php-config --version`.
-#[derive(PartialEq, PartialOrd)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PhpVersion {
     pub major: u32,
     pub minor: u32,
 }
 
-/// Returns the PHP include directories from `$PHP_CONFIG --includes` and emits header rerun hints.
-pub fn discover_includes() -> anyhow::Result<Vec<String>> {
+fn find_header(includes: &[String], rel: &str) -> Option<PathBuf> {
+    includes
+        .iter()
+        .map(|dir| Path::new(dir).join(rel))
+        .find(|path| path.is_file())
+}
+
+struct DiscoveredIncludes {
+    includes: Vec<String>,
+    main_header: Option<PathBuf>,
+}
+
+fn discover_includes_inner() -> anyhow::Result<DiscoveredIncludes> {
     let includes: Vec<String> = php_config("--includes")?
         .split_whitespace()
         .map(|s| s.strip_prefix("-I").unwrap_or(s).to_string())
         .collect();
-    if let Some(config) = includes
-        .iter()
-        .map(|dir| Path::new(dir).join("main/php_config.h"))
-        .find(|path| path.is_file())
-    {
+    if let Some(config) = find_header(&includes, "main/php_config.h") {
         println!("cargo:rerun-if-changed={}", config.display());
     }
-    if let Some(main_header) = includes
-        .iter()
-        .map(|dir| Path::new(dir).join("main/php_main.h"))
-        .find(|path| path.is_file())
-    {
-        println!("cargo:rerun-if-changed={}", main_header.display());
+    let main_header = find_header(&includes, "main/php_main.h");
+    if let Some(ref header) = main_header {
+        println!("cargo:rerun-if-changed={}", header.display());
     }
-    Ok(includes)
+    Ok(DiscoveredIncludes {
+        includes,
+        main_header,
+    })
 }
 
-fn discover_lib_layout() -> anyhow::Result<(Vec<String>, LinkKind)> {
+/// Returns the PHP include directories from `$PHP_CONFIG --includes` and emits header rerun hints.
+pub fn discover_includes() -> anyhow::Result<Vec<String>> {
+    Ok(discover_includes_inner()?.includes)
+}
+
+fn discover_lib_layout() -> anyhow::Result<LibLayout> {
     println!("cargo:rerun-if-env-changed=RAPIRA_PHP_STATIC");
     let prefix: String = php_config("--prefix")?;
     let mut lib_dirs = vec![format!("{prefix}/lib"), format!("{prefix}/lib64")];
@@ -86,25 +109,26 @@ fn discover_lib_layout() -> anyhow::Result<(Vec<String>, LinkKind)> {
         has_static,
         has_dynamic,
     )?;
-    Ok((lib_dirs, link_kind))
+    Ok(LibLayout {
+        lib_dirs,
+        link_kind,
+    })
 }
 
 /// Discovers whether `libphp` links statically or dynamically without running header preprocessing.
 pub fn discover_link_kind() -> anyhow::Result<LinkKind> {
-    let (_, link_kind) = discover_lib_layout()?;
-    Ok(link_kind)
+    Ok(discover_lib_layout()?.link_kind)
 }
 
 /// Runs `$PHP_CONFIG`, or `php-config` when it is unset, and fails with its stderr when it cannot run.
 pub fn discover() -> anyhow::Result<Php> {
     println!("cargo:rerun-if-env-changed=RAPIRA_PHP_EXTRA_LIBS");
 
-    let includes = discover_includes()?;
-    let main_header = includes
-        .iter()
-        .map(|dir| Path::new(dir).join("main/php_main.h"))
-        .find(|path| path.is_file())
-        .context("main/php_main.h not found in php-config --includes")?;
+    let DiscoveredIncludes {
+        includes,
+        main_header,
+    } = discover_includes_inner()?;
+    let main_header = main_header.context("main/php_main.h not found in php-config --includes")?;
     let macros = cc::Build::new()
         .includes(&includes)
         .file(&main_header)
@@ -113,10 +137,13 @@ pub fn discover() -> anyhow::Result<Php> {
         .context("expanding PHP headers to check ZTS")?;
     let macros = str::from_utf8(&macros).context("decoding PHP header macros")?;
     ensure_zts(macros)?;
-    let (lib_dirs, link_kind) = discover_lib_layout()?;
+    let LibLayout {
+        lib_dirs,
+        link_kind,
+    } = discover_lib_layout()?;
     let version: PhpVersion = parse_version(&php_config("--version")?)?;
 
-    let link_directives = if link_kind == LinkKind::Static {
+    let link_plan = if link_kind == LinkKind::Static {
         for dir in &lib_dirs {
             let archive = Path::new(dir).join("libphp.a");
             if archive.is_file() {
@@ -128,7 +155,7 @@ pub fn discover() -> anyhow::Result<Php> {
         let extra_libs = env::var("RAPIRA_PHP_EXTRA_LIBS").ok();
         parse_link_flags(&ldflags, &libs, extra_libs.as_deref())?
     } else {
-        Vec::new()
+        LinkPlan::default()
     };
 
     Ok(Php {
@@ -136,7 +163,7 @@ pub fn discover() -> anyhow::Result<Php> {
         lib_dirs,
         version,
         link_kind,
-        link_directives,
+        link_plan,
     })
 }
 
@@ -151,26 +178,20 @@ impl Php {
     }
 
     /// Formats the Cargo link directives for `target_os`.
-    pub fn format_link_directives(&self, target_os: &str) -> Vec<String> {
+    fn format_link_directives(&self, target_os: &str) -> Vec<String> {
         let mut lines = Vec::new();
         let mut seen_native = HashSet::new();
-        for dir in &self.lib_dirs {
+        for dir in self
+            .lib_dirs
+            .iter()
+            .chain(&self.link_plan.native_search_dirs)
+        {
             if seen_native.insert(dir.as_str()) {
                 lines.push(format!("cargo:rustc-link-search=native={dir}"));
             }
         }
-        for directive in &self.link_directives {
-            match directive {
-                LinkDirective::SearchNative(dir) => {
-                    if seen_native.insert(dir.as_str()) {
-                        lines.push(format!("cargo:rustc-link-search=native={dir}"));
-                    }
-                }
-                LinkDirective::SearchFramework(dir) => {
-                    lines.push(format!("cargo:rustc-link-search=framework={dir}"));
-                }
-                _ => {}
-            }
+        for dir in &self.link_plan.framework_search_dirs {
+            lines.push(format!("cargo:rustc-link-search=framework={dir}"));
         }
 
         match self.link_kind {
@@ -181,19 +202,18 @@ impl Php {
             }
         }
 
-        for directive in &self.link_directives {
-            match directive {
-                LinkDirective::SearchNative(_) | LinkDirective::SearchFramework(_) => {}
-                LinkDirective::Lib(name) => {
+        for lib in &self.link_plan.libs {
+            match lib {
+                LinkLib::Lib(name) => {
                     // PHP ext/intl adds -lstdc++ to php-config --libs, while macOS ships libc++ (-lc++).
-                    let lib = if target_os == "macos" && name == "stdc++" {
+                    let name = if target_os == "macos" && name == "stdc++" {
                         "c++"
                     } else {
                         name.as_str()
                     };
-                    lines.push(format!("cargo:rustc-link-lib={lib}"));
+                    lines.push(format!("cargo:rustc-link-lib={name}"));
                 }
-                LinkDirective::Verbatim(file) => {
+                LinkLib::Verbatim(file) => {
                     if target_os == "macos" {
                         // ld64 does not accept GNU -l:filename verbatim flags; strip lib*.a so -l preserves order with -L search paths.
                         if let Some(name) = file
@@ -218,7 +238,7 @@ impl Php {
                         lines.push(format!("cargo:rustc-link-lib=dylib:+verbatim={file}"));
                     }
                 }
-                LinkDirective::Framework(name) => {
+                LinkLib::Framework(name) => {
                     lines.push(format!("cargo:rustc-link-lib=framework={name}"));
                 }
             }
@@ -228,7 +248,7 @@ impl Php {
 }
 
 /// Selects dynamic or static linking from `RAPIRA_PHP_STATIC`, `php-config --lib-embed`, and archive/dylib presence.
-pub fn resolve_link_kind(
+fn resolve_link_kind(
     env_override: Option<&str>,
     lib_embed: Option<&str>,
     has_static: bool,
@@ -258,116 +278,126 @@ pub fn resolve_link_kind(
     }
 }
 
-/// Parses `php-config --ldflags`, `php-config --libs`, and `RAPIRA_PHP_EXTRA_LIBS` into ordered Cargo link directives.
-pub fn parse_link_flags(
+#[derive(Default)]
+struct RawFlags {
+    native_searches: Vec<String>,
+    framework_searches: Vec<String>,
+    libs: Vec<LinkLib>,
+}
+
+fn merge_unique(first: Vec<String>, second: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in first.into_iter().chain(second) {
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Parses `php-config --ldflags`, `php-config --libs`, and `RAPIRA_PHP_EXTRA_LIBS` into ordered search paths and libraries.
+fn parse_link_flags(
     ldflags: &str,
     libs: &str,
     extra_libs: Option<&str>,
-) -> anyhow::Result<Vec<LinkDirective>> {
-    let mut extra_searches = Vec::new();
-    let mut extra_libs_out = Vec::new();
+) -> anyhow::Result<LinkPlan> {
+    let mut extra_flags = RawFlags::default();
     if let Some(extra) = extra_libs {
-        parse_flag_stream(extra, true, &mut extra_searches, &mut extra_libs_out)?;
+        parse_flag_stream(extra, true, &mut extra_flags)?;
     }
 
-    let mut php_searches = Vec::new();
-    let mut php_libs_out = Vec::new();
-    parse_flag_stream(ldflags, false, &mut php_searches, &mut php_libs_out)?;
-    parse_flag_stream(libs, false, &mut php_searches, &mut php_libs_out)?;
+    let mut php_flags = RawFlags::default();
+    parse_flag_stream(ldflags, false, &mut php_flags)?;
+    parse_flag_stream(libs, false, &mut php_flags)?;
 
-    let mut out = Vec::new();
-    let mut seen_native = HashSet::new();
-    let mut framework_searches = Vec::new();
-    let mut seen_framework_search = HashSet::new();
-    for directive in extra_searches.into_iter().chain(php_searches) {
-        match directive {
-            LinkDirective::SearchNative(dir) if seen_native.insert(dir.clone()) => {
-                out.push(LinkDirective::SearchNative(dir));
-            }
-            LinkDirective::SearchFramework(dir) if seen_framework_search.insert(dir.clone()) => {
-                framework_searches.push(LinkDirective::SearchFramework(dir));
-            }
-            _ => {}
-        }
-    }
-    out.extend(framework_searches);
+    let native_search_dirs = merge_unique(extra_flags.native_searches, php_flags.native_searches);
+    let framework_search_dirs =
+        merge_unique(extra_flags.framework_searches, php_flags.framework_searches);
 
     // Keep non-adjacent library order intact for single-pass GNU ld static linking; collapse adjacent repeats.
+    let mut ordered_libs = Vec::new();
     let mut seen_frameworks = HashSet::new();
-    for directive in php_libs_out.into_iter().chain(extra_libs_out) {
-        if let LinkDirective::Framework(ref name) = directive
+    for lib in php_flags.libs.into_iter().chain(extra_flags.libs) {
+        if let LinkLib::Framework(ref name) = lib
             && !seen_frameworks.insert(name.clone())
         {
             continue;
         }
-        if out.last() == Some(&directive) {
+        if ordered_libs.last() == Some(&lib) {
             continue;
         }
-        out.push(directive);
+        ordered_libs.push(lib);
     }
 
-    Ok(out)
+    Ok(LinkPlan {
+        native_search_dirs,
+        framework_search_dirs,
+        libs: ordered_libs,
+    })
 }
 
-fn parse_flag_stream(
-    raw: &str,
-    strict: bool,
-    searches: &mut Vec<LinkDirective>,
-    libs: &mut Vec<LinkDirective>,
-) -> anyhow::Result<()> {
+fn parse_flag_stream(raw: &str, strict: bool, out: &mut RawFlags) -> anyhow::Result<()> {
     let mut tokens = raw.split_whitespace();
     while let Some(tok) = tokens.next() {
-        if tok == "-L" {
-            let dir = tokens
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("missing argument for -L"))?;
-            searches.push(LinkDirective::SearchNative(dir.to_string()));
-        } else if let Some(dir) = tok.strip_prefix("-L") {
-            searches.push(LinkDirective::SearchNative(dir.to_string()));
-        } else if tok == "-F" {
-            let dir = tokens
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("missing argument for -F"))?;
-            searches.push(LinkDirective::SearchFramework(dir.to_string()));
-        } else if let Some(dir) = tok.strip_prefix("-F") {
-            searches.push(LinkDirective::SearchFramework(dir.to_string()));
-        } else if tok == "-framework" {
-            let name = tokens
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("missing argument for -framework"))?;
-            libs.push(LinkDirective::Framework(name.to_string()));
-        } else if tok == "-l" {
-            let spec = tokens
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("missing argument for -l"))?;
-            push_lib_spec(spec, libs)?;
-        } else if let Some(spec) = tok.strip_prefix("-l") {
-            push_lib_spec(spec, libs)?;
-        } else if tok == "-pthread" {
-            libs.push(LinkDirective::Lib("pthread".to_string()));
-        } else if !tok.starts_with('-') && tok.ends_with(".a") {
-            let path = Path::new(tok);
-            let file = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| anyhow::anyhow!("invalid archive path {tok:?}"))?;
-            if file == "libphp.a" {
-                continue;
+        match tok {
+            "-L" => {
+                let dir = tokens
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing argument for -L"))?;
+                out.native_searches.push(dir.to_string());
             }
-            if let Some(parent) = path.parent().and_then(|p| p.to_str())
-                && !parent.is_empty()
-            {
-                searches.push(LinkDirective::SearchNative(parent.to_string()));
+            "-F" => {
+                let dir = tokens
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing argument for -F"))?;
+                out.framework_searches.push(dir.to_string());
             }
-            libs.push(LinkDirective::Verbatim(file.to_string()));
-        } else if strict {
-            bail!("unsupported token in RAPIRA_PHP_EXTRA_LIBS: {tok:?}");
+            "-framework" => {
+                let name = tokens
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing argument for -framework"))?;
+                out.libs.push(LinkLib::Framework(name.to_string()));
+            }
+            "-l" => {
+                let spec = tokens
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing argument for -l"))?;
+                push_lib_spec(spec, &mut out.libs)?;
+            }
+            "-pthread" => out.libs.push(LinkLib::Lib("pthread".to_string())),
+            _ => {
+                if let Some(dir) = tok.strip_prefix("-L") {
+                    out.native_searches.push(dir.to_string());
+                } else if let Some(dir) = tok.strip_prefix("-F") {
+                    out.framework_searches.push(dir.to_string());
+                } else if let Some(spec) = tok.strip_prefix("-l") {
+                    push_lib_spec(spec, &mut out.libs)?;
+                } else if !tok.starts_with('-') && tok.ends_with(".a") {
+                    let path = Path::new(tok);
+                    let file = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .ok_or_else(|| anyhow::anyhow!("invalid archive path {tok:?}"))?;
+                    if file == "libphp.a" {
+                        continue;
+                    }
+                    if let Some(parent) = path.parent().and_then(|p| p.to_str())
+                        && !parent.is_empty()
+                    {
+                        out.native_searches.push(parent.to_string());
+                    }
+                    out.libs.push(LinkLib::Verbatim(file.to_string()));
+                } else if strict {
+                    bail!("unsupported token in RAPIRA_PHP_EXTRA_LIBS: {tok:?}");
+                }
+            }
         }
     }
     Ok(())
 }
 
-fn push_lib_spec(spec: &str, libs: &mut Vec<LinkDirective>) -> anyhow::Result<()> {
+fn push_lib_spec(spec: &str, libs: &mut Vec<LinkLib>) -> anyhow::Result<()> {
     if let Some(verbatim) = spec.strip_prefix(':') {
         if verbatim.is_empty() {
             bail!("empty library name in -l:");
@@ -375,7 +405,7 @@ fn push_lib_spec(spec: &str, libs: &mut Vec<LinkDirective>) -> anyhow::Result<()
         if verbatim == "libphp.a" {
             return Ok(());
         }
-        libs.push(LinkDirective::Verbatim(verbatim.to_string()));
+        libs.push(LinkLib::Verbatim(verbatim.to_string()));
         return Ok(());
     }
     if spec.is_empty() {
@@ -384,7 +414,7 @@ fn push_lib_spec(spec: &str, libs: &mut Vec<LinkDirective>) -> anyhow::Result<()
     if spec == "php" {
         return Ok(());
     }
-    libs.push(LinkDirective::Lib(spec.to_string()));
+    libs.push(LinkLib::Lib(spec.to_string()));
     Ok(())
 }
 
@@ -632,14 +662,14 @@ mod tests {
 
     #[test]
     fn parse_link_flags_cases() {
-        use LinkDirective::*;
+        use LinkLib::*;
 
         struct Case {
             name: &'static str,
             ldflags: &'static str,
             libs: &'static str,
             extra_libs: Option<&'static str>,
-            want: Result<Vec<LinkDirective>, &'static str>,
+            want: Result<LinkPlan, &'static str>,
         }
 
         let cases = [
@@ -648,61 +678,76 @@ mod tests {
                 ldflags: "-L/usr/lib64/x86_64-linux-gnu",
                 libs: "-lstdc++ -lm -lxml2 -lssl -lcrypto -lz -lcurl -lxml2 -lssl -lcrypto -lxml2 -lxml2 -lxml2",
                 extra_libs: None,
-                want: Ok(vec![
-                    SearchNative("/usr/lib64/x86_64-linux-gnu".into()),
-                    Lib("stdc++".into()),
-                    Lib("m".into()),
-                    Lib("xml2".into()),
-                    Lib("ssl".into()),
-                    Lib("crypto".into()),
-                    Lib("z".into()),
-                    Lib("curl".into()),
-                    Lib("xml2".into()),
-                    Lib("ssl".into()),
-                    Lib("crypto".into()),
-                    Lib("xml2".into()),
-                ]),
+                want: Ok(LinkPlan {
+                    native_search_dirs: vec!["/usr/lib64/x86_64-linux-gnu".into()],
+                    framework_search_dirs: Vec::new(),
+                    libs: vec![
+                        Lib("stdc++".into()),
+                        Lib("m".into()),
+                        Lib("xml2".into()),
+                        Lib("ssl".into()),
+                        Lib("crypto".into()),
+                        Lib("z".into()),
+                        Lib("curl".into()),
+                        Lib("xml2".into()),
+                        Lib("ssl".into()),
+                        Lib("crypto".into()),
+                        Lib("xml2".into()),
+                    ],
+                }),
             },
             Case {
                 name: "extra_libs search dirs precede ldflags search dirs and extra libs follow php libs",
                 ldflags: "-L/usr/lib -L/usr/lib -Wl,-O1",
                 libs: "-lm -lz",
                 extra_libs: Some("-L/opt/static/lib -L/usr/lib -lssl -lcrypto"),
-                want: Ok(vec![
-                    SearchNative("/opt/static/lib".into()),
-                    SearchNative("/usr/lib".into()),
-                    Lib("m".into()),
-                    Lib("z".into()),
-                    Lib("ssl".into()),
-                    Lib("crypto".into()),
-                ]),
+                want: Ok(LinkPlan {
+                    native_search_dirs: vec!["/opt/static/lib".into(), "/usr/lib".into()],
+                    framework_search_dirs: Vec::new(),
+                    libs: vec![
+                        Lib("m".into()),
+                        Lib("z".into()),
+                        Lib("ssl".into()),
+                        Lib("crypto".into()),
+                    ],
+                }),
             },
             Case {
                 name: "handles spaced flags, macOS frameworks, verbatim libs, pthread, and explicit archives",
                 ldflags: "-L /opt/homebrew/lib -F /Library/Frameworks -F/System/Library/Frameworks",
                 libs: "-l m -pthread -framework CoreFoundation -framework CoreFoundation -l:libicuuc.a -l:libfoo.so /opt/static/libnghttp2.a",
                 extra_libs: Some("/opt/extra/libz.a"),
-                want: Ok(vec![
-                    SearchNative("/opt/extra".into()),
-                    SearchNative("/opt/homebrew/lib".into()),
-                    SearchNative("/opt/static".into()),
-                    SearchFramework("/Library/Frameworks".into()),
-                    SearchFramework("/System/Library/Frameworks".into()),
-                    Lib("m".into()),
-                    Lib("pthread".into()),
-                    Framework("CoreFoundation".into()),
-                    Verbatim("libicuuc.a".into()),
-                    Verbatim("libfoo.so".into()),
-                    Verbatim("libnghttp2.a".into()),
-                    Verbatim("libz.a".into()),
-                ]),
+                want: Ok(LinkPlan {
+                    native_search_dirs: vec![
+                        "/opt/extra".into(),
+                        "/opt/homebrew/lib".into(),
+                        "/opt/static".into(),
+                    ],
+                    framework_search_dirs: vec![
+                        "/Library/Frameworks".into(),
+                        "/System/Library/Frameworks".into(),
+                    ],
+                    libs: vec![
+                        Lib("m".into()),
+                        Lib("pthread".into()),
+                        Framework("CoreFoundation".into()),
+                        Verbatim("libicuuc.a".into()),
+                        Verbatim("libfoo.so".into()),
+                        Verbatim("libnghttp2.a".into()),
+                        Verbatim("libz.a".into()),
+                    ],
+                }),
             },
             Case {
                 name: "filters libphp from -l and archive paths",
                 ldflags: "",
                 libs: "-lphp /opt/php/lib/libphp.a -lm",
                 extra_libs: Some("-l php -l:libphp.a -ldl"),
-                want: Ok(vec![Lib("m".into()), Lib("dl".into())]),
+                want: Ok(LinkPlan {
+                    native_search_dirs: Vec::new(),
+                    framework_search_dirs: Vec::new(),
+                    libs: vec![Lib("m".into()), Lib("dl".into())],
+                }),
             },
             Case {
                 name: "rejects dangling -L in ldflags",
@@ -757,14 +802,14 @@ mod tests {
 
     #[test]
     fn format_link_directives_cases() {
-        use LinkDirective::*;
+        use LinkLib::*;
 
         struct Case {
             name: &'static str,
             target_os: &'static str,
             link_kind: LinkKind,
             lib_dirs: &'static [&'static str],
-            directives: Vec<LinkDirective>,
+            link_plan: LinkPlan,
             want: &'static [&'static str],
         }
 
@@ -774,7 +819,7 @@ mod tests {
                 target_os: "linux",
                 link_kind: LinkKind::Dynamic,
                 lib_dirs: &["/opt/php/lib", "/opt/php/lib64", "/opt/php/lib"],
-                directives: Vec::new(),
+                link_plan: LinkPlan::default(),
                 want: &[
                     "cargo:rustc-link-search=native=/opt/php/lib",
                     "cargo:rustc-link-search=native=/opt/php/lib64",
@@ -786,14 +831,16 @@ mod tests {
                 target_os: "linux",
                 link_kind: LinkKind::Static,
                 lib_dirs: &["/opt/php/lib"],
-                directives: vec![
-                    SearchNative("/opt/php/lib".into()),
-                    SearchNative("/opt/static".into()),
-                    Lib("stdc++".into()),
-                    Lib("xml2".into()),
-                    Verbatim("liblzma.a".into()),
-                    Lib("m".into()),
-                ],
+                link_plan: LinkPlan {
+                    native_search_dirs: vec!["/opt/php/lib".into(), "/opt/static".into()],
+                    framework_search_dirs: Vec::new(),
+                    libs: vec![
+                        Lib("stdc++".into()),
+                        Lib("xml2".into()),
+                        Verbatim("liblzma.a".into()),
+                        Lib("m".into()),
+                    ],
+                },
                 want: &[
                     "cargo:rustc-link-search=native=/opt/php/lib",
                     "cargo:rustc-link-search=native=/opt/static",
@@ -809,16 +856,18 @@ mod tests {
                 target_os: "macos",
                 link_kind: LinkKind::Static,
                 lib_dirs: &["/opt/php/lib"],
-                directives: vec![
-                    SearchNative("/opt/homebrew/lib".into()),
-                    SearchFramework("/Library/Frameworks".into()),
-                    Lib("stdc++".into()),
-                    Lib("xml2".into()),
-                    Verbatim("liblzma.a".into()),
-                    Verbatim("libssl.dylib".into()),
-                    Verbatim("custom.a".into()),
-                    Framework("CoreFoundation".into()),
-                ],
+                link_plan: LinkPlan {
+                    native_search_dirs: vec!["/opt/homebrew/lib".into()],
+                    framework_search_dirs: vec!["/Library/Frameworks".into()],
+                    libs: vec![
+                        Lib("stdc++".into()),
+                        Lib("xml2".into()),
+                        Verbatim("liblzma.a".into()),
+                        Verbatim("libssl.dylib".into()),
+                        Verbatim("custom.a".into()),
+                        Framework("CoreFoundation".into()),
+                    ],
+                },
                 want: &[
                     "cargo:rustc-link-search=native=/opt/php/lib",
                     "cargo:rustc-link-search=native=/opt/homebrew/lib",
@@ -840,7 +889,7 @@ mod tests {
                 lib_dirs: case.lib_dirs.iter().map(|s| (*s).to_string()).collect(),
                 version: PhpVersion { major: 8, minor: 6 },
                 link_kind: case.link_kind,
-                link_directives: case.directives,
+                link_plan: case.link_plan,
             };
             let got = php.format_link_directives(case.target_os);
             let want: Vec<String> = case.want.iter().map(|s| (*s).to_string()).collect();

@@ -2,12 +2,11 @@ use rapira_config::{LogFormat, LogLevel, LogSettings};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal};
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{EnvFilter, Layer};
 
-pub fn init_cli() {
+pub(crate) fn init_cli() {
     init(&LogSettings {
         level: LogLevel::Warn,
         format: LogFormat::Plain,
@@ -15,13 +14,30 @@ pub fn init_cli() {
     });
 }
 
-pub fn init(log: &LogSettings) {
+pub(crate) fn init(log: &LogSettings) {
     let filter = build_filter(std::env::var("RUST_LOG").ok().as_deref(), log);
-    let tty: bool = io::stderr().is_terminal();
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(make_layer(log.format, tty))
-        .init();
+    let tty = io::stderr().is_terminal();
+    let registry = tracing_subscriber::registry().with(filter);
+    match log.format {
+        LogFormat::Json => registry
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .json()
+                    .with_current_span(false)
+                    .with_span_list(false)
+                    .with_writer(io::stderr),
+            )
+            .init(),
+        LogFormat::Plain => {
+            // The default ANSI setting reads NO_COLOR, and with_ansi overrides it. https://docs.rs/tracing-subscriber/0.3.18/tracing_subscriber/fmt/struct.Layer.html#method.with_ansi
+            let layer = tracing_subscriber::fmt::layer().with_writer(io::stderr);
+            if tty {
+                registry.with(layer).init();
+            } else {
+                registry.with(layer.with_ansi(false)).init();
+            }
+        }
+    }
 }
 
 fn build_filter(rust_log: Option<&str>, log: &LogSettings) -> EnvFilter {
@@ -35,29 +51,6 @@ fn build_filter(rust_log: Option<&str>, log: &LogSettings) -> EnvFilter {
             EnvFilter::builder()
                 .parse(&spec)
                 .expect("resolve_log validated every target")
-        }
-    }
-}
-
-fn make_layer<S>(format: LogFormat, tty: bool) -> Box<dyn Layer<S> + Send + Sync>
-where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-{
-    match format {
-        LogFormat::Json => tracing_subscriber::fmt::layer()
-            .json()
-            .with_current_span(false)
-            .with_span_list(false)
-            .with_writer(io::stderr)
-            .boxed(),
-        LogFormat::Plain => {
-            // The default ANSI setting reads NO_COLOR, and with_ansi overrides it. https://docs.rs/tracing-subscriber/0.3.18/tracing_subscriber/fmt/struct.Layer.html#method.with_ansi
-            let layer = tracing_subscriber::fmt::layer().with_writer(io::stderr);
-            if tty {
-                layer.boxed()
-            } else {
-                layer.with_ansi(false).boxed()
-            }
         }
     }
 }

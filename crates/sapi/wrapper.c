@@ -1,4 +1,4 @@
-#include "rapira_sapi.h"
+#include "rapira_sapi_internal.h"
 
 sapi_globals_struct *rapira_sg(void) {
     return (
@@ -32,7 +32,7 @@ void rapira_zval_enum_case(zval *dst, zend_class_entry *ce, const char *name) {
 }
 
 void rapira_zval_stringl(zval *zv, const char *s, size_t len) {
-    ZVAL_STRINGL(zv, s, len);
+    ZVAL_STRINGL_FAST(zv, s, len);
 }
 
 char *rapira_zval_string_alloc(zval *zv, size_t len) {
@@ -65,6 +65,12 @@ void rapira_hash_update_stringl(HashTable *ht, zend_string *key,
 // extension caches until module shutdown.
 // https://github.com/php/php-src/blob/php-8.6.0/ext/pcre/php_pcre.c#L847-L863
 zend_string *rapira_permanent_string(const char *s, size_t len) {
+    if (len == 0) {
+        return ZSTR_EMPTY_ALLOC();
+    }
+    if (len == 1) {
+        return ZSTR_CHAR((unsigned char)s[0]);
+    }
     zend_string *str = zend_string_init(s, len, true);
     zend_string_hash_val(str);
     GC_ADD_FLAGS(str, IS_STR_INTERNED | IS_STR_PERMANENT);

@@ -1,5 +1,6 @@
 use std::sync::mpsc;
 
+use super::opcache::*;
 use super::*;
 use crate::queue::{BudgetLease, Intake, PoolQueue};
 use crate::work::Unit;
@@ -209,7 +210,10 @@ fn reclaim_skips_the_released_unit_and_drops_each_remaining_unit_once() {
     }
     worker.unsettled.set(MAX_CONCURRENT_UNITS - 1);
     // SAFETY: No plugin borrows these units.
-    assert_eq!(unsafe { worker.compact_live() }, MAX_CONCURRENT_UNITS - 2);
+    assert_eq!(unsafe { worker.active_count() }, MAX_CONCURRENT_UNITS - 2);
+    assert!(unsafe { worker.has_active() });
+    unsafe { worker.compact_live() };
+    assert_eq!(worker.live.borrow().len(), MAX_CONCURRENT_UNITS - 1);
     worker.forget_held(settled.cast());
     // SAFETY: `hold` used `Box::into_raw`. The worker no longer owns this unit.
     drop(unsafe { Box::from_raw(settled) });
@@ -289,4 +293,177 @@ async fn an_expired_pull_stops_after_one_cancelled_unit() {
     let got = worker.next_pull(Wait::Never);
     assert!(matches!(got, Pull::Unit(ref unit) if !unit.cancelled()));
     assert_eq!(events.try_recv().unwrap(), "second");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pull_with_transitions_only_when_state_changes() {
+    use crate::pool::State;
+
+    // 1. Active worker with a queued unit stays Active without calling before_wait or dipping to Idle.
+    let (dropped, _events) = mpsc::channel();
+    let TestWorker { worker, intake } = test_worker(0);
+    worker.pool.record_worker(worker.index, Event::Active);
+    worker.pool.begin_drain();
+    intake
+        .submit(
+            Unit::Dispatcher(Box::new(HeldUnit {
+                name: "queued",
+                settled: false,
+                cancelled: false,
+                dropped,
+            })),
+            0,
+        )
+        .await
+        .unwrap();
+    let mut waited = false;
+    let got = worker.pull_with(|| waited = true);
+    assert!(matches!(got, Pull::Unit(_)));
+    assert!(
+        !waited,
+        "fast-path pull must not run before_wait when a unit is queued"
+    );
+    assert_eq!(worker.pool.state(worker.index), State::Active);
+
+    // 2. Idle worker receiving Pull::Closed during drain stays Draining.
+    let TestWorker { worker, intake } = test_worker(0);
+    worker.pool.record_worker(worker.index, Event::Idle);
+    worker.pool.begin_drain();
+    assert_eq!(worker.pool.state(worker.index), State::Draining);
+    drop(intake);
+    let got = worker.pull_with(|| {});
+    assert!(matches!(got, Pull::Closed));
+    assert_eq!(
+        worker.pool.state(worker.index),
+        State::Draining,
+        "Pull::Closed during drain must leave the worker in Draining state"
+    );
+
+    // 3. Active worker receiving Pull::Closed on fast probe transitions to Draining.
+    let TestWorker { worker, intake } = test_worker(0);
+    worker.pool.record_worker(worker.index, Event::Active);
+    worker.pool.begin_drain();
+    drop(intake);
+    let got = worker.pull_with(|| {});
+    assert!(matches!(got, Pull::Closed));
+    assert_eq!(
+        worker.pool.state(worker.index),
+        State::Draining,
+        "Pull::Closed after an active unit must transition to Draining"
+    );
+
+    // 4. Starting worker receiving Pull::Closed never marks the pool served.
+    let TestWorker { worker, intake } = test_worker(0);
+    drop(intake);
+    let got = worker.pull_with(|| {});
+    assert!(matches!(got, Pull::Closed));
+    assert!(!worker.pool.served());
+    assert_eq!(worker.pool.state(worker.index), State::Starting);
+}
+
+#[test]
+fn active_count_and_has_active_exclude_settled_and_cancelled_units() {
+    struct UnitState {
+        settled: bool,
+        cancelled: bool,
+    }
+    struct Case {
+        name: &'static str,
+        units: &'static [UnitState],
+        want_active: usize,
+        want_has_active: bool,
+    }
+    let cases = [
+        Case {
+            name: "empty worker has no active units",
+            units: &[],
+            want_active: 0,
+            want_has_active: false,
+        },
+        Case {
+            name: "settled unit is not active",
+            units: &[UnitState {
+                settled: true,
+                cancelled: false,
+            }],
+            want_active: 0,
+            want_has_active: false,
+        },
+        Case {
+            name: "cancelled unsettled unit is not active",
+            units: &[UnitState {
+                settled: false,
+                cancelled: true,
+            }],
+            want_active: 0,
+            want_has_active: false,
+        },
+        Case {
+            name: "settled and cancelled units together are not active",
+            units: &[
+                UnitState {
+                    settled: true,
+                    cancelled: false,
+                },
+                UnitState {
+                    settled: false,
+                    cancelled: true,
+                },
+            ],
+            want_active: 0,
+            want_has_active: false,
+        },
+        Case {
+            name: "open unit counts as active alongside settled and cancelled units",
+            units: &[
+                UnitState {
+                    settled: true,
+                    cancelled: false,
+                },
+                UnitState {
+                    settled: false,
+                    cancelled: true,
+                },
+                UnitState {
+                    settled: false,
+                    cancelled: false,
+                },
+            ],
+            want_active: 1,
+            want_has_active: true,
+        },
+    ];
+    for case in cases {
+        let fixture = test_worker(0);
+        let worker = &fixture.worker;
+        let (dropped, _events) = mpsc::channel();
+        let mut unsettled = 0usize;
+        for u in case.units {
+            if !u.settled {
+                unsettled += 1;
+            }
+            let ptr = Box::into_raw(Box::new(HeldUnit {
+                name: "unit",
+                settled: u.settled,
+                cancelled: u.cancelled,
+                dropped: dropped.clone(),
+            }));
+            worker.live.borrow_mut().push(ptr);
+        }
+        worker.unsettled.set(unsettled);
+        // SAFETY: No plugin borrows these units.
+        assert_eq!(
+            unsafe { worker.active_count() },
+            case.want_active,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            unsafe { worker.has_active() },
+            case.want_has_active,
+            "{}",
+            case.name
+        );
+        worker.reclaim_all();
+    }
 }

@@ -71,10 +71,9 @@ impl Server {
             };
             tracing::info!(target: "observability", "listening on {}", self.prepared.addr());
             let result = self.prepared.run(stop, &serving).await;
-            if result.is_ok()
-                && tokio::time::timeout(drain_grace, serving.graceful.shutdown())
-                    .await
-                    .is_err()
+            if tokio::time::timeout(drain_grace, serving.graceful.shutdown())
+                .await
+                .is_err()
             {
                 tracing::warn!(target: "observability", "requests still in flight after {drain_grace:?}");
             }

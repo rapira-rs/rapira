@@ -1,4 +1,21 @@
-use rapira_sapi::pool::PoolSnapshot;
+use rapira_sapi::pool::{PoolSnapshot, State};
+
+const fn state_index(state: State) -> usize {
+    match state {
+        State::Starting => 0,
+        State::Idle => 1,
+        State::Active => 2,
+        State::Draining => 3,
+    }
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < State::ALL.len() {
+        assert!(state_index(State::ALL[i]) == i);
+        i += 1;
+    }
+};
 
 /// The values of one pool at one scrape.
 #[derive(Debug, Default, PartialEq)]
@@ -6,7 +23,7 @@ pub(crate) struct PoolStats {
     pub name: &'static str,
     pub configured: usize,
     /// Worker counts in `State::ALL` order.
-    pub states: [u64; 4],
+    pub states: [u64; State::ALL.len()],
     pub requests: u64,
     pub failed: u64,
     pub failed_on_full_queue: u64,
@@ -25,7 +42,7 @@ pub(crate) fn pool_stats(pool: &PoolSnapshot) -> PoolStats {
         ..Default::default()
     };
     for worker in &pool.workers {
-        stats.states[worker.state as usize] += 1;
+        stats.states[state_index(worker.state)] += 1;
         stats.requests += worker.handled;
         stats.failed += worker.errors;
         stats.script_restarts += worker.recycles;

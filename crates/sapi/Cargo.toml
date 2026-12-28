@@ -26,4 +26,4 @@ bindgen = { version = "0.73", default-features = false, features = ["runtime"] }
 rapira_php_build = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

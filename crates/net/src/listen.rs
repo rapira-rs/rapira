@@ -40,6 +40,8 @@ fn bind_tcp(addr: SocketAddr) -> anyhow::Result<PreparedListener> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
         .with_context(|| format!("socket for {addr}"))?;
     socket.set_reuse_address(true)?;
+    // Linux (sk_clone_lock) and macOS inherit TCP_NODELAY from the listening socket.
+    socket.set_tcp_nodelay(true)?;
     socket
         .bind(&addr.into())
         .with_context(|| format!("bind {addr}"))?;

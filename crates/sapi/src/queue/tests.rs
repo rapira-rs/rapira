@@ -466,3 +466,98 @@ async fn a_busy_worker_wakes_after_its_peer_times_out() {
     intake.submit(probe(), 0).await.unwrap();
     assert!(matches!(woken(worker).await, Pull::Unit(_)));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn dekker_wakeup_wakes_slow_submitters_when_full_queue_drains() {
+    const EXTRA: usize = 4;
+    let (queue, intake) = PoolQueue::new();
+    let intake = Arc::new(intake);
+    let slot = queue.worker_slot();
+    for _ in 0..INTAKE_SLOTS {
+        intake.submit(probe(), 0).await.unwrap();
+    }
+
+    let mut waiters = Vec::with_capacity(EXTRA);
+    for _ in 0..EXTRA {
+        let intake = Arc::clone(&intake);
+        waiters.push(tokio::spawn(async move { intake.submit(probe(), 0).await }));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while queue.pending() < (INTAKE_SLOTS + EXTRA) as u64 {
+        assert!(Instant::now() < deadline, "slow submitters did not park");
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(queue.pending(), (INTAKE_SLOTS + EXTRA) as u64);
+
+    // Pop exactly EXTRA entries so every notification is required to wake all parked submitters.
+    for _ in 0..EXTRA {
+        assert!(matches!(slot.recv(Duration::ZERO), Pull::Unit(_)));
+    }
+
+    for waiter in waiters {
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("slow submitter did not wake")
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(queue.pending(), INTAKE_SLOTS as u64);
+
+    for _ in 0..INTAKE_SLOTS {
+        assert!(matches!(slot.recv(Duration::ZERO), Pull::Unit(_)));
+    }
+    assert_eq!(queue.pending(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_full_queue_submitters_and_drainer_never_miss_a_wakeup() {
+    const PRODUCERS: usize = 4;
+    const ROUNDS: usize = 32;
+
+    let (queue, intake) = PoolQueue::new();
+    let intake = Arc::new(intake);
+    let slot = queue.worker_slot();
+    for _ in 0..INTAKE_SLOTS {
+        intake.submit(probe(), 0).await.unwrap();
+    }
+
+    let (pop_tx, pop_rx) = bounded::<usize>(1);
+    let (done_tx, done_rx) = bounded::<()>(1);
+    let drainer = thread::spawn(move || {
+        while let Ok(count) = pop_rx.recv() {
+            for _ in 0..count {
+                assert!(matches!(slot.recv(Duration::ZERO), Pull::Unit(_)));
+            }
+            done_tx.send(()).unwrap();
+        }
+        slot
+    });
+
+    for _ in 0..ROUNDS {
+        // Spawn producers and trigger exact-count pops concurrently around the full threshold.
+        let mut producers = Vec::with_capacity(PRODUCERS);
+        for _ in 0..PRODUCERS {
+            let intake = Arc::clone(&intake);
+            producers.push(tokio::spawn(async move {
+                intake.submit(probe(), 0).await.unwrap();
+            }));
+        }
+        pop_tx.send(PRODUCERS).unwrap();
+        for producer in producers {
+            tokio::time::timeout(Duration::from_secs(5), producer)
+                .await
+                .expect("concurrent submitter missed a wakeup")
+                .unwrap();
+        }
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(queue.pending(), INTAKE_SLOTS as u64);
+    }
+
+    drop(pop_tx);
+    let slot = drainer.join().unwrap();
+    for _ in 0..INTAKE_SLOTS {
+        assert!(matches!(slot.recv(Duration::ZERO), Pull::Unit(_)));
+    }
+    assert_eq!(queue.pending(), 0);
+}

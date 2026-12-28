@@ -2,7 +2,7 @@ use crate::context::{Permanent, ctx, with_ctx};
 use crate::diagnostics::syslog_to_level;
 use crate::types::{BodyCursor, BodyView, CgiBody, Chunks, RequestHeaders, ResponseHeaders};
 use crate::*;
-use ::http::header::{AUTHORIZATION, COOKIE, HeaderName, HeaderValue};
+use ::http::header::{COOKIE, HeaderName, HeaderValue};
 use core::slice;
 use std::ffi::{CStr, CString, c_void};
 use std::fmt::NumBuffer;
@@ -180,14 +180,12 @@ impl CgiHeaders {
         let joined = &mut self.joined;
         let long_name = &mut self.long_name;
         let cookie = self.cookie.as_deref().map(CStr::to_bytes);
-        // http 1.6.0 groups values by identical HeaderName reference in entry order.
-        // https://docs.rs/http/1.6.0/src/http/header/map.rs.html#2471-2503
         let mut fields = self.raw.iter().peekable();
         while let Some((name, first)) = fields.next() {
             let name_bytes = name.as_str().as_bytes();
             let mut rest = std::iter::from_fn(|| {
                 fields
-                    .next_if(|&(key, _)| std::ptr::eq(key, name))
+                    .next_if(|&(key, _)| key == name)
                     .map(|(_, v)| v.as_bytes())
             });
             if name == COOKIE
@@ -321,7 +319,7 @@ pub unsafe extern "C" fn rapira_rs_flush() -> bool {
 
 /// # Safety
 /// A SAPI callback that PHP calls. `h` must be a valid `*mut sapi_headers_struct`
-pub unsafe extern "C" fn send_headers(h: *mut sapi_headers_struct) -> c_int {
+pub(crate) unsafe extern "C" fn send_headers(h: *mut sapi_headers_struct) -> c_int {
     guard(SAPI_HEADER_SEND_FAILED as c_int, || {
         let Some(ex) = (unsafe { ctx() }) else {
             return SAPI_HEADER_SENT_SUCCESSFULLY as c_int;
@@ -443,7 +441,7 @@ pub unsafe extern "C" fn rapira_rs_body_drop(cursor: *mut c_void) {
     });
 }
 
-/// Returns the Authorization field of the bound request for php_handle_auth_data in rapira_activate (module.c). Returns NULL when no request is bound or the field is absent.
+/// Returns the Authorization field of the bound request for php_handle_auth_data in rapira_activate (rapira_body.c). Returns NULL when no request is bound or the field is absent.
 #[unsafe(no_mangle)]
 pub extern "C" fn rapira_rs_authorization() -> *const c_char {
     with_ctx(null(), |ctx| {
@@ -576,11 +574,10 @@ pub(crate) unsafe extern "C" fn register_server_variables(track_vars_array: *mut
         }
 
         let auth_type: &[u8] = reqc
-            .headers
-            .raw
-            .get(AUTHORIZATION)
+            .authorization
+            .as_deref()
             .and_then(|v| {
-                v.as_bytes()
+                v.to_bytes()
                     .split(|b| b.is_ascii_whitespace())
                     .find(|s| !s.is_empty())
             })

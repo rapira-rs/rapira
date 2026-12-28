@@ -68,4 +68,30 @@ try {
     echo 'union: ', $e->getMessage(), "\n";
 }
 
+$doubleOk = true;
+foreach ([
+    ['InetAddress', '$ip', static fn () => $remote->__construct('1.1.1.1', 80)],
+    ['UnixAddress', '$path', static fn () => $unix->__construct('/run/other.sock')],
+    ['UnixAddress(null)', '$path', static fn () => $server->__construct('/run/other.sock')],
+    ['Tls', '$version', static fn () => $tls->__construct('TLSv1.2', 'X', null, null, null, null, null)],
+] as [$label, $prop, $call]) {
+    try {
+        $call();
+        echo "double-construct $label: allowed\n";
+        $doubleOk = false;
+    } catch (\Error $e) {
+        if ($e->getPrevious() !== null) {
+            echo "double-construct $label: chained\n";
+            $doubleOk = false;
+        }
+        if (!str_contains($e->getMessage(), $prop)) {
+            echo "double-construct $label: wrong prop: ", $e->getMessage(), "\n";
+            $doubleOk = false;
+        }
+    }
+}
+if ($doubleOk) {
+    echo "double-construct: enforced\n";
+}
+
 echo 'done';

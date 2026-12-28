@@ -531,7 +531,7 @@ fn worker_bootstrap_that_never_serves_failboots() {
     assert_eq!(status.code(), Some(EXIT_FAILBOOT), "{log}");
 }
 
-/// An unfinalized exchange whose client left is finalized, so `activeCount()` does not count it. The next `receive()` discards it, and the discard is logged.
+/// An unfinalized exchange whose client left is finalized, so `activeCount()` does not count it. The next `receive()` overwrites the variable, discarding the old unit and logging the discard.
 #[test]
 fn cancelled_exchange_is_discarded_by_next_receive() {
     let srv = Spawn::http(
@@ -583,6 +583,65 @@ fn cancelled_exchange_is_discarded_by_next_receive() {
         "the discard must be logged\n{}",
         diagnostics(&srv)
     );
+}
+
+/// A cancelled unit held across `receive()` transitions the worker to idle and disarms both `max_execution_time` and `request_terminate_timeout_secs`.
+#[test]
+fn cancelled_exchange_held_across_receive_goes_idle_and_disarms_timers() {
+    let srv = Spawn::http(
+        Mode::Dispatcher,
+        fixture_path("lifecycle/cancelled-receive-worker.php"),
+    )
+    .http_pool("request_terminate_timeout_secs = 1")
+    .php_ini("max_execution_time = 2\nmax_input_time = -1")
+    .toml("[log]\nlevel = \"debug\"")
+    .no_rust_log()
+    .spawn();
+    wait_serving(&srv, "http", 1);
+    let mut client = Conn::open(srv.addr, BOOT).expect("connect");
+    client
+        .send(b"GET /events HTTP/1.1\r\nHost: e2e\r\n\r\n")
+        .expect("send /events");
+    let Head { status, .. } = client
+        .read_head(BOOT)
+        .unwrap_or_else(|e| panic!("/events head: {e}\n{}", diagnostics(&srv)));
+    assert_eq!(status, 200, "\n{}", diagnostics(&srv));
+    client
+        .read_body_until(b"data: connected\n\n", BOOT)
+        .unwrap_or_else(|e| panic!("/events body: {e}\n{}", diagnostics(&srv)));
+    assert!(
+        wait_log_contains(&srv, "waiting for exchange cancellation", BOOT),
+        "{}",
+        diagnostics(&srv)
+    );
+    client.leave();
+
+    // Sleep past both request_terminate_timeout_secs (1 s) and max_execution_time (2 s).
+    std::thread::sleep(Duration::from_millis(2500));
+    let status_line = slot_line(&srv, " state=");
+    assert!(
+        status_line.contains(" state=idle ")
+            && status_line.contains(" handled=0 ")
+            && status_line.contains(" recycles=0 "),
+        "worker must park idle with timers disarmed: {status_line}\n{}",
+        diagnostics(&srv)
+    );
+
+    let StatusBody { status, body } = http_get(srv.addr, "/next", BOOT)
+        .unwrap_or_else(|e| panic!("GET /next: {e}\n{}", diagnostics(&srv)));
+    assert_eq!(status, 200, "\n{}", diagnostics(&srv));
+    assert_eq!(
+        body,
+        b"2:cancelled active=0",
+        "the worker must keep the same cycle after waiting idle\n{}",
+        diagnostics(&srv)
+    );
+    assert!(
+        wait_log_contains(&srv, "discarded an unfinalized unit", BOOT),
+        "the discard must be logged\n{}",
+        diagnostics(&srv)
+    );
+    slot_line(&srv, " state=idle handled=2 errors=1 recycles=0 ");
 }
 
 /// A field sent more than once reaches PHP as one value: a comma list, and `"; "` for Cookie.

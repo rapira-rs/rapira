@@ -44,6 +44,7 @@ members = [
 
 [workspace.dependencies]
 anyhow = "1"
+cc = "1.2"
 crossbeam-channel = "0.5"
 base64 = "0.23"
 tracing = { version = "0.1", default-features = false, features = ["std"] }

@@ -154,10 +154,6 @@ impl Workers {
         self.spawn_locked(&mut inner, builder, run)
     }
 
-    pub(crate) fn has_queues(&self) -> bool {
-        !self.inner.lock().unwrap().queues.is_empty()
-    }
-
     pub(crate) fn begin_drain(&self) {
         self.inner.lock().unwrap().closing = true;
     }
@@ -216,6 +212,7 @@ pub(crate) struct EngineStartConfig {
 /// The main thread owns PHP startup, the list of worker threads and PHP shutdown.
 pub struct Engine {
     pub(crate) workers: Arc<Workers>,
+    pub(crate) has_pools: bool,
     pub(crate) pools: Vec<Arc<pool::Pool>>,
     pub(crate) opcache: Arc<crate::reload::OpcacheCoordinator>,
     /// Runs from the start of the first pool with a request time limit until the drain starts.
@@ -347,6 +344,7 @@ impl Engine {
         };
         let engine = Self {
             workers: Arc::default(),
+            has_pools: cfg.opcache_workers > 0,
             pools: Vec::new(),
             opcache: Arc::default(),
             watchdog: None,
@@ -520,13 +518,10 @@ mod tests {
     }
 
     #[test]
-    fn workers_begin_drain_rejects_new_spawns_and_tracks_queues() {
+    fn workers_begin_drain_rejects_new_spawns_and_closes_queues() {
         let workers = Arc::new(Workers::default());
-        assert!(!workers.has_queues());
-
         let (queue, _intake) = PoolQueue::new();
         workers.register_queue(queue);
-        assert!(workers.has_queues());
 
         workers.begin_drain();
         let err = workers
@@ -536,6 +531,5 @@ mod tests {
 
         let closed = workers.begin_close();
         assert_eq!(closed.queues.len(), 1);
-        assert!(!workers.has_queues());
     }
 }

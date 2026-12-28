@@ -32,7 +32,7 @@ pub struct ResponseHead {
 }
 
 /// The connections run here, so the frames arrive while a sync caller blocks on the receiver.
-fn runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -59,9 +59,9 @@ pub async fn submit_async(
     req: http::Request<Vec<u8>>,
 ) -> anyhow::Result<mpsc::Receiver<Frame>> {
     let request = req.map(|body| Full::new(Bytes::from(body)));
-    let stream = runtime().spawn(TcpStream::connect(addr)).await??;
+    let stream = TcpStream::connect(addr).await?;
     let (tx, rx) = mpsc::channel(16);
-    runtime().spawn(async move {
+    tokio::spawn(async move {
         tokio::select! {
             () = tx.closed() => {}
             () = exchange(stream, request, &tx) => {}

@@ -8,13 +8,14 @@ const ALLOWED_BINDINGS: &[&str] = include!("allowed_bindings.rs");
 const C_FILES: &[&str] = &[
     "wrapper.c",
     "module.c",
+    "rapira_timer.c",
+    "rapira_body.c",
     "rapira_classes.c",
     "rapira_future.c",
     "rapira_otel.c",
     "rapira_dispatcher.c",
     "rapira_log.c",
     "rapira_env.c",
-    "rapira_watchdog.c",
     "rapira_opcache.c",
 ];
 
@@ -66,6 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let inputs: &[&str] = &[
         "rapira_sapi.h",
+        "rapira_sapi_internal.h",
         "rapira_vfs_internal.h",
         "allowed_bindings.rs",
         "rapira_arginfo.h",

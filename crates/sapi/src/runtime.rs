@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -21,10 +22,11 @@ pub(crate) fn is_cli_mode() -> bool {
 /// Process-wide Tokio, worker, env, and shutdown state shared across `rapira serve` plugins.
 pub struct RuntimeContext {
     workers: Arc<Workers>,
+    has_pools: bool,
     io: tokio::runtime::Handle,
-    default_env: Arc<PoolEnv>,
+    default_env: OnceLock<Arc<PoolEnv>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
-    in_flight: Arc<InFlight>,
+    in_flight: InFlight,
 }
 
 impl RuntimeContext {
@@ -42,16 +44,22 @@ impl RuntimeContext {
         self.in_flight.wait_idle(timeout).await
     }
 
-    pub(crate) fn in_flight(&self) -> &Arc<InFlight> {
+    pub(crate) fn in_flight(&self) -> &InFlight {
         &self.in_flight
     }
 
     pub(crate) fn default_env(&self) -> &Arc<PoolEnv> {
-        &self.default_env
+        self.default_env
+            .get_or_init(|| Arc::new(PoolEnv::new(&BTreeMap::new())))
     }
 
     pub(crate) fn workers(&self) -> &Arc<Workers> {
         &self.workers
+    }
+
+    /// True when `Engine::start` configured at least one PHP worker pool.
+    pub(crate) fn has_pools(&self) -> bool {
+        self.has_pools
     }
 }
 
@@ -64,10 +72,11 @@ impl Engine {
     ) {
         let _ = RUNTIME_CTX.set(RuntimeContext {
             workers: Arc::clone(&self.workers),
+            has_pools: self.has_pools,
             io,
-            default_env: Arc::new(PoolEnv::new(&std::collections::BTreeMap::new())),
+            default_env: OnceLock::new(),
             shutdown,
-            in_flight: Arc::new(InFlight::default()),
+            in_flight: InFlight::default(),
         });
     }
 }

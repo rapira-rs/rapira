@@ -14,6 +14,11 @@ pub trait Held: Send + 'static {
     fn settled(&self) -> bool;
     /// The unit takes no outcome, because the client left or the plugin closed the unit. Work::isCancelled() returns this value. The pull skips a queued unit that is cancelled.
     fn cancelled(&self) -> bool;
+    /// Discards an unsettled unit whose client left.
+    ///
+    /// Implementations must mark the unit settled and call `Outcome::Failure.record()`
+    /// before returning. `rapira_rs_held_drop` returns early after calling `discard()`
+    /// and does not record `Outcome::Failure` itself.
     fn discard(&mut self);
     /// Sends what the client gets in place of the outcome when the object of an unsettled unit is gone. The drop shell skips it when the cycle died.
     fn lost(&mut self);

@@ -1,8 +1,8 @@
-#include "rapira_sapi.h"
+#include "rapira_sapi_internal.h"
 
 // Rust functions. rapira_rs_receive and rapira_rs_try_receive return false with
 // a throw pending, except an empty tryReceive, which returns false with no
-// throw
+// throw.
 extern bool rapira_rs_receive(int64_t timeout_us, zval *rv, bool *timed_out);
 extern bool rapira_rs_try_receive(zval *rv);
 extern void rapira_rs_dispatcher_counts(zend_long *pending, zend_long *active);
@@ -10,6 +10,14 @@ extern bool rapira_rs_held_is_finalized(const rapira_held *held);
 extern bool rapira_rs_held_is_cancelled(const rapira_held *held);
 extern int rapira_rs_handle_request(zend_fcall_info *fci,
                                     zend_fcall_info_cache *fcc);
+
+// The engine does not export the WeakMap class entry; cache it once in MINIT.
+static zend_class_entry *rapira_ce_weakmap = NULL;
+
+void rapira_dispatcher_minit(void) {
+    rapira_ce_weakmap =
+        zend_hash_str_find_ptr(CG(class_table), ZEND_STRL("weakmap"));
+}
 
 ZEND_TLS int rapira_mode = RAPIRA_MODE_CLASSIC;
 ZEND_TLS const rapira_plugin *rapira_plugin_current;
@@ -26,8 +34,11 @@ void rapira_set_dispatcher(int mode, const rapira_plugin *plugin,
 
 int rapira_current_mode(void) { return rapira_mode; }
 
-// the memoized plugin Dispatcher of this cycle; RSHUTDOWN releases it
+// The memoized plugin Dispatcher of this cycle; RSHUTDOWN releases it.
 ZEND_TLS zval rapira_dispatcher_memo;
+
+// A nested handle_request() would rebind SG(server_context) over the live unit.
+ZEND_TLS bool rapira_in_handle_request = false;
 
 ZEND_FUNCTION(Rapira_get_version) {
     ZEND_PARSE_PARAMETERS_NONE();
@@ -43,8 +54,8 @@ ZEND_FUNCTION(Rapira_get_mode) {
         [RAPIRA_MODE_DISPATCHER] = "Dispatcher",
     };
 
-    // the case object belongs to the per-request class constant; the copy takes
-    // a reference
+    // The case object belongs to the per-request class constant; the copy takes
+    // a reference.
     RETURN_OBJ_COPY(
         zend_enum_get_case_cstr(rapira_ce_mode, names[rapira_mode]));
 }
@@ -64,18 +75,19 @@ ZEND_FUNCTION(Rapira_get_dispatcher) {
     RETURN_COPY(&rapira_dispatcher_memo);
 }
 
-// RSHUTDOWN calls it after the shutdown functions
+// RSHUTDOWN calls it after the shutdown functions.
 void rapira_dispatcher_release(void) {
     zval_ptr_dtor(&rapira_dispatcher_memo);
     ZVAL_UNDEF(&rapira_dispatcher_memo);
 }
 
 // A bailout in RSHUTDOWN skips the release. The object store teardown frees
-// the object, so this function clears the zval and calls no dtor.
-void rapira_dispatcher_forget(void) { ZVAL_UNDEF(&rapira_dispatcher_memo); }
-
-// a nested handle_request() would rebind SG(server_context) over the live unit
-ZEND_TLS bool rapira_in_handle_request = false;
+// the object, so this function clears the zval and calls no dtor. Also clears
+// rapira_in_handle_request in case a bailout unwound out of handle_request().
+void rapira_dispatcher_forget(void) {
+    ZVAL_UNDEF(&rapira_dispatcher_memo);
+    rapira_in_handle_request = false;
+}
 
 ZEND_FUNCTION(Rapira_handle_request) {
     zend_fcall_info fci;
@@ -99,7 +111,7 @@ ZEND_FUNCTION(Rapira_handle_request) {
     rapira_in_handle_request = false;
     if (action == RAPIRA_HANDLE_RECYCLE) {
         // Rust sealed the response. Unwind, so that no PHP code runs after the
-        // longjmp
+        // longjmp.
         zend_bailout();
     }
     RETURN_BOOL(action == RAPIRA_HANDLE_CONTINUE);
@@ -139,11 +151,12 @@ ZEND_FUNCTION(Rapira_get_objects) {
     Z_PARAM_ARRAY_HT(classes)
     ZEND_PARSE_PARAMETERS_END();
 
-    // a name that is not loaded has no instance, so it gets no entry
-    HashTable wanted;
-    zend_hash_init(&wanted, 0, NULL, NULL, false);
     uint32_t names = classes ? zend_hash_num_elements(classes) : 0;
-    if (names != 0) {
+    bool has_filter = names != 0;
+    HashTable wanted;
+    if (has_filter) {
+        // A name that is not loaded has no instance, so it gets no entry.
+        zend_hash_init(&wanted, names, NULL, NULL, false);
         zval *name;
         ZEND_HASH_FOREACH_VAL(classes, name) {
             ZVAL_DEREF(name);
@@ -163,10 +176,8 @@ ZEND_FUNCTION(Rapira_get_objects) {
         ZEND_HASH_FOREACH_END();
     }
 
-    // the engine does not export the WeakMap class entry
-    object_init_ex(return_value, zend_hash_str_find_ptr(EG(class_table),
-                                                        ZEND_STRL("weakmap")));
-    if (names != 0 && zend_hash_num_elements(&wanted) == 0) {
+    object_init_ex(return_value, rapira_ce_weakmap);
+    if (has_filter && zend_hash_num_elements(&wanted) == 0) {
         zend_hash_destroy(&wanted);
         return;
     }
@@ -179,31 +190,35 @@ ZEND_FUNCTION(Rapira_get_objects) {
         if (!rapira_object_is_visible(obj) || obj == map) {
             continue;
         }
-        bool match = names == 0;
-        zend_class_entry *ce;
-        ZEND_HASH_FOREACH_PTR(&wanted, ce) {
-            if (instanceof_function(obj->ce, ce)) {
-                match = true;
-                break;
+        bool match = !has_filter;
+        if (has_filter) {
+            zend_class_entry *ce;
+            ZEND_HASH_FOREACH_PTR(&wanted, ce) {
+                if (instanceof_function(obj->ce, ce)) {
+                    match = true;
+                    break;
+                }
             }
+            ZEND_HASH_FOREACH_END();
         }
-        ZEND_HASH_FOREACH_END();
         if (match) {
             zval key;
             ZVAL_OBJ(&key, obj);
             map->handlers->write_dimension(map, &key, &null);
         }
     }
-    zend_hash_destroy(&wanted);
+    if (has_filter) {
+        zend_hash_destroy(&wanted);
+    }
 }
 
-// the name of the root TOML section of the plugin
+// The name of the root TOML section of the plugin.
 ZEND_FUNCTION(rapira_sapi_dispatcher_name) {
     ZEND_PARSE_PARAMETERS_NONE();
     RETURN_STRINGL(rapira_plugin_name, rapira_plugin_name_len);
 }
 
-// Rust calls it for the unit that it pulled (exchange/receive.rs), so the
+// Rust calls it for the unit that it pulled (worker/dispatcher.rs), so the
 // object gets the class of its unit. Rust writes the held word at the address
 // that this returns.
 rapira_held *rapira_unit_object(zval *rv, zend_class_entry *ce) {

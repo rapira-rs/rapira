@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
 use tokio::sync::Notify;
 
 use crate::work::Unit;
@@ -96,11 +96,10 @@ struct Entry {
     budget_bytes: u32,
 }
 
-/// Lock-free body-byte budget and queue-slot accounting.
+/// Lock-free body-byte budget and slow-path slot waiter notification.
 #[repr(C)]
 struct Limits {
     budget_avail: CachePadded<AtomicIsize>,
-    slots_avail: CachePadded<AtomicIsize>,
     slot_waiters: CachePadded<AtomicUsize>,
     slot_notify: CachePadded<Notify>,
 }
@@ -109,16 +108,9 @@ impl Limits {
     fn new() -> Self {
         Self {
             budget_avail: CachePadded(AtomicIsize::new(BODY_BUDGET as isize)),
-            slots_avail: CachePadded(AtomicIsize::new(INTAKE_SLOTS as isize)),
             slot_waiters: CachePadded(AtomicUsize::new(0)),
             slot_notify: CachePadded(Notify::new()),
         }
-    }
-
-    fn pending(&self) -> u64 {
-        let used = (INTAKE_SLOTS as isize - self.slots_avail.0.load(Ordering::Relaxed))
-            .clamp(0, INTAKE_SLOTS as isize) as u64;
-        used + self.slot_waiters.0.load(Ordering::Relaxed) as u64
     }
 
     fn try_acquire_budget(&self, want: u32) -> bool {
@@ -141,49 +133,6 @@ impl Limits {
                 .fetch_add(bytes as isize, Ordering::Relaxed);
         }
     }
-
-    fn try_acquire_slot(&self) -> bool {
-        if self.slots_avail.0.fetch_sub(1, Ordering::SeqCst) > 0 {
-            return true;
-        }
-        // Restore speculative decrement; wake a waiter if a worker released concurrently.
-        if self.slots_avail.0.fetch_add(1, Ordering::SeqCst) >= 0
-            && self.slot_waiters.0.load(Ordering::SeqCst) > 0
-        {
-            self.slot_notify.0.notify_one();
-        }
-        false
-    }
-
-    #[cold]
-    async fn acquire_slot_slow(&self) {
-        struct WaiterGuard<'a>(&'a Limits);
-        impl Drop for WaiterGuard<'_> {
-            fn drop(&mut self) {
-                self.0.slot_waiters.0.fetch_sub(1, Ordering::Relaxed);
-            }
-        }
-        self.slot_waiters.0.fetch_add(1, Ordering::SeqCst);
-        let _waiter = WaiterGuard(self);
-        loop {
-            let notified = self.slot_notify.0.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.try_acquire_slot() {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    /// Releases one queue slot after a worker removes an entry from the channel.
-    #[inline]
-    fn release_slot(&self) {
-        self.slots_avail.0.fetch_add(1, Ordering::SeqCst);
-        if self.slot_waiters.0.load(Ordering::SeqCst) > 0 {
-            self.slot_notify.0.notify_one();
-        }
-    }
 }
 
 /// Restores reserved body bytes if `submit` times out or is cancelled while waiting for a slot.
@@ -197,10 +146,8 @@ impl<'a> BudgetGuard<'a> {
         Self { limits, bytes }
     }
 
-    fn disarm(mut self) -> u32 {
-        let bytes = self.bytes;
+    fn disarm(mut self) {
         self.bytes = 0;
-        bytes
     }
 }
 
@@ -252,20 +199,43 @@ struct Waiters {
     shedders: Vec<Thread>,
 }
 
-/// Shared queue core for one worker pool.
-/// Keep the receiver and control flags together before the aligned admission counters.
-#[repr(C)]
-pub struct PoolQueue {
-    rx: Receiver<Entry>,
-    reload_gen: AtomicU64,
+/// Hot producer overload counters placed on their own cache line.
+#[repr(align(64))]
+#[derive(Default)]
+struct OverloadCounters {
     failed_on_full_queue: AtomicU64,
     refused: AtomicU64,
+}
+
+/// Read-mostly worker control flags isolated from producer overload counters.
+#[repr(align(64))]
+struct WorkerControl {
+    reload_gen: AtomicU64,
     /// Set after the plugin drops its sender.
     intake_closed: AtomicBool,
     /// Set by `close()` when `Engine` drops to stop workers immediately.
     force_closed: AtomicBool,
     /// True while at least one worker in the pool can serve. Written only under `waiters`.
     pool_ready: AtomicBool,
+}
+
+impl Default for WorkerControl {
+    fn default() -> Self {
+        Self {
+            reload_gen: AtomicU64::new(0),
+            intake_closed: AtomicBool::new(false),
+            force_closed: AtomicBool::new(false),
+            pool_ready: AtomicBool::new(false),
+        }
+    }
+}
+
+/// Shared queue core for one worker pool.
+#[repr(C)]
+pub struct PoolQueue {
+    rx: Receiver<Entry>,
+    control: WorkerControl,
+    overload: OverloadCounters,
     limits: Limits,
     /// Check for idle, busy and shedding workers without locking `waiters` on each submit.
     waiter_count: CachePadded<AtomicUsize>,
@@ -279,12 +249,8 @@ impl PoolQueue {
         let (tx, rx) = bounded(INTAKE_SLOTS);
         let queue = Arc::new(Self {
             rx,
-            reload_gen: AtomicU64::new(0),
-            failed_on_full_queue: AtomicU64::new(0),
-            refused: AtomicU64::new(0),
-            intake_closed: AtomicBool::new(false),
-            force_closed: AtomicBool::new(false),
-            pool_ready: AtomicBool::new(false),
+            control: WorkerControl::default(),
+            overload: OverloadCounters::default(),
             limits: Limits::new(),
             waiter_count: CachePadded(AtomicUsize::new(0)),
             idle_or_waking: CachePadded(AtomicUsize::new(0)),
@@ -303,7 +269,7 @@ impl PoolQueue {
     pub(crate) fn worker_slot(self: &Arc<Self>) -> WorkerSlot {
         WorkerSlot {
             queue: Arc::clone(self),
-            seen_reload: Cell::new(self.reload_gen.load(Ordering::Acquire)),
+            seen_reload: Cell::new(self.control.reload_gen.load(Ordering::Acquire)),
         }
     }
 
@@ -313,7 +279,11 @@ impl PoolQueue {
             Err(TryRecvError::Disconnected) => return Some(Pull::Closed),
             Err(TryRecvError::Empty) => return None,
         };
-        self.limits.release_slot();
+        // Pairs with slot_waiters.fetch_add(1, SeqCst) + fence(SeqCst) before try_send in Intake::send_slow.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.limits.slot_waiters.0.load(Ordering::Relaxed) > 0 {
+            self.limits.slot_notify.0.notify_one();
+        }
         if entry.budget_bytes > 0 {
             match &mut entry.unit {
                 Unit::Cgi(_) => self.limits.release_budget(entry.budget_bytes),
@@ -327,28 +297,28 @@ impl PoolQueue {
     }
 
     pub(crate) fn pending(&self) -> u64 {
-        self.limits.pending()
+        self.rx.len() as u64 + self.limits.slot_waiters.0.load(Ordering::Relaxed) as u64
     }
 
     pub(crate) fn stats(&self) -> QueueStats {
         QueueStats {
-            pending: self.limits.pending(),
-            failed_on_full_queue: self.failed_on_full_queue.load(Ordering::Relaxed),
-            refused: self.refused.load(Ordering::Relaxed),
+            pending: self.pending(),
+            failed_on_full_queue: self.overload.failed_on_full_queue.load(Ordering::Relaxed),
+            refused: self.overload.refused.load(Ordering::Relaxed),
         }
     }
 
     /// Signals every worker on this queue to reload and wakes all parked threads.
     #[cold]
     pub(crate) fn reload(&self) {
-        self.reload_gen.fetch_add(1, Ordering::SeqCst);
+        self.control.reload_gen.fetch_add(1, Ordering::SeqCst);
         self.wake_all();
     }
 
     /// Forces every worker on this queue to stop immediately and wakes all parked threads.
     #[cold]
     pub(crate) fn close(&self) {
-        self.force_closed.store(true, Ordering::SeqCst);
+        self.control.force_closed.store(true, Ordering::SeqCst);
         self.wake_all();
     }
 
@@ -358,7 +328,7 @@ impl PoolQueue {
         let to_wake = {
             let waiters = self.waiters.0.lock().unwrap();
             let ready = is_ready();
-            self.pool_ready.store(ready, Ordering::Release);
+            self.control.pool_ready.store(ready, Ordering::Release);
             if !ready && !waiters.shedders.is_empty() {
                 waiters.shedders.clone()
             } else {
@@ -438,7 +408,7 @@ impl PoolQueue {
                 waiters.busy_waking += 1;
                 self.update_waiter_count(&waiters);
                 Some(worker)
-            } else if !self.pool_ready.load(Ordering::Acquire) {
+            } else if !self.control.pool_ready.load(Ordering::Acquire) {
                 waiters.shedders.last().cloned()
             } else {
                 None
@@ -473,7 +443,10 @@ struct CloseOnDrop {
 
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        self.queue.intake_closed.store(true, Ordering::SeqCst);
+        self.queue
+            .control
+            .intake_closed
+            .store(true, Ordering::SeqCst);
         self.queue.wake_all();
     }
 }
@@ -486,44 +459,72 @@ pub struct Intake {
 }
 
 impl Intake {
-    /// Reserves body bytes and a queue slot, then submits `unit`. A body larger than `BODY_BUDGET` reserves the full budget.
+    /// Reserves body bytes and submits `unit` into the bounded channel. A body larger than `BODY_BUDGET` reserves the full budget.
     pub async fn submit(&self, unit: Unit, bytes: usize) -> Result<(), Refused> {
         let queue = &self.close.queue;
         let budget_bytes = bytes.min(BODY_BUDGET) as u32;
         if !queue.limits.try_acquire_budget(budget_bytes) {
-            queue.refused.fetch_add(1, Ordering::Relaxed);
+            queue.overload.refused.fetch_add(1, Ordering::Relaxed);
             return Err(Refused::OverBudget);
         }
         let budget = BudgetGuard::arm(&queue.limits, budget_bytes);
-        if !queue.limits.try_acquire_slot() {
-            let full = FullQueueGuard::arm(&queue.failed_on_full_queue);
-            if tokio::time::timeout(INTAKE_WAIT, queue.limits.acquire_slot_slow())
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    target: "rapira",
-                    "intake full for {INTAKE_WAIT:?} ({} pending); shedding the request",
-                    queue.pending()
-                );
-                queue.refused.fetch_add(1, Ordering::Relaxed);
-                return Err(Refused::Saturated);
+        let entry = Entry { unit, budget_bytes };
+        match self.tx.try_send(entry) {
+            Ok(()) => budget.disarm(),
+            Err(TrySendError::Full(entry)) => {
+                let full = FullQueueGuard::arm(&queue.overload.failed_on_full_queue);
+                if tokio::time::timeout(INTAKE_WAIT, self.send_slow(queue, entry))
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        target: "rapira",
+                        "intake full for {INTAKE_WAIT:?} ({} pending); shedding the request",
+                        queue.pending()
+                    );
+                    queue.overload.refused.fetch_add(1, Ordering::Relaxed);
+                    return Err(Refused::Saturated);
+                }
+                budget.disarm();
+                full.disarm();
             }
-            full.disarm();
+            Err(TrySendError::Disconnected(_)) => {
+                unreachable!("the intake keeps the receiver alive")
+            }
         }
-        let entry = Entry {
-            unit,
-            budget_bytes: budget.disarm(),
-        };
-        self.tx
-            .send(entry)
-            .expect("the intake keeps the receiver alive");
         // Pairs with the SeqCst fence in enter so saturated pools skip the mutex without risking a missed wake.
         std::sync::atomic::fence(Ordering::SeqCst);
         if queue.has_waiters() {
             queue.wake_for_unit(self.tx.len());
         }
         Ok(())
+    }
+
+    #[cold]
+    async fn send_slow(&self, queue: &PoolQueue, mut entry: Entry) {
+        struct WaiterGuard<'a>(&'a Limits);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.slot_waiters.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        queue.limits.slot_waiters.0.fetch_add(1, Ordering::SeqCst);
+        let _waiter = WaiterGuard(&queue.limits);
+        loop {
+            let notified = queue.limits.slot_notify.0.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            // Pairs with rx.try_recv() + fence(SeqCst) in PoolQueue::dequeue so a full try_send never sleeps past a concurrent dequeue.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            match self.tx.try_send(entry) {
+                Ok(()) => return,
+                Err(TrySendError::Full(returned)) => entry = returned,
+                Err(TrySendError::Disconnected(_)) => {
+                    unreachable!("the intake keeps the receiver alive")
+                }
+            }
+            notified.await;
+        }
     }
 }
 
@@ -546,11 +547,11 @@ impl WorkerSlot {
 
     #[inline]
     fn control(&self, shed: bool) -> Option<Pull> {
-        let closed = self.queue.intake_closed.load(Ordering::Acquire);
-        if self.queue.force_closed.load(Ordering::Acquire) || (shed && closed) {
+        let closed = self.queue.control.intake_closed.load(Ordering::Acquire);
+        if self.queue.control.force_closed.load(Ordering::Acquire) || (shed && closed) {
             return Some(Pull::Closed);
         }
-        let reload = self.queue.reload_gen.load(Ordering::Acquire);
+        let reload = self.queue.control.reload_gen.load(Ordering::Acquire);
         if reload > self.seen_reload.get() {
             self.seen_reload.set(reload);
             return Some(Pull::Reload);
@@ -564,8 +565,9 @@ impl WorkerSlot {
     /// True when no more units can ever arrive from this queue.
     #[inline]
     pub(crate) fn is_closed(&self) -> bool {
-        self.queue.force_closed.load(Ordering::Acquire)
-            || (self.queue.intake_closed.load(Ordering::Acquire) && self.queue.rx.is_empty())
+        self.queue.control.force_closed.load(Ordering::Acquire)
+            || (self.queue.control.intake_closed.load(Ordering::Acquire)
+                && self.queue.rx.is_empty())
     }
 
     /// During drain, another worker can take the last unit without a wake, so take directly.
@@ -574,8 +576,13 @@ impl WorkerSlot {
         let peers = self.queue.idle_or_waking.0.load(Ordering::Acquire);
         if peers > 0 {
             let queued = self.queue.rx.len();
-            if queued > 0 && queued <= peers && !self.queue.intake_closed.load(Ordering::Acquire) {
-                self.queue.wake_for_unit(queued);
+            if queued > 0
+                && queued <= peers
+                && !self.queue.control.intake_closed.load(Ordering::Acquire)
+            {
+                if self.queue.has_waiters() {
+                    self.queue.wake_for_unit(queued);
+                }
                 return true;
             }
         }
@@ -595,7 +602,7 @@ impl WorkerSlot {
         if let Some(control) = self.control(shed) {
             return Some(control);
         }
-        if shed && self.queue.pool_ready.load(Ordering::Acquire) {
+        if shed && self.queue.control.pool_ready.load(Ordering::Acquire) {
             return None;
         }
         if kind == WaitKind::Busy && self.yield_to_idle_peers() {

@@ -1,6 +1,31 @@
-#include "rapira_sapi.h"
+#include "rapira_sapi_internal.h"
 
-zend_class_entry *rapira_ce_future;
+// Outcome state of a host-created Rapira\Internal\Future object.
+enum {
+    RAPIRA_FUTURE_PENDING = 0,
+    RAPIRA_FUTURE_RESOLVED = 1,
+    RAPIRA_FUTURE_REJECTED = 2,
+};
+
+typedef struct {
+    rapira_future_handle handle;
+    zval memo;
+    uint8_t state;
+    zend_object std;
+} rapira_future_obj;
+
+static zend_always_inline rapira_future_obj *
+rapira_future_from(zend_object *obj) {
+    return (rapira_future_obj *)((char *)obj -
+                                 offsetof(rapira_future_obj, std));
+}
+
+extern bool rapira_rs_future_is_complete(const rapira_future_handle *handle);
+extern int rapira_rs_future_await(rapira_future_handle *handle,
+                                  int64_t timeout_us, zval *memo,
+                                  zend_class_entry **ex_ce);
+extern void rapira_rs_future_drop(rapira_future_handle *handle);
+
 zend_class_entry *rapira_ce_internal_future;
 
 static zend_object_handlers rapira_future_handlers;
@@ -96,9 +121,10 @@ ZEND_METHOD(Rapira_Internal_Future, await) {
         zend_string *msg =
             Z_TYPE(obj->memo) == IS_STRING ? Z_STR(obj->memo) : NULL;
         ZVAL_UNDEF(&obj->memo);
-        zend_object *ex = zend_throw_exception(
-            ex_ce != NULL ? ex_ce : spl_ce_RuntimeException,
-            msg != NULL ? ZSTR_VAL(msg) : "future failed", 0);
+        zend_class_entry *ce = ex_ce != NULL ? ex_ce : spl_ce_RuntimeException;
+        zend_object *ex = msg != NULL
+                              ? zend_throw_error_exception(ce, msg, 0, 0)
+                              : zend_throw_exception(ce, "future failed", 0);
         if (msg != NULL) {
             zend_string_release(msg);
         }

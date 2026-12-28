@@ -370,7 +370,7 @@ impl Drop for BoundContext {
 }
 
 /// Clears SG(server_context) and the SG(request_info) pointers into the unit.
-pub(crate) fn unbind_server_context() {
+fn unbind_server_context() {
     unsafe {
         let sg = rapira_sg();
         (*sg).server_context = null_mut();

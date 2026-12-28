@@ -84,28 +84,24 @@ pub(crate) struct InFlight {
     zero: Notify,
 }
 
-pub(crate) struct InFlightGuard {
-    in_flight: Arc<InFlight>,
-}
+pub(crate) struct InFlightGuard<'a>(&'a InFlight);
 
-impl Drop for InFlightGuard {
+impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        if self.in_flight.count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.in_flight.zero.notify_waiters();
+        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.zero.notify_waiters();
         }
     }
 }
 
 impl InFlight {
-    pub(crate) fn enter(self: &Arc<Self>) -> InFlightGuard {
+    pub(crate) fn enter(&self) -> InFlightGuard<'_> {
         self.count.fetch_add(1, Ordering::Relaxed);
-        InFlightGuard {
-            in_flight: Arc::clone(self),
-        }
+        InFlightGuard(self)
     }
 
     /// Waits until all in-flight tasks finish or `timeout` elapses. Returns the unfinished count.
-    pub async fn wait_idle(&self, timeout: Duration) -> usize {
+    pub(crate) async fn wait_idle(&self, timeout: Duration) -> usize {
         let notified = self.zero.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -135,7 +131,7 @@ pub(crate) struct FutureSlot<T> {
 }
 
 impl<T> FutureSlot<T> {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             done: AtomicBool::new(false),
             consumed: AtomicBool::new(false),
@@ -144,14 +140,14 @@ impl<T> FutureSlot<T> {
         }
     }
 
-    pub fn complete(&self, outcome: Result<T, FutureError>) {
+    fn complete(&self, outcome: Result<T, FutureError>) {
         let outcome = outcome.map_err(FutureError::sanitize);
         let _ = self.outcome.set(outcome);
         self.done.store(true, Ordering::Release);
         self.notify.notify_waiters();
     }
 
-    pub fn is_complete(&self) -> bool {
+    fn is_complete(&self) -> bool {
         self.done.load(Ordering::Acquire)
     }
 }
@@ -233,7 +229,7 @@ impl<T: FutureOutput> ErasedFuture for FutureSlot<T> {
     }
 }
 
-/// Fat-pointer slot stored inside `rapira_future_obj.handle` (rapira_sapi.h).
+/// Fat-pointer slot stored inside `rapira_future_obj.handle` (rapira_future.c).
 /// `zend_object_alloc` zeroes the prefix, so a fresh object holds `None`.
 #[repr(transparent)]
 pub struct FuturePtr(Option<NonNull<dyn ErasedFuture>>);
@@ -286,7 +282,7 @@ pub unsafe fn attach_rejected(handle: *mut FuturePtr, err: FutureError) {
 /// A `PanicGuard` completes the slot with an error if the spawned task panics or aborts.
 /// # Safety
 /// `handle` was returned by `alloc_pending` and holds `None`.
-pub unsafe fn attach_spawned<T, F>(handle: *mut FuturePtr, ctx: &RuntimeContext, fut: F)
+pub unsafe fn attach_spawned<T, F>(handle: *mut FuturePtr, ctx: &'static RuntimeContext, fut: F)
 where
     T: FutureOutput,
     F: Future<Output = Result<T, FutureError>> + Send + 'static,
@@ -558,18 +554,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn in_flight_wait_idle_waits_for_guards_and_reports_remaining() {
-        let tracker = Arc::new(InFlight::default());
-        assert_eq!(tracker.wait_idle(Duration::from_millis(1)).await, 0);
+        static TRACKER: InFlight = InFlight {
+            count: AtomicUsize::new(0),
+            zero: Notify::const_new(),
+        };
+        assert_eq!(TRACKER.wait_idle(Duration::from_millis(1)).await, 0);
 
-        let guard = tracker.enter();
-        assert_eq!(tracker.wait_idle(Duration::ZERO).await, 1);
-        assert_eq!(tracker.wait_idle(Duration::from_millis(5)).await, 1);
+        let guard = TRACKER.enter();
+        assert_eq!(TRACKER.wait_idle(Duration::ZERO).await, 1);
+        assert_eq!(TRACKER.wait_idle(Duration::from_millis(5)).await, 1);
 
         let done = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(10)).await;
             drop(guard);
         });
-        assert_eq!(tracker.wait_idle(Duration::from_secs(1)).await, 0);
+        assert_eq!(TRACKER.wait_idle(Duration::from_secs(1)).await, 0);
         done.await.unwrap();
     }
 }
