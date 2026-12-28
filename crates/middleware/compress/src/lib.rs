@@ -967,9 +967,15 @@ mod tests {
         let mut wire = Vec::new();
         let part1 = b"alpha-gzip-chunk-".repeat(16);
         let part2 = b"beta-gzip-chunk-".repeat(16);
+        let part3 = b"gamma-gzip-chunk-".repeat(16);
 
+        // Drain the gzip header before FlushMode::Sync so the assertion checks compressed payload bytes.
         let mut out = Vec::new();
-        enc.encode(&part1, FlushMode::Sync, &mut out).unwrap();
+        enc.encode(&part1, FlushMode::None, &mut out).unwrap();
+        wire.extend_from_slice(&out);
+
+        out.clear();
+        enc.encode(&part2, FlushMode::Sync, &mut out).unwrap();
         assert!(!out.is_empty(), "sync flush must emit bytes immediately");
         wire.extend_from_slice(&out);
         let cap_after_sync = match &enc {
@@ -981,20 +987,27 @@ mod tests {
             "encoder must keep internal buffer capacity, got {cap_after_sync}"
         );
 
-        let mut out2 = Vec::new();
-        enc.encode(&part2, FlushMode::None, &mut out2).unwrap();
-        wire.extend_from_slice(&out2);
+        let mut synced = vec![0; part1.len() + part2.len()];
+        flate2::read::GzDecoder::new(wire.as_slice())
+            .read_exact(&mut synced)
+            .unwrap();
+        let mut expected = part1;
+        expected.extend_from_slice(&part2);
+        assert_eq!(synced, expected);
 
-        let mut tail = Vec::new();
-        enc.encode(&[], FlushMode::Finish, &mut tail).unwrap();
-        wire.extend_from_slice(&tail);
+        out.clear();
+        enc.encode(&part3, FlushMode::None, &mut out).unwrap();
+        wire.extend_from_slice(&out);
+
+        out.clear();
+        enc.encode(&[], FlushMode::Finish, &mut out).unwrap();
+        wire.extend_from_slice(&out);
 
         let mut decoded = Vec::new();
         flate2::read::GzDecoder::new(wire.as_slice())
             .read_to_end(&mut decoded)
             .unwrap();
-        let mut expected = part1;
-        expected.extend_from_slice(&part2);
+        expected.extend_from_slice(&part3);
         assert_eq!(decoded, expected);
     }
 
@@ -1075,7 +1088,11 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn zstd_pool_caps_high_level_contexts_by_memory_budget() {
-        let high = Arc::new(ZstdPool::new(19));
+        let high = Arc::new(ZstdPool {
+            level: 19,
+            max_idle: 4,
+            idle: Mutex::default(),
+        });
         let mut encoders = Vec::new();
         for _ in 0..3 {
             let mut enc = CompressEncoder::zstd(&high).unwrap();
@@ -1099,7 +1116,11 @@ mod tests {
             );
         }
 
-        let default_pool = Arc::new(ZstdPool::new(3));
+        let default_pool = Arc::new(ZstdPool {
+            level: 3,
+            max_idle: 4,
+            idle: Mutex::default(),
+        });
         let mut default_encoders = Vec::new();
         for _ in 0..2 {
             let mut enc = CompressEncoder::zstd(&default_pool).unwrap();
@@ -1110,7 +1131,7 @@ mod tests {
         }
         drop(default_encoders);
         let idle = default_pool.idle.lock().unwrap();
-        assert_eq!(idle.entries.len(), 2.min(default_pool.max_idle));
+        assert_eq!(idle.entries.len(), 2);
         assert!(idle.bytes <= ZSTD_POOL_MAX_BYTES);
     }
 }
