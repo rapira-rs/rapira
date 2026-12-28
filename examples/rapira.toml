@@ -68,7 +68,7 @@ workers = 16                  # PHP interpreter threads; defaults to the CPU cou
 # mode = "dispatcher"          # the only mode for a grpc pool
 # workers = 16                 # defaults to the CPU count
 
-# The bearer-token check. Requires "auth" in grpc.interceptors. grpc.health.v1.Health needs no token.
+# The bearer-token check. Requires "auth" in grpc.interceptors. grpc.health.v1.Health Check and Watch need no token.
 # [grpc.auth]
 # tokens_file = "grpc-tokens"  # relative to this file's directory; one token per line
 

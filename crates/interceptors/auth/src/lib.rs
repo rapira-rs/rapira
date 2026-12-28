@@ -1,4 +1,4 @@
-//! The auth interceptor of the grpc plugin. A call needs one authorization value with a configured bearer token. The health service needs none.
+//! The auth interceptor of the grpc plugin. A call needs one authorization value with a configured bearer token. The Health Check and Watch methods need none.
 
 mod config;
 
