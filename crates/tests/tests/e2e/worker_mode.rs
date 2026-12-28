@@ -519,6 +519,6 @@ fn teardown_exception_after_post_content_type_does_not_crash() -> anyhow::Result
 
     let follow_up = drain_resp(submit(srv.addr, req("/"))?);
     assert_eq!(follow_up.status(), 200);
-    assert_eq!(follow_up.body_string(), "ok:4:none");
+    assert_eq!(follow_up.body_string(), "ok:4:none:drops=3");
     Ok(())
 }

@@ -265,6 +265,37 @@ $handler = static function (): void {
             echo 'done';
             return;
 
+        case 'watchdog-park-unarmed':
+            ignore_user_abort(true);
+            header('Content-Type: application/octet-stream');
+            flush();
+            $chunk = str_repeat('w', 2 << 20);
+            // Unrolled echo statements avoid loop and fcall VM interrupt checks between writes.
+            // If PausedTimer skips rapira_mark_timed_out() when max_execution_time = 0, every
+            // write returns without calling zend_timeout() and the log call below executes.
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            echo $chunk;
+            \Rapira\log('escaped-after-unarmed-watchdog');
+            return;
+
         default:
             header('Content-Type: text/plain');
             echo 'ok count=', FlushState::$count, ' aborted=', (int) connection_aborted();

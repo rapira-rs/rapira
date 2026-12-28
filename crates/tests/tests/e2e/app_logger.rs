@@ -312,9 +312,9 @@ fn log_preserves_exit_from_a_serializer() {
     );
 }
 
-/// Throwable diagnostic fields go through value normalization, non-Throwable previous is ignored, and reference previous is dereferenced.
+/// Throwable diagnostic fields go through value normalization, reference previous is dereferenced, cyclic previous is cut, and clearing outer previous keeps nested previous pinned.
 #[test]
-fn log_context_normalizes_throwable_fields_and_non_throwable_previous() {
+fn log_context_normalizes_throwable_fields_and_previous_chains() {
     let AppRecord {
         level,
         message,
@@ -341,6 +341,14 @@ fn log_context_normalizes_throwable_fields_and_non_throwable_previous() {
     assert!(
         v["cycle"].get("previous").is_none(),
         "cyclic previous reference must be cut: {v}"
+    );
+    assert_eq!(v["detached"]["class"], "Exception");
+    assert_eq!(v["detached"]["message"], "detaching-outer");
+    assert_eq!(v["detached"]["previous"]["class"], "Exception");
+    assert_eq!(v["detached"]["previous"]["message"], "detached-message");
+    assert_eq!(
+        v["detached"]["previous"]["code"], 42,
+        "previous Throwable must stay pinned after outer->previous is cleared: {v}"
     );
 }
 

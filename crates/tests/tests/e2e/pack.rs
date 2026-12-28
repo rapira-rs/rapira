@@ -1120,9 +1120,26 @@ try {
         $nonUtf8Read = $err(static fn () => fopen("/app/\xff", 'rb'));
         $nonUtf8Exists = file_exists("/app/\xff");
 
-        // symlink() and link() treat file:// as a literal relative path, not a stream URL.
+        // Under virtual cwd /app, literal scheme-prefixed paths stay under /app and fail with EROFS
+        // even when a matching directory exists in the host working directory.
+        $symlinkVcwdScheme = $err(static fn () => symlink('x', 'a://bar'));
+        $linkVcwdScheme = $err(static fn () => link($hostTmp . '/payload', 'a://bar'));
+        $symlinkVcwdFileUrl = $err(static fn () => symlink('x', 'file:///app/foo'));
+
+        // Switch to a host cwd with scheme-named directories.
+        $chdirHost = chdir($hostTmp);
+        $depth = count(array_filter(explode('/', $hostTmp), static fn (string $s): bool => $s !== ''));
+        $up = str_repeat('../', $depth + 1);
+
+        // Literal file:// host paths that do not exist still produce No such file or directory.
         $symlinkFileUrl = $err(static fn () => symlink('x', 'file:///app/foo'));
         $linkFileUrl = $err(static fn () => link('file:///app/worker.php', $hostTmp . '/hardlink'));
+
+        // Literal scheme-prefixed paths traversing via .. into /app must fail with EROFS.
+        $symlinkSchemeEscape = $err(static fn () => symlink('/etc/passwd', 'a://' . $up . 'app/evil'));
+        $linkSchemeEscapeDst = $err(static fn () => link($hostTmp . '/payload', 'a://' . $up . 'app/evil'));
+        $linkSchemeEscapeSrc = $err(static fn () => link('a://' . $up . 'app/worker.php', $hostTmp . '/stolen'));
+        $symlinkFileSchemeEscape = $err(static fn () => symlink('/etc/passwd', 'file://' . $up . 'app/evil'));
 
         // open_basedir with a non-UTF-8 host entry must still allow /app entries.
         ini_set('open_basedir', "/tmp/\xff:/app");
@@ -1136,8 +1153,16 @@ try {
             'non_utf8_read' => $nonUtf8Read,
             'non_utf8_exists' => $nonUtf8Exists,
             'obd_allows_app' => $obdAllowsApp,
+            'chdir_host' => $chdirHost,
+            'symlink_vcwd_scheme' => $symlinkVcwdScheme,
+            'link_vcwd_scheme' => $linkVcwdScheme,
+            'symlink_vcwd_file_url' => $symlinkVcwdFileUrl,
             'symlink_file_url' => $symlinkFileUrl,
             'link_file_url' => $linkFileUrl,
+            'symlink_scheme_escape' => $symlinkSchemeEscape,
+            'link_scheme_escape_dst' => $linkSchemeEscapeDst,
+            'link_scheme_escape_src' => $linkSchemeEscapeSrc,
+            'symlink_file_scheme_escape' => $symlinkFileSchemeEscape,
         ], JSON_THROW_ON_ERROR));
     }
 } catch (\Rapira\Exception\ClosedException) {
@@ -1155,7 +1180,10 @@ try {
     );
 
     let run_dir = work.join("run");
-    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(run_dir.join("a:")).unwrap();
+    fs::create_dir_all(host_tmp.join("a:")).unwrap();
+    fs::create_dir_all(host_tmp.join("file:")).unwrap();
+    fs::write(host_tmp.join("payload"), b"payload").unwrap();
     let mut srv = Spawn::packed(&packed, "http")
         .work_dir(&run_dir)
         .env("RAPIRA_TEST_HOST_DIR", host_tmp.to_str().unwrap())
@@ -1198,6 +1226,30 @@ try {
         v["obd_allows_app"], true,
         "non-UTF-8 host entry in open_basedir must not break /app access: {v}"
     );
+    assert_eq!(v["chdir_host"], true, "{v}");
+
+    for key in [
+        "symlink_vcwd_scheme",
+        "link_vcwd_scheme",
+        "symlink_vcwd_file_url",
+        "symlink_scheme_escape",
+        "link_scheme_escape_dst",
+        "link_scheme_escape_src",
+        "symlink_file_scheme_escape",
+    ] {
+        assert_eq!(v[key]["ok"], false, "{key}: {v}");
+        assert!(
+            v[key]["err"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Read-only file system"),
+            "{key} must fail with EROFS, got {v}"
+        );
+    }
+    assert!(
+        fs::symlink_metadata(run_dir.join("a:/bar")).is_err(),
+        "virtual cwd /app must not leak symlink or link into host run_dir/a:/bar"
+    );
 
     assert_eq!(v["symlink_file_url"]["ok"], false, "{v}");
     assert!(
@@ -1205,7 +1257,7 @@ try {
             .as_str()
             .unwrap_or("")
             .contains("No such file or directory"),
-        "symlink() with file:// must treat it as a literal path, got {v}"
+        "symlink() with literal file:// host path must fail with ENOENT, got {v}"
     );
     assert_eq!(v["link_file_url"]["ok"], false, "{v}");
     assert!(
@@ -1213,6 +1265,6 @@ try {
             .as_str()
             .unwrap_or("")
             .contains("No such file or directory"),
-        "link() with file:// must treat it as a literal path, got {v}"
+        "link() with literal file:// host path must fail with ENOENT, got {v}"
     );
 }

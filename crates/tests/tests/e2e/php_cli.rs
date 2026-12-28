@@ -1,12 +1,12 @@
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::symlink;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::harness::{php_extension, rapira_bin, scratch_dir, signal};
+use crate::harness::{BOOT, php_extension, rapira_bin, scratch_dir, signal};
 
 const SIG_WAIT: Duration = Duration::from_secs(3);
 
@@ -519,26 +519,38 @@ fn php_sigusr1_keeps_default_os_disposition() {
     )
     .unwrap();
 
-    let mut child = Command::new(rapira_bin())
-        .arg("php")
-        .arg(&script)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn sleeping rapira php");
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
 
-    let booted = tests::poll(SIG_WAIT, || ready.exists().then_some(())).is_some();
+    let mut guard = ChildGuard(
+        Command::new(rapira_bin())
+            .arg("php")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleeping rapira php"),
+    );
+
+    let booted = tests::poll(BOOT, || ready.exists().then_some(())).is_some();
     assert!(booted, "script did not reach sleep");
 
-    signal(child.id(), libc::SIGUSR1);
-    let status = tests::poll(SIG_WAIT, || child.try_wait().expect("try_wait"));
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("rapira php swallowed SIGUSR1 instead of keeping default OS disposition");
-    }
-    assert_eq!(status.unwrap().signal(), Some(libc::SIGUSR1));
+    signal(guard.0.id(), libc::SIGUSR1);
+    let status = tests::poll(SIG_WAIT, || guard.0.try_wait().expect("try_wait"));
+    assert_eq!(
+        status
+            .expect("rapira php swallowed SIGUSR1 instead of keeping default OS disposition")
+            .signal(),
+        Some(libc::SIGUSR1)
+    );
 }
 
 #[test]

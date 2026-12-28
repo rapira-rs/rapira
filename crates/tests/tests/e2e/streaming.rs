@@ -1474,3 +1474,43 @@ fn parked_stream_write_respects_wall_clock_max_execution_time() {
     let next = drain_resp(submit(srv.addr, req("/?before=0&after=0&clock=wall")).expect("next"));
     assert_eq!(next.status(), 200, "\n{}", diagnostics(&srv));
 }
+
+/// When `max_execution_time = 0` leaves `PausedTimer` unarmed, a watchdog timeout during a parked `echo` (`stream::send()`) must bail out inside `rapira_ub_write()` before subsequent PHP statements execute.
+#[test]
+fn sapi_echo_watchdog_interrupts_unarmed_parked_write() {
+    let mut srv = Spawn::http(Mode::Worker, fixture_path("lifecycle/flush-stream.php"))
+        .http_pool("request_terminate_timeout_secs = 2")
+        .http_extra("write_timeout_secs = 15")
+        .php_ini("display_errors = Off\nlog_errors = On\nmax_execution_time = 0\nmax_input_time = -1\noutput_buffering = 0\n")
+        .json_log()
+        .spawn();
+
+    let mut c = Conn::open(srv.addr, T).expect("connect");
+    c.send(b"GET /?probe=watchdog-park-unarmed HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n")
+        .expect("send");
+    assert_eq!(c.read_head(T).expect("head").status, 200);
+    assert!(
+        wait_log_contains(&srv, "request_terminate_timeout_secs exceeded", T),
+        "watchdog must interrupt parked write\n{}",
+        diagnostics(&srv)
+    );
+    assert!(
+        wait_log_contains(&srv, "Maximum execution time", T),
+        "PHP must report timeout fatal\n{}",
+        diagnostics(&srv)
+    );
+    drop(c);
+
+    let next = drain_resp(submit(srv.addr, req("/")).expect("next"));
+    assert_eq!(next.status(), 200, "\n{}", diagnostics(&srv));
+    srv.stop();
+
+    let escaped = server_log::records(&srv.log_file())
+        .into_iter()
+        .any(|r| r.target == "app" && r.message == "escaped-after-unarmed-watchdog");
+    assert!(
+        !escaped,
+        "PHP code after a watchdog-interrupted echo must not execute when max_execution_time = 0\n{}",
+        diagnostics(&srv)
+    );
+}
