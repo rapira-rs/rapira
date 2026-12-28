@@ -427,16 +427,10 @@ static bool rapira_glob_is_plain_host(const char *pattern, size_t len,
         if (len == 0 || pattern[0] == '/') {
             return false;
         }
-        if (had_dot_slash) {
-            // pattern[-1] is '/' from the stripped "./" prefix.
-            if (!rapira_glob_has_plain_tail(pattern - 1, len + 1, brace)) {
-                return false;
-            }
-        } else if ((pattern[0] == '.' &&
-                    (len < 2 ||
-                     !rapira_glob_is_plain_dot_next(pattern[1], brace))) ||
-                   (brace && pattern[0] == '{') ||
-                   !rapira_glob_has_plain_tail(pattern, len, brace)) {
+        if ((!had_dot_slash && brace && pattern[0] == '{') ||
+            (pattern[0] == '.' &&
+             (len < 2 || !rapira_glob_is_plain_dot_next(pattern[1], brace))) ||
+            !rapira_glob_has_plain_tail(pattern, len, brace)) {
             return false;
         }
         char cwd[MAXPATHLEN];

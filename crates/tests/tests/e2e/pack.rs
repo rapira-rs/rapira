@@ -1578,7 +1578,7 @@ try {
             closedir($globManyOpenBracketsHandle);
         }
         chdir('/usr');
-        $globBraceSplitsBrackets = count(glob('/tmp/{[x,y]}', GLOB_BRACE | GLOB_NOCHECK)) > 1;
+        $globBraceSplitsBrackets = count(glob($realHostTmp . '/plain-glob/sub/{[x,y]}', GLOB_BRACE | GLOB_NOCHECK)) > 1;
         $globRelDotSlashDotdotApp = glob('./../app/public/inc.php');
         $globRelDotSlashDotBracketApp = glob('./.[.]/app/public/inc.php');
         $globRelBareDotBracketApp = glob('.[.]/app/public/inc.php');
