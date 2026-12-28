@@ -19,6 +19,13 @@ static bool rapira_mode_is_write(const char *mode) {
 // In-memory VFS file & directory stream ops
 // ============================================================================
 
+typedef struct {
+    const char *data;
+    size_t len;
+    size_t pos;
+    rapira_vfs_stat_t stat;
+} rapira_vfs_file_handle_t;
+
 static ssize_t rapira_vfs_file_write(php_stream *stream, const char *buf,
                                      size_t count) {
     (void)stream;

@@ -3,7 +3,7 @@
 use std::ffi::{c_char, c_int};
 use std::ptr::null;
 
-use rapira_bundle::vfs::{DirEntry, Vfs, VfsMeta, VfsNode, VfsResolve};
+use rapira_bundle::vfs::{DirEntry, VfsMeta, VfsNode, VfsResolve};
 
 const RAPIRA_VFS_OUTSIDE: c_int = 0;
 const RAPIRA_VFS_FOUND: c_int = 1;
@@ -73,24 +73,6 @@ unsafe fn slice_bytes<'a>(ptr: *const c_char, len: usize) -> Option<&'a [u8]> {
     Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
 }
 
-struct VfsBytes<'a> {
-    vfs: &'static Vfs,
-    raw: &'a [u8],
-    cwd: Option<&'a [u8]>,
-}
-
-unsafe fn vfs_byte_args<'a>(
-    path: *const c_char,
-    len: usize,
-    cwd: *const c_char,
-    cwd_len: usize,
-) -> Option<VfsBytes<'a>> {
-    let vfs = rapira_bundle::vfs()?;
-    let raw = unsafe { slice_bytes(path, len) }?;
-    let cwd = unsafe { slice_bytes(cwd, cwd_len) };
-    Some(VfsBytes { vfs, raw, cwd })
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rapira_rs_vfs_active() -> bool {
     rapira_bundle::vfs().is_some()
@@ -133,20 +115,21 @@ pub unsafe extern "C" fn rapira_rs_vfs_lookup(
     out: *mut RapiraVfsLookup,
 ) -> c_int {
     let mut res = empty_lookup();
-    let Some(args) = (unsafe { vfs_byte_args(path, len, cwd, cwd_len) }) else {
+    let (Some(vfs), Some(raw)) = (rapira_bundle::vfs(), unsafe { slice_bytes(path, len) }) else {
         unsafe { out.write(res) };
         return RAPIRA_VFS_OUTSIDE;
     };
+    let cwd = unsafe { slice_bytes(cwd, cwd_len) };
     let obd = unsafe { slice_bytes(open_basedir, obd_len) }.filter(|s| !s.is_empty());
 
-    let rc = match args.vfs.resolve_bytes(args.raw, args.cwd, follow_links) {
+    let rc = match vfs.resolve_bytes(raw, cwd, follow_links) {
         VfsResolve::Outside { host_exit_offset } => {
             res.host_exit_offset = host_exit_offset.unwrap_or(usize::MAX);
             RAPIRA_VFS_OUTSIDE
         }
         VfsResolve::NotFound => {
             if let Some(dirs) = obd {
-                res.obd_blocked = !args.vfs.check_open_basedir_bytes(args.raw, dirs, args.cwd);
+                res.obd_blocked = !vfs.check_open_basedir_bytes(raw, dirs, cwd);
             }
             RAPIRA_VFS_NOT_FOUND
         }
@@ -165,23 +148,17 @@ pub unsafe extern "C" fn rapira_rs_vfs_lookup(
                     res.data = data.as_ptr().cast();
                     res.data_len = data.len();
                     if let Some(dirs) = obd {
-                        res.obd_blocked = !args.vfs.check_open_basedir_resolved(
-                            canonical.as_bytes(),
-                            dirs,
-                            args.cwd,
-                        );
+                        res.obd_blocked =
+                            !vfs.check_open_basedir_resolved(canonical.as_bytes(), dirs, cwd);
                     }
                 }
                 VfsNode::Dir { .. } => {
-                    let entries = args.vfs.dir_entries(canonical);
+                    let entries = vfs.dir_entries(canonical);
                     res.entries = entries.as_ptr();
                     res.entries_count = entries.len();
                     if let Some(dirs) = obd {
-                        res.obd_blocked = !args.vfs.check_open_basedir_resolved(
-                            canonical.as_bytes(),
-                            dirs,
-                            args.cwd,
-                        );
+                        res.obd_blocked =
+                            !vfs.check_open_basedir_resolved(canonical.as_bytes(), dirs, cwd);
                     }
                 }
                 VfsNode::Symlink { target, .. } => {
@@ -189,8 +166,7 @@ pub unsafe extern "C" fn rapira_rs_vfs_lookup(
                     res.data_len = target.len();
                     // Symlinks require resolving the target (including dangling targets) for open_basedir.
                     if let Some(dirs) = obd {
-                        res.obd_blocked =
-                            !args.vfs.check_open_basedir_bytes(args.raw, dirs, args.cwd);
+                        res.obd_blocked = !vfs.check_open_basedir_bytes(raw, dirs, cwd);
                     }
                 }
             }

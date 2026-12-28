@@ -5,7 +5,6 @@
 
 #include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
@@ -60,13 +59,6 @@ typedef struct {
     size_t host_exit_offset;
     bool obd_blocked;
 } rapira_vfs_lookup_t;
-
-typedef struct {
-    const char *data;
-    size_t len;
-    size_t pos;
-    rapira_vfs_stat_t stat;
-} rapira_vfs_file_handle_t;
 
 typedef struct {
     const rapira_vfs_dir_entry_t *entries;
@@ -173,24 +165,6 @@ static inline bool rapira_vfs_plain_host(const char *path, size_t len) {
            path[1] != '/' && !strstr(path, "/.");
 }
 
-static inline const char *rapira_vfs_skip_root_dots(const char *path) {
-    while (path[0] == '/' && (path[1] == '/' || strncmp(path, "/./", 3) == 0 ||
-                              strncmp(path, "/../", 4) == 0)) {
-        path = strchr(path + 1, '/');
-    }
-    return path;
-}
-
-static inline const char *rapira_vfs_find_dotdot(const char *path) {
-    for (const char *p = strstr(path, "/.."); p != NULL;
-         p = strstr(p + 1, "/..")) {
-        if (p[3] == '/' || p[3] == '\0') {
-            return p;
-        }
-    }
-    return NULL;
-}
-
 static inline int rapira_vfs_errno(int rc) {
     return rc == RAPIRA_VFS_LOOP ? ELOOP : ENOENT;
 }
@@ -253,10 +227,6 @@ bool rapira_vfs_deny_write_and_host(const char *url, const char *url2,
                                     char host_buf2[MAXPATHLEN],
                                     const char **out_host1,
                                     const char **out_host2);
-// Shared functions implemented in rapira_vfs_streams.c
-bool rapira_vfs_dir_next(rapira_vfs_dir_handle_t *h, const char **name,
-                         size_t *len, unsigned char *type);
-void rapira_vfs_install_plain_wrapper(void);
 bool rapira_vfs_can_use_include_path(const char *path, size_t len);
 bool rapira_vfs_resolve_in_include_path(const char *filename, size_t flen,
                                         bool check_wrapper,
@@ -265,6 +235,11 @@ bool rapira_vfs_resolve_in_include_path(const char *filename, size_t flen,
 bool rapira_vfs_try_call(INTERNAL_FUNCTION_PARAMETERS, zif_handler orig);
 void rapira_vfs_swap_spl_method(zend_class_entry *base_ce,
                                 const rapira_fn_hook_t *hook);
+
+// Shared functions implemented in rapira_vfs_streams.c
+bool rapira_vfs_dir_next(rapira_vfs_dir_handle_t *h, const char **name,
+                         size_t *len, unsigned char *type);
+void rapira_vfs_install_plain_wrapper(void);
 
 // Shared functions implemented in rapira_vfs_fs.c
 bool rapira_vfs_eval_stat(const char *path, size_t path_len, int type,

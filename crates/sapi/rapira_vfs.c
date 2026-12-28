@@ -10,6 +10,8 @@ TSRM_TLS size_t rapira_vfs_cwd_len = 0;
 ZEND_TLS zend_stat_t rapira_vfs_script_stat;
 TSRM_TLS rapira_spl_open_t *rapira_spl_pending = NULL;
 
+static zend_op_array *(*rapira_orig_compile_file)(zend_file_handle *file_handle,
+                                                  int type) = NULL;
 static zend_string *(*rapira_orig_resolve_path)(zend_string *filename) = NULL;
 static zend_result (*rapira_orig_post_startup_cb)(void) = NULL;
 
@@ -111,15 +113,59 @@ static int rapira_vfs_lookup_rust(const char *path, size_t len, const char *cwd,
     return rc;
 }
 
-static bool rapira_vfs_lexical_under_mount(const char *path) {
-    char expanded[MAXPATHLEN];
+static inline const char *rapira_vfs_skip_root_dots(const char *path) {
+    while (path[0] == '/' && (path[1] == '/' || strncmp(path, "/./", 3) == 0 ||
+                              strncmp(path, "/../", 4) == 0)) {
+        path = strchr(path + 1, '/');
+    }
+    return path;
+}
+
+static inline const char *rapira_vfs_find_dotdot(const char *path) {
+    for (const char *p = strstr(path, "/.."); p != NULL;
+         p = strstr(p + 1, "/..")) {
+        if (p[3] == '/' || p[3] == '\0') {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static bool rapira_vfs_lexical_under_mount(const char *path,
+                                           char expanded[MAXPATHLEN],
+                                           size_t *expanded_len) {
     if (expand_filepath_with_mode(path, expanded, NULL, 0, CWD_FILEPATH) ==
         NULL) {
         return false;
     }
-    return strncmp(expanded, "/app", 4) == 0 &&
-           (expanded[4] == '\0' || expanded[4] == '/');
+    if (strncmp(expanded, "/app", 4) != 0 ||
+        (expanded[4] != '\0' && expanded[4] != '/')) {
+        return false;
+    }
+    if (expanded_len != NULL) {
+        *expanded_len = strlen(expanded);
+    }
+    return true;
 }
+
+static bool rapira_vfs_check_lexical_not_found(const char *path,
+                                               const char *cwd, size_t cwd_len,
+                                               const char *obd, size_t obd_len,
+                                               rapira_vfs_lookup_t *out) {
+    char expanded[MAXPATHLEN];
+    size_t expanded_len = 0;
+    if (!rapira_vfs_lexical_under_mount(path, expanded, &expanded_len)) {
+        return false;
+    }
+    if (obd != NULL) {
+        rapira_vfs_lookup_t obd_res;
+        (void)rapira_rs_vfs_lookup(expanded, expanded_len, cwd, cwd_len, true,
+                                   obd, obd_len, &obd_res);
+        out->obd_blocked = obd_res.obd_blocked;
+    }
+    return true;
+}
+
 // Resolves host ".." prefixes with VCWD_REALPATH before calling pure-Rust VFS.
 // Paths without ".." pay zero host syscalls and one Rust lookup.
 int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
@@ -128,6 +174,9 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
                            rapira_vfs_lookup_t *out) {
     if (out_host != NULL) {
         *out_host = path;
+    }
+    if (path_len > 0 && rapira_vfs_plain_host(path, path_len)) {
+        return RAPIRA_VFS_OUTSIDE;
     }
     const char *obd =
         (check_obd && PG(open_basedir) != NULL && *PG(open_basedir) != '\0')
@@ -148,13 +197,17 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
 
     const char *cur = allow_file_url ? rapira_vfs_strip_file_url(path) : path;
     size_t cur_len = path_len - (size_t)(cur - path);
+    // Keep non-local stream URLs outside /app when file URLs are active.
+    // Literal callers (!allow_file_url) confine scheme-like relative paths.
     if (cur == path && allow_file_url && path[0] != '/' &&
-        rapira_vfs_has_non_file_scheme(path, path_len)) {
+        rapira_vfs_scheme_len(path, path_len) > 0) {
         rapira_vfs_clear_lookup(out);
         return RAPIRA_VFS_OUTSIDE;
     }
 
     bool exited_mount = false;
+    const char *cwd = NULL;
+    size_t cwd_len = 0;
 
     // Relative path with host cwd: join host cwd first so host ".." resolves
     // via VCWD_REALPATH.
@@ -168,6 +221,11 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
             rapira_vfs_clear_lookup(out);
             return RAPIRA_VFS_OUTSIDE;
         }
+        if (obd != NULL) {
+            memcpy(rapira_vfs_cwd, host_buf, base + 1);
+            cwd = rapira_vfs_cwd;
+            cwd_len = base;
+        }
         if (base > 0 && host_buf[base - 1] != '/') {
             host_buf[base++] = '/';
         }
@@ -176,8 +234,9 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
         cur_len = base + cur_len;
     }
 
-    size_t cwd_len = 0;
-    const char *cwd = rapira_vfs_get_cwd(&cwd_len);
+    if (cwd == NULL && ((cur_len > 0 && cur[0] != '/') || obd != NULL)) {
+        cwd = rapira_vfs_get_cwd(&cwd_len);
+    }
 
     for (int iter = 0; iter < 64; iter++) {
         if (cur_len > 0 && cur[0] == '/') {
@@ -199,7 +258,8 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
                                       prefix, sizeof(prefix), &prefix_len) ||
                     !VCWD_REALPATH(prefix, resolved)) {
                     rapira_vfs_clear_lookup(out);
-                    if (rapira_vfs_lexical_under_mount(trimmed)) {
+                    if (rapira_vfs_check_lexical_not_found(
+                            trimmed, cwd, cwd_len, obd, obd_len, out)) {
                         return RAPIRA_VFS_NOT_FOUND;
                     }
                     if (out_host != NULL && exited_mount) {
@@ -221,7 +281,8 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
                     size_t rlen = strlen(resolved);
                     if (host_buf == NULL || rlen + rest_len >= MAXPATHLEN) {
                         rapira_vfs_clear_lookup(out);
-                        if (rapira_vfs_lexical_under_mount(trimmed)) {
+                        if (rapira_vfs_check_lexical_not_found(
+                                trimmed, cwd, cwd_len, obd, obd_len, out)) {
                             return RAPIRA_VFS_NOT_FOUND;
                         }
                         if (out_host != NULL && exited_mount) {
@@ -265,7 +326,11 @@ int rapira_vfs_lookup_path(const char *path, size_t path_len, bool follow_links,
     }
 
     rapira_vfs_clear_lookup(out);
-    if (exited_mount || rapira_vfs_lexical_under_mount(cur)) {
+    char expanded[MAXPATHLEN];
+    if (exited_mount || rapira_vfs_lexical_under_mount(cur, expanded, NULL)) {
+        if (obd != NULL) {
+            out->obd_blocked = true;
+        }
         return RAPIRA_VFS_LOOP;
     }
     return RAPIRA_VFS_OUTSIDE;
@@ -522,7 +587,9 @@ rapira_vfs_opcache_compile_file(zend_file_handle *file_handle, int type) {
         } else if (rc == RAPIRA_VFS_OUTSIDE && host != fn) {
             resolved = zend_string_init(host, strlen(host), false);
         } else {
-            return rapira_opcache_orig_compile_file(file_handle, type);
+            // Bypass OPcache for unresolved VFS targets so a stale host cwd
+            // cache key cannot execute an unrelated host script.
+            return rapira_orig_compile_file(file_handle, type);
         }
     }
     zend_string_release(file_handle->filename);
@@ -535,15 +602,13 @@ static zend_string *rapira_vfs_opcache_resolve_path(zend_string *filename) {
         return rapira_opcache_orig_resolve_path(filename);
     }
     zend_string *resolved = rapira_vfs_resolve_path(filename);
-    if (resolved == NULL || EG(exception)) {
+    if (EG(exception)) {
         if (resolved != NULL) {
             zend_string_release(resolved);
         }
         return NULL;
     }
-    zend_string *ret = rapira_opcache_orig_resolve_path(resolved);
-    zend_string_release(resolved);
-    return ret;
+    return resolved;
 }
 
 void rapira_vfs_install_opcache_hooks(void) {
@@ -628,6 +693,7 @@ void rapira_vfs_minit(void) {
 
     rapira_vfs_install_plain_wrapper();
 
+    rapira_orig_compile_file = zend_compile_file;
     rapira_orig_resolve_path = zend_resolve_path;
     zend_resolve_path = rapira_vfs_resolve_path;
 
