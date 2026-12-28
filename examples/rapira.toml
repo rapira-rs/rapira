@@ -1,21 +1,24 @@
-# Example rapira.toml. Every key except http.pool.entrypoint is optional.
+# Example rapira.toml. At least one of [http] or [grpc] is required; every other top-level table is optional.
 # Commented keys show defaults or example values. Run it with: rapira serve examples/rapira.toml
 
 [http]
-listen = "127.0.0.1:8000"    # host:port, ":port" for all interfaces, or "unix:/path"
+listen = "127.0.0.1:8000"    # IP:port, ":port" for 0.0.0.0:port, or "unix:/path" (relative paths resolve against this file's directory)
 # server_name = "localhost"
-# server_port = 8000         # what PHP sees as SERVER_PORT; defaults to the listen port
+# server_port = 8000         # what PHP sees as SERVER_PORT; defaults to the listen port (80 for unix:)
 # max_body_size_mb = 8       # larger request bodies answer 413
 # write_timeout_secs = 30    # closes the connection when a response write stalls this long
 # keepalive_timeout_secs = 60 # closes a keepalive connection idle past the limit; also caps one head or body-frame read
 # middleware = ["compress", "static"] # applied in list order; each configured middleware must be listed
 
-# Multipart limits of the http plugin, for dispatcher mode only. Classic and worker modes parse
-# in PHP, where php.ini sets the limits. With an explicit table under another mode, the boot fails.
+# Multipart limits of the http plugin, for dispatcher mode only. Classic and worker modes parse in PHP, where php.ini sets the limits.
+# With an explicit table under another mode, the boot fails.
 # [http.uploads]
-# dir = "/tmp"               # spool root for file parts; defaults to the system temp dir
+# dir = "/tmp"               # spool root for file parts; relative paths resolve against this file's directory; defaults to the system temp dir
 # max_file_size_mb = 2
+# max_field_size_kb = 256
 # max_files = 20
+# max_parts = 1024
+# max_part_headers = 32
 
 # Containment root for sendFile(), for dispatcher mode only. With an explicit table under another mode, the boot fails.
 # In dispatcher mode, the root directory must exist and be searchable at boot.
@@ -55,7 +58,7 @@ workers = 16                  # PHP interpreter threads; defaults to the CPU cou
 # The gRPC listener: unary and server-streaming calls over gRPC, gRPC-Web and Connect (crates/plugins/grpc/README.md).
 # With a [grpc] table, grpc.descriptor_set and grpc.pool.entrypoint are required.
 # [grpc]
-# listen = "127.0.0.1:50051"   # host:port, ":port" for all interfaces, or "unix:/path"
+# listen = "127.0.0.1:50051"   # IP:port, ":port" for 0.0.0.0:port, or "unix:/path"
 # descriptor_set = "api.binpb" # relative to this file's directory, or an HTTP or HTTPS URL to load at boot
 # services = ["billing.v1.InvoiceService"] # serve only these fully qualified names, each in descriptor_set; unset means the services of the files that no other file imports
 # reflection = false           # serve grpc.reflection.v1 and v1alpha
@@ -75,20 +78,47 @@ workers = 16                  # PHP interpreter threads; defaults to the CPU cou
 # [grpc.auth]
 # tokens_file = "grpc-tokens"  # relative to this file's directory; one token per line
 
+# Named key-value storages for \Rapira\Kv\get_client(). At least one [kv.<name>] table is required when [kv] is present.
+# Each storage requires driver = "memory" or "redis".
+# [kv.cache]
+# driver = "memory"
+# memory_limit_mb = 64        # total memory budget in MiB
+# key_limit_bytes = 4096      # maximum key length in bytes
+# value_limit_mb = 1          # optional maximum value size in MiB; unset derives from shard capacity
+# sweep_interval_sec = 60     # background expiry sweep interval in seconds; 0 disables; max 86400
+#
+# [kv.sessions]
+# driver = "redis"
+# url = "redis://127.0.0.1:6379/0" # configure exactly one of url, cluster, or sentinel; rediss:// uses OS roots (append /#insecure to skip verification)
+# cluster = ["redis://127.0.0.1:7001", "redis://127.0.0.1:7002"] # seed URLs; rejects db, service_name, unix sockets, and mixed TLS modes
+# sentinel = ["redis://127.0.0.1:26379", "redis://127.0.0.1:26380"] # sentinel URLs; requires service_name and one TLS mode
+# service_name = "mymaster"   # required with sentinel; rejected with url and cluster
+# username = ""               # optional ACL username; overrides inline URL username
+# password = ""               # optional password; overrides inline URL password
+# db = 0                      # database index >= 0; rejected with cluster
+# prefix = ""                 # key prefix prepended to every key and scoped in clear()
+# timeout_ms = 5000           # command timeout in ms; 1..=86400000
+# connect_timeout_ms = 2000   # connect timeout in ms; 1..=86400000
+# resp3 = false               # optional; defaults to URL setting in standalone/cluster, false in sentinel
+# key_limit_bytes = 524288    # maximum key length in bytes (512 KiB)
+# value_limit_mb = 512        # maximum value size in MiB; 1..=512
+
 # The observability thread serves GET /metrics, /livez and /readyz.
+# Requires at least one of [observability.metrics] or [observability.probes].
 # [observability]
-# listen = "127.0.0.1:9180"    # required; host:port, ":port" for all interfaces, or "unix:/path"
+# listen = "127.0.0.1:9180"    # required; IP:port, ":port" for 0.0.0.0:port, or "unix:/path"
 # keepalive_timeout_secs = 60 # optional; closes a keep-alive connection idle past the limit
 # [observability.metrics]    # GET /metrics
 # [observability.probes]     # GET /livez, GET /readyz
 
 # OpenTelemetry OTLP trace export for host HTTP and gRPC spans and PHP export_span() calls.
-# Standard OTEL_* environment variables configure sampling, batching, compression, TLS, and resource attributes.
+# Standard OTEL_* environment variables configure sampling, batching, compression, and resource attributes.
+# TLS uses the operating system certificate store. Rapira does not read OTEL_EXPORTER_OTLP_*_CERTIFICATE variables.
 # [otel]
-# endpoint = "http://127.0.0.1:4318" # OTLP endpoint URL; or set OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT
-# protocol = "http/protobuf"  # "http/protobuf" (the default) | "http/json" | "grpc"
-# service_name = "rapira"     # overrides OTEL_SERVICE_NAME; defaults to "unknown_service:rapira"
-# [otel.headers]
+# endpoint = "http://127.0.0.1:4318" # http:// or https:// URL; overrides OTEL_EXPORTER_OTLP_TRACES_ENDPOINT and OTEL_EXPORTER_OTLP_ENDPOINT
+# protocol = "http/protobuf"  # "http/protobuf" (the default) | "http/json" | "grpc"; overrides OTEL_EXPORTER_OTLP_*_PROTOCOL
+# service_name = "rapira"     # overrides OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES; defaults to "unknown_service:rapira"
+# [otel.headers]              # merges with OTEL_EXPORTER_OTLP_*_HEADERS; overrides matching keys
 # authorization = "Bearer ..."
 
 # [server]
@@ -99,5 +129,5 @@ workers = 16                  # PHP interpreter threads; defaults to the CPU cou
 [log]
 # level = "error"             # error | warn | info | debug | trace
 # format = "plain"            # or "json"
-# [log.targets]               # per-target overrides; RUST_LOG replaces the whole filter
+# [log.targets]               # per-target overrides; a non-blank RUST_LOG replaces the whole filter
 # php = "warn"                # shows PHP diagnostics even under a quieter level
