@@ -229,7 +229,7 @@ impl<T: FutureOutput> ErasedFuture for FutureSlot<T> {
     }
 }
 
-/// Fat-pointer slot stored inside `rapira_future_obj.handle` (rapira_sapi.h).
+/// Fat-pointer slot stored inside `rapira_future_obj.handle` (rapira_future.c).
 /// `zend_object_alloc` zeroes the prefix, so a fresh object holds `None`.
 #[repr(transparent)]
 pub struct FuturePtr(Option<NonNull<dyn ErasedFuture>>);

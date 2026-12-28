@@ -441,7 +441,7 @@ pub unsafe extern "C" fn rapira_rs_body_drop(cursor: *mut c_void) {
     });
 }
 
-/// Returns the Authorization field of the bound request for php_handle_auth_data in rapira_activate (module.c). Returns NULL when no request is bound or the field is absent.
+/// Returns the Authorization field of the bound request for php_handle_auth_data in rapira_activate (rapira_body.c). Returns NULL when no request is bound or the field is absent.
 #[unsafe(no_mangle)]
 pub extern "C" fn rapira_rs_authorization() -> *const c_char {
     with_ctx(null(), |ctx| {

@@ -53,7 +53,7 @@ unsafe extern "C" {
     pub(crate) fn rapira_request_activate() -> c_int;
     pub(crate) fn rapira_install_request_hooks();
     pub(crate) fn rapira_request_shutdown() -> c_int;
-    // rapira_receive_untimed disarms the execution timer while the app waits in receive(). rapira_receive_timed arms it again with the captured per-cycle budget when the host hands out a unit, and rapira_extend_timeout refreshes the live budget on multi-unit progress (module.c).
+    // rapira_receive_untimed disarms the execution timer while the app waits in receive(). rapira_receive_timed arms it again with the captured per-cycle budget when the host hands out a unit, and rapira_extend_timeout refreshes the live budget on multi-unit progress (rapira_timer.c).
     pub(crate) fn rapira_receive_untimed();
     pub(crate) fn rapira_receive_timed();
     pub(crate) fn rapira_extend_timeout();
@@ -70,9 +70,9 @@ unsafe extern "C" {
         fci: *mut zend_fcall_info,
         fcc: *mut zend_fcall_info_cache,
     ) -> c_int;
-    // Returns -1 with no OPcache. Otherwise it returns a set of flags: 1 when OPcache serves this app instance, 2 when a restart is pending, 4 when a restart runs now. Writes last_restart_time (module.c).
+    // Returns -1 with no OPcache. Otherwise it returns a set of flags: 1 when OPcache serves this app instance, 2 when a restart is pending, 4 when a restart runs now. Writes last_restart_time (rapira_opcache.c).
     pub(crate) fn rapira_opcache_state(last_restart: *mut zend_long) -> c_int;
-    // Calls opcache_reset() (module.c).
+    // Calls opcache_reset() (rapira_opcache.c).
     pub(crate) fn rapira_opcache_reset();
     // Returns a permanent interned string, which PHP never refcounts or frees (wrapper.c).
     pub(crate) fn rapira_permanent_string(
