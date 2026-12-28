@@ -1,13 +1,15 @@
 //! Push-based HTTP response compression middleware (`gzip` and `zstd`).
 //!
 //! The request hook parses `Accept-Encoding`. The response hook checks the
-//! status, headers, MIME type and body size. The connection task encodes each
-//! chunk. It sends large complete bodies to the blocking pool for compression.
+//! status, headers, MIME type and body size. The connection task encodes small
+//! complete bodies and small interactive chunks inline. It sends file streams
+//! and large bodies to the blocking pool for compression.
 
 mod config;
 
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -21,43 +23,79 @@ use rapira_http_middleware::{
     BodyEncoder, FlushMode, Middleware, Phases, RepresentationMeta, RequestCtx, RequestStep,
     ResponseHead,
 };
-use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
+use zstd::zstd_safe::{self, CParameter, InBuffer, OutBuffer, ResetDirective};
 
 pub use config::{Section, Settings, resolve};
 
 const ZSTD_POOL_CAP: usize = 32;
+const ZSTD_POOL_MAX_BYTES: usize = 64 << 20;
 const ZSTD_OUT_STEP: usize = 4096;
+
+fn zstd_err(code: zstd_safe::ErrorCode) -> io::Error {
+    use zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_memory_allocation;
+    if zstd_safe::is_error_kind(code, ZSTD_error_memory_allocation) {
+        return io::Error::from(io::ErrorKind::OutOfMemory);
+    }
+    io::Error::other(zstd_safe::get_error_name(code))
+}
+
+struct IdleZstd {
+    ctx: zstd_safe::CCtx<'static>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct IdleZstdPool {
+    entries: Vec<IdleZstd>,
+    bytes: usize,
+}
 
 struct ZstdPool {
     level: i32,
-    idle: Mutex<Vec<zstd::stream::raw::Encoder<'static>>>,
+    max_idle: usize,
+    idle: Mutex<IdleZstdPool>,
 }
 
 impl ZstdPool {
     fn new(level: i32) -> Self {
+        let max_idle = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, ZSTD_POOL_CAP);
         Self {
             level,
-            idle: Mutex::new(Vec::new()),
+            max_idle,
+            idle: Mutex::new(IdleZstdPool::default()),
         }
     }
 
-    fn take(&self) -> io::Result<zstd::stream::raw::Encoder<'static>> {
+    fn take(&self) -> io::Result<zstd_safe::CCtx<'static>> {
         let cached = {
             let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-            idle.pop()
+            idle.entries.pop().map(|entry| {
+                idle.bytes -= entry.bytes;
+                entry.ctx
+            })
         };
-        if let Some(mut enc) = cached
-            && enc.reinit().is_ok()
+        if let Some(mut ctx) = cached
+            && ctx.reset(ResetDirective::SessionOnly).is_ok()
         {
-            return Ok(enc);
+            return Ok(ctx);
         }
-        zstd::stream::raw::Encoder::new(self.level)
+        let mut ctx = zstd_safe::CCtx::try_create()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        ctx.set_parameter(CParameter::CompressionLevel(self.level))
+            .map_err(zstd_err)?;
+        Ok(ctx)
     }
 
-    fn put(&self, enc: zstd::stream::raw::Encoder<'static>) {
+    fn put(&self, ctx: zstd_safe::CCtx<'static>) {
+        let bytes = ctx.sizeof();
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        if idle.len() < ZSTD_POOL_CAP {
-            idle.push(enc);
+        if idle.entries.len() < self.max_idle
+            && (idle.entries.is_empty() || idle.bytes.saturating_add(bytes) <= ZSTD_POOL_MAX_BYTES)
+        {
+            idle.bytes += bytes;
+            idle.entries.push(IdleZstd { ctx, bytes });
         }
     }
 }
@@ -313,13 +351,13 @@ fn parse_qvalue(raw: &[u8]) -> Option<u16> {
 }
 
 struct ZstdEncoder {
-    enc: Option<zstd::stream::raw::Encoder<'static>>,
+    ctx: Option<zstd_safe::CCtx<'static>>,
     pool: Arc<ZstdPool>,
 }
 
 impl ZstdEncoder {
     fn encode_into(&mut self, chunk: &[u8], mode: FlushMode, out: &mut Vec<u8>) -> io::Result<()> {
-        let Some(enc) = self.enc.as_mut() else {
+        let Some(ctx) = self.ctx.as_mut() else {
             return Ok(());
         };
         if !chunk.is_empty() {
@@ -332,56 +370,41 @@ impl ZstdEncoder {
                 let before_in = input.pos();
                 let before_out = out.len();
                 let mut output = OutBuffer::around_pos(out, before_out);
-                enc.run(&mut input, &mut output)?;
+                ctx.compress_stream(&mut output, &mut input)
+                    .map_err(zstd_err)?;
                 if input.pos() == before_in && out.len() == before_out {
                     out.reserve(out.capacity().max(ZSTD_OUT_STEP));
                 }
             }
         }
-        match mode {
-            FlushMode::None => Ok(()),
-            FlushMode::Sync => {
-                let mut need = ZSTD_OUT_STEP;
-                loop {
-                    if out.capacity() - out.len() < need {
-                        out.reserve(need);
-                    }
-                    let pos = out.len();
-                    let mut output = OutBuffer::around_pos(out, pos);
-                    let remaining = enc.flush(&mut output)?;
-                    if remaining == 0 {
-                        return Ok(());
-                    }
-                    need = remaining.max(ZSTD_OUT_STEP);
-                }
+        if mode == FlushMode::None {
+            return Ok(());
+        }
+        let mut need = ZSTD_OUT_STEP;
+        loop {
+            if out.capacity() - out.len() < need {
+                out.reserve(need);
             }
-            FlushMode::Finish => {
-                let mut need = ZSTD_OUT_STEP;
-                let res = loop {
-                    if out.capacity() - out.len() < need {
-                        out.reserve(need);
-                    }
-                    let pos = out.len();
-                    let mut output = OutBuffer::around_pos(out, pos);
-                    match enc.finish(&mut output, false) {
-                        Ok(0) => break Ok(()),
-                        Ok(remaining) => need = remaining.max(ZSTD_OUT_STEP),
-                        Err(err) => break Err(err),
-                    }
-                };
-                if let Some(enc) = self.enc.take() {
-                    self.pool.put(enc);
-                }
-                res
+            let pos = out.len();
+            let mut output = OutBuffer::around_pos(out, pos);
+            let remaining = match mode {
+                FlushMode::Sync => ctx.flush_stream(&mut output),
+                FlushMode::Finish => ctx.end_stream(&mut output),
+                FlushMode::None => unreachable!(),
             }
+            .map_err(zstd_err)?;
+            if remaining == 0 {
+                return Ok(());
+            }
+            need = remaining.max(ZSTD_OUT_STEP);
         }
     }
 }
 
 impl Drop for ZstdEncoder {
     fn drop(&mut self) {
-        if let Some(enc) = self.enc.take() {
-            self.pool.put(enc);
+        if let Some(ctx) = self.ctx.take() {
+            self.pool.put(ctx);
         }
     }
 }
@@ -402,7 +425,7 @@ impl CompressEncoder {
 
     fn zstd(pool: &Arc<ZstdPool>) -> io::Result<Self> {
         Ok(Self::Zstd(ZstdEncoder {
-            enc: Some(pool.take()?),
+            ctx: Some(pool.take()?),
             pool: Arc::clone(pool),
         }))
     }
@@ -979,7 +1002,8 @@ mod tests {
     #[test]
     fn zstd_encoder_reuses_pooled_contexts_and_round_trips() {
         let pool = Arc::new(ZstdPool::new(3));
-        assert_eq!(pool.idle.lock().unwrap().len(), 0);
+        assert_eq!(pool.idle.lock().unwrap().entries.len(), 0);
+        assert_eq!(pool.idle.lock().unwrap().bytes, 0);
 
         // One-shot finish returns the context to the pool.
         let payload = b"hello zstd pooled compression ".repeat(64);
@@ -991,11 +1015,20 @@ mod tests {
             zstd::stream::decode_all(one_shot.as_slice()).unwrap(),
             payload
         );
-        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+        {
+            let idle = pool.idle.lock().unwrap();
+            assert_eq!(idle.entries.len(), 1);
+            assert_eq!(idle.bytes, idle.entries[0].bytes);
+            assert!(idle.bytes > 0);
+        }
 
         // Multi-chunk streaming reuses the pooled context and supports FlushMode::None and Sync.
         let mut enc = CompressEncoder::zstd(&pool).unwrap();
-        assert_eq!(pool.idle.lock().unwrap().len(), 0);
+        {
+            let idle = pool.idle.lock().unwrap();
+            assert_eq!(idle.entries.len(), 0);
+            assert_eq!(idle.bytes, 0);
+        }
         let mut streamed = Vec::new();
         let chunk_a = b"chunk-a-".repeat(64);
         let chunk_b = b"chunk-b-".repeat(64);
@@ -1009,7 +1042,7 @@ mod tests {
         out.clear();
         enc.encode(&[], FlushMode::Finish, &mut out).unwrap();
         streamed.extend_from_slice(&out);
-        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+        assert_eq!(pool.idle.lock().unwrap().entries.len(), 1);
         let mut expected = chunk_a;
         expected.extend_from_slice(&chunk_b);
         assert_eq!(
@@ -1017,7 +1050,7 @@ mod tests {
             expected
         );
 
-        // Dropping an unfinished encoder returns the context and reinit clears session state.
+        // Dropping an unfinished encoder returns the context and reset clears session state.
         {
             let mut aborted = CompressEncoder::zstd(&pool).unwrap();
             let mut scratch = Vec::new();
@@ -1025,7 +1058,7 @@ mod tests {
                 .encode(b"aborted prefix", FlushMode::None, &mut scratch)
                 .unwrap();
         }
-        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+        assert_eq!(pool.idle.lock().unwrap().entries.len(), 1);
 
         let mut reused = CompressEncoder::zstd(&pool).unwrap();
         let mut clean = Vec::new();
@@ -1036,6 +1069,48 @@ mod tests {
             zstd::stream::decode_all(clean.as_slice()).unwrap(),
             b"fresh frame after abort"
         );
-        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+        assert_eq!(pool.idle.lock().unwrap().entries.len(), 1);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn zstd_pool_caps_high_level_contexts_by_memory_budget() {
+        let high = Arc::new(ZstdPool::new(19));
+        let mut encoders = Vec::new();
+        for _ in 0..3 {
+            let mut enc = CompressEncoder::zstd(&high).unwrap();
+            let mut out = Vec::new();
+            enc.encode(b"high-level zstd payload", FlushMode::None, &mut out)
+                .unwrap();
+            encoders.push(enc);
+        }
+        drop(encoders);
+        {
+            let idle = high.idle.lock().unwrap();
+            assert_eq!(
+                idle.entries.len(),
+                1,
+                "high zstd_level must keep at most one idle context"
+            );
+            assert!(
+                idle.bytes > ZSTD_POOL_MAX_BYTES,
+                "level 19 context must cross the memory budget, got {} bytes",
+                idle.bytes
+            );
+        }
+
+        let default_pool = Arc::new(ZstdPool::new(3));
+        let mut default_encoders = Vec::new();
+        for _ in 0..2 {
+            let mut enc = CompressEncoder::zstd(&default_pool).unwrap();
+            let mut out = Vec::new();
+            enc.encode(b"default-level zstd payload", FlushMode::None, &mut out)
+                .unwrap();
+            default_encoders.push(enc);
+        }
+        drop(default_encoders);
+        let idle = default_pool.idle.lock().unwrap();
+        assert_eq!(idle.entries.len(), 2.min(default_pool.max_idle));
+        assert!(idle.bytes <= ZSTD_POOL_MAX_BYTES);
     }
 }
