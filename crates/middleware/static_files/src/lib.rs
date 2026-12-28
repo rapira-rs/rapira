@@ -21,7 +21,7 @@ use rapira_http_middleware::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf, SeekFrom, Take};
 
-use cache::{CachedFile, CachingBackend, FileBody, VfsBackend};
+use cache::{CachedFile, CachingBackend, FileBody, SyncLookup, VfsBackend};
 
 enum StaticDir {
     Disk(CachingBackend),
@@ -163,13 +163,16 @@ impl Middleware for StaticFiles {
                 }
             },
             StaticDir::Disk(dir) => {
-                if let Some(file) = dir.lookup_fresh(Path::new(rel.as_ref())) {
-                    return RequestStep::Respond(respond_memory(req, file));
-                }
+                let stale_meta = match dir.lookup(Path::new(rel.as_ref())) {
+                    SyncLookup::Fresh(file) => {
+                        return RequestStep::Respond(respond_memory(req, file));
+                    }
+                    SyncLookup::Miss(stale_meta) => stale_meta,
+                };
                 let rel = PathBuf::from(rel.into_owned());
                 RequestStep::Async(Box::pin(async move {
                     let res = async {
-                        let file = dir.open(rel).await?;
+                        let file = dir.open(rel, stale_meta).await?;
                         respond(req, file).await
                     }
                     .await;
@@ -464,7 +467,7 @@ async fn respond(req: &mut RequestCtx, file: CachedFile) -> io::Result<ShortResp
                 file.seek(SeekFrom::Start(range.start)).await?;
             }
             DiskStream {
-                file: file.take(len),
+                file: (*file).take(len),
                 buf: BytesMut::new(),
                 check_growth: head.status != 206,
             }

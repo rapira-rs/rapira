@@ -92,7 +92,7 @@ impl CachedMeta {
 
 pub(super) enum FileBody {
     Memory(Bytes),
-    Disk(tokio::fs::File),
+    Disk(Box<tokio::fs::File>),
 }
 
 pub(super) struct CachedFile {
@@ -250,12 +250,14 @@ impl Store {
             let Some(key) = self.slots[slot].as_ref() else {
                 continue;
             };
-            let entry = &self.map[key];
+            let entry = self.map.get_mut(key).expect("slot and map match");
             let expired = now.duration_since(entry.checked) >= TTL;
-            if expired || !entry.referenced.swap(false, Ordering::Relaxed) {
+            let referenced = entry.referenced.get_mut();
+            if expired || !*referenced {
                 self.remove_slot(slot);
                 return true;
             }
+            *referenced = false;
         }
     }
 
@@ -430,7 +432,7 @@ fn resolve_allowed(
 
 fn stream_file(file: std::fs::File, meta: CachedMeta, mime: HeaderValue) -> CachedFile {
     CachedFile {
-        body: FileBody::Disk(tokio::fs::File::from_std(file)),
+        body: FileBody::Disk(Box::new(tokio::fs::File::from_std(file))),
         last_modified: meta.last_modified_header(),
         meta,
         mime,
@@ -494,6 +496,11 @@ fn probe_disk(
     }))
 }
 
+pub(super) enum SyncLookup {
+    Fresh(CachedFile),
+    Miss(Option<CachedMeta>),
+}
+
 pub(crate) struct CachingBackend {
     store: Arc<RwLock<Store>>,
     root: Arc<Path>,
@@ -509,28 +516,24 @@ impl CachingBackend {
         }
     }
 
-    pub(super) fn lookup_fresh(&self, rel: &Path) -> Option<CachedFile> {
+    pub(super) fn lookup(&self, rel: &Path) -> SyncLookup {
         let now = Instant::now();
         let store = read_store(&self.store);
         match store.lookup(rel, now) {
             Lookup::Fresh(entry) => {
                 entry.mark_referenced();
-                Some(entry.file())
+                SyncLookup::Fresh(entry.file())
             }
-            Lookup::Stale(_) | Lookup::Absent => None,
+            Lookup::Stale(entry) => SyncLookup::Miss(Some(entry.meta)),
+            Lookup::Absent => SyncLookup::Miss(None),
         }
     }
 
-    pub(super) async fn open(&self, mut rel: PathBuf) -> io::Result<CachedFile> {
-        let mut stale_meta = match read_store(&self.store).lookup(&rel, Instant::now()) {
-            Lookup::Fresh(entry) => {
-                entry.mark_referenced();
-                return Ok(entry.file());
-            }
-            Lookup::Stale(entry) => Some(entry.meta),
-            Lookup::Absent => None,
-        };
-
+    pub(super) async fn open(
+        &self,
+        mut rel: PathBuf,
+        mut stale_meta: Option<CachedMeta>,
+    ) -> io::Result<CachedFile> {
         loop {
             let store = Arc::clone(&self.store);
             let root = Arc::clone(&self.root);
@@ -733,9 +736,14 @@ mod tests {
 
     #[test]
     fn clock_eviction_prefers_expired_then_unreferenced_entries() {
+        enum RefPattern {
+            None,
+            FirstOnly,
+            All,
+        }
         struct Case {
             name: &'static str,
-            reference_first: bool,
+            refs: RefPattern,
             attempt_ms: u64,
             want_first_present: bool,
             want_second_present: bool,
@@ -743,22 +751,29 @@ mod tests {
         let cases = [
             Case {
                 name: "full cache of fresh unreferenced entries evicts oldest slot to admit new entry",
-                reference_first: false,
+                refs: RefPattern::None,
                 attempt_ms: 700,
                 want_first_present: false,
                 want_second_present: true,
             },
             Case {
                 name: "referenced hot entry survives CLOCK eviction over unreferenced cold entry",
-                reference_first: true,
+                refs: RefPattern::FirstOnly,
                 attempt_ms: 700,
                 want_first_present: true,
                 want_second_present: false,
             },
             Case {
                 name: "expired entry is evicted before fresh entries even if previously referenced",
-                reference_first: true,
+                refs: RefPattern::FirstOnly,
                 attempt_ms: 1000,
+                want_first_present: false,
+                want_second_present: true,
+            },
+            Case {
+                name: "all referenced entries clear their reference bits and evict the first slot on the second pass",
+                refs: RefPattern::All,
+                attempt_ms: 700,
                 want_first_present: false,
                 want_second_present: true,
             },
@@ -794,11 +809,20 @@ mod tests {
             let second = Path::new("f01.bin");
             let incoming = Path::new("next.bin");
 
-            if case.reference_first
-                && let Lookup::Fresh(entry) =
-                    store.lookup(first, anchor + Duration::from_millis(200))
-            {
-                entry.referenced.store(true, Ordering::Relaxed);
+            match case.refs {
+                RefPattern::None => {}
+                RefPattern::FirstOnly => {
+                    if let Lookup::Fresh(entry) =
+                        store.lookup(first, anchor + Duration::from_millis(200))
+                    {
+                        entry.mark_referenced();
+                    }
+                }
+                RefPattern::All => {
+                    for entry in store.map.values() {
+                        entry.mark_referenced();
+                    }
+                }
             }
 
             let now = anchor + Duration::from_millis(case.attempt_ms);
@@ -821,6 +845,18 @@ mod tests {
                 "{}: second entry presence",
                 case.name
             );
+            if case.want_first_present {
+                assert!(
+                    !*store
+                        .map
+                        .get_mut(first)
+                        .expect("first present")
+                        .referenced
+                        .get_mut(),
+                    "{}: surviving referenced entry clears reference bit",
+                    case.name
+                );
+            }
             assert_store_invariants(&store, case.name);
         }
     }
