@@ -14,9 +14,8 @@ anyhow = { workspace = true }
 rapira_kv_driver = { workspace = true }
 rapira_sapi = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 toml = { workspace = true }
-tracing = { workspace = true }
 
 [build-dependencies]
 rapira_php_build = { workspace = true }
