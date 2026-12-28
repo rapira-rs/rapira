@@ -329,7 +329,6 @@ impl StreamBody {
             },
             encoder,
             declared_len,
-            false,
         )
     }
 
@@ -344,7 +343,6 @@ impl StreamBody {
             StreamSource::SingleFile(Some(ActiveFile::new(file, offset, len))),
             encoder,
             declared_len,
-            true,
         )
     }
 
@@ -361,19 +359,17 @@ impl StreamBody {
             },
             encoder,
             declared_len,
-            true,
         )
     }
 
     pub(super) fn truncated(data: Option<Bytes>, declared_len: Option<u64>) -> Self {
-        Self::new(StreamSource::Truncated { data }, None, declared_len, false)
+        Self::new(StreamSource::Truncated { data }, None, declared_len)
     }
 
     fn new(
         source: StreamSource,
         encoder: Option<Box<dyn BodyEncoder>>,
         declared_len: Option<u64>,
-        offload_finish: bool,
     ) -> Self {
         let encoded = encoder.is_some();
         Self {
@@ -381,7 +377,7 @@ impl StreamBody {
             encoder,
             in_flight_encode: None,
             encoded,
-            offload_finish,
+            offload_finish: false,
             declared_len,
             sent_raw: 0,
             pending_error: false,
@@ -611,7 +607,6 @@ mod tests {
             },
             Some(Box::new(RecordingEncoder(Arc::clone(&calls)))),
             None,
-            false,
         );
 
         let mut got = Vec::new();
@@ -649,7 +644,6 @@ mod tests {
             },
             Some(Box::new(RecordingEncoder(Arc::clone(&calls)))),
             None,
-            false,
         );
 
         let mut got = Vec::new();
