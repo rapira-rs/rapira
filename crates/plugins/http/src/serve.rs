@@ -198,11 +198,12 @@ impl Connection {
         let svc = service_fn(|req| handle_request(Rc::clone(&self), req));
         let mut conn = std::pin::pin!(shared.builder.serve_connection(io, svc));
         let res = tokio::select! {
-            res = conn.as_mut() => res,
+            biased;
             _ = drain.wait_for(|&closing| closing) => {
                 conn.as_mut().graceful_shutdown();
                 conn.await
             }
+            res = conn.as_mut() => res,
         };
         if let Err(err) = res {
             tracing::debug!(target: "http", "connection closed with error: {err}");
@@ -342,8 +343,8 @@ impl Serving {
         }
         self.shared.closing.store(true, Ordering::Release);
         let open = self.drain.receiver_count();
-        tracing::info!(target: "http", "draining {open} open connections");
         let _ = self.drain.send_replace(true);
+        tracing::info!(target: "http", "draining {open} open connections");
         let _ = tokio::time::timeout(grace, self.drain.closed()).await;
         self.senders.clear();
         let stranded = tokio::task::spawn_blocking(move || self.join()).await??;

@@ -78,15 +78,22 @@ fn a_stopping_server_closes_idle_and_finishes_inflight_http_connections() {
     );
     // Standard `hyper::graceful_shutdown()` closes idle HTTP/1.1 connections immediately.
     for (i, conn) in used.iter_mut().enumerate() {
-        assert!(
-            exchange(conn, REQUEST, Some("close")).is_err(),
-            "idle keep-alive connection {i} must close on stop\n{}",
+        assert_eq!(
+            conn.read_remaining(READ).unwrap_or_else(|e| panic!(
+                "idle keep-alive connection {i}: {e}\n{}",
+                diagnostics(&srv)
+            )),
+            b"",
+            "idle keep-alive connection {i} must close without data\n{}",
             diagnostics(&srv)
         );
     }
-    assert!(
-        exchange(&mut fresh, REQUEST, Some("close")).is_err(),
-        "fresh idle connection must close on stop\n{}",
+    assert_eq!(
+        fresh
+            .read_remaining(READ)
+            .unwrap_or_else(|e| panic!("fresh idle connection: {e}\n{}", diagnostics(&srv))),
+        b"",
+        "fresh idle connection must close without data\n{}",
         diagnostics(&srv)
     );
     exchange(&mut held, b"x", Some("close")).expect("complete the held POST");
