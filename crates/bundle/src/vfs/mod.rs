@@ -272,6 +272,7 @@ impl Vfs {
         let Some(target) = self.resolve_for_open_basedir_bytes(path, cwd) else {
             return false;
         };
+        let target = target.as_ref();
         for entry in open_basedir.split(|&b| b == b':').filter(|s| !s.is_empty()) {
             let (base, allow_subpath): (Cow<'_, [u8]>, bool) = match self
                 .lookup_bytes(entry, cwd, true)
@@ -302,7 +303,7 @@ impl Vfs {
             if base.as_ref() == b"/" && target.starts_with(b"/") {
                 return true;
             }
-            if target.as_slice() == base.as_ref()
+            if target == base.as_ref()
                 || (allow_subpath
                     && target
                         .strip_prefix(base.as_ref())
@@ -315,9 +316,15 @@ impl Vfs {
     }
 
     /// Resolves symlinks (including dangling targets) lexically before checking `open_basedir`.
-    fn resolve_for_open_basedir_bytes(&self, path: &[u8], cwd: Option<&[u8]>) -> Option<Vec<u8>> {
+    fn resolve_for_open_basedir_bytes(
+        &self,
+        path: &[u8],
+        cwd: Option<&[u8]>,
+    ) -> Option<Cow<'_, [u8]>> {
         match self.lookup_bytes(path, cwd, true) {
-            VfsLookup::Found { canonical, .. } => return Some(canonical.as_bytes().to_vec()),
+            VfsLookup::Found { canonical, .. } => {
+                return Some(Cow::Borrowed(canonical.as_bytes()));
+            }
             VfsLookup::Loop => return None,
             VfsLookup::NotFound | VfsLookup::Outside => {}
         }
@@ -326,16 +333,15 @@ impl Vfs {
             return None;
         }
         let full = join_path_bytes(stripped, cwd, true)?;
-        let mut pending: VecDeque<Vec<u8>> = full
+        let mut pending: VecDeque<&[u8]> = full
             .split(|&b| b == b'/')
             .filter(|s| !s.is_empty())
-            .map(<[u8]>::to_vec)
             .collect();
         let mut cur = Vec::with_capacity(full.len());
         let mut symlinks_followed = 0usize;
 
         while let Some(segment) = pending.pop_front() {
-            match segment.as_slice() {
+            match segment {
                 b"." => continue,
                 b".." => {
                     if let Some(slash) = cur.iter().rposition(|&b| b == b'/') {
@@ -347,7 +353,7 @@ impl Vfs {
             }
             let prev_len = cur.len();
             cur.push(b'/');
-            cur.extend_from_slice(&segment);
+            cur.extend_from_slice(segment);
             if cur.len() > MOUNT_ROOT.len()
                 && is_mount_path_bytes(&cur)
                 && let Ok(cur_str) = std::str::from_utf8(&cur)
@@ -365,7 +371,7 @@ impl Vfs {
                             cur.truncate(prev_len);
                         }
                         for part in target.rsplit('/').filter(|s| !s.is_empty()) {
-                            pending.push_front(part.as_bytes().to_vec());
+                            pending.push_front(part.as_bytes());
                         }
                     }
                     VfsNode::File { .. } if !pending.is_empty() => return None,
@@ -376,7 +382,7 @@ impl Vfs {
         if cur.is_empty() {
             cur.push(b'/');
         }
-        Some(cur)
+        Some(Cow::Owned(cur))
     }
 
     /// Resolves `raw` component-by-component and follows symlinks before applying `..`.
@@ -388,15 +394,13 @@ impl Vfs {
     /// Byte-slice equivalent of `lookup`. Any non-UTF-8 path that enters `/app` returns `VfsLookup::NotFound` instead of escaping to `VfsLookup::Outside`.
     pub fn lookup_bytes(&self, raw: &[u8], cwd: Option<&[u8]>, follow_last: bool) -> VfsLookup<'_> {
         if let Ok(raw_str) = std::str::from_utf8(raw) {
-            match cwd {
+            if raw_str.starts_with('/') || split_scheme_bytes(raw).is_some() {
+                return self.lookup(raw_str, None, follow_last);
+            }
+            match cwd.map(std::str::from_utf8) {
                 None => return self.lookup(raw_str, None, follow_last),
-                Some(c) if std::str::from_utf8(c).is_ok() => {
-                    return self.lookup(raw_str, std::str::from_utf8(c).ok(), follow_last);
-                }
-                Some(_) if raw_str.starts_with('/') || split_scheme_bytes(raw).is_some() => {
-                    return self.lookup(raw_str, None, follow_last);
-                }
-                Some(_) => {}
+                Some(Ok(cwd_str)) => return self.lookup(raw_str, Some(cwd_str), follow_last),
+                Some(Err(_)) => {}
             }
         }
         self.walk_path_bytes(raw, cwd, follow_last)
