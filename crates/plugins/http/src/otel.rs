@@ -8,6 +8,7 @@ use std::sync::Arc;
 use http::uri::Authority;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts};
 use rapira_http_middleware::PeerAddr;
+use rapira_otel::Endpoint;
 use rapira_otel::opentelemetry::trace::{Span as _, SpanBuilder, SpanKind, Status, Tracer as _};
 use rapira_otel::opentelemetry::{KeyValue, StringValue};
 use rapira_otel::opentelemetry_sdk::trace::{SdkTracer, Span};
@@ -19,12 +20,6 @@ use rapira_otel::opentelemetry_semantic_conventions::trace::{
 
 /// Fits standard HTTP request attributes plus `http.response.status_code` and `error.type` in one allocation.
 const INITIAL_ATTR_CAPACITY: usize = 12;
-
-#[derive(Clone)]
-pub struct Endpoint {
-    pub addr: StringValue,
-    pub port: i64,
-}
 
 struct ParsedHost<'a> {
     host: Cow<'a, str>,
@@ -67,13 +62,7 @@ impl ConnCache {
     fn client_endpoint(&self, remote: &PeerAddr) -> Option<Endpoint> {
         self.client
             .get_or_init(|| match remote {
-                PeerAddr::Inet(sa) => {
-                    let ip: Arc<str> = Arc::from(sa.ip().to_string());
-                    Some(Endpoint {
-                        addr: StringValue::from(ip),
-                        port: i64::from(sa.port()),
-                    })
-                }
+                PeerAddr::Inet(sa) => Some(Endpoint::from_addr(*sa)),
                 PeerAddr::Unix(_) => None,
             })
             .clone()
