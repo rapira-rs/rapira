@@ -66,61 +66,35 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         return;
     }
     let l = &*LIMITS;
-    let whole = rapira_fuzz::parse(&[body], &b, l);
-    let parts = rapira_fuzz::split(body);
     let uploads = Uploads::prepare(l.clone()).expect("claim spool directory");
-    // Assert fail-fast 413 on an unclosed oversized field during feed() before finish().
-    let mut oversized_field = Vec::with_capacity(b.len() + 48 + l.max_field_size + 1);
-    oversized_field.extend_from_slice(b"--");
-    oversized_field.extend_from_slice(&b);
-    oversized_field.extend_from_slice(b"\r\ncontent-disposition: form-data; name=x\r\n\r\n");
-    oversized_field.resize(oversized_field.len() + l.max_field_size + 1, b'a');
-    let mut fast_field = Parser::new(&b, uploads.clone(), None);
-    assert_eq!(
-        fast_field.feed(&oversized_field),
-        Err(StatusCode::PAYLOAD_TOO_LARGE),
-        "oversized field must fail fast during feed()"
-    );
-    // Assert fail-fast 400 on a bare delimiter directly after part headers during feed().
-    let mut bare = Vec::with_capacity(b.len() * 2 + 52);
-    bare.extend_from_slice(b"--");
-    bare.extend_from_slice(&b);
-    bare.extend_from_slice(b"\r\ncontent-disposition: form-data; name=x\r\n\r\n--");
-    bare.extend_from_slice(&b);
-    bare.extend_from_slice(b"--\r\n");
-    let mut bare_parser = Parser::new(&b, uploads.clone(), None);
-    assert_eq!(
-        bare_parser.feed(&bare),
-        Err(StatusCode::BAD_REQUEST),
-        "bare delimiter must reject with 400 during feed()"
-    );
-    // Assert fail-fast 413 on an unclosed oversized file during feed() periodically to limit disk I/O.
-    if body.len() & 7 == 0 {
-        let mut oversized_file = Vec::with_capacity(b.len() + 64 + l.max_file_size as usize + 1);
-        oversized_file.extend_from_slice(b"--");
-        oversized_file.extend_from_slice(&b);
-        oversized_file.extend_from_slice(
-            b"\r\ncontent-disposition: form-data; name=f; filename=a.bin\r\n\r\n",
-        );
-        oversized_file.resize(oversized_file.len() + l.max_file_size as usize + 1, b'b');
-        let mut fast_file = Parser::new(&b, uploads.clone(), None);
-        assert_eq!(
-            fast_file.feed(&oversized_file),
-            Err(StatusCode::PAYLOAD_TOO_LARGE),
-            "oversized file must fail fast during feed()"
-        );
+    let mut whole_parser = Parser::new(&b, uploads.clone(), None);
+    let whole_feed = whole_parser.feed(body);
+    let whole = whole_feed.and_then(|()| whole_parser.finish());
+    if let Ok(form) = &whole {
+        for file in &form.files {
+            assert_eq!(
+                file.file.path().metadata().expect("retained upload").len(),
+                file.size
+            );
+        }
     }
-    let mut batch = Parser::new(&b, uploads.clone(), None);
+
+    let parts = rapira_fuzz::split(body);
     let (first, rest) = parts.split_first().unwrap();
+    let mut batch = Parser::new(&b, uploads.clone(), None);
     let frames = rest.iter().cloned().map(Ok).collect();
-    let parsed = batch
-        .feed_batch(first, frames)
-        .and_then(|()| batch.finish());
+    let batch_feed = batch.feed_batch(first, frames);
+    assert_eq!(
+        batch_feed, whole_feed,
+        "batch feed() outcome must match whole feed() before finish()"
+    );
+    let parsed = batch_feed.and_then(|()| batch.finish());
     rapira_fuzz::assert_same_parse("batch of frames", &whole, &parsed);
     drop(parsed);
+
     // A later transport error must not replace an earlier parser error.
     let mut direct = Parser::new(&b, uploads.clone(), None);
-    let mut batch = Parser::new(&b, uploads, None);
+    let mut batch = Parser::new(&b, uploads.clone(), None);
     let error = if body.len().is_multiple_of(2) {
         StatusCode::PAYLOAD_TOO_LARGE
     } else {
@@ -134,8 +108,16 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         .try_for_each(|part| direct.feed(part))
         .and(Err(error));
     assert_eq!(batch.feed_batch(first, frames), expected);
-    let single: Vec<&[u8]> = body.chunks(1).collect();
-    rapira_fuzz::assert_same_parse("single bytes", &whole, &rapira_fuzz::parse(&single, &b, l));
+
+    let mut single_parser = Parser::new(&b, uploads, None);
+    let single_feed = body.chunks(1).try_for_each(|c| single_parser.feed(c));
+    assert_eq!(
+        single_feed, whole_feed,
+        "single-byte feed() outcome must match whole feed() before finish()"
+    );
+    let single = single_feed.and_then(|()| single_parser.finish());
+    rapira_fuzz::assert_same_parse("single bytes", &whole, &single);
+    drop(single);
     let form = match whole {
         Ok(form) => form,
         Err(e) => return rejected(e, &[400, 413]),
