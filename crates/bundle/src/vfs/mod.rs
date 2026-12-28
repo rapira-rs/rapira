@@ -169,6 +169,13 @@ struct JoinedPath<'a> {
     base_prefix_len: usize,
 }
 
+#[derive(Clone, Copy)]
+struct ResolveOpts {
+    must_be_dir: bool,
+    follow_last: bool,
+    stop_on_mount_exit: bool,
+}
+
 impl Vfs {
     /// Builds an indexed in-memory VFS from a decoded `Bundle`.
     pub fn from_bundle(bundle: Bundle) -> Self {
@@ -525,24 +532,14 @@ impl Vfs {
         } else {
             stripped
         };
+        let opts = ResolveOpts {
+            must_be_dir,
+            follow_last,
+            stop_on_mount_exit,
+        };
 
         if stripped.starts_with(b"/") {
-            if let Ok(candidate_str) = std::str::from_utf8(candidate) {
-                return self.lookup_absolute(
-                    candidate_str,
-                    raw_offset,
-                    0,
-                    must_be_dir,
-                    follow_last,
-                    stop_on_mount_exit,
-                );
-            }
-            let joined = JoinedPath {
-                bytes: Cow::Borrowed(candidate),
-                raw_offset,
-                base_prefix_len: 0,
-            };
-            return self.strict_walk(&joined, must_be_dir, follow_last, stop_on_mount_exit);
+            return self.resolve_joined(candidate, raw_offset, 0, opts);
         }
 
         // A relative name can reach the mount from a host directory through its parents.
@@ -569,40 +566,32 @@ impl Vfs {
             buf[..trimmed_base.len()].copy_from_slice(trimmed_base);
             buf[trimmed_base.len()] = b'/';
             buf[base_prefix_len..total].copy_from_slice(candidate);
-            if let Ok(joined_str) = std::str::from_utf8(&buf[..total]) {
-                return self.lookup_absolute(
-                    joined_str,
-                    raw_offset,
-                    base_prefix_len,
-                    must_be_dir,
-                    follow_last,
-                    stop_on_mount_exit,
-                );
-            }
-            let joined = JoinedPath {
-                bytes: Cow::Borrowed(&buf[..total]),
-                raw_offset,
-                base_prefix_len,
-            };
-            return self.strict_walk(&joined, must_be_dir, follow_last, stop_on_mount_exit);
+            return self.resolve_joined(&buf[..total], raw_offset, base_prefix_len, opts);
         }
 
-        let Some(joined) = join_path_bytes(candidate, raw_offset, Some(base), true) else {
-            return VfsResolve::Outside {
-                host_exit_offset: None,
-            };
-        };
-        if let Ok(joined_str) = std::str::from_utf8(&joined.bytes) {
-            return self.lookup_absolute(
-                joined_str,
-                joined.raw_offset,
-                joined.base_prefix_len,
-                must_be_dir,
-                follow_last,
-                stop_on_mount_exit,
-            );
+        let mut joined = Vec::with_capacity(total);
+        joined.extend_from_slice(trimmed_base);
+        joined.push(b'/');
+        joined.extend_from_slice(candidate);
+        self.resolve_joined(&joined, raw_offset, base_prefix_len, opts)
+    }
+
+    fn resolve_joined(
+        &self,
+        bytes: &[u8],
+        raw_offset: usize,
+        base_prefix_len: usize,
+        opts: ResolveOpts,
+    ) -> VfsResolve<'_> {
+        if let Ok(candidate_str) = std::str::from_utf8(bytes) {
+            return self.lookup_absolute(candidate_str, raw_offset, base_prefix_len, opts);
         }
-        self.strict_walk(&joined, must_be_dir, follow_last, stop_on_mount_exit)
+        let joined = JoinedPath {
+            bytes: Cow::Borrowed(bytes),
+            raw_offset,
+            base_prefix_len,
+        };
+        self.strict_walk(&joined, opts)
     }
 
     /// The manifest requires directory parents. A matching key is canonical.
@@ -611,9 +600,7 @@ impl Vfs {
         candidate: &str,
         raw_offset: usize,
         base_prefix_len: usize,
-        must_be_dir: bool,
-        follow_last: bool,
-        stop_on_mount_exit: bool,
+        opts: ResolveOpts,
     ) -> VfsResolve<'_> {
         let walk = || {
             let joined = JoinedPath {
@@ -621,7 +608,7 @@ impl Vfs {
                 raw_offset,
                 base_prefix_len,
             };
-            self.strict_walk(&joined, must_be_dir, follow_last, stop_on_mount_exit)
+            self.strict_walk(&joined, opts)
         };
         let Some(rest) = strip_mount_prefix(candidate) else {
             // A leading extra slash or a dot component can lead to /app.
@@ -634,8 +621,8 @@ impl Vfs {
         };
         if let Some((canonical, node)) = self.nodes.get_key_value(candidate) {
             return match node {
-                VfsNode::File { .. } if must_be_dir => VfsResolve::NotFound,
-                VfsNode::Symlink { .. } if follow_last || must_be_dir => walk(),
+                VfsNode::File { .. } if opts.must_be_dir => VfsResolve::NotFound,
+                VfsNode::Symlink { .. } if opts.follow_last || opts.must_be_dir => walk(),
                 _ => VfsResolve::Found { canonical, node },
             };
         }
@@ -664,19 +651,13 @@ impl Vfs {
         VfsResolve::NotFound
     }
 
-    fn strict_walk(
-        &self,
-        joined: &JoinedPath<'_>,
-        must_be_dir: bool,
-        follow_last: bool,
-        stop_on_mount_exit: bool,
-    ) -> VfsResolve<'_> {
+    fn strict_walk(&self, joined: &JoinedPath<'_>, opts: ResolveOpts) -> VfsResolve<'_> {
         match self.walk_bytes(
             joined,
             WalkMode::Strict {
-                must_be_dir,
-                follow_last,
-                stop_on_mount_exit,
+                must_be_dir: opts.must_be_dir,
+                follow_last: opts.follow_last,
+                stop_on_mount_exit: opts.stop_on_mount_exit,
             },
         ) {
             WalkResult::Found { canonical, node } => VfsResolve::Found { canonical, node },
