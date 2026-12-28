@@ -56,6 +56,7 @@ impl Server {
     }
 
     /// Sends SIGQUIT and waits for the server to exit. The log stays available until drop.
+    /// Do not assert that a freed port refuses connections after stop because another process can bind it.
     pub fn stop(&mut self) {
         signal(self.pid(), libc::SIGQUIT);
         let status = self.wait_exit(STOP_BUDGET);
