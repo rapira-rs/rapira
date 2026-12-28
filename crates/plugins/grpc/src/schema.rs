@@ -99,6 +99,7 @@ async fn download_async(url: &str) -> anyhow::Result<Vec<u8>> {
         .redirect(redirect_policy())
         .build()
         .map_err(|e| anyhow!("{}", e.without_url()))?;
+    // reqwest converts URL userinfo to a Basic Authorization header and removes it on cross-origin redirects.
     let response = tokio::time::timeout(DOWNLOAD_TIMEOUT, client.get(url).send())
         .await
         .map_err(|_| {

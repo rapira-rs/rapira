@@ -179,40 +179,84 @@ fn load_rejects_a_service_listed_twice() {
     }
 }
 
+/// A single HTTP header line sent or received by the loopback HTTP server.
+struct RemoteHeader {
+    name: String,
+    value: String,
+}
+
+/// A request captured by the loopback HTTP server.
+struct RemoteRequest {
+    request_line: String,
+    headers: Vec<RemoteHeader>,
+}
+
+impl RemoteRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.as_str())
+    }
+}
+
 /// A loopback HTTP server that answers one request.
 struct Remote {
     port: u16,
-    /// Returns the request line when the answer is sent.
-    request_line: JoinHandle<String>,
+    /// Returns the request line and headers after the server sends the response.
+    request: JoinHandle<RemoteRequest>,
 }
 
-/// Answers the first request with `status` and `body`.
-fn remote(status: &'static str, body: Vec<u8>) -> Remote {
+/// Answers the first request with `status`, `extra_headers`, and `body`.
+fn remote_with_headers(
+    status: &'static str,
+    extra_headers: Vec<RemoteHeader>,
+    body: Vec<u8>,
+) -> Remote {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind the image server");
     let port = listener
         .local_addr()
         .expect("the image server address")
         .port();
-    let request_line = std::thread::spawn(move || {
+    let request = std::thread::spawn(move || {
         let (mut conn, _) = listener.accept().expect("accept");
         let mut head = BufReader::new(conn.try_clone().expect("clone the connection"));
         let mut request_line = String::new();
         head.read_line(&mut request_line).expect("request line");
         // The head ends at the empty line.
+        let mut headers = Vec::new();
         let mut line = String::new();
         while head.read_line(&mut line).expect("header line") > 2 {
+            if let Some((name, value)) = line.trim_end_matches(['\r', '\n']).split_once(':') {
+                headers.push(RemoteHeader {
+                    name: name.trim().to_owned(),
+                    value: value.trim().to_owned(),
+                });
+            }
             line.clear();
+        }
+        write!(conn, "HTTP/1.1 {status}\r\n").expect("write the status line");
+        for header in &extra_headers {
+            write!(conn, "{}: {}\r\n", header.name, header.value).expect("write an extra header");
         }
         write!(
             conn,
-            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            "content-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
         )
         .expect("write the head");
         conn.write_all(&body).expect("write the body");
-        request_line
+        RemoteRequest {
+            request_line,
+            headers,
+        }
     });
-    Remote { port, request_line }
+    Remote { port, request }
+}
+
+/// Answers the first request with `status` and `body`.
+fn remote(status: &'static str, body: Vec<u8>) -> Remote {
+    remote_with_headers(status, Vec::new(), body)
 }
 
 /// The server downloads a `descriptor_set` URL at boot. The pool routes calls with that schema.
@@ -226,10 +270,9 @@ async fn a_set_loads_from_a_url() {
     let srv = Spawn::grpc(fixture("grpc/wire-worker.php"))
         .descriptor_set(Path::new(&url))
         .spawn();
-    assert_eq!(
-        remote.request_line.join().expect("the image server"),
-        "GET /sets/echo.binpb HTTP/1.1\r\n"
-    );
+    let req = remote.request.join().expect("the image server");
+    assert_eq!(req.request_line, "GET /sets/echo.binpb HTTP/1.1\r\n");
+    assert_eq!(req.header("authorization"), None);
 
     let mut conn = Conn::open(&listen(&srv), Wire::Http1)
         .await
@@ -249,9 +292,57 @@ async fn a_set_loads_from_a_url() {
     stop(srv).await;
 }
 
+/// URL userinfo goes out as HTTP Basic credentials. A cross-origin redirect removes the Authorization header.
+///
+/// Expected values: RFC 3986 Section 3.2.1 percent-decoding (`p%40ss%3A1` -> `p@ss:1`) and RFC 7617 Section 2 Basic encoding (`user:p@ss:1` -> `dXNlcjpwQHNzOjE=`, `user:secret` -> `dXNlcjpzZWNyZXQ=`).
+#[tokio::test]
+async fn url_userinfo_sends_basic_auth_and_strips_on_cross_origin_redirect() {
+    let image = std::fs::read(tests::echo_descriptor_set()).expect("read echo.binpb");
+
+    // Direct load with percent-encoded userinfo sends the decoded HTTP Basic header.
+    let direct = remote("200 OK", image.clone());
+    let direct_url = format!(
+        "http://user:p%40ss%3A1@127.0.0.1:{}/sets/echo.binpb",
+        direct.port
+    );
+    let srv = Spawn::grpc(fixture("grpc/wire-worker.php"))
+        .descriptor_set(Path::new(&direct_url))
+        .spawn();
+    let req = direct.request.join().expect("the direct image server");
+    assert_eq!(req.request_line, "GET /sets/echo.binpb HTTP/1.1\r\n");
+    assert_eq!(req.header("authorization"), Some("Basic dXNlcjpwQHNzOjE="));
+    assert!(!req.header("host").unwrap_or_default().contains('@'));
+    stop(srv).await;
+
+    // A cross-origin redirect (different port) sends Basic credentials to the origin and removes Authorization at the target.
+    let target = remote("200 OK", image);
+    let origin = remote_with_headers(
+        "302 Found",
+        vec![RemoteHeader {
+            name: "location".to_owned(),
+            value: format!("http://127.0.0.1:{}/sets/echo.binpb", target.port),
+        }],
+        Vec::new(),
+    );
+    let redirect_url = format!("http://user:secret@127.0.0.1:{}/redirect", origin.port);
+    let srv = Spawn::grpc(fixture("grpc/wire-worker.php"))
+        .descriptor_set(Path::new(&redirect_url))
+        .spawn();
+    let origin_req = origin.request.join().expect("the redirect origin server");
+    let target_req = target.request.join().expect("the redirect target server");
+    assert_eq!(origin_req.request_line, "GET /redirect HTTP/1.1\r\n");
+    assert_eq!(
+        origin_req.header("authorization"),
+        Some("Basic dXNlcjpzZWNyZXQ=")
+    );
+    assert_eq!(target_req.request_line, "GET /sets/echo.binpb HTTP/1.1\r\n");
+    assert_eq!(target_req.header("authorization"), None);
+    stop(srv).await;
+}
+
 /// A URL that the server cannot load fails the boot like a local set does. The log shows the URL without its userinfo and its query, because both can hold credentials.
 ///
-/// Expected values: exit 1 as in `load_rejects_a_set_it_cannot_serve`, and the HTTP status text (`http status: 404`).
+/// Expected values: exit 1 as in `load_rejects_a_set_it_cannot_serve`, the HTTP status text (`http status: 404`), and RFC 7617 Basic encoding (`user:secret` -> `dXNlcjpzZWNyZXQ=`).
 #[test]
 fn load_rejects_a_url_it_cannot_load() {
     struct Case {
@@ -285,6 +376,23 @@ fn load_rejects_a_url_it_cannot_load() {
             remote.port
         );
         let Exited { status, log } = boot_failure(Path::new(&url), &[ECHO_SERVICE]);
+        let req = remote.request.join().expect("the image server");
+        assert_eq!(
+            req.request_line, "GET /api.binpb?sig=secret HTTP/1.1\r\n",
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            req.header("authorization"),
+            Some("Basic dXNlcjpzZWNyZXQ="),
+            "{}",
+            case.name
+        );
+        assert!(
+            !req.header("host").unwrap_or_default().contains('@'),
+            "{}",
+            case.name
+        );
         assert_eq!(status.code(), Some(1), "{}: {log}", case.name);
         let failed = format!(
             "{} grpc.descriptor_set http://127.0.0.1:{}/api.binpb: ",
