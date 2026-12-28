@@ -26,12 +26,8 @@ variable "DISTROLESS_IMAGE" {
   default = "gcr.io/distroless/cc-debian13:nonroot"
 }
 
-variable "RUST_TRIXIE_IMAGE" {
-  default = "docker.io/library/rust:1-trixie"
-}
-
-variable "RUST_ALPINE_IMAGE" {
-  default = "docker.io/library/rust:1-alpine"
+variable "RUST_VERSION" {
+  default = "stable"
 }
 
 variable "PGO_DIR" {
@@ -76,8 +72,8 @@ target "trixie" {
   dockerfile = "Dockerfile"
   target     = "runtime"
   args = {
-    PHP_IMAGE  = PHP_TRIXIE_IMAGE != "" ? PHP_TRIXIE_IMAGE : php_image("trixie", PHP_MINOR)
-    RUST_IMAGE = RUST_TRIXIE_IMAGE
+    PHP_IMAGE    = PHP_TRIXIE_IMAGE != "" ? PHP_TRIXIE_IMAGE : php_image("trixie", PHP_MINOR)
+    RUST_VERSION = RUST_VERSION != "" ? RUST_VERSION : "stable"
   }
   contexts = PGO_DIR != "" ? {
     pgo = PGO_DIR
@@ -93,7 +89,7 @@ target "distroless" {
   args = {
     PHP_IMAGE        = PHP_TRIXIE_IMAGE != "" ? PHP_TRIXIE_IMAGE : php_image("trixie", PHP_MINOR)
     DISTROLESS_IMAGE = DISTROLESS_IMAGE
-    RUST_IMAGE       = RUST_TRIXIE_IMAGE
+    RUST_VERSION     = RUST_VERSION != "" ? RUST_VERSION : "stable"
   }
   contexts = PGO_DIR != "" ? {
     pgo = PGO_DIR
@@ -107,8 +103,8 @@ target "alpine" {
   dockerfile = "alpine.Dockerfile"
   target     = "runtime"
   args = {
-    PHP_IMAGE  = PHP_ALPINE_IMAGE != "" ? PHP_ALPINE_IMAGE : php_image("alpine", PHP_MINOR)
-    RUST_IMAGE = RUST_ALPINE_IMAGE
+    PHP_IMAGE    = PHP_ALPINE_IMAGE != "" ? PHP_ALPINE_IMAGE : php_image("alpine", PHP_MINOR)
+    RUST_VERSION = RUST_VERSION != "" ? RUST_VERSION : "stable"
   }
   tags = PUSH_BY_DIGEST ? [] : ["${IMAGE}:${VERSION}-php${PHP_MINOR}-alpine"]
 }

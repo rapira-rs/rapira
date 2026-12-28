@@ -4,21 +4,42 @@
 # The workflows pass the PHP image of each minor by digest.
 ARG PHP_IMAGE=docker.io/library/php:8.6-cli-alpine
 
-# The tag moves to each stable Rust release, as rust-toolchain.toml and the CI workflows do.
-ARG RUST_IMAGE=docker.io/library/rust:1-alpine
-
-FROM ${RUST_IMAGE} AS rust
+# Install Rust from official static.rust-lang.org archives to match rust-toolchain.toml and CI.
+# CI passes an exact release version so all targets share one toolchain and refresh the cache on new releases.
+ARG RUST_VERSION=stable
 
 FROM ${PHP_IMAGE} AS builder
 
-COPY --from=rust /usr/local/rustup /usr/local/rustup
-COPY --from=rust /usr/local/cargo /usr/local/cargo
+ARG RUST_VERSION
+
+# clang-dev provides clang and libclang headers for bindgen. clang-libclang provides libclang.so. gcc provides the linker and binutils.
+RUN apk add --no-cache clang-dev clang-libclang gcc musl-dev
+
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH
 
-# clang-dev provides clang and libclang headers for bindgen. clang-libclang provides libclang.so. gcc provides the linker and binutils.
-RUN apk add --no-cache clang-dev clang-libclang gcc musl-dev
+# Install rustup-init from official static.rust-lang.org archives and verify its SHA-256 checksum. https://rust-lang.github.io/rustup/installation/other.html
+RUN set -eux; \
+    : "${RUST_VERSION:?RUST_VERSION must be set}"; \
+    rustup_version='1.29.4'; \
+    arch="$(apk --print-arch)"; \
+    case "$arch" in \
+        x86_64) rust_arch='x86_64-unknown-linux-musl'; rustup_sha256='a397e77f0ad7c5238e11a33ac1b3dfe93afe226fe58eea5193b137046c9e1fce' ;; \
+        aarch64) rust_arch='aarch64-unknown-linux-musl'; rustup_sha256='d1a89ace81f633bc00a712e34a95fb4131609ac7f1f1719657742709b18116c7' ;; \
+        *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+        "https://static.rust-lang.org/rustup/archive/${rustup_version}/${rust_arch}/rustup-init" \
+        -o /tmp/rustup-init; \
+    echo "${rustup_sha256}  /tmp/rustup-init" | sha256sum -c -; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" --default-host "${rust_arch}"; \
+    rm -f /tmp/rustup-init; \
+    rustc --version --verbose; \
+    cargo --version
+
+ENV RUSTUP_AUTO_INSTALL=0
 
 WORKDIR /src
 COPY . .
