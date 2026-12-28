@@ -1,18 +1,23 @@
 name: Bench dispatch
 on:
     workflow_run:
-        workflows: [Nightly]
+        workflows: [Release, Nightly]
         types: [completed]
         branches: [main]
 
-permissions:
-    contents: read
+permissions: {}
 
 jobs:
-    dispatch:
-        if: github.event.workflow_run.conclusion == 'success'
+    dispatch-release:
+        if: >-
+            github.event.workflow_run.name == 'Release' &&
+            github.event.workflow_run.conclusion == 'success' &&
+            github.event.workflow_run.head_repository.full_name == github.repository &&
+            (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
         runs-on: ubuntu-26.04
         timeout-minutes: 5
+        permissions:
+            contents: read
         steps:
             - shell: bash
               env:
@@ -22,4 +27,135 @@ jobs:
               run: |
                   set -euo pipefail
                   CARGO_VER=$(GH_TOKEN="$REPO_TOKEN" gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/contents/.release-please-manifest.json?ref=${SHA}" | jq -er '.["."]')
-                  gh workflow run bench.yml -R rapira-rs/benchmarks -f sha="$SHA" -f version="${CARGO_VER}-nightly.${SHA:0:7}"
+                  TAG="v${CARGO_VER}"
+                  TAG_SHA=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq '.sha' 2>/dev/null || true)
+                  if [ "$TAG_SHA" != "$SHA" ]; then
+                      echo "Skipping release benchmark: tag ${TAG} points to '${TAG_SHA}', not ${SHA}."
+                      exit 0
+                  fi
+                  RELEASE_JSON=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")
+                  IS_DRAFT=$(jq -r '.draft' <<<"$RELEASE_JSON")
+                  if [ "$IS_DRAFT" != "false" ]; then
+                      echo "Skipping release benchmark: release ${TAG} is still a draft."
+                      exit 0
+                  fi
+                  WANT_ASSET="rapira-v${CARGO_VER}-php8.6-linux-x86_64.tar.gz"
+                  if ! jq -er --arg want "$WANT_ASSET" '.assets[].name | select(. == $want)' <<<"$RELEASE_JSON" >/dev/null; then
+                      echo "::error::published release ${TAG} is missing ${WANT_ASSET}"
+                      exit 1
+                  fi
+                  gh workflow run bench.yml -R rapira-rs/benchmarks -f tag="$TAG" -f sha="$SHA" -f version="$CARGO_VER"
+
+    dispatch-nightly-pgo:
+        if: >-
+            github.event.workflow_run.name == 'Nightly' &&
+            github.event.workflow_run.conclusion == 'success' &&
+            github.event.workflow_run.head_repository.full_name == github.repository &&
+            (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+            github.event.workflow_run.head_sha == github.sha
+        runs-on: ubuntu-26.04
+        timeout-minutes: 10
+        permissions:
+            contents: read
+        steps:
+            - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+            - shell: bash
+              env:
+                  GH_TOKEN: ${{ secrets.BENCH_DISPATCH_TOKEN }}
+                  REPO_TOKEN: ${{ github.token }}
+                  SHA: ${{ github.event.workflow_run.head_sha }}
+              run: |
+                  set -euo pipefail
+                  NIGHTLY_SHA=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/commits/nightly" --jq '.sha' 2>/dev/null || true)
+                  if [ "$NIGHTLY_SHA" != "$SHA" ]; then
+                      echo "Skipping nightly PGO dispatch: nightly tag points to '${NIGHTLY_SHA}', not ${SHA}."
+                      exit 0
+                  fi
+                  RUSTC_VV=$(rustc -vV)
+                  PGO_INDEX_URL="https://github.com/rapira-rs/benchmarks/releases/download/pgo/pgo-index.json"
+                  PGO_INDEX_FILE="${RUNNER_TEMP}/pgo-index.json"
+                  HTTP_CODE=$(curl -sS --retry 3 -L -o "$PGO_INDEX_FILE" -w '%{http_code}' "$PGO_INDEX_URL")
+                  NEED_PGO=false
+                  case "$HTTP_CODE" in
+                      404)
+                          echo "PGO index returned HTTP 404; dispatching pgo_only=true."
+                          NEED_PGO=true
+                          ;;
+                      200)
+                          CHECK_RC=0
+                          RUSTC_VV="$RUSTC_VV" python3 - "$PGO_INDEX_FILE" <<'PY' || CHECK_RC=$?
+                  import json, os, re, sys
+
+                  asset_re = re.compile(r"^pgo-[0-9a-f]{7}-[0-9a-f]{8}-linux-(?:x86_64|aarch64)\.tar\.gz$")
+                  sha256_re = re.compile(r"^[0-9a-f]{64}$")
+                  commit_re = re.compile(r"^[0-9a-f]{7,40}$")
+                  required_targets = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"}
+
+                  fields = {}
+                  for line in os.environ["RUSTC_VV"].splitlines():
+                      if ":" in line:
+                          key, value = line.split(":", 1)
+                          fields[key.strip()] = value.strip()
+                  rustc_release = fields["release"]
+                  llvm_version = fields["LLVM version"]
+
+                  with open(sys.argv[1], encoding="utf-8") as fh:
+                      doc = json.load(fh)
+                  if not isinstance(doc, dict) or doc.get("schema") != "rapira-pgo-index/1":
+                      sys.exit(10)
+                  profiles = doc.get("profiles")
+                  if not isinstance(profiles, list):
+                      sys.exit(10)
+
+                  covered = set()
+                  for row in profiles:
+                      if not isinstance(row, dict):
+                          continue
+                      if row.get("rustc_release") != rustc_release or row.get("llvm_version") != llvm_version:
+                          continue
+                      target = row.get("target")
+                      asset = row.get("asset")
+                      sha = row.get("sha")
+                      asset_sha = row.get("asset_sha256")
+                      prof_sha = row.get("profdata_sha256")
+                      created_at = row.get("created_at")
+                      if (
+                          target in required_targets
+                          and isinstance(asset, str)
+                          and asset_re.fullmatch(asset)
+                          and isinstance(sha, str)
+                          and commit_re.fullmatch(sha)
+                          and isinstance(asset_sha, str)
+                          and sha256_re.fullmatch(asset_sha)
+                          and isinstance(prof_sha, str)
+                          and sha256_re.fullmatch(prof_sha)
+                          and isinstance(created_at, str)
+                          and created_at
+                      ):
+                          covered.add(target)
+
+                  missing = sorted(required_targets - covered)
+                  if missing:
+                      print(f"Missing PGO profiles for rustc {rustc_release} / LLVM {llvm_version}: {', '.join(missing)}")
+                      sys.exit(10)
+                  print(f"PGO profiles already exist for rustc {rustc_release} / LLVM {llvm_version}.")
+                  PY
+                          case "$CHECK_RC" in
+                              0) ;;
+                              10) NEED_PGO=true ;;
+                              *)
+                                  echo "::error::failed to inspect PGO index (exit ${CHECK_RC})"
+                                  exit "$CHECK_RC"
+                                  ;;
+                          esac
+                          ;;
+                      *)
+                          echo "::error::unexpected HTTP ${HTTP_CODE} fetching ${PGO_INDEX_URL}"
+                          exit 1
+                          ;;
+                  esac
+                  if [ "$NEED_PGO" != "true" ]; then
+                      exit 0
+                  fi
+                  CARGO_VER=$(GH_TOKEN="$REPO_TOKEN" gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/contents/.release-please-manifest.json?ref=${SHA}" | jq -er '.["."]')
+                  gh workflow run bench.yml -R rapira-rs/benchmarks -f sha="$SHA" -f version="${CARGO_VER}-nightly.${SHA:0:7}" -f pgo_only=true
