@@ -23,7 +23,11 @@ const MAP_ENTRY_BYTES: usize = 2 * size_of::<(MapKey, Value)>();
 const FIELD_MASK_SEGMENT_BYTES: usize = VALUE_BYTES + size_of::<String>();
 // Temporary DOM charges while buffering an `Any` object before checking `@type`.
 const JSON_VALUE_BYTES: usize = size_of::<serde_json::Value>();
+// Each non-empty `serde_json::Map` allocates one `BTreeMap<String, Value>` leaf node (11 entries plus header).
+const JSON_LEAF_NODE_BYTES: usize = 11 * (size_of::<String>() + JSON_VALUE_BYTES) + 16;
 const JSON_MAP_ENTRY_BYTES: usize = size_of::<(String, serde_json::Value)>() + 16;
+// First push into an empty `Vec<serde_json::Value>` allocates capacity for 4 elements, and the seed charges 1 element.
+const JSON_VEC_INIT_OVERHEAD_BYTES: usize = 3 * JSON_VALUE_BYTES;
 // Matches `serde_json`'s default recursion limit so malicious unknown fields in `Any` cannot blow the stack.
 const MAX_ANY_DOM_DEPTH: u32 = 128;
 
@@ -597,7 +601,12 @@ fn read_bounded_any_map<'de, A: MapAccess<'de>>(
     let next_depth = descend(depth, 1)?;
     let mut out = serde_json::Map::new();
     while let Some(key) = map.next_key::<String>()? {
-        charge_dom(remaining, JSON_MAP_ENTRY_BYTES.saturating_add(key.len()))?;
+        let entry_bytes = if out.is_empty() {
+            JSON_LEAF_NODE_BYTES
+        } else {
+            JSON_MAP_ENTRY_BYTES
+        };
+        charge_dom(remaining, entry_bytes.saturating_add(key.len()))?;
         let val = map.next_value_seed(BoundedJsonValueSeed {
             remaining,
             depth: next_depth,
@@ -671,6 +680,9 @@ impl<'de> Visitor<'de> for BoundedJsonValueSeed<'_> {
             remaining: self.remaining,
             depth: next_depth,
         })? {
+            if items.is_empty() {
+                charge_dom(self.remaining, JSON_VEC_INIT_OVERHEAD_BYTES)?;
+            }
             items.push(elem);
         }
         Ok(serde_json::Value::Array(items))
@@ -1647,6 +1659,106 @@ mod tests {
                 decoded
                     .to_json()
                     .unwrap_or_else(|e| panic!("{}: to_json failed: {e}", case.name));
+            }
+        }
+    }
+
+    fn nested_one_entry_object(depth: usize) -> String {
+        let mut s = String::with_capacity(depth * 5 + 1);
+        for _ in 0..depth {
+            s.push_str(r#"{"":"#);
+        }
+        s.push('0');
+        for _ in 0..depth {
+            s.push('}');
+        }
+        s
+    }
+
+    fn nested_one_element_array(depth: usize) -> String {
+        let mut s = String::with_capacity(depth * 2 + 1);
+        for _ in 0..depth {
+            s.push('[');
+        }
+        s.push('0');
+        for _ in 0..depth {
+            s.push(']');
+        }
+        s
+    }
+
+    #[test]
+    fn any_dom_budget_charges_btreemap_leaf_and_vec_initial_capacity() {
+        let pool = test_pool();
+        let plan = JsonPlan::new(&pool);
+        let mixed = pool.message_index("test.v1.MixedReq").expect("MixedReq");
+
+        let small_nested_obj = format!(
+            r#"{{"a":{{"@type":"type.googleapis.com/test.v1.Inner","x":{}}}}}"#,
+            nested_one_entry_object(10)
+        );
+        let small_nested_arr = format!(
+            r#"{{"a":{{"@type":"type.googleapis.com/test.v1.Inner","x":{}}}}}"#,
+            nested_one_element_array(10)
+        );
+        // 60,000 1-entry BTreeMaps allocate ~38.4 MiB of leaf nodes (> 32 MiB budget)
+        // at depth 102 (< MAX_ANY_DOM_DEPTH = 128).
+        let nested_objs_over_budget = format!(
+            r#"{{"a":{{"@type":"type.googleapis.com/test.v1.Inner","x":[{}]}}}}"#,
+            repeat_joined(&nested_one_entry_object(100), 600)
+        );
+        // 300,000 1-element Vecs allocate ~38.4 MiB of capacity-4 buffers (> 32 MiB budget)
+        // at depth 102 (< MAX_ANY_DOM_DEPTH = 128).
+        let nested_arrs_over_budget = format!(
+            r#"{{"a":{{"@type":"type.googleapis.com/test.v1.Inner","x":[{}]}}}}"#,
+            repeat_joined(&nested_one_element_array(100), 3_000)
+        );
+
+        struct Case<'a> {
+            name: &'static str,
+            json: &'a str,
+            want_ok: bool,
+        }
+        let cases = [
+            Case {
+                name: "small nested 1-entry Any objects succeed",
+                json: &small_nested_obj,
+                want_ok: true,
+            },
+            Case {
+                name: "small nested 1-element Any arrays succeed",
+                json: &small_nested_arr,
+                want_ok: true,
+            },
+            Case {
+                name: "nested 1-entry Any objects exceeding 32 MiB BTreeMap leaf budget fail",
+                json: &nested_objs_over_budget,
+                want_ok: false,
+            },
+            Case {
+                name: "nested 1-element Any arrays exceeding 32 MiB Vec capacity budget fail",
+                json: &nested_arrs_over_budget,
+                want_ok: false,
+            },
+        ];
+
+        for case in cases {
+            let res = decode_json_bounded(
+                Arc::clone(&pool),
+                &plan,
+                mixed,
+                case.json,
+                buffa::DEFAULT_ELEMENT_MEMORY_LIMIT,
+            );
+            if case.want_ok {
+                assert!(res.is_ok(), "{}: got {:?}", case.name, res.err());
+            } else {
+                let err = res.expect_err(case.name).to_string();
+                assert!(
+                    err.contains("JSON element memory limit exceeded"),
+                    "{}: unexpected error {err}",
+                    case.name
+                );
             }
         }
     }
