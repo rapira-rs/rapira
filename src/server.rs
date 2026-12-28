@@ -1,5 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -223,37 +222,20 @@ struct SupervisorExit {
     deadline: Instant,
 }
 
-/// Moves heap-owned pool fields out without cloning `entrypoint` or `env` while preserving `mode`, `workers`, and `execution_clock` for plugin setup.
-fn take_pool(pool: &mut PoolSettings) -> PoolSettings {
-    std::mem::replace(
-        pool,
-        PoolSettings {
-            entrypoint: PathBuf::new(),
-            workers: pool.workers,
-            mode: pool.mode,
-            max_requests: 0,
-            max_boot_failures: 0,
-            request_terminate_timeout: Duration::ZERO,
-            execution_clock: pool.execution_clock,
-            env: BTreeMap::new(),
-        },
-    )
-}
-
 fn prepare_plugins(
     http: Option<rapira_http::config::Settings>,
     grpc: Option<rapira_grpc::config::Settings>,
 ) -> Result<Vec<PreparedPlugin>> {
     let mut plugins = Vec::new();
-    if let Some(mut http) = http {
-        let pool = take_pool(&mut http.pool);
+    if let Some(http) = http {
+        let pool = http.pool.clone();
         plugins.push(PreparedPlugin {
             plugin: Box::new(rapira_http::Server::from_settings(http)?),
             pool,
         });
     }
-    if let Some(mut grpc) = grpc {
-        let pool = take_pool(&mut grpc.pool);
+    if let Some(grpc) = grpc {
+        let pool = grpc.pool.clone();
         plugins.push(PreparedPlugin {
             plugin: Box::new(rapira_grpc::Server::from_settings(grpc)?),
             pool,
