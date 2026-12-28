@@ -100,15 +100,11 @@ int rapira_timer_pause(rapira_timer *saved);
 // Returns the remaining time in saved, in nanoseconds.
 uint64_t rapira_timer_remaining_ns(const rapira_timer *saved);
 // Enters a Rust FFI scope that defers execution-timer resume until C returns.
-// Always pair with rapira_timer_leave_rust(prev) or
-// rapira_timer_leave_rust_nobail(prev).
+// Always pair with rapira_timer_leave_rust(prev).
 bool rapira_timer_enter_rust(void);
 // Leaves the Rust FFI scope. The outermost call resumes any deferred timer
 // or invokes zend_timeout() when the timer expired during the Rust call.
 void rapira_timer_leave_rust(bool prev);
-// Leaves the Rust FFI scope without calling zend_timeout(). Use in RSHUTDOWN,
-// zend_catch, and teardown paths that must not bail out uncaught.
-void rapira_timer_leave_rust_nobail(bool prev);
 // Resets deferred timer state after a bailout or request teardown.
 void rapira_timer_clear_deferred(void);
 // Marks that PHP_RSHUTDOWN_FUNCTION(rapira) is active after

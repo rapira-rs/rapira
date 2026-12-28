@@ -95,7 +95,7 @@ void rapira_flush(void *server_context) {
     zend_try { stmt; }                                                         \
     zend_catch {                                                               \
         (flag) = RAPIRA_BAILOUT;                                               \
-        rapira_timer_leave_rust_nobail(false);                                 \
+        rapira_timer_leave_rust_nobail();                                      \
         rapira_observer_end_to(base);                                          \
     }                                                                          \
     zend_end_try()
@@ -228,18 +228,6 @@ void rapira_timer_clear_deferred(void) {
 
 void rapira_timer_set_rshutdown(bool active) {
     rapira_timer_rshutdown = active;
-}
-
-void rapira_finish_response_nobail(bool flush_failed) {
-    // RSHUTDOWN runs after php_request_shutdown() disarms the execution timer.
-    // Clear stale deferred state only in RSHUTDOWN so a bailout inside
-    // rapira_finish_request() restores its paused timer before re-throwing.
-    if (rapira_timer_rshutdown) {
-        rapira_timer_clear_deferred();
-    }
-    (void)rapira_timer_enter_rust();
-    rapira_rs_finish_response(flush_failed);
-    rapira_timer_leave_rust_nobail(false);
 }
 
 bool rapira_timed_out(void) {
@@ -556,8 +544,22 @@ void rapira_timer_leave_rust(bool prev) {
     rapira_timer_leave_rust_inner(prev, true);
 }
 
-void rapira_timer_leave_rust_nobail(bool prev) {
-    rapira_timer_leave_rust_inner(prev, false);
+// Leaves the Rust FFI scope without calling zend_timeout(). Use in RSHUTDOWN,
+// zend_catch, and teardown paths that must not bail out uncaught.
+static void rapira_timer_leave_rust_nobail(void) {
+    rapira_timer_leave_rust_inner(false, false);
+}
+
+void rapira_finish_response_nobail(bool flush_failed) {
+    // RSHUTDOWN runs after php_request_shutdown() disarms the execution timer.
+    // Clear stale deferred state only in RSHUTDOWN so a bailout inside
+    // rapira_finish_request() restores its paused timer before re-throwing.
+    if (rapira_timer_rshutdown) {
+        rapira_timer_clear_deferred();
+    }
+    (void)rapira_timer_enter_rust();
+    rapira_rs_finish_response(flush_failed);
+    rapira_timer_leave_rust_nobail();
 }
 
 void rapira_timer_finish_saved(const rapira_timer *saved) {
@@ -812,7 +814,7 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
 
     // a destructor sweep per unit would run __destruct on live objects
     php_call_shutdown_functions();
-    rapira_timer_leave_rust_nobail(false);
+    rapira_timer_leave_rust_nobail();
     rapira_observer_end_to(observed_base);
     // the internal frame of handle_request is live, so zend_call_function
     // leaves a throw of a shutdown function pending (Zend/zend_execute_API.c)
@@ -821,7 +823,7 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
         observed_base);
     // the table release frees closure captures, which can run __destruct
     php_free_shutdown_functions();
-    rapira_timer_leave_rust_nobail(false);
+    rapira_timer_leave_rust_nobail();
     rapira_observer_end_to(observed_base);
 
     // this must follow every step that runs app code, or the exception is
