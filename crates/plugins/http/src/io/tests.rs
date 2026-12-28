@@ -394,7 +394,7 @@ async fn track_body_and_request_scope_lifecycle() {
             let mut head = ResponseHead::new(200);
             head.known_len = Some(4);
             assert!(
-                tx.write_complete(head, b"late", false, false).is_err(),
+                tx.write_complete(head, b"late", false).is_err(),
                 "{}: receiver must be closed on mid-wait drop",
                 case.name
             );

@@ -307,7 +307,6 @@ impl HttpResponder {
         &mut self,
         head: ResponseHead,
         body: Bytes,
-        truncated: bool,
         needs_hop_strip: bool,
     ) -> Result<(), ()> {
         let bodiless = self.bodiless || super::is_bodiless_status(head.status);
@@ -315,7 +314,7 @@ impl HttpResponder {
         self.send_start(Start::Complete {
             head,
             body: bytes,
-            truncated,
+            truncated: false,
             needs_hop_strip,
         })
     }
@@ -325,7 +324,6 @@ impl HttpResponder {
         &mut self,
         head: ResponseHead,
         body: &[u8],
-        truncated: bool,
         needs_hop_strip: bool,
     ) -> Result<(), ()> {
         let bodiless = self.bodiless || super::is_bodiless_status(head.status);
@@ -334,7 +332,12 @@ impl HttpResponder {
         } else {
             copy_response_bytes(body)
         };
-        self.write_complete_bytes(head, bytes, truncated, needs_hop_strip)
+        self.send_start(Start::Complete {
+            head,
+            body: bytes,
+            truncated: false,
+            needs_hop_strip,
+        })
     }
 
     /// Sends a one-shot `sendFile()` response directly over `ResponseSlot` without allocating a stream channel.

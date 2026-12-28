@@ -401,8 +401,7 @@ fn invalid_content_length_is_a_bad_field() {
 #[test]
 fn interim_head_sends_nothing_and_leaves_the_final_head_open() {
     let mut a = state();
-    let fields = hdrs(&[("link", "</a.css>; rel=preload")]);
-    assert_eq!(write_head_core(&mut a.state, 103, fields), Verb::Ok);
+    assert_eq!(write_interim_head_core(&mut a.state), Verb::Ok);
     assert!(
         a.try_recv_start().is_none(),
         "an interim head sends nothing"
@@ -411,6 +410,11 @@ fn interim_head_sends_nothing_and_leaves_the_final_head_open() {
         write_head_core(&mut a.state, 200, empty_hdrs()),
         Verb::Ok,
         "the final-head slot stays open"
+    );
+    assert_eq!(
+        write_interim_head_core(&mut a.state),
+        Verb::HeadWritten,
+        "an interim head after a final head fails"
     );
 }
 
@@ -661,14 +665,6 @@ fn head_builder_handles_content_length_and_connection_fields() {
 
     let with_hop = hdrs(&[("content-type", "text/plain"), ("connection", "keep-alive")]);
     assert!(with_hop.has_hop_by_hop);
-
-    let mut a = state();
-    assert_eq!(
-        write_head_core(&mut a.state, 103, hdrs(&[("content-length", "bad")])),
-        Verb::Ok,
-        "advisory 1xx head ignores invalid framing before final head"
-    );
-    assert_eq!(write_head_core(&mut a.state, 200, empty_hdrs()), Verb::Ok);
 }
 
 #[test]

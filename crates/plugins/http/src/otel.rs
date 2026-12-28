@@ -14,7 +14,7 @@ use rapira_otel::opentelemetry_semantic_conventions::trace::{
     HTTP_RESPONSE_STATUS_CODE, NETWORK_PROTOCOL_VERSION, SERVER_ADDRESS, SERVER_PORT, URL_PATH,
     URL_QUERY, URL_SCHEME, USER_AGENT_ORIGINAL,
 };
-pub use rapira_otel::{Endpoint, SamplerHint};
+use rapira_otel::{Endpoint, SamplerHint};
 
 /// Fits standard HTTP request attributes plus `http.response.status_code` and `error.type` in one allocation.
 const INITIAL_ATTR_CAPACITY: usize = 12;

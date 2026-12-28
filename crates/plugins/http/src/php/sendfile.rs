@@ -3,10 +3,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
-use super::respond::{
-    PendingHead, Verb, closed, discard_unit, emit_head, seal, set_length, take_pending_head,
-    throw_verb,
-};
+use super::respond::{Verb, closed, discard_unit, emit_head, finish_one_shot, seal, throw_verb};
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -117,11 +114,11 @@ enum SendSource {
     Memory(bytes::Bytes),
 }
 
-pub(super) struct FileSlice {
+struct FileSlice {
     source: SendSource,
     /// The slice length in bytes, checked against the file size.
-    pub(super) len: u64,
-    pub(super) is_slice: bool,
+    len: u64,
+    is_slice: bool,
 }
 
 fn slice_length(size: u64, offset: u64, length: Option<u64>) -> Result<u64, &'static CStr> {
@@ -237,7 +234,7 @@ pub(super) unsafe fn send_file_core(
     if eos && st.sent_body == 0 && matches!(st.phase, Phase::Open | Phase::Committed(_)) {
         return send_file_one_shot(st, file, offset);
     }
-    if emit_head(st, Some(&file), eos).is_err() {
+    if emit_head(st, file.is_slice).is_err() {
         discard_unit(st);
         return Verb::Discarded;
     }
@@ -264,43 +261,30 @@ pub(super) unsafe fn send_file_core(
 }
 
 fn send_file_one_shot(st: &mut ExchangeState, file: FileSlice, offset: u64) -> Verb {
-    st.unlink_spools();
-    let PendingHead {
-        mut head,
-        needs_hop_strip,
-    } = take_pending_head(st);
     let FileSlice {
         source,
         len,
         is_slice,
     } = file;
-    head.no_transform = is_slice;
-    set_length(st, &mut head, Some(len));
-    let Some(mut responder) = st.responder.take() else {
-        discard_unit(st);
-        return Verb::Discarded;
-    };
-    let send_res = if st.bodiless || len == 0 {
-        responder.write_complete_bytes(head, bytes::Bytes::new(), false, needs_hop_strip)
-    } else {
-        match source {
-            SendSource::Memory(bytes) => {
-                responder.write_complete_bytes(head, bytes, false, needs_hop_strip)
+    finish_one_shot(
+        st,
+        len,
+        is_slice,
+        |responder, head, bodiless, needs_hop_strip| {
+            if bodiless || len == 0 {
+                responder.write_complete_bytes(head, bytes::Bytes::new(), needs_hop_strip)
+            } else {
+                match source {
+                    SendSource::Memory(bytes) => {
+                        responder.write_complete_bytes(head, bytes, needs_hop_strip)
+                    }
+                    SendSource::Disk(disk_file) => {
+                        responder.write_file(head, disk_file, offset, len, needs_hop_strip)
+                    }
+                }
             }
-            SendSource::Disk(disk_file) => {
-                responder.write_file(head, disk_file, offset, len, needs_hop_strip)
-            }
-        }
-    };
-    if send_res.is_err() {
-        st.phase = Phase::Discarded;
-        Outcome::Failure.record();
-        return Verb::Discarded;
-    }
-    st.sent_body = len;
-    st.phase = Phase::Sealed;
-    Outcome::Success.record();
-    Verb::Ok
+        },
+    )
 }
 
 /// # Safety
