@@ -285,6 +285,17 @@ struct RawFlags {
     libs: Vec<LinkLib>,
 }
 
+fn merge_unique(first: Vec<String>, second: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in first.into_iter().chain(second) {
+        if seen.insert(item.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 /// Parses `php-config --ldflags`, `php-config --libs`, and `RAPIRA_PHP_EXTRA_LIBS` into ordered search paths and libraries.
 fn parse_link_flags(
     ldflags: &str,
@@ -300,29 +311,9 @@ fn parse_link_flags(
     parse_flag_stream(ldflags, false, &mut php_flags)?;
     parse_flag_stream(libs, false, &mut php_flags)?;
 
-    let mut native_search_dirs = Vec::new();
-    let mut seen_native = HashSet::new();
-    for dir in extra_flags
-        .native_searches
-        .into_iter()
-        .chain(php_flags.native_searches)
-    {
-        if seen_native.insert(dir.clone()) {
-            native_search_dirs.push(dir);
-        }
-    }
-
-    let mut framework_search_dirs = Vec::new();
-    let mut seen_framework_search = HashSet::new();
-    for dir in extra_flags
-        .framework_searches
-        .into_iter()
-        .chain(php_flags.framework_searches)
-    {
-        if seen_framework_search.insert(dir.clone()) {
-            framework_search_dirs.push(dir);
-        }
-    }
+    let native_search_dirs = merge_unique(extra_flags.native_searches, php_flags.native_searches);
+    let framework_search_dirs =
+        merge_unique(extra_flags.framework_searches, php_flags.framework_searches);
 
     // Keep non-adjacent library order intact for single-pass GNU ld static linking; collapse adjacent repeats.
     let mut ordered_libs = Vec::new();

@@ -222,7 +222,7 @@ impl Worker {
         } else {
             match self.next_pull(Wait::Never) {
                 Pull::Unit(unit) => {
-                    // SAFETY: active PHP worker thread; skip arming if a timeout already fired so `Unit::Interrupted` stays intact.
+                    // SAFETY: active PHP worker thread; skip arming if a timeout already fired so `watchdog::Deadline::Interrupted` stays intact.
                     if !unsafe { crate::rapira_timed_out() } {
                         self.pool.record_worker(self.index, Event::Active);
                         unsafe { rapira_receive_timed() };
