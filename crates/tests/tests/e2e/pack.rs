@@ -1589,6 +1589,8 @@ try {
         $globAbsBraceOpenDotApp = glob('/usr/{.,a}./app/public/inc.php', GLOB_BRACE);
         $globAbsBraceSlashCloseDotApp = glob('/usr/bin{/,}../../app/public/inc.php', GLOB_BRACE);
         $globAbsBraceUnclosedBracketApp = glob('/usr/{a,[.,..}/app/public/inc.php', GLOB_BRACE);
+        $globAbsBraceManyUnclosedBracketsApp = glob('/usr/{a,' . str_repeat('[', 800) . ',..}/app/public/inc.php', GLOB_BRACE);
+        $globHostManyUnclosedBracketsThenClosed = glob($realHostTmp . '/' . str_repeat('[', 700) . '/plain-glob/[a].php', GLOB_BRACE);
         $globAbsBraceEmptyDotApp = glob('/usr/{,x}.{,x}./app/public/inc.php', GLOB_BRACE);
         $globAbsDotBracketApp = glob('/usr/.[.]/app/public/inc.php');
 
@@ -1695,6 +1697,8 @@ try {
             'glob_abs_brace_open_dot_app' => $globAbsBraceOpenDotApp,
             'glob_abs_brace_slash_close_dot_app' => $globAbsBraceSlashCloseDotApp,
             'glob_abs_brace_unclosed_bracket_app' => $globAbsBraceUnclosedBracketApp,
+            'glob_abs_brace_many_unclosed_brackets_app' => $globAbsBraceManyUnclosedBracketsApp,
+            'glob_host_many_unclosed_brackets_then_closed' => $globHostManyUnclosedBracketsThenClosed,
             'glob_abs_brace_empty_dot_app' => $globAbsBraceEmptyDotApp,
             'glob_abs_dot_bracket_app' => $globAbsDotBracketApp,
             'obd_fopen' => $obdFopen,
@@ -2108,6 +2112,17 @@ try {
     assert_eq!(
         v["glob_abs_brace_unclosed_bracket_app"],
         serde_json::json!(["/usr/../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_abs_brace_many_unclosed_brackets_app"],
+        serde_json::json!(["/usr/../app/public/inc.php"]),
+        "{v}"
+    );
+    // php_glob closes the first '[' at the later ']', so no host entry matches.
+    assert_eq!(
+        v["glob_host_many_unclosed_brackets_then_closed"],
+        serde_json::json!([]),
         "{v}"
     );
     assert_eq!(
