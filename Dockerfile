@@ -16,8 +16,6 @@ FROM scratch AS pgo
 
 FROM ${PHP_IMAGE} AS builder
 
-ARG RUST_VERSION
-
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends clang libclang-dev; \
@@ -26,6 +24,8 @@ RUN set -eux; \
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH
+
+ARG RUST_VERSION
 
 # Install rustup-init from official static.rust-lang.org archives and verify its SHA-256 checksum. https://rust-lang.github.io/rustup/installation/other.html
 RUN set -eux; \

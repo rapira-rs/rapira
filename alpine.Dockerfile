@@ -10,14 +10,14 @@ ARG RUST_VERSION=stable
 
 FROM ${PHP_IMAGE} AS builder
 
-ARG RUST_VERSION
-
 # clang-dev provides clang and libclang headers for bindgen. clang-libclang provides libclang.so. gcc provides the linker and binutils.
 RUN apk add --no-cache clang-dev clang-libclang gcc musl-dev
 
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH
+
+ARG RUST_VERSION
 
 # Install rustup-init from official static.rust-lang.org archives and verify its SHA-256 checksum. https://rust-lang.github.io/rustup/installation/other.html
 RUN set -eux; \

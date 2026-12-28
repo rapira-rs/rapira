@@ -89,7 +89,7 @@ jobs:
                   set -euo pipefail
                   RUST_CHANNEL=$(sed -n 's/^ARG RUST_VERSION=//p' Dockerfile | head -n 1)
                   if [ -n "$RUST_CHANNEL" ]; then
-                      if [[ ! "$RUST_CHANNEL" =~ ^(stable|beta|nightly|[0-9]+\.[0-9]+(\.[0-9]+)?)$ ]]; then
+                      if [[ ! "$RUST_CHANNEL" =~ ^(stable|[0-9]+\.[0-9]+(\.[0-9]+)?)$ ]]; then
                           echo "::error::invalid RUST_VERSION '$RUST_CHANNEL' in Dockerfile"
                           exit 1
                       fi
@@ -303,7 +303,6 @@ jobs:
               env:
                   PGO_MODE: ${{ inputs.pgo }}
                   PGO_TARGET: ${{ matrix.rust_target }}
-                  RUST_VERSION: ${{ needs.resolve.outputs.rust_version }}
                   RUST_DIGEST: ${{ needs.resolve.outputs.rust_digest }}
                   RUSTC_VV: ${{ needs.resolve.outputs.rustc_vv }}
               run: |
