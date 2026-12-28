@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use futures_util::future::try_join_all;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use rapira_kv_driver::{
     KvBytes, KvDriver, KvDriverFactory, KvEntry, KvError, KvKey, KvStep, PreparedStorage,
     StorageLimits,
@@ -37,6 +37,8 @@ const TCP_KEEPALIVE_INTERVAL_SECS: u64 = 1;
 #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
 const TCP_KEEPALIVE_PROBES_TOLERATED: u64 = 3;
 const STACK_KEY_CAP: usize = 256;
+/// Keeps concurrent per-slot batch tasks below `ClusterConnection`'s 100-slot command channel.
+pub(crate) const MAX_CLUSTER_BATCH_CONCURRENCY: usize = 32;
 
 /// Factory for `driver = "redis"`.
 pub struct RedisDriverFactory;
@@ -360,7 +362,7 @@ impl Query {
         match self {
             // Call send_packed_command directly to avoid ConnectionLike's extra boxed future.
             Self::Cmd(cmd) => {
-                let value = conn.send_packed_command(&cmd).await?;
+                let value = conn.send_packed_command(&cmd).await?.extract_error()?;
                 Ok(redis::from_redis_value(value)?)
             }
             Self::Pipe(pipe) => pipe.query_async(conn).await,
@@ -410,16 +412,11 @@ where
     }
 }
 
-enum ClusterSetBatch {
-    Mset(Vec<Cmd>),
-    Pipelines(Vec<redis::Pipeline>),
-}
-
 fn build_cluster_set_batch(
     prefix: &[u8],
     entries: &[KvEntry],
     ttl: Option<Duration>,
-) -> ClusterSetBatch {
+) -> Vec<Query> {
     match ttl {
         None => {
             let mut by_slot: HashMap<Slot, Cmd> = HashMap::new();
@@ -432,7 +429,7 @@ fn build_cluster_set_batch(
                         .arg(entry.value.as_slice());
                 });
             }
-            ClusterSetBatch::Mset(by_slot.into_values().collect())
+            by_slot.into_values().map(Query::Cmd).collect()
         }
         Some(ttl) => {
             let ms = ttl_to_px_ms(ttl);
@@ -450,7 +447,7 @@ fn build_cluster_set_batch(
                         .ignore();
                 });
             }
-            ClusterSetBatch::Pipelines(by_slot.into_values().collect())
+            by_slot.into_values().map(Query::Pipe).collect()
         }
     }
 }
@@ -578,31 +575,19 @@ impl KvDriver for RedisDriver {
             }
             RedisBackend::Cluster(cluster) => {
                 let cluster = Arc::clone(cluster);
-                let batch = build_cluster_set_batch(&self.prefix, &entries, ttl);
+                let queries = build_cluster_set_batch(&self.prefix, &entries, ttl);
                 self.run(timeout, async move {
                     let lease = cluster.get().await?;
-                    let res = match batch {
-                        ClusterSetBatch::Mset(cmds) => {
-                            try_join_all(cmds.into_iter().map(|cmd| {
-                                let mut conn = lease.conn.clone();
-                                async move {
-                                    let _: () = cmd.query_async(&mut conn).await?;
-                                    Ok::<(), RedisError>(())
-                                }
-                            }))
-                            .await
+                    let res = stream::iter(queries.into_iter().map(|query| {
+                        let mut conn = lease.conn.clone();
+                        async move {
+                            let _: () = query.run_cluster(&mut conn).await?;
+                            Ok::<(), RedisError>(())
                         }
-                        ClusterSetBatch::Pipelines(pipes) => {
-                            try_join_all(pipes.into_iter().map(|pipe| {
-                                let mut conn = lease.conn.clone();
-                                async move {
-                                    let _: () = pipe.query_async(&mut conn).await?;
-                                    Ok::<(), RedisError>(())
-                                }
-                            }))
-                            .await
-                        }
-                    };
+                    }))
+                    .buffer_unordered(MAX_CLUSTER_BATCH_CONCURRENCY)
+                    .try_for_each(|()| async { Ok(()) })
+                    .await;
                     if let Err(err) = res {
                         cluster.maybe_refresh(lease.generation, &err);
                         return Err(map_redis_error(err));
@@ -800,17 +785,13 @@ mod tests {
                 value: KvBytes::copy_from_slice(b"3"),
             },
         ];
-        let ClusterSetBatch::Mset(mset_cmds) = build_cluster_set_batch(b"", &entries, None) else {
-            panic!("expected MSET batch");
-        };
-        assert_eq!(mset_cmds.len(), 2);
+        let mset_queries = build_cluster_set_batch(b"", &entries, None);
+        assert_eq!(mset_queries.len(), 2);
+        assert!(mset_queries.iter().all(|q| matches!(q, Query::Cmd(_))));
 
-        let ClusterSetBatch::Pipelines(pipes) =
-            build_cluster_set_batch(b"p:", &entries, Some(Duration::from_secs(1)))
-        else {
-            panic!("expected Pipeline batch");
-        };
-        assert_eq!(pipes.len(), 2);
+        let pipe_queries = build_cluster_set_batch(b"p:", &entries, Some(Duration::from_secs(1)));
+        assert_eq!(pipe_queries.len(), 2);
+        assert!(pipe_queries.iter().all(|q| matches!(q, Query::Pipe(_))));
 
         let unlink_cmds = build_slot_unlink_cmds(
             [

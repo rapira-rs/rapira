@@ -10,15 +10,14 @@ use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo, SingleNodeRoutingInfo, Slot};
 use redis::{Cmd, ErrorKind, RedisError, RedisResult, Value};
 
+use crate::MAX_CLUSTER_BATCH_CONCURRENCY;
 use crate::cluster::PrimaryEndpoint;
 
 const SCAN_COUNT: usize = 500;
 const CLUSTER_SLOTS: usize = 16_384;
-/// Keeps concurrent per-slot `UNLINK` tasks below `ClusterConnection`'s 100-slot command channel.
-const MAX_CLUSTER_UNLINK_CONCURRENCY: usize = 32;
 
 /// Escapes Redis `SCAN MATCH` glob metacharacters (`\`, `*`, `?`, `[`, `]`) in `prefix` and appends `*`.
-pub(crate) fn escape_glob_prefix(prefix: &[u8]) -> Vec<u8> {
+fn escape_glob_prefix(prefix: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(prefix.len() + 1);
     for &b in prefix {
         if matches!(b, b'\\' | b'*' | b'?' | b'[' | b']') {
@@ -30,13 +29,13 @@ pub(crate) fn escape_glob_prefix(prefix: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn build_scan_cmd(cursor: &[u8], pattern: Option<&[u8]>) -> Cmd {
+fn build_scan_cmd(cursor: &[u8], pattern: &[u8]) -> Cmd {
     let mut cmd = redis::cmd("SCAN");
-    cmd.arg(cursor);
-    if let Some(pat) = pattern {
-        cmd.arg("MATCH").arg(pat);
-    }
-    cmd.arg("COUNT").arg(SCAN_COUNT);
+    cmd.arg(cursor)
+        .arg("MATCH")
+        .arg(pattern)
+        .arg("COUNT")
+        .arg(SCAN_COUNT);
     cmd
 }
 
@@ -47,9 +46,8 @@ pub(crate) async fn clear_standalone_with_prefix<C: ConnectionLike>(
     let pattern = escape_glob_prefix(prefix);
     let mut cursor = b"0".to_vec();
     loop {
-        let (next_cursor, keys): (Vec<u8>, Vec<Vec<u8>>) = build_scan_cmd(&cursor, Some(&pattern))
-            .query_async(conn)
-            .await?;
+        let (next_cursor, keys): (Vec<u8>, Vec<Vec<u8>>) =
+            build_scan_cmd(&cursor, &pattern).query_async(conn).await?;
         if !keys.is_empty() {
             let mut del = redis::cmd("UNLINK");
             for key in &keys {
@@ -97,23 +95,14 @@ pub(crate) async fn run_cluster_unlink_cmds(
             Ok::<(), RedisError>(())
         }
     }))
-    .buffer_unordered(MAX_CLUSTER_UNLINK_CONCURRENCY)
+    .buffer_unordered(MAX_CLUSTER_BATCH_CONCURRENCY)
     .try_for_each(|()| async { Ok(()) })
     .await
 }
 
 async fn unlink_cluster_keys(cluster: &ClusterConnection, keys: Vec<Vec<u8>>) -> RedisResult<()> {
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let mut by_slot: HashMap<Slot, Cmd> = HashMap::new();
-    for key in &keys {
-        by_slot
-            .entry(Slot::for_key(key))
-            .or_insert_with(|| redis::cmd("UNLINK"))
-            .arg(key.as_slice());
-    }
-    run_cluster_unlink_cmds(cluster, by_slot.into_values().collect()).await
+    let cmds = build_slot_unlink_cmds(keys.iter().map(Vec::as_slice), b"");
+    run_cluster_unlink_cmds(cluster, cmds).await
 }
 
 struct NodeEndpoint<'a> {
@@ -275,53 +264,21 @@ struct ScannedNode {
     reply: Value,
 }
 
-pub(crate) async fn clear_cluster(
+async fn route_all_expected_masters(
     conn: &mut ClusterConnection,
-    primary_hint: Option<&PrimaryEndpoint>,
-    prefix: &[u8],
-) -> RedisResult<()> {
-    let expected = cluster_expected_primaries(conn, primary_hint).await?;
-
-    if prefix.is_empty() {
-        let reply = conn
-            .route_command(
-                redis::cmd("FLUSHDB").arg("ASYNC").clone(),
-                RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
-            )
-            .await?;
-        let Value::Map(nodes) = reply else {
-            return Err(unexpected_reply(
-                "unexpected cluster FLUSHDB response shape",
-            ));
-        };
-        let mut seen = HashSet::with_capacity(nodes.len());
-        for (addr_val, resp_val) in nodes {
-            let _ = resp_val.extract_error()?;
-            let addr: String = redis::from_redis_value(addr_val)?;
-            seen.insert(addr);
-        }
-        if !expected.iter().all(|addr| seen.contains(addr)) {
-            return Err((
-                ErrorKind::ClusterConnectionNotFound,
-                "cluster primary is unreachable during clear",
-            )
-                .into());
-        }
-        return Ok(());
-    }
-
-    let pattern = escape_glob_prefix(prefix);
-    let initial = conn
+    cmd: Cmd,
+    expected: &HashSet<String>,
+    shape_err: &'static str,
+) -> RedisResult<Vec<ScannedNode>> {
+    let reply = conn
         .route_command(
-            build_scan_cmd(b"0", Some(&pattern)),
+            cmd,
             RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
         )
         .await?;
-
-    let Value::Map(nodes) = initial else {
-        return Err(unexpected_reply("unexpected cluster SCAN response shape"));
+    let Value::Map(nodes) = reply else {
+        return Err(unexpected_reply(shape_err));
     };
-
     let mut seen = HashSet::with_capacity(nodes.len());
     let mut scanned = Vec::with_capacity(nodes.len());
     for (addr_val, resp_val) in nodes {
@@ -337,6 +294,35 @@ pub(crate) async fn clear_cluster(
         )
             .into());
     }
+    Ok(scanned)
+}
+
+pub(crate) async fn clear_cluster(
+    conn: &mut ClusterConnection,
+    primary_hint: Option<&PrimaryEndpoint>,
+    prefix: &[u8],
+) -> RedisResult<()> {
+    let expected = cluster_expected_primaries(conn, primary_hint).await?;
+
+    if prefix.is_empty() {
+        let _ = route_all_expected_masters(
+            conn,
+            redis::cmd("FLUSHDB").arg("ASYNC").clone(),
+            &expected,
+            "unexpected cluster FLUSHDB response shape",
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let pattern = escape_glob_prefix(prefix);
+    let scanned = route_all_expected_masters(
+        conn,
+        build_scan_cmd(b"0", &pattern),
+        &expected,
+        "unexpected cluster SCAN response shape",
+    )
+    .await?;
 
     let pattern_arc: Arc<[u8]> = Arc::from(pattern);
     let scan_futs = scanned.into_iter().map(|node| {
@@ -355,7 +341,7 @@ pub(crate) async fn clear_cluster(
             while cursor != b"0" {
                 let next = node_conn
                     .route_command(
-                        build_scan_cmd(&cursor, Some(&pattern)),
+                        build_scan_cmd(&cursor, &pattern),
                         RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
                             host: host.clone(),
                             port,

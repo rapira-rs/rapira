@@ -21,6 +21,12 @@ use crate::{format_timeout_duration, redis_tcp_settings, should_skip_refresh};
 pub(crate) const SENTINEL_REFRESH_COOLDOWN: Duration = Duration::from_millis(500);
 const MAX_CONCURRENT_SENTINEL_LOOKUPS: usize = 3;
 
+enum SentinelLookupResult {
+    Found(ConnectionInfo),
+    MasterErr(RedisError),
+    SentinelOrMissingErr(RedisError),
+}
+
 struct SentinelState {
     manager: ConnectionManager,
     primary_addr: ConnectionAddr,
@@ -180,6 +186,7 @@ impl SentinelResolver {
 
     async fn resolve_primary(&mut self) -> RedisResult<Client> {
         let cfg = self.conn_config();
+        let primary = &self.primary;
         let lookups: Vec<_> = self
             .sentinels
             .iter()
@@ -190,8 +197,17 @@ impl SentinelResolver {
                     let mut cmd = Cmd::new();
                     cmd.arg("SENTINEL").arg("MASTERS");
                     let masters: Vec<HashMap<String, String>> =
-                        query_single_sentinel(cmd, info, cached, &cfg).await?;
-                    Ok::<_, RedisError>(masters)
+                        match query_single_sentinel(cmd, info, cached, &cfg).await {
+                            Ok(masters) => masters,
+                            Err(err) => return SentinelLookupResult::SentinelOrMissingErr(err),
+                        };
+                    match primary.find_valid_master(masters, &cfg).await {
+                        Ok(primary_info) => SentinelLookupResult::Found(primary_info),
+                        Err(err) if err.kind() == ErrorKind::MasterNameNotFoundBySentinel => {
+                            SentinelLookupResult::SentinelOrMissingErr(err)
+                        }
+                        Err(err) => SentinelLookupResult::MasterErr(err),
+                    }
                 }
             })
             .collect();
@@ -200,19 +216,10 @@ impl SentinelResolver {
         let mut master_err = None;
         let mut last_err = None;
         while let Some(res) = stream.next().await {
-            let masters = match res {
-                Ok(m) => m,
-                Err(err) => {
-                    last_err = Some(err);
-                    continue;
-                }
-            };
-            match self.primary.find_valid_master(masters, &cfg).await {
-                Ok(info) => return Client::open(info),
-                Err(err) if err.kind() == ErrorKind::MasterNameNotFoundBySentinel => {
-                    last_err = Some(err);
-                }
-                Err(err) => master_err = Some(err),
+            match res {
+                SentinelLookupResult::Found(info) => return Client::open(info),
+                SentinelLookupResult::MasterErr(err) => master_err = Some(err),
+                SentinelLookupResult::SentinelOrMissingErr(err) => last_err = Some(err),
             }
         }
 
@@ -260,18 +267,25 @@ async fn query_single_sentinel<T: redis::FromRedisValue>(
     cached: &mut Option<MultiplexedConnection>,
     cfg: &AsyncConnectionConfig,
 ) -> RedisResult<T> {
-    if cached.is_none() {
-        *cached = Some(connect_sentinel(info, cfg).await?);
-    }
-    let result = cmd.query_async(cached.as_mut().unwrap()).await;
-    match result {
-        Ok(val) => Ok(val),
-        Err(err) if err.is_unrecoverable_error() || err.is_io_error() => {
-            *cached = None;
-            *cached = Some(connect_sentinel(info, cfg).await?);
-            cmd.query_async(cached.as_mut().unwrap()).await
+    let mut conn = match cached.take() {
+        Some(conn) => conn,
+        None => connect_sentinel(info, cfg).await?,
+    };
+    match cmd.query_async(&mut conn).await {
+        Ok(val) => {
+            *cached = Some(conn);
+            Ok(val)
         }
-        Err(err) => Err(err),
+        Err(err) if err.is_unrecoverable_error() || err.is_io_error() => {
+            let mut fresh = connect_sentinel(info, cfg).await?;
+            let val = cmd.query_async(&mut fresh).await?;
+            *cached = Some(fresh);
+            Ok(val)
+        }
+        Err(err) => {
+            *cached = Some(conn);
+            Err(err)
+        }
     }
 }
 
@@ -529,5 +543,205 @@ impl SentinelConn {
             }
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_master_valid_checks_service_name_address_and_flags() {
+        struct Case {
+            name: &'static str,
+            fields: &'static [(&'static str, &'static str)],
+            service_name: &'static str,
+            want: bool,
+        }
+        let cases = [
+            Case {
+                name: "healthy master",
+                fields: &[
+                    ("name", "mymaster"),
+                    ("ip", "127.0.0.1"),
+                    ("port", "6379"),
+                    ("flags", "master"),
+                ],
+                service_name: "mymaster",
+                want: true,
+            },
+            Case {
+                name: "s_down flag rejected",
+                fields: &[
+                    ("name", "mymaster"),
+                    ("ip", "127.0.0.1"),
+                    ("port", "6379"),
+                    ("flags", "master,s_down"),
+                ],
+                service_name: "mymaster",
+                want: false,
+            },
+            Case {
+                name: "o_down flag rejected",
+                fields: &[
+                    ("name", "mymaster"),
+                    ("ip", "127.0.0.1"),
+                    ("port", "6379"),
+                    ("flags", "master,o_down"),
+                ],
+                service_name: "mymaster",
+                want: false,
+            },
+            Case {
+                name: "non-master role rejected",
+                fields: &[
+                    ("name", "mymaster"),
+                    ("ip", "127.0.0.1"),
+                    ("port", "6379"),
+                    ("flags", "slave"),
+                ],
+                service_name: "mymaster",
+                want: false,
+            },
+            Case {
+                name: "missing flags rejected",
+                fields: &[("name", "mymaster"), ("ip", "127.0.0.1"), ("port", "6379")],
+                service_name: "mymaster",
+                want: false,
+            },
+            Case {
+                name: "different service name rejected",
+                fields: &[
+                    ("name", "other"),
+                    ("ip", "127.0.0.1"),
+                    ("port", "6379"),
+                    ("flags", "master"),
+                ],
+                service_name: "mymaster",
+                want: false,
+            },
+            Case {
+                name: "missing ip rejected",
+                fields: &[("name", "mymaster"), ("port", "6379"), ("flags", "master")],
+                service_name: "mymaster",
+                want: false,
+            },
+            Case {
+                name: "invalid port rejected",
+                fields: &[
+                    ("name", "mymaster"),
+                    ("ip", "127.0.0.1"),
+                    ("port", "70000"),
+                    ("flags", "master"),
+                ],
+                service_name: "mymaster",
+                want: false,
+            },
+            Case {
+                name: "missing port rejected",
+                fields: &[
+                    ("name", "mymaster"),
+                    ("ip", "127.0.0.1"),
+                    ("flags", "master"),
+                ],
+                service_name: "mymaster",
+                want: false,
+            },
+        ];
+
+        for case in cases {
+            let map: HashMap<String, String> = case
+                .fields
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            assert_eq!(
+                is_master_valid(&map, case.service_name),
+                case.want,
+                "case: {}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn primary_template_builds_tcp_and_tls_connection_info() {
+        struct Case {
+            name: &'static str,
+            tls_mode: Option<TlsMode>,
+            want_addr: ConnectionAddr,
+        }
+        let cases = [
+            Case {
+                name: "plain tcp",
+                tls_mode: None,
+                want_addr: ConnectionAddr::Tcp("10.0.0.5".to_owned(), 6380),
+            },
+            Case {
+                name: "verified tls",
+                tls_mode: Some(TlsMode::Secure),
+                want_addr: ConnectionAddr::TcpTls {
+                    host: "10.0.0.5".to_owned(),
+                    port: 6380,
+                    insecure: false,
+                    tls_params: None,
+                },
+            },
+            Case {
+                name: "insecure tls",
+                tls_mode: Some(TlsMode::Insecure),
+                want_addr: ConnectionAddr::TcpTls {
+                    host: "10.0.0.5".to_owned(),
+                    port: 6380,
+                    insecure: true,
+                    tls_params: None,
+                },
+            },
+        ];
+
+        let redis_info = RedisConnectionInfo::default()
+            .set_db(3)
+            .set_username("app")
+            .set_password("secret")
+            .set_protocol(ProtocolVersion::RESP3);
+        let tcp_settings = redis_tcp_settings(Duration::from_secs(2));
+
+        for case in cases {
+            let template = PrimaryTemplate {
+                service_name: "mymaster".to_owned(),
+                redis_info: redis_info.clone(),
+                tls_mode: case.tls_mode,
+                tcp_settings: tcp_settings.clone(),
+            };
+            let info = template
+                .build_primary_info("10.0.0.5".to_owned(), 6380)
+                .expect(case.name);
+            assert_eq!(*info.addr(), case.want_addr, "case: {}", case.name);
+            assert_eq!(info.redis_settings().db(), 3, "case: {}", case.name);
+            assert_eq!(
+                info.redis_settings().username(),
+                Some("app"),
+                "case: {}",
+                case.name
+            );
+            assert_eq!(
+                info.redis_settings().password(),
+                Some("secret"),
+                "case: {}",
+                case.name
+            );
+            assert_eq!(
+                info.redis_settings().protocol(),
+                ProtocolVersion::RESP3,
+                "case: {}",
+                case.name
+            );
+            #[cfg(not(target_family = "wasm"))]
+            assert!(
+                info.tcp_settings().keepalive().is_some(),
+                "case: {}",
+                case.name
+            );
+        }
     }
 }

@@ -716,6 +716,7 @@ struct MockPrimaryServer {
     roles: Arc<AtomicUsize>,
     delay_role: Arc<AtomicBool>,
     stall_upto_conn: Arc<AtomicUsize>,
+    demoted: Arc<AtomicBool>,
 }
 
 impl MockPrimaryServer {
@@ -724,17 +725,26 @@ impl MockPrimaryServer {
         let roles = Arc::new(AtomicUsize::new(0));
         let delay_role = Arc::new(AtomicBool::new(false));
         let stall_upto_conn = Arc::new(AtomicUsize::new(0));
+        let demoted = Arc::new(AtomicBool::new(false));
         let conns_flag = Arc::clone(&conns);
         let roles_flag = Arc::clone(&roles);
         let delay_role_flag = Arc::clone(&delay_role);
         let stall_flag = Arc::clone(&stall_upto_conn);
+        let demoted_flag = Arc::clone(&demoted);
         let server = MockTcpServer::start("bind mock primary", move |stream, stop| {
             let conn_id = conns_flag.fetch_add(1, Ordering::AcqRel) + 1;
             serve_resp_conn(stream, stop, |cmd, args| match cmd {
                 "ROLE" => {
                     roles_flag.fetch_add(1, Ordering::AcqRel);
                     sleep_while(&delay_role_flag, stop, Duration::from_millis(10));
-                    Some(b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n".to_vec())
+                    if demoted_flag.load(Ordering::Acquire) {
+                        Some(
+                            b"*5\r\n$5\r\nslave\r\n$9\r\n127.0.0.1\r\n:6379\r\n$9\r\nconnected\r\n:0\r\n"
+                                .to_vec(),
+                        )
+                    } else {
+                        Some(b"*3\r\n$6\r\nmaster\r\n:0\r\n*0\r\n".to_vec())
+                    }
                 }
                 "PING" => {
                     while conn_id <= stall_flag.load(Ordering::Acquire)
@@ -750,6 +760,11 @@ impl MockPrimaryServer {
                         && !stop.load(Ordering::Relaxed)
                     {
                         thread::sleep(Duration::from_millis(20));
+                    }
+                    if demoted_flag.load(Ordering::Acquire) {
+                        return Some(
+                            b"-READONLY You can't write against a read only replica.\r\n".to_vec(),
+                        );
                     }
                     match args.get(1).map(String::as_str) {
                         Some("slow-same") => {
@@ -771,6 +786,7 @@ impl MockPrimaryServer {
             roles,
             delay_role,
             stall_upto_conn,
+            demoted,
         }
     }
 
@@ -781,20 +797,32 @@ impl MockPrimaryServer {
 
 struct MockSentinelServer {
     server: MockTcpServer,
+    conns: Arc<AtomicUsize>,
     queries: Arc<AtomicUsize>,
     use_second: Arc<AtomicBool>,
+    stall_upto_conn: Arc<AtomicUsize>,
 }
 
 impl MockSentinelServer {
     fn start(first: SocketAddr, second: SocketAddr) -> Self {
+        let conns = Arc::new(AtomicUsize::new(0));
         let queries = Arc::new(AtomicUsize::new(0));
         let use_second = Arc::new(AtomicBool::new(false));
+        let stall_upto_conn = Arc::new(AtomicUsize::new(0));
+        let conns_flag = Arc::clone(&conns);
         let queries_flag = Arc::clone(&queries);
         let second_flag = Arc::clone(&use_second);
+        let stall_flag = Arc::clone(&stall_upto_conn);
         let server = MockTcpServer::start("bind mock sentinel", move |stream, stop| {
+            let conn_id = conns_flag.fetch_add(1, Ordering::AcqRel) + 1;
             serve_resp_conn(stream, stop, |cmd, _| match cmd {
                 "ROLE" => Some(b"*2\r\n$8\r\nsentinel\r\n*1\r\n$8\r\nmymaster\r\n".to_vec()),
                 "SENTINEL" => {
+                    while conn_id <= stall_flag.load(Ordering::Acquire)
+                        && !stop.load(Ordering::Relaxed)
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
                     queries_flag.fetch_add(1, Ordering::AcqRel);
                     let target = if second_flag.load(Ordering::Acquire) {
                         second
@@ -820,8 +848,10 @@ impl MockSentinelServer {
         });
         Self {
             server,
+            conns,
             queries,
             use_second,
+            stall_upto_conn,
         }
     }
 
@@ -1401,34 +1431,55 @@ fn shutdown_future_drain_warns_on_deadline_and_exits_on_second_sigterm() -> anyh
     Ok(())
 }
 
-/// Verifies `rediss://.../#insecure` constructs an insecure rustls client and starts a TLS handshake rather than failing on a missing feature flag.
+/// Verifies both verified `rediss://` and `rediss://.../#insecure` build a rustls client and start a TLS handshake.
 #[test]
-fn redis_insecure_tls_url_does_not_fail_missing_feature() {
-    let saw_client_hello = Arc::new(AtomicBool::new(false));
-    let saw_flag = Arc::clone(&saw_client_hello);
-    let server = MockTcpServer::start(
-        "bind plain tcp for insecure tls",
-        move |mut stream, _stop| {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+fn redis_tls_urls_start_handshake_for_verified_and_insecure_modes() {
+    struct Case {
+        label: &'static str,
+        suffix: &'static str,
+    }
+    let cases = [
+        Case {
+            label: "verified",
+            suffix: "",
+        },
+        Case {
+            label: "insecure",
+            suffix: "/#insecure",
+        },
+    ];
+    for case in cases {
+        let saw_client_hello = Arc::new(AtomicBool::new(false));
+        let saw_flag = Arc::clone(&saw_client_hello);
+        let server = MockTcpServer::start("bind plain tcp for tls", move |mut stream, _stop| {
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let mut head = [0u8; 1];
             if std::io::Read::read_exact(&mut stream, &mut head).is_ok() && head[0] == 0x16 {
                 saw_flag.store(true, Ordering::Release);
             }
             drop(stream);
-        },
-    );
-    let exited = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
-        .toml(&format!(
-            "[kv.mock]\ndriver = \"redis\"\nurl = \"rediss://{}/#insecure\"\nconnect_timeout_ms = 500\ntimeout_ms = 2000\n",
-            server.addr
-        ))
-        .boot_failure();
-    assert!(!exited.status.success(), "expected TLS handshake failure");
-    assert!(
-        saw_client_hello.load(Ordering::Acquire),
-        "expected rediss://.../#insecure to send a TLS ClientHello; log:\n{}",
-        exited.log
-    );
+        });
+        let exited = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+            .toml(&format!(
+                "[kv.mock]\ndriver = \"redis\"\nurl = \"rediss://{}{}\"\nconnect_timeout_ms = 2000\ntimeout_ms = 2000\n",
+                server.addr, case.suffix
+            ))
+            .boot_failure();
+        drop(server);
+        assert!(
+            !exited.status.success(),
+            "case={}: expected TLS handshake failure",
+            case.label
+        );
+        assert!(
+            saw_client_hello.load(Ordering::Acquire),
+            "case={}: expected rediss://{} to send a TLS ClientHello; log:\n{}",
+            case.label,
+            case.suffix,
+            exited.log
+        );
+    }
 }
 
 /// Verifies Sentinel lookup honors `connect_timeout_ms` above 500ms instead of hitting redis-rs's hardcoded 500ms response timeout.
@@ -1518,27 +1569,285 @@ fn sentinel_bypasses_silent_first_sentinel_during_boot() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies Sentinel boot succeeds when a lagging Sentinel replies first with a primary whose ROLE check stalls.
+#[test]
+fn sentinel_bypasses_stalled_primary_role_check_during_lookup() -> anyhow::Result<()> {
+    let stalled_primary = MockTcpServer::start("bind stalled role primary", |stream, stop| {
+        serve_resp_conn(stream, stop, |cmd, _| match cmd {
+            "ROLE" => {
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                None
+            }
+            "CLIENT" | "SELECT" | "AUTH" => Some(b"+OK\r\n".to_vec()),
+            _ => Some(b"+OK\r\n".to_vec()),
+        });
+    });
+    let healthy_primary = MockPrimaryServer::start("from-healthy-primary");
+    let stalled_addr = stalled_primary.addr;
+    let healthy_addr = healthy_primary.addr();
+
+    let stale_sentinel = MockTcpServer::start("bind stale mock sentinel", move |stream, stop| {
+        serve_resp_conn(stream, stop, |cmd, _| match cmd {
+            "ROLE" => Some(b"*2\r\n$8\r\nsentinel\r\n*1\r\n$8\r\nmymaster\r\n".to_vec()),
+            "SENTINEL" => {
+                let port = stalled_addr.port().to_string();
+                Some(
+                    format!(
+                        "*1\r\n*8\r\n$4\r\nname\r\n$8\r\nmymaster\r\n\
+                         $2\r\nip\r\n$9\r\n127.0.0.1\r\n\
+                         $4\r\nport\r\n${}\r\n{port}\r\n\
+                         $5\r\nflags\r\n$6\r\nmaster\r\n",
+                        port.len()
+                    )
+                    .into_bytes(),
+                )
+            }
+            "PING" => Some(b"+PONG\r\n".to_vec()),
+            "CLIENT" => Some(b"+OK\r\n".to_vec()),
+            _ => Some(b"+OK\r\n".to_vec()),
+        });
+    });
+    let healthy_sentinel =
+        MockTcpServer::start("bind delayed healthy mock sentinel", move |stream, stop| {
+            serve_resp_conn(stream, stop, |cmd, _| match cmd {
+                "ROLE" => Some(b"*2\r\n$8\r\nsentinel\r\n*1\r\n$8\r\nmymaster\r\n".to_vec()),
+                "SENTINEL" => {
+                    // Reply after stale_sentinel so stale_sentinel wins SENTINEL MASTERS first.
+                    thread::sleep(Duration::from_millis(100));
+                    let port = healthy_addr.port().to_string();
+                    Some(
+                        format!(
+                            "*1\r\n*8\r\n$4\r\nname\r\n$8\r\nmymaster\r\n\
+                             $2\r\nip\r\n$9\r\n127.0.0.1\r\n\
+                             $4\r\nport\r\n${}\r\n{port}\r\n\
+                             $5\r\nflags\r\n$6\r\nmaster\r\n",
+                            port.len()
+                        )
+                        .into_bytes(),
+                    )
+                }
+                "PING" => Some(b"+PONG\r\n".to_vec()),
+                "CLIENT" => Some(b"+OK\r\n".to_vec()),
+                _ => Some(b"+OK\r\n".to_vec()),
+            });
+        });
+
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nsentinel = [\"redis://{}\", \"redis://{}\"]\nservice_name = \"mymaster\"\nconnect_timeout_ms = 600\ntimeout_ms = 2000\n",
+            stale_sentinel.addr, healthy_sentinel.addr
+        ))
+        .spawn();
+    let StatusBody { status, body } = drain(submit(srv.addr, req("/sentinel-get"))?);
+    assert_eq!(status, 200, "body: {body:?}");
+    assert_eq!(body, "from-healthy-primary");
+    srv.stop();
+    Ok(())
+}
+
+/// Verifies timeout cancellation drops a stalled cached Sentinel connection so the next refresh opens a fresh socket.
+#[test]
+fn sentinel_drops_stalled_cached_connection_after_timeout() -> anyhow::Result<()> {
+    let p1 = MockPrimaryServer::start("from-p1");
+    let p2 = MockPrimaryServer::start("from-p2");
+    let delayed_err_sentinel = || {
+        MockTcpServer::start("bind delayed error sentinel", |stream, stop| {
+            serve_resp_conn(stream, stop, |cmd, _| match cmd {
+                "ROLE" => {
+                    thread::sleep(Duration::from_millis(120));
+                    Some(b"-ERR sentinel unavailable\r\n".to_vec())
+                }
+                "CLIENT" => Some(b"+OK\r\n".to_vec()),
+                _ => Some(b"-ERR sentinel unavailable\r\n".to_vec()),
+            });
+        })
+    };
+    // Three delayed error Sentinels fill MAX_CONCURRENT_SENTINEL_LOOKUPS (3) for 120ms so
+    // the fourth Sentinel starts after 120ms and hits the 400ms outer timeout before its own
+    // 400ms response_timeout can fire.
+    let err_s1 = delayed_err_sentinel();
+    let err_s2 = delayed_err_sentinel();
+    let err_s3 = delayed_err_sentinel();
+    let sentinel = MockSentinelServer::start(p1.addr(), p2.addr());
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .json_log()
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nsentinel = [\"redis://{}\", \"redis://{}\", \"redis://{}\", \"redis://{}\"]\nservice_name = \"mymaster\"\nconnect_timeout_ms = 400\ntimeout_ms = 2000\n",
+            err_s1.addr,
+            err_s2.addr,
+            err_s3.addr,
+            sentinel.addr()
+        ))
+        .spawn();
+
+    assert_eq!(
+        drain(submit(srv.addr, req("/sentinel-get"))?).body,
+        "from-p1"
+    );
+    let initial_sentinel_conns = sentinel.conns.load(Ordering::Acquire);
+    assert!(
+        initial_sentinel_conns >= 1,
+        "expected cached Sentinel connection after boot"
+    );
+
+    // Stall the cached Sentinel socket while fresh connections report p2.
+    sentinel
+        .stall_upto_conn
+        .store(initial_sentinel_conns, Ordering::Release);
+    sentinel.use_second.store(true, Ordering::Release);
+    p1.demoted.store(true, Ordering::Release);
+
+    let first_err = drain(submit(srv.addr, req("/kv-get?key=after-failover"))?);
+    assert!(
+        first_err.body.starts_with("err:"),
+        "expected READONLY error from demoted p1: {:?}",
+        first_err.body
+    );
+    assert!(
+        poll(Duration::from_secs(3), || {
+            server_log::records(&srv.log_file())
+                .into_iter()
+                .any(|r| {
+                    r.message
+                        .contains("redis sentinel primary refresh timed out")
+                })
+                .then_some(())
+        })
+        .is_some(),
+        "expected first Sentinel refresh to time out on the stalled cached socket"
+    );
+
+    // Trigger a second refresh. It must open a fresh Sentinel connection and fail over to p2.
+    let second_err = drain(submit(srv.addr, req("/kv-get?key=after-failover"))?);
+    assert!(
+        second_err.body.starts_with("err:"),
+        "expected READONLY error before second refresh completes: {:?}",
+        second_err.body
+    );
+    assert!(
+        poll(Duration::from_secs(3), || {
+            (drain(submit(srv.addr, req("/sentinel-get")).ok()?).body == "from-p2").then_some(())
+        })
+        .is_some(),
+        "expected second refresh to drop the stalled Sentinel socket and switch to p2 (sentinel conns={})",
+        sentinel.conns.load(Ordering::Acquire)
+    );
+    assert!(
+        sentinel.conns.load(Ordering::Acquire) > initial_sentinel_conns,
+        "expected a fresh Sentinel connection after timeout cancellation"
+    );
+
+    srv.stop();
+    Ok(())
+}
+
+/// Verifies READONLY from a demoted primary triggers failover, rejects the demoted replica via ROLE, and switches to the promoted primary.
+#[test]
+fn sentinel_demotion_failover_rejects_replica_and_switches_primary() -> anyhow::Result<()> {
+    let p1 = MockPrimaryServer::start("from-p1");
+    let p2 = MockPrimaryServer::start("from-p2");
+    let stale_sentinel = MockSentinelServer::start(p1.addr(), p1.addr());
+    let use_second = Arc::new(AtomicBool::new(false));
+    let use_second_flag = Arc::clone(&use_second);
+    let p1_addr = p1.addr();
+    let p2_addr = p2.addr();
+    let fresh_sentinel =
+        MockTcpServer::start("bind delayed fresh sentinel", move |stream, stop| {
+            serve_resp_conn(stream, stop, |cmd, _| match cmd {
+                "ROLE" => Some(b"*2\r\n$8\r\nsentinel\r\n*1\r\n$8\r\nmymaster\r\n".to_vec()),
+                "SENTINEL" => {
+                    let target = if use_second_flag.load(Ordering::Acquire) {
+                        // Delay after failover so stale_sentinel's demoted p1 is verified and rejected first.
+                        thread::sleep(Duration::from_millis(120));
+                        p2_addr
+                    } else {
+                        p1_addr
+                    };
+                    let port = target.port().to_string();
+                    Some(
+                        format!(
+                            "*1\r\n*8\r\n$4\r\nname\r\n$8\r\nmymaster\r\n\
+                         $2\r\nip\r\n$9\r\n127.0.0.1\r\n\
+                         $4\r\nport\r\n${}\r\n{port}\r\n\
+                         $5\r\nflags\r\n$6\r\nmaster\r\n",
+                            port.len()
+                        )
+                        .into_bytes(),
+                    )
+                }
+                "PING" => Some(b"+PONG\r\n".to_vec()),
+                "CLIENT" => Some(b"+OK\r\n".to_vec()),
+                _ => Some(b"+OK\r\n".to_vec()),
+            });
+        });
+    let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
+        .toml(&format!(
+            "[kv.mock]\ndriver = \"redis\"\nsentinel = [\"redis://{}\", \"redis://{}\"]\nservice_name = \"mymaster\"\nconnect_timeout_ms = 1000\ntimeout_ms = 2000\n",
+            stale_sentinel.addr(),
+            fresh_sentinel.addr
+        ))
+        .spawn();
+
+    assert_eq!(
+        drain(submit(srv.addr, req("/sentinel-get"))?).body,
+        "from-p1"
+    );
+    let p1_roles_before = p1.roles.load(Ordering::Acquire);
+
+    // Demote p1 to a read-only replica while stale_sentinel continues advertising p1.
+    p1.demoted.store(true, Ordering::Release);
+    use_second.store(true, Ordering::Release);
+
+    let err_res = drain(submit(srv.addr, req("/kv-get?key=after-failover"))?);
+    assert!(
+        err_res.body.starts_with("err:ReadOnly:"),
+        "expected extracted ReadOnly error from demoted p1: {:?}",
+        err_res.body
+    );
+    assert!(
+        poll(Duration::from_secs(3), || {
+            (drain(submit(srv.addr, req("/sentinel-get")).ok()?).body == "from-p2").then_some(())
+        })
+        .is_some(),
+        "expected failover to p2 after p1 demotion"
+    );
+    assert!(
+        p1.roles.load(Ordering::Acquire) > p1_roles_before,
+        "expected ROLE check to inspect and reject demoted replica p1"
+    );
+    assert!(
+        p2.roles.load(Ordering::Acquire) >= 1,
+        "expected ROLE verification on promoted primary p2"
+    );
+
+    srv.stop();
+    Ok(())
+}
+
 /// Verifies Cluster `clear()` with an empty prefix queries one primary for `CLUSTER SLOTS` and sends `FLUSHDB ASYNC` without `SCAN`.
 #[test]
 fn cluster_unprefixed_clear_uses_flushdb_and_single_slots_query() -> anyhow::Result<()> {
     let slots = Arc::new(std::sync::Mutex::new(String::new()));
     let slots_queries = Arc::new(AtomicUsize::new(0));
-    let flushdb_calls = Arc::new(AtomicUsize::new(0));
     let scan_calls = Arc::new(AtomicUsize::new(0));
 
-    let start_shard = || {
+    let start_shard = |flushdb_calls: Arc<AtomicUsize>| {
         let slots = Arc::clone(&slots);
         let slots_queries = Arc::clone(&slots_queries);
-        let flushdb_calls = Arc::clone(&flushdb_calls);
         let scan_calls = Arc::clone(&scan_calls);
         MockTcpServer::start("bind clear shard", move |stream, stop| {
-            serve_resp_conn(stream, stop, |cmd, _| match cmd {
+            serve_resp_conn(stream, stop, |cmd, args| match cmd {
                 "CLUSTER" => {
                     slots_queries.fetch_add(1, Ordering::AcqRel);
                     let reply = slots.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     Some(reply.into_bytes())
                 }
                 "FLUSHDB" => {
+                    if !args.get(1).is_some_and(|a| a.eq_ignore_ascii_case("ASYNC")) {
+                        return Some(b"-ERR expected FLUSHDB ASYNC\r\n".to_vec());
+                    }
                     flushdb_calls.fetch_add(1, Ordering::AcqRel);
                     Some(b"+OK\r\n".to_vec())
                 }
@@ -1547,14 +1856,17 @@ fn cluster_unprefixed_clear_uses_flushdb_and_single_slots_query() -> anyhow::Res
                     Some(b"*2\r\n$1\r\n0\r\n*0\r\n".to_vec())
                 }
                 "PING" => Some(b"+PONG\r\n".to_vec()),
+                "GET" => Some(b"$2\r\nok\r\n".to_vec()),
                 "READONLY" | "CLIENT" | "AUTH" => Some(b"+OK\r\n".to_vec()),
                 _ => Some(b"+OK\r\n".to_vec()),
             });
         })
     };
 
-    let shard_a = start_shard();
-    let shard_b = start_shard();
+    let flushdb_a = Arc::new(AtomicUsize::new(0));
+    let flushdb_b = Arc::new(AtomicUsize::new(0));
+    let shard_a = start_shard(Arc::clone(&flushdb_a));
+    let shard_b = start_shard(Arc::clone(&flushdb_b));
     *slots.lock().unwrap() = format!(
         "*2\r\n\
          *3\r\n:0\r\n:8191\r\n*2\r\n$9\r\n127.0.0.1\r\n:{}\r\n\
@@ -1565,14 +1877,19 @@ fn cluster_unprefixed_clear_uses_flushdb_and_single_slots_query() -> anyhow::Res
 
     let mut srv = Spawn::http(Mode::Worker, fixture("kv/async_future.php"))
         .toml(&format!(
-            "[kv.mock]\ndriver = \"redis\"\ncluster = [\"redis://{}\", \"redis://{}\"]\nconnect_timeout_ms = 1000\ntimeout_ms = 2000\n",
-            shard_a.addr, shard_b.addr
+            "[kv.mock]\ndriver = \"redis\"\ncluster = [\"redis://{}\"]\nconnect_timeout_ms = 1000\ntimeout_ms = 2000\n",
+            shard_a.addr
         ))
         .spawn();
 
-    // Reset counters after startup topology discovery.
+    // Wait for KV startup and initial topology discovery before resetting counters.
+    let warmup = drain(submit(srv.addr, req("/cluster-get"))?);
+    assert_eq!(warmup.status, 200, "body: {:?}", warmup.body);
+    assert_eq!(warmup.body, "ok");
+
     slots_queries.store(0, Ordering::Release);
-    flushdb_calls.store(0, Ordering::Release);
+    flushdb_a.store(0, Ordering::Release);
+    flushdb_b.store(0, Ordering::Release);
     scan_calls.store(0, Ordering::Release);
 
     let StatusBody { status, body } = drain(submit(srv.addr, req("/cluster-clear"))?);
@@ -1584,9 +1901,14 @@ fn cluster_unprefixed_clear_uses_flushdb_and_single_slots_query() -> anyhow::Res
         "expected CLUSTER SLOTS to query one primary"
     );
     assert_eq!(
-        flushdb_calls.load(Ordering::Acquire),
-        2,
-        "expected FLUSHDB ASYNC on both primaries"
+        flushdb_a.load(Ordering::Acquire),
+        1,
+        "expected FLUSHDB ASYNC on shard A"
+    );
+    assert_eq!(
+        flushdb_b.load(Ordering::Acquire),
+        1,
+        "expected FLUSHDB ASYNC on shard B"
     );
     assert_eq!(
         scan_calls.load(Ordering::Acquire),
