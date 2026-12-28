@@ -10,6 +10,12 @@ zend_class_entry *rapira_ce_internal_future;
 
 static zend_object_handlers rapira_future_handlers;
 
+static zend_always_inline rapira_future_obj *
+rapira_future_from(zend_object *obj) {
+    return (rapira_future_obj *)((char *)obj -
+                                 offsetof(rapira_future_obj, std));
+}
+
 static void rapira_future_free(zend_object *std) {
     rapira_future_obj *obj = rapira_future_from(std);
     rapira_rs_future_drop(&obj->handle);
@@ -36,9 +42,9 @@ void rapira_register_future_classes(void) {
         &rapira_future_handlers;
 }
 
-rapira_future_handle *rapira_future_init_pending(zval *rv) {
+rapira_future_obj *rapira_future_init_pending(zval *rv) {
     object_init_ex(rv, rapira_ce_internal_future);
-    return &rapira_future_from(Z_OBJ_P(rv))->handle;
+    return rapira_future_from(Z_OBJ_P(rv));
 }
 
 zval *rapira_future_init_resolved(zval *rv) {

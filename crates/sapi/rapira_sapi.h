@@ -241,15 +241,9 @@ typedef struct {
     zend_object std;
 } rapira_future_obj;
 
-static zend_always_inline rapira_future_obj *
-rapira_future_from(zend_object *obj) {
-    return (rapira_future_obj *)((char *)obj -
-                                 offsetof(rapira_future_obj, std));
-}
-
-// Initializes rv as a pending Rapira\Internal\Future and returns its handle
-// slot for Rust to write the Arc fat pointer into.
-rapira_future_handle *rapira_future_init_pending(zval *rv);
+// Initializes rv as a pending Rapira\Internal\Future and returns the future
+// object so callers can populate its handle or memo.
+rapira_future_obj *rapira_future_init_pending(zval *rv);
 // Initializes rv as an already-resolved Rapira\Internal\Future and returns its
 // memo zval for the caller to populate.
 zval *rapira_future_init_resolved(zval *rv);

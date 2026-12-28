@@ -292,8 +292,7 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, get) {
     if (!kv_check_key(storage, key)) {
         RETURN_THROWS();
     }
-    rapira_future_init_pending(return_value);
-    rapira_future_obj *fut = rapira_future_from(Z_OBJ_P(return_value));
+    rapira_future_obj *fut = rapira_future_init_pending(return_value);
     uint8_t status =
         rapira_kv_rs_get(storage->idx, storage->timeout_us, ZSTR_VAL(key),
                          ZSTR_LEN(key), &fut->handle, &fut->memo);
@@ -314,8 +313,7 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, getMany) {
         return;
     }
     kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
-    rapira_future_init_pending(return_value);
-    rapira_future_obj *fut = rapira_future_from(Z_OBJ_P(return_value));
+    rapira_future_obj *fut = rapira_future_init_pending(return_value);
     uint8_t status = rapira_kv_rs_get_many(storage->idx, storage->timeout_us,
                                            keys, &fut->handle, &fut->memo);
     if (!kv_finish_step(return_value, fut, status, "getMany")) {
@@ -333,8 +331,7 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, has) {
     if (!kv_check_key(storage, key)) {
         RETURN_THROWS();
     }
-    rapira_future_init_pending(return_value);
-    rapira_future_obj *fut = rapira_future_from(Z_OBJ_P(return_value));
+    rapira_future_obj *fut = rapira_future_init_pending(return_value);
     uint8_t status =
         rapira_kv_rs_has(storage->idx, storage->timeout_us, ZSTR_VAL(key),
                          ZSTR_LEN(key), &fut->handle, &fut->memo);
@@ -369,8 +366,7 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, set) {
         RETURN_THROWS();
     }
     int64_t ttl_us = ttl_is_null ? 0 : (int64_t)ttl;
-    rapira_future_init_pending(return_value);
-    rapira_future_obj *fut = rapira_future_from(Z_OBJ_P(return_value));
+    rapira_future_obj *fut = rapira_future_init_pending(return_value);
     uint8_t status = rapira_kv_rs_set(
         storage->idx, storage->timeout_us, ZSTR_VAL(key), ZSTR_LEN(key),
         ZSTR_VAL(value), ZSTR_LEN(value), ttl_us, &fut->handle, &fut->memo);
@@ -400,8 +396,7 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, setMany) {
     }
     kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
     int64_t ttl_us = ttl_is_null ? 0 : (int64_t)ttl;
-    rapira_future_init_pending(return_value);
-    rapira_future_obj *fut = rapira_future_from(Z_OBJ_P(return_value));
+    rapira_future_obj *fut = rapira_future_init_pending(return_value);
     uint8_t status =
         rapira_kv_rs_set_many(storage->idx, storage->timeout_us, values, ttl_us,
                               &fut->handle, &fut->memo);
@@ -420,8 +415,7 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, delete) {
     if (!kv_check_key(storage, key)) {
         RETURN_THROWS();
     }
-    rapira_future_init_pending(return_value);
-    rapira_future_obj *fut = rapira_future_from(Z_OBJ_P(return_value));
+    rapira_future_obj *fut = rapira_future_init_pending(return_value);
     uint8_t status =
         rapira_kv_rs_delete(storage->idx, storage->timeout_us, ZSTR_VAL(key),
                             ZSTR_LEN(key), &fut->handle, &fut->memo);
@@ -442,8 +436,7 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, deleteMany) {
         return;
     }
     kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
-    rapira_future_init_pending(return_value);
-    rapira_future_obj *fut = rapira_future_from(Z_OBJ_P(return_value));
+    rapira_future_obj *fut = rapira_future_init_pending(return_value);
     uint8_t status = rapira_kv_rs_delete_many(storage->idx, storage->timeout_us,
                                               keys, &fut->handle, &fut->memo);
     if (!kv_finish_step(return_value, fut, status, "deleteMany")) {
@@ -469,8 +462,7 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, setTtl) {
         RETURN_THROWS();
     }
     int64_t ttl_us = ttl_is_null ? 0 : (int64_t)ttl;
-    rapira_future_init_pending(return_value);
-    rapira_future_obj *fut = rapira_future_from(Z_OBJ_P(return_value));
+    rapira_future_obj *fut = rapira_future_init_pending(return_value);
     uint8_t status =
         rapira_kv_rs_set_ttl(storage->idx, storage->timeout_us, ZSTR_VAL(key),
                              ZSTR_LEN(key), ttl_us, &fut->handle, &fut->memo);
@@ -482,8 +474,7 @@ ZEND_METHOD(Rapira_Internal_Kv_KvStorage, setTtl) {
 ZEND_METHOD(Rapira_Internal_Kv_KvStorage, clear) {
     ZEND_PARSE_PARAMETERS_NONE();
     kv_storage_obj *storage = kv_storage_from(Z_OBJ_P(ZEND_THIS));
-    rapira_future_init_pending(return_value);
-    rapira_future_obj *fut = rapira_future_from(Z_OBJ_P(return_value));
+    rapira_future_obj *fut = rapira_future_init_pending(return_value);
     uint8_t status = rapira_kv_rs_clear(storage->idx, storage->timeout_us,
                                         &fut->handle, &fut->memo);
     if (!kv_finish_step(return_value, fut, status, "clear")) {

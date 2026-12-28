@@ -260,7 +260,7 @@ const _: () = assert!(
 /// Attaches an already-failed `FutureError` to a pre-allocated pending handle slot.
 /// Keeps the error in a settled `FutureSlot` so an unawaited failure still logs on drop.
 /// # Safety
-/// `handle` was returned by `rapira_future_init_pending` and holds `None`.
+/// `handle` belongs to a `rapira_future_obj` returned by `rapira_future_init_pending` and holds `None`.
 pub unsafe fn attach_rejected(handle: *mut FuturePtr, err: FutureError) {
     let slot = Arc::new(FutureSlot::<()>::new());
     slot.complete(Err(err));
@@ -274,7 +274,7 @@ pub unsafe fn attach_rejected(handle: *mut FuturePtr, err: FutureError) {
 /// Spawns `fut` onto the shared Tokio IO runtime and attaches its slot to a pre-allocated handle.
 /// A `PanicGuard` completes the slot with an error if the spawned task panics or aborts.
 /// # Safety
-/// `handle` was returned by `rapira_future_init_pending` and holds `None`.
+/// `handle` belongs to a `rapira_future_obj` returned by `rapira_future_init_pending` and holds `None`.
 pub unsafe fn attach_spawned<T, F>(handle: *mut FuturePtr, ctx: &'static RuntimeContext, fut: F)
 where
     T: FutureOutput,

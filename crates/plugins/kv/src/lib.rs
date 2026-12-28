@@ -344,30 +344,13 @@ fn format_i64(n: i64, buf: &mut [u8; 20]) -> &[u8] {
     &buf[idx..]
 }
 
-/// Reads key values from `$keys` in iteration order.
-/// Ignores PHP array keys intentionally so associative arrays and filtered lists both work.
-unsafe fn read_key_list(ht: *mut HashTable, limits: StorageLimits) -> Result<Vec<KvKey>, ArgError> {
-    let mut keys = Vec::with_capacity(unsafe { (*ht).nNumOfElements as usize });
-    for item in unsafe { entries(ht) } {
-        if unsafe { zval_type(item.val) } != IS_STRING {
-            return Err(ArgError::Type {
-                expected: c"must be a list of strings, %s given",
-                got: unsafe { zend_zval_value_name(item.val) },
-            });
-        }
-        let slice = unsafe { zstr_bytes((*item.val).value.str_) };
-        check_key_len(slice.len(), limits)?;
-        keys.push(KvKey::copy_from_slice(slice));
-    }
-    Ok(keys)
-}
-
-/// Borrows live `zend_string` byte slices from `$keys` in iteration order.
-/// Ignores PHP array keys intentionally so associative arrays and filtered lists both work.
-unsafe fn read_key_slices<'a>(
+/// Reads key strings from `$keys` in iteration order and maps each live byte slice with `map`.
+/// Ignores PHP array keys so associative arrays and filtered lists both work.
+unsafe fn read_keys<'a, T>(
     ht: *mut HashTable,
     limits: StorageLimits,
-) -> Result<Vec<&'a [u8]>, ArgError> {
+    mut map: impl FnMut(&'a [u8]) -> T,
+) -> Result<Vec<T>, ArgError> {
     let mut keys = Vec::with_capacity(unsafe { (*ht).nNumOfElements as usize });
     for item in unsafe { entries(ht) } {
         if unsafe { zval_type(item.val) } != IS_STRING {
@@ -378,7 +361,7 @@ unsafe fn read_key_slices<'a>(
         }
         let slice = unsafe { zstr_bytes((*item.val).value.str_) };
         check_key_len(slice.len(), limits)?;
-        keys.push(slice);
+        keys.push(map(slice));
     }
     Ok(keys)
 }
@@ -510,7 +493,7 @@ pub unsafe extern "C" fn rapira_kv_rs_get_many(
         let Some(entry) = get_storage(idx) else {
             return KV_STEP_ERR;
         };
-        let keys = match unsafe { read_key_list(keys_ht, entry.limits) } {
+        let keys = match unsafe { read_keys(keys_ht, entry.limits, KvKey::copy_from_slice) } {
             Ok(keys) => keys,
             Err(err) => {
                 unsafe { throw_arg_error(err) };
@@ -639,7 +622,7 @@ pub unsafe extern "C" fn rapira_kv_rs_delete_many(
         let Some(entry) = get_storage(idx) else {
             return KV_STEP_ERR;
         };
-        let keys = match unsafe { read_key_slices(keys_ht, entry.limits) } {
+        let keys = match unsafe { read_keys(keys_ht, entry.limits, |s| s) } {
             Ok(keys) => keys,
             Err(err) => {
                 unsafe { throw_arg_error(err) };
