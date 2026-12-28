@@ -1,5 +1,14 @@
 #include "rapira_vfs_internal.h"
 
+#include <Zend/zend_system_id.h>
+
+extern bool rapira_rs_vfs_active(void);
+extern bool rapira_rs_vfs_bundle_id(const char **out_ptr, size_t *out_len);
+extern int rapira_rs_vfs_lookup(const char *path, size_t len, const char *cwd,
+                                size_t cwd_len, bool follow_links,
+                                const char *open_basedir, size_t obd_len,
+                                rapira_vfs_lookup_t *out);
+
 // Process uid and gid cached once in rapira_vfs_minit().
 uid_t rapira_vfs_uid = 0;
 gid_t rapira_vfs_gid = 0;

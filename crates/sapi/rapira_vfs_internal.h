@@ -5,20 +5,14 @@
 
 #include <dirent.h>
 #include <errno.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <Zend/zend_system_id.h>
 #include <ext/spl/spl_directory.h>
-#include <ext/spl/spl_exceptions.h>
-#include <ext/standard/file.h>
 #include <ext/standard/php_filestat.h>
 #include <main/fopen_wrappers.h>
-#include <main/php_glob.h>
 #include <main/php_network.h>
 #include <main/php_streams.h>
 
@@ -90,13 +84,6 @@ typedef struct {
     zif_handler replacement;
     zif_handler *saved;
 } rapira_fn_hook_t;
-
-extern bool rapira_rs_vfs_active(void);
-extern bool rapira_rs_vfs_bundle_id(const char **out_ptr, size_t *out_len);
-extern int rapira_rs_vfs_lookup(const char *path, size_t len, const char *cwd,
-                                size_t cwd_len, bool follow_links,
-                                const char *open_basedir, size_t obd_len,
-                                rapira_vfs_lookup_t *out);
 
 extern uid_t rapira_vfs_uid;
 extern gid_t rapira_vfs_gid;

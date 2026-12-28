@@ -1,6 +1,9 @@
 #include "rapira_vfs_internal.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
+
+#include <main/php_glob.h>
 
 // Per-glob visit budget for VFS lookups and virtual directory reads.
 #define RAPIRA_GLOB_MAX_VISITS 65536

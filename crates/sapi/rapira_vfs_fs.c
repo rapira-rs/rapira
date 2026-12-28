@@ -1,5 +1,7 @@
 #include "rapira_vfs_internal.h"
 
+#include <ext/standard/file.h>
+
 #define RAPIRA_FS_STAT_HOOKS(X)                                                \
     X(file_exists, "file_exists", FS_EXISTS)                                   \
     X(is_readable, "is_readable", FS_IS_R)                                     \

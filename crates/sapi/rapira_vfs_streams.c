@@ -1,5 +1,7 @@
 #include "rapira_vfs_internal.h"
 
+#include <sys/file.h>
+
 static const php_stream_wrapper_ops *rapira_orig_plain_wops = NULL;
 static php_stream_wrapper_ops rapira_vfs_plain_wops;
 

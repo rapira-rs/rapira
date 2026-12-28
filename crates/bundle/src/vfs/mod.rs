@@ -142,11 +142,7 @@ fn dir_node(mode: u32, mtime: u64, ino: u64) -> VfsNode {
 }
 
 enum WalkMode {
-    Strict {
-        must_be_dir: bool,
-        follow_last: bool,
-        stop_on_mount_exit: bool,
-    },
+    Strict(ResolveOpts),
     LexicalOpenBasedir,
 }
 
@@ -460,7 +456,7 @@ impl Vfs {
         if stripped.is_empty() {
             return None;
         }
-        let joined = join_path_bytes(stripped, 0, cwd, require_abs_cwd)?;
+        let joined = join_path_bytes(stripped, cwd, require_abs_cwd)?;
         match self.walk_bytes(&joined, WalkMode::LexicalOpenBasedir) {
             WalkResult::Lexical(cur) => Some(Cow::Owned(cur)),
             _ => None,
@@ -652,14 +648,7 @@ impl Vfs {
     }
 
     fn strict_walk(&self, joined: &JoinedPath<'_>, opts: ResolveOpts) -> VfsResolve<'_> {
-        match self.walk_bytes(
-            joined,
-            WalkMode::Strict {
-                must_be_dir: opts.must_be_dir,
-                follow_last: opts.follow_last,
-                stop_on_mount_exit: opts.stop_on_mount_exit,
-            },
-        ) {
+        match self.walk_bytes(joined, WalkMode::Strict(opts)) {
             WalkResult::Found { canonical, node } => VfsResolve::Found { canonical, node },
             WalkResult::Outside { host_exit_offset } => VfsResolve::Outside { host_exit_offset },
             WalkResult::NotFound => VfsResolve::NotFound,
@@ -701,7 +690,7 @@ impl Vfs {
         let has_more_full = |pos: usize| full[pos..].iter().any(|&b| b != b'/');
 
         let mut strict_must_be_dir = match mode {
-            WalkMode::Strict { must_be_dir, .. } => must_be_dir,
+            WalkMode::Strict(opts) => opts.must_be_dir,
             WalkMode::LexicalOpenBasedir => false,
         };
 
@@ -729,13 +718,7 @@ impl Vfs {
                             .checked_sub(joined.base_prefix_len)
                             .map(|rel| joined.raw_offset + rel);
                         last_exit_offset = exit_offset;
-                        if matches!(
-                            mode,
-                            WalkMode::Strict {
-                                stop_on_mount_exit: true,
-                                ..
-                            }
-                        ) {
+                        if matches!(mode, WalkMode::Strict(opts) if opts.stop_on_mount_exit) {
                             return WalkResult::Outside {
                                 host_exit_offset: exit_offset,
                             };
@@ -759,13 +742,13 @@ impl Vfs {
                 .and_then(|s| self.nodes.get_key_value(s));
 
             match mode {
-                WalkMode::Strict { follow_last, .. } => {
+                WalkMode::Strict(opts) => {
                     let Some((canonical, node)) = found else {
                         return WalkResult::NotFound;
                     };
                     match node {
                         VfsNode::Symlink { target, .. }
-                            if !is_last || follow_last || strict_must_be_dir =>
+                            if !is_last || opts.follow_last || strict_must_be_dir =>
                         {
                             hops += 1;
                             if hops > MAX_SYMLINK_DEPTH {
@@ -820,7 +803,7 @@ impl Vfs {
                 }
                 WalkResult::Lexical(cur)
             }
-            WalkMode::Strict { .. } => {
+            WalkMode::Strict(_) => {
                 if !is_mount_path_bytes(&cur) {
                     return WalkResult::Outside {
                         host_exit_offset: last_exit_offset,
@@ -855,14 +838,13 @@ fn trim_trailing_slashes_bytes(mut raw: &[u8]) -> &[u8] {
 
 fn join_path_bytes<'a>(
     raw: &'a [u8],
-    raw_offset: usize,
     cwd: Option<&[u8]>,
     require_abs_cwd: bool,
 ) -> Option<JoinedPath<'a>> {
     if raw.starts_with(b"/") {
         return Some(JoinedPath {
             bytes: Cow::Borrowed(raw),
-            raw_offset,
+            raw_offset: 0,
             base_prefix_len: 0,
         });
     }
@@ -881,7 +863,7 @@ fn join_path_bytes<'a>(
     joined.extend_from_slice(raw);
     Some(JoinedPath {
         bytes: Cow::Owned(joined),
-        raw_offset,
+        raw_offset: 0,
         base_prefix_len,
     })
 }
