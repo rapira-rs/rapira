@@ -1,69 +1,44 @@
 ## Settled, do not reopen
 
 - Unix only. One server process runs all pools. Every pool uses ZTS PHP with one PHP interpreter per worker thread.
-- Each pool has one intake. Plugins share the IO runtime. Observability runs on a separate thread.
+- Each dispatcher pool has one intake. HTTP runs connections on its own `current_thread` shard threads (`rapira-io-{i}`). Control tasks, the HTTP accept loop, gRPC, client plugins (KV, Temporal), and OpenTelemetry share the `rapira-io` or `rapira-ctrl` Tokio runtime. Observability runs on a dedicated `rapira-obs` thread.
 - Run MINIT once on the main thread. Join every PHP worker before module shutdown. A recycle starts a new app instance on the same worker.
 - Foreground only, no daemonize. Pidfile stays.
 - Allocator is mimalloc v3, without THP.
-- Choose the side of each piece of host logic, C or Rust, case by case. Neither side is the default. First compare the options with care: the owner of the data, the pointers and layouts that cross the boundary, the point where a bailout (longjmp) can start, and the number of calls across the boundary. Then take the smallest implementation that is safe. Typical fits, not fixed rules: Rust for Rust state, a Rust crate, a rule that Rust code also uses, and work that is hard in C (parsing, protocol state, passing a request to PHP and returning data from C to the host); C for ZPP shells, argument checks, longjmp isolation, macro shims and glue that needs no Rust (the zval memo check and copy in a getter, the property writes of a value constructor).
-- Pre 1.0: no backwards compatibility. The rules in this list apply to existing code too. Break and rebuild internals when a rule asks for it.
+- Choose C or Rust for each piece of host logic case by case. Compare data ownership, pointers and layouts crossing the boundary, where a PHP bailout (`longjmp`) can start, and boundary call count. Pick the smallest safe implementation. Typical fits: Rust for Rust state, crates, shared rules, parsing, protocol state, and request/response handoff; C for ZPP shells, argument checks, `longjmp` isolation, Zend macro shims, and pure-Zend glue (zval memo checks, getter copies, and value constructor property writes).
+- Pre-1.0 internals and docs: no backwards compatibility for internal Rust or C APIs, no migration framing, no old-to-new tables, and no deprecation notes. Break and rebuild internals when a rule asks for it. Public PHP APIs still follow `rapira-rs/contract`.
 
-## PHP contract
+## PHP contract and stubs
 
-- Here are the [rapira-rs/contract](https://github.com/rapira-rs/contract), local checkout in `../contract`. Read it before you plan, design or change anything PHP can see: stubs, classes, functions, exceptions, messages or behavior.
+- Read [rapira-rs/contract](https://github.com/rapira-rs/contract) (local checkout at `../contract` when present) before you design or change anything PHP can see: stubs, classes, functions, exceptions, messages, or behavior.
 - Follow the contract. Ask before you change it or implement anything that differs from it.
+- Never edit generated `*_arginfo.h` headers by hand. Edit `*.stub.php` and regenerate with `make stubs`.
 
-## All text
+## Build and CI invariants
 
-- Use ASD-STE100 Simplified Technical English for all English text, including comments and docs.
-- Use short sentences, active voice and approved vocabulary. Give one instruction per sentence.
-- Use direct, literal language. Avoid idioms, slang, metaphors, decorative prose and unnecessary synonyms. Do not write poems in comments.
+- CI builds PHP 8.4, 8.5, and 8.6 from official `php.net` release tarballs in `.github/actions/php-embed` (and `php-src` `master` in `.github/workflows/master.yml`). Ask the owner before adding a third-party GitHub Action, setup tool, or build dependency.
+- Keep `--enable-opcache` in `.github/php-configure-flags.txt` while PHP 8.4 is supported (PHP 8.5 and later include OPcache in the engine).
+- `rapira pack` (`crates/bundle` in-memory `/app` VFS) targets PHP 8.5 and later.
+- `rapira_temporal` is gated behind `--features temporal` in the root crate and in `crates/tests`; default `make test` and `ci.yml` do not build or test it.
+- `.cargo/config.toml` sets `--cfg tokio_unstable` and Linux `-C link-arg=-fuse-ld=mold`. Setting `RUSTFLAGS` in the environment overrides both. Include `--cfg tokio_unstable` when you set `RUSTFLAGS`.
 
 ## Tests
 
-- Test behavior through simple results a client or operator sees: responses, log records, exit statuses or status lines. Assert on these results, not internal counters, queues or join handles.
-- Do not add public or private production API or branches only for tests. This includes functions, methods, constructors, accessors, `Default` implementations and feature flags. Do not add generics or traits with one production type and one test type. `#[cfg(test)]` and `pub(crate)` are not exceptions. Helpers inside `#[cfg(test)] mod tests` are test code.
-- If no external path reaches a behavior, test its pure logic in a unit test or leave it untested. Do not add test hooks. Delete tests of sequences that production never runs.
-- Unit tests belong in their crate's `#[cfg(test)] mod tests`. Test one small piece of code in its own scope. Private items are allowed. No fixtures: files, directories, sockets, child processes, signals, environment variables or PHP. Do not copy other rapira components as test doubles. In-memory inputs (futures, writers, wakers or paused tokio clocks) are not fixtures. An AF_UNIX socketpair counts as an in-memory input.
-- Put tests that need fixtures in `crates/tests/tests/e2e/` behind the `e2e` feature so workspace runs skip them. Use `Spawn` in `harness/spawn.rs` to run the real `rapira` binary. Use PHP fixtures instead of fake plugins or PHP. Delete fixture tests that cannot be replaced by e2e tests.
-- Reuse `crates/tests/src/`: `wire` (HTTP/1.1 client returning `Frame`s), `grpc` (gRPC, gRPC-Web and Connect clients), `server_log` (JSON log readers). Keep fixtures in `crates/tests/fixtures/` or `crates/tests/tests/e2e/fixtures/`. No `testing.rs`, `testdata/` or harness `[dev-dependencies]` in plugin crates. No tests in the root package's `tests/`.
-- Do not assert that a port refuses connections after a stop: another process can bind the free port.
-- New tests use worker or dispatcher mode, rarely classic.
-- Check PHP behavior with php-src or a short script.
-- Use the PHP build in `.github/actions/php-embed` for the CI extension set. For image tests, build the `php` stage of `Dockerfile`. Set `PHP_IMAGE` to the [official tag for the PHP minor](CONTRIBUTING.md#releases). Run the test container with `--init`. Use the Rust toolchain from the `rust` stage, `clang`, `libclang-dev` and `procps`. Set `RUSTFLAGS="--cfg tokio_unstable -L native=/usr/local/lib"` and `LD_LIBRARY_PATH=/usr/local/lib`.
-- The container runs PHP as root and lacks some CI tools. These differences can cause failures. Run a failing test on `main` in the same container before you report it.
-
-Run `make test` for the workspace and end-to-end suites. Use `PHP_CONFIG` to select the interpreter build.
+- Assert on results a client or operator sees (responses, log records, exit statuses, metrics, or status lines), not internal counters, queues, or join handles.
+- Do not add new production functions, methods, constructors, accessors, `Default` impls, branches, traits, or feature flags only for tests, even under `#[cfg(test)]` or `pub(crate)`. Widening visibility of an existing item is allowed; helpers inside `#[cfg(test)] mod tests` are test code.
+- If no external path reaches a behavior, test its pure logic in a unit test or leave it untested. Delete tests of sequences that production never runs.
+- Unit tests live in each crate's `#[cfg(test)] mod tests` and use no fixtures (no files, directories, external sockets, child processes, signals, environment variables, PHP, or copied rapira components as test doubles). In-memory inputs (futures, writers, wakers, paused Tokio clocks, and an in-process `AF_UNIX` socketpair) are allowed.
+- Tests that need fixtures live in `crates/tests/tests/e2e/` behind the `e2e` feature. Use `Spawn` or `Spawn::packed` in `crates/tests/tests/e2e/harness/spawn.rs` to run the real `rapira` binary, and use PHP fixtures instead of fake plugins or fake PHP.
+- Reuse `crates/tests/src/` (`wire`, `grpc`, `server_log`, `metrics`, and root helpers). Keep fixtures in `crates/tests/fixtures/` or `crates/tests/tests/e2e/fixtures/`. Do not add `testing.rs`, `testdata/`, harness `[dev-dependencies]` in plugin crates, or a root `tests/` directory.
+- Keep the `extension_loaded` skip guards and `crates/tests/fixtures/ini/shared/php.ini` because PHP builds differ in optional extensions.
+- Do not assert that a port refuses connections after a stop because another process can bind the freed port.
+- Prefer `worker` or `dispatcher` mode for new tests, rarely `classic`.
+- Run `make test` for unit and e2e suites (or `make test_unit` / `make test_e2e`). Use `PHP_CONFIG` to select the PHP build.
 
 ## Fuzz targets
 
-- The libFuzzer targets in `crates/tests/tests/fuzz/` call parsers of client bytes in process. Each needs an oracle beyond "no panic", seeds in `seeds/<target>/` and a dictionary in `dict/<target>.dict`.
-- Update fuzz targets in the same change as anything a client or PHP can see. Extend a target that reaches the changed code, or add one for new code that reads client bytes. Add new targets to the `long` matrix in `.github/workflows/fuzz.yml`. Add seeds and dictionary entries for new inputs.
-- Call existing functions only. If needed, make an existing item `pub` or its module `pub mod`. Do not add functions, methods or types for a target.
-- An oracle tolerates a known defect only with a one-line comment that links its issue. Remove the tolerance in the change that fixes the issue.
-- Run each changed target for at least 60 s with its seeds and its dictionary (the command is in `CONTRIBUTING.md`). Break the changed code on purpose and check that the target fails before you commit.
-
-## Dependencies
-
-- Build CI's PHP directly from `php-src`. Ask the owner before adding a third-party project, including a setup action or build tool.
-- Prefer `libc` directly over wrappers.
-- Update dependencies and toolchains, including PHP in GitHub Actions and Rust, even with breaking changes. Update old versions instead of adding compatibility wrappers.
-
-## Docs
-
-- Pre-1.0: no migration framing, no old-to-new tables, no deprecation notes. Docs describe only the current design.
-
-## Known false positives, do not "fix"
-
-- rust-analyzer `E0277: Arguments<'_>: Sync` on `Box::pin` over a `tokio::select!`, while `cargo check` is clean. Cargo is authoritative.
-- PHP 8.4 needs `--enable-opcache`. PHP 8.5 and later include OPcache in the engine.
-- PHP builds differ in their optional extensions. Keep the `extension_loaded` skip guards and the shared test `php.ini`.
-- `.clang-tidy` runs in survey mode, so Zend macro signatures trip `bugprone-*`. No CI job runs it.
-
-## Design patterns
-
-- Follow [Rust idioms and design patterns](https://rust-unofficial.github.io/patterns/).
-
-## Reading before you implement
-
-- [Linux Kernel Internals](https://kernel-internals.org/): how the kernel subsystems work (memory, scheduling, I/O, networking). Read the relevant page before you implement something that touches a syscall, a socket, shared memory or a file descriptor.
+- The libFuzzer targets in `crates/tests/tests/fuzz/` test parsers of client bytes in process. Each target needs an oracle beyond "no panic", seeds in `seeds/<target>/`, and a dictionary in `dict/<target>.dict`.
+- When you change or add code that parses client bytes or untrusted boundary inputs, extend an existing fuzz target or add a new one. Add new targets to the `long` matrix in `.github/workflows/fuzz.yml`. Add seeds and dictionary entries for new inputs.
+- Call existing functions only. Widen an existing item to `pub` or its module to `pub mod` if needed; do not add functions, methods, or types for a fuzz target.
+- An oracle may tolerate a known defect only with a one-line comment linking its issue. Remove that tolerance in the change that fixes the issue.
+- Run each changed target for at least 60 s with its seeds and dictionary (command in `CONTRIBUTING.md`). Break the changed code on purpose and verify that the target fails before you commit.
