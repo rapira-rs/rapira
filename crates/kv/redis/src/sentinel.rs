@@ -41,7 +41,7 @@ fn next_sentinel_start(start: usize, sentinel_count: usize) -> usize {
 }
 
 enum SentinelLookupResult {
-    Found(ConnectionInfo),
+    Found(Box<ConnectionInfo>),
     MasterErr(RedisError),
     SentinelOrMissingErr(RedisError),
 }
@@ -239,7 +239,7 @@ impl SentinelResolver {
                                 Err(err) => return SentinelLookupResult::SentinelOrMissingErr(err),
                             };
                         match primary.find_valid_master(masters, &cfg).await {
-                            Ok(primary_info) => SentinelLookupResult::Found(primary_info),
+                            Ok(primary_info) => SentinelLookupResult::Found(Box::new(primary_info)),
                             Err(err) if err.kind() == ErrorKind::MasterNameNotFoundBySentinel => {
                                 SentinelLookupResult::SentinelOrMissingErr(err)
                             }
@@ -264,7 +264,7 @@ impl SentinelResolver {
         let mut last_err = None;
         while let Some(res) = stream.next().await {
             match res {
-                SentinelLookupResult::Found(info) => return Client::open(info),
+                SentinelLookupResult::Found(info) => return Client::open(*info),
                 SentinelLookupResult::MasterErr(err) => master_err = Some(err),
                 SentinelLookupResult::SentinelOrMissingErr(err) => last_err = Some(err),
             }
