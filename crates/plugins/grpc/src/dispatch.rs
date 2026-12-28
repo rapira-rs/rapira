@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use connectrpc::dispatcher::{RequestStream, StreamingResult, UnaryResult};
+use connectrpc::envelope::{HEADER_SIZE, flags};
 use connectrpc::http_body::Frame;
 use connectrpc::{
     CodecFormat, ConnectError, Dispatcher, EncodedBody, EncodedResponse, EncodedStream,
@@ -35,12 +36,12 @@ pub(crate) struct Routes {
 
 /// Action taken by `serve` after `ConnectRpcService::call` returns a response.
 pub(crate) enum ResponseAction {
-    /// Call already completed cleanly or was not tracked by `PhpDispatcher`.
+    /// Call already completed cleanly or needs no per-frame tracking on `ResponseBody`.
     Done,
     /// Deadline expired before the response left `serve`; replace with protocol `DEADLINE_EXCEEDED`.
     ReplaceDeadlineExceeded,
     /// Streaming response started within deadline; continue tracking on `ResponseBody`.
-    Stream,
+    Stream { has_deadline: bool },
 }
 
 /// Action taken by `ResponseBody::poll_frame` after polling the inner body.
@@ -53,6 +54,36 @@ pub(crate) enum FrameAction {
     Done,
 }
 
+/// Reports whether `frame` carries gRPC trailers, a Connect end-stream envelope, or a gRPC-Web trailer frame.
+pub(crate) fn is_terminal_frame(frame: &Frame<Bytes>) -> bool {
+    if frame.is_trailers() {
+        return true;
+    }
+    let Some(data) = frame.data_ref() else {
+        return false;
+    };
+    if data.len() < HEADER_SIZE {
+        return false;
+    }
+    if data[0] & (flags::END_STREAM | flags::GRPC_WEB_TRAILER) == 0 {
+        return false;
+    }
+    let payload_len = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize;
+    payload_len == data.len() - HEADER_SIZE
+}
+
+#[derive(Clone, Copy)]
+enum CallPhase {
+    Unattached,
+    Attached,
+    Final,
+    StreamHead,
+    Streaming { step_polled: bool },
+    StreamEnded { step_polled: bool },
+    StreamDroppedEarly,
+    Done,
+}
+
 /// Shared per-RPC deadline and span state passed through `http::Request` extensions.
 #[derive(Clone)]
 pub(crate) struct CallSlot(Arc<Mutex<CallSlotInner>>);
@@ -60,11 +91,7 @@ pub(crate) struct CallSlot(Arc<Mutex<CallSlotInner>>);
 struct CallSlotInner {
     deadline: Option<Instant>,
     span: Option<GrpcSpan>,
-    attached: bool,
-    staged: bool,
-    final_outcome: bool,
-    step_polled: bool,
-    stream_dropped_early: bool,
+    phase: CallPhase,
 }
 
 impl CallSlot {
@@ -72,11 +99,7 @@ impl CallSlot {
         Self(Arc::new(Mutex::new(CallSlotInner {
             deadline: None,
             span: None,
-            attached: false,
-            staged: false,
-            final_outcome: false,
-            step_polled: false,
-            stream_dropped_early: false,
+            phase: CallPhase::Unattached,
         })))
     }
 
@@ -84,7 +107,7 @@ impl CallSlot {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         inner.deadline = deadline;
         inner.span = span;
-        inner.attached = true;
+        inner.phase = CallPhase::Attached;
     }
 
     pub(crate) fn stage_final(&self, failure: Option<&ConnectError>) {
@@ -94,19 +117,17 @@ impl CallSlot {
         {
             span.set_failure(err);
         }
-        inner.staged = true;
-        inner.final_outcome = true;
+        inner.phase = CallPhase::Final;
     }
 
     pub(crate) fn stage_stream_head(&self) {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        inner.staged = true;
-        inner.final_outcome = false;
+        inner.phase = CallPhase::StreamHead;
     }
 
     pub(crate) fn mark_stream_part(&self) {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        inner.step_polled = true;
+        inner.phase = CallPhase::Streaming { step_polled: true };
     }
 
     pub(crate) fn record_stream_end(&self, failure: Option<&ConnectError>) {
@@ -116,75 +137,103 @@ impl CallSlot {
         {
             span.set_failure(err);
         }
-        inner.step_polled = true;
-        inner.final_outcome = true;
+        inner.phase = CallPhase::StreamEnded { step_polled: true };
     }
 
     fn mark_stream_dropped_early(&self) {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        inner.stream_dropped_early = true;
+        if !matches!(inner.phase, CallPhase::Done) {
+            inner.phase = CallPhase::StreamDroppedEarly;
+        }
     }
 
     /// Reconciles deadline and span state once `ConnectRpcService::call` returns a response.
     pub(crate) fn on_response(&self) -> ResponseAction {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.attached {
-            return ResponseAction::Done;
-        }
-        if inner.final_outcome {
-            if expired(inner.deadline) {
+        match inner.phase {
+            CallPhase::Unattached | CallPhase::Done => ResponseAction::Done,
+            CallPhase::Final => {
+                inner.phase = CallPhase::Done;
+                if expired(inner.deadline) {
+                    if let Some(span) = inner.span.take() {
+                        span.finish_deadline_exceeded();
+                    }
+                    return ResponseAction::ReplaceDeadlineExceeded;
+                }
+                if let Some(span) = inner.span.take() {
+                    span.finish();
+                }
+                ResponseAction::Done
+            }
+            CallPhase::StreamHead => {
+                if expired(inner.deadline) {
+                    inner.phase = CallPhase::Done;
+                    if let Some(span) = inner.span.take() {
+                        span.finish_deadline_exceeded();
+                    }
+                    return ResponseAction::ReplaceDeadlineExceeded;
+                }
+                let has_deadline = inner.deadline.is_some();
+                if !has_deadline && inner.span.is_none() {
+                    inner.phase = CallPhase::Done;
+                    return ResponseAction::Done;
+                }
+                inner.phase = CallPhase::Streaming { step_polled: false };
+                ResponseAction::Stream { has_deadline }
+            }
+            CallPhase::Attached
+            | CallPhase::Streaming { .. }
+            | CallPhase::StreamEnded { .. }
+            | CallPhase::StreamDroppedEarly => {
+                // `service.call` returned a response while the handler future dropped before staging:
+                // `connectrpc::with_request_deadline` fired on the wire.
+                inner.phase = CallPhase::Done;
                 if let Some(span) = inner.span.take() {
                     span.finish_deadline_exceeded();
                 }
-                return ResponseAction::ReplaceDeadlineExceeded;
+                ResponseAction::Done
             }
-            if let Some(span) = inner.span.take() {
-                span.finish();
-            }
-            return ResponseAction::Done;
         }
-        if inner.staged {
-            inner.staged = false;
-            if expired(inner.deadline) {
-                if let Some(span) = inner.span.take() {
-                    span.finish_deadline_exceeded();
-                }
-                return ResponseAction::ReplaceDeadlineExceeded;
-            }
-            return ResponseAction::Stream;
-        }
-        // `service.call` returned a response while the handler future was dropped before staging:
-        // `connectrpc::with_request_deadline` fired on the wire.
-        if let Some(span) = inner.span.take() {
-            span.finish_deadline_exceeded();
-        }
-        ResponseAction::Done
     }
 
     /// Reconciles streaming deadline and span state after `ResponseBody::poll_frame` yields a frame or EOF.
-    pub(crate) fn on_frame(&self, frame: Option<&Frame<Bytes>>) -> FrameAction {
+    pub(crate) fn on_frame(&self, frame: Option<&Frame<Bytes>>, end_stream: bool) -> FrameAction {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.stream_dropped_early {
-            if let Some(span) = inner.span.take() {
-                span.finish_deadline_exceeded();
+        let (at_boundary, stream_ended) = match inner.phase {
+            CallPhase::StreamDroppedEarly => {
+                inner.phase = CallPhase::Done;
+                if let Some(span) = inner.span.take() {
+                    span.finish_deadline_exceeded();
+                }
+                return FrameAction::Done;
             }
-            return FrameAction::Done;
-        }
-        let at_boundary = inner.step_polled || (inner.final_outcome && frame.is_some());
-        inner.step_polled = false;
+            CallPhase::Done | CallPhase::Unattached => return FrameAction::Done,
+            CallPhase::Streaming { step_polled } => {
+                inner.phase = CallPhase::Streaming { step_polled: false };
+                (step_polled, false)
+            }
+            CallPhase::StreamEnded { step_polled } => {
+                inner.phase = CallPhase::StreamEnded { step_polled: false };
+                (step_polled || frame.is_some(), true)
+            }
+            CallPhase::Attached | CallPhase::Final | CallPhase::StreamHead => (false, false),
+        };
         if at_boundary && expired(inner.deadline) {
+            inner.phase = CallPhase::Done;
             if let Some(span) = inner.span.take() {
                 span.finish_deadline_exceeded();
             }
             return FrameAction::ReplaceDeadlineExceeded;
         }
-        if inner.final_outcome && (frame.is_none() || frame.is_some_and(Frame::is_trailers)) {
+        if stream_ended && (end_stream || frame.is_none_or(is_terminal_frame)) {
+            inner.phase = CallPhase::Done;
             if let Some(span) = inner.span.take() {
                 span.finish();
             }
             return FrameAction::Done;
         }
         if frame.is_none() {
+            inner.phase = CallPhase::Done;
             drop(inner.span.take());
             return FrameAction::Done;
         }
@@ -194,11 +243,11 @@ impl CallSlot {
     /// Finishes or cancels any remaining span when `ResponseBody` drops before its inner stream drops.
     pub(crate) fn on_body_drop(&self) {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let phase = std::mem::replace(&mut inner.phase, CallPhase::Done);
         if let Some(span) = inner.span.take() {
-            if inner.stream_dropped_early {
-                span.finish_deadline_exceeded();
-            } else {
-                drop(span);
+            match phase {
+                CallPhase::StreamDroppedEarly => span.finish_deadline_exceeded(),
+                _ => drop(span),
             }
         }
     }
@@ -223,22 +272,8 @@ impl Dispatcher for PhpDispatcher {
             return Box::pin(async { Err(ConnectError::unimplemented("unknown method")) });
         };
         let routes = Arc::clone(&self.0);
-        let slot = ctx.extensions().get::<CallSlot>().cloned();
-        let span = GrpcSpan::start(
-            routes.tracer.as_ref(),
-            routes.sampler_hint,
-            &path,
-            &mut ctx,
-            routes.server_addr.as_ref(),
-        );
         let deadline = ctx.deadline();
-        let mut orphan_span = match &slot {
-            Some(slot) => {
-                slot.attach(deadline, span);
-                None
-            }
-            None => span,
-        };
+        let slot = routes.attach_slot(&path, &mut ctx);
         let plain = plain_reply(&ctx);
         // Connect can send a unary request to a streaming method.
         let prepared = if method.kind == MethodKind::Unary {
@@ -255,9 +290,6 @@ impl Dispatcher for PhpDispatcher {
             Err(err) => {
                 if let Some(slot) = &slot {
                     slot.stage_final(Some(&err));
-                } else if let Some(mut span) = orphan_span.take() {
-                    span.set_failure(&err);
-                    span.finish();
                 }
                 return Box::pin(async move { Err(err) });
             }
@@ -301,11 +333,6 @@ impl Dispatcher for PhpDispatcher {
             .await;
             if let Some(slot) = &slot {
                 slot.stage_final(result.as_ref().err());
-            } else if let Some(mut span) = orphan_span.take() {
-                if let Err(err) = &result {
-                    span.set_failure(err);
-                }
-                span.finish();
             }
             result
         })
@@ -440,6 +467,23 @@ fn missing_reply(path: &str, until: Option<Instant>) -> ConnectError {
 }
 
 impl Routes {
+    fn attach_slot(&self, path: &Arc<str>, ctx: &mut RequestContext) -> Option<CallSlot> {
+        let deadline = ctx.deadline();
+        let slot = ctx.extensions().get::<CallSlot>().cloned()?;
+        let span = GrpcSpan::start(
+            self.tracer.as_ref(),
+            self.sampler_hint,
+            path,
+            ctx,
+            self.server_addr.as_ref(),
+        );
+        if deadline.is_none() && span.is_none() {
+            return None;
+        }
+        slot.attach(deadline, span);
+        Some(slot)
+    }
+
     async fn submit(&self, state: Box<CallState>) -> Result<(), ConnectError> {
         let bytes = state.request().message.len();
         self.intake
@@ -456,22 +500,7 @@ impl Routes {
         request: Bytes,
         format: CodecFormat,
     ) -> Result<Response<EncodedStream>, ConnectError> {
-        let slot = ctx.extensions().get::<CallSlot>().cloned();
-        let span = GrpcSpan::start(
-            self.tracer.as_ref(),
-            self.sampler_hint,
-            &path,
-            &mut ctx,
-            self.server_addr.as_ref(),
-        );
-        let deadline = ctx.deadline();
-        let mut orphan_span = match &slot {
-            Some(slot) => {
-                slot.attach(deadline, span);
-                None
-            }
-            None => span,
-        };
+        let slot = self.attach_slot(&path, &mut ctx);
         let plain_reply = plain_reply(&ctx);
         match self
             .prepare_stream(method, &path, &mut ctx, request, format)
@@ -489,7 +518,6 @@ impl Routes {
                     path,
                     format,
                     slot,
-                    orphan_span,
                     done: false,
                 };
                 let mut response = Response::stream(stream::try_unfold(body, Body::next));
@@ -503,9 +531,6 @@ impl Routes {
             Err(err) => {
                 if let Some(slot) = &slot {
                     slot.stage_final(Some(&err));
-                } else if let Some(mut span) = orphan_span.take() {
-                    span.set_failure(&err);
-                    span.finish();
                 }
                 Err(err)
             }
@@ -550,13 +575,13 @@ struct Body {
     path: Arc<str>,
     format: CodecFormat,
     slot: Option<CallSlot>,
-    orphan_span: Option<GrpcSpan>,
     done: bool,
 }
 
 impl Drop for Body {
     fn drop(&mut self) {
         if !self.done
+            && self.until.is_some()
             && let Some(slot) = &self.slot
         {
             slot.mark_stream_dropped_early();
@@ -582,7 +607,9 @@ impl Body {
             None => Err(missing_reply(&self.path, self.until)),
         };
         if let Ok(Some(message)) = next {
-            if let Some(slot) = &self.slot {
+            if self.until.is_some()
+                && let Some(slot) = &self.slot
+            {
                 slot.mark_stream_part();
             }
             return Ok(Some((EncodedBody::from(message), self)));
@@ -595,11 +622,6 @@ impl Body {
         self.done = true;
         if let Some(slot) = &self.slot {
             slot.record_stream_end(terminal.as_ref().err());
-        } else if let Some(mut span) = self.orphan_span.take() {
-            if let Err(err) = &terminal {
-                span.set_failure(err);
-            }
-            span.finish();
         }
         terminal
     }
@@ -667,7 +689,6 @@ mod tests {
                 path: Arc::from("Echo/Watch"),
                 format: CodecFormat::Json,
                 slot: None,
-                orphan_span: None,
                 done: false,
             };
             let err = body.next().await.err().expect(case.name);
@@ -695,7 +716,6 @@ mod tests {
             path: Arc::from("Echo/Watch"),
             format: CodecFormat::Json,
             slot: None,
-            orphan_span: None,
             done: false,
         };
         assert!(live_body.next().await.expect("live End succeeds").is_none());
@@ -1001,7 +1021,6 @@ mod tests {
                             path,
                             format: CodecFormat::Proto,
                             slot: Some(slot),
-                            orphan_span: None,
                             done: false,
                         };
                         let stream = stream::try_unfold(body, Body::next)
@@ -1029,19 +1048,28 @@ mod tests {
             .unwrap();
         req.extensions_mut().insert(slot.clone());
         let resp = service.call(req).await.unwrap();
-        assert!(matches!(slot.on_response(), ResponseAction::Stream));
+        assert!(matches!(
+            slot.on_response(),
+            ResponseAction::Stream { has_deadline: true }
+        ));
         let mut resp_body = resp.into_body();
         let first = futures_util::future::poll_fn(|cx| Pin::new(&mut resp_body).poll_frame(cx))
             .await
             .expect("first message")
             .unwrap();
         assert!(first.is_data());
-        assert!(matches!(slot.on_frame(Some(&first)), FrameAction::Pass));
+        assert!(matches!(
+            slot.on_frame(Some(&first), false),
+            FrameAction::Pass
+        ));
         let second = futures_util::future::poll_fn(|cx| Pin::new(&mut resp_body).poll_frame(cx))
             .await
             .expect("deadline trailer")
             .unwrap();
-        assert!(matches!(slot.on_frame(Some(&second)), FrameAction::Done));
+        assert!(matches!(
+            slot.on_frame(Some(&second), false),
+            FrameAction::Done
+        ));
         let trailers = second.into_trailers().expect("gRPC trailers");
         assert_eq!(trailers["grpc-status"], "4");
 
@@ -1057,7 +1085,10 @@ mod tests {
             .unwrap();
         req.extensions_mut().insert(slot.clone());
         let resp = service.call(req).await.unwrap();
-        assert!(matches!(slot.on_response(), ResponseAction::Stream));
+        assert!(matches!(
+            slot.on_response(),
+            ResponseAction::Stream { has_deadline: true }
+        ));
         let resp_body = resp.into_body();
         slot.on_body_drop();
         drop(resp_body);
@@ -1087,5 +1118,77 @@ mod tests {
         assert_eq!(attr(&spans[1], RPC_RESPONSE_STATUS_CODE), Some("CANCELLED"));
         assert_eq!(attr(&spans[1], ERROR_TYPE), None);
         assert_eq!(spans[1].status, SpanStatus::Unset);
+    }
+
+    #[test]
+    fn call_slot_stream_action_and_terminal_frame_detection() {
+        use rapira_otel::opentelemetry::InstrumentationScope;
+        use rapira_otel::opentelemetry::trace::TracerProvider as _;
+        use rapira_otel::opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+
+        let provider = SdkTracerProvider::builder()
+            .with_sampler(Sampler::AlwaysOn)
+            .build();
+        let tracer =
+            provider.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
+        let path: Arc<str> = Arc::from("Echo/Watch");
+
+        // Untimed and unsampled stream needs no per-frame tracking on ResponseBody.
+        let slot = CallSlot::new();
+        slot.attach(None, None);
+        slot.stage_stream_head();
+        assert!(matches!(slot.on_response(), ResponseAction::Done));
+
+        // Untimed stream with a recording span uses span-only stream tracking.
+        let mut ctx =
+            RequestContext::new(http::HeaderMap::new()).with_protocol(Some(Protocol::Connect));
+        let span = GrpcSpan::start(
+            Some(&tracer),
+            SamplerHint::AlwaysRecord,
+            &path,
+            &mut ctx,
+            None,
+        );
+        let slot = CallSlot::new();
+        slot.attach(None, span);
+        slot.stage_stream_head();
+        assert!(matches!(
+            slot.on_response(),
+            ResponseAction::Stream {
+                has_deadline: false
+            }
+        ));
+        slot.on_body_drop();
+
+        // Timed stream without a span still tracks deadline boundaries.
+        let slot = CallSlot::new();
+        slot.attach(Some(Instant::now() + Duration::from_secs(60)), None);
+        slot.stage_stream_head();
+        assert!(matches!(
+            slot.on_response(),
+            ResponseAction::Stream { has_deadline: true }
+        ));
+
+        // Terminal frame detection covers trailers, Connect END_STREAM, and gRPC-Web trailers only.
+        assert!(is_terminal_frame(&Frame::trailers(http::HeaderMap::new())));
+        assert!(is_terminal_frame(&Frame::data(Bytes::from_static(
+            b"\x02\x00\x00\x00\x02{}"
+        ))));
+        assert!(is_terminal_frame(&Frame::data(Bytes::from_static(
+            b"\x80\x00\x00\x00\x00"
+        ))));
+        assert!(!is_terminal_frame(&Frame::data(Bytes::from_static(
+            b"\x00\x00\x00\x00\x02{}"
+        ))));
+        assert!(!is_terminal_frame(&Frame::data(Bytes::from_static(
+            b"\x01\x00\x00\x00\x02{}"
+        ))));
+        // Length mismatch rejects raw chained payload segments whose first byte has bit 0x02 or 0x80.
+        assert!(!is_terminal_frame(&Frame::data(Bytes::from_static(
+            b"\x80\x00\x00\x00\x99abc"
+        ))));
+        assert!(!is_terminal_frame(&Frame::data(Bytes::from_static(
+            b"\x02\x00"
+        ))));
     }
 }
