@@ -402,7 +402,7 @@ impl Vfs {
         if open_basedir.is_empty() {
             return true;
         }
-        let Some(target) = self.resolve_open_basedir_lexical(path, cwd, true) else {
+        let Some(target) = self.resolve_open_basedir_lexical(path, cwd) else {
             return false;
         };
         self.check_open_basedir_resolved(&target, open_basedir, cwd)
@@ -437,8 +437,7 @@ impl Vfs {
                             continue;
                         }
                     }
-                    let Some(resolved) = self.resolve_open_basedir_lexical(entry, cwd, false)
-                    else {
+                    let Some(resolved) = self.resolve_open_basedir_lexical(entry, cwd) else {
                         continue;
                     };
                     (resolved, true)
@@ -464,7 +463,6 @@ impl Vfs {
         &self,
         path: &'a [u8],
         cwd: Option<&[u8]>,
-        require_abs_cwd: bool,
     ) -> Option<Cow<'a, [u8]>> {
         let stripped = strip_file_scheme_bytes(path)?;
         if stripped.is_empty() {
@@ -478,7 +476,7 @@ impl Vfs {
         {
             return Some(Cow::Borrowed(stripped));
         }
-        let joined = join_path_bytes(stripped, cwd, require_abs_cwd)?;
+        let joined = join_path_bytes(stripped, cwd)?;
         match self.walk_bytes(&joined, WalkMode::LexicalOpenBasedir) {
             WalkResult::Lexical(cur) => Some(Cow::Owned(cur)),
             _ => None,
@@ -838,21 +836,11 @@ fn trim_trailing_slashes_bytes(mut raw: &[u8]) -> &[u8] {
     raw
 }
 
-fn join_path_bytes<'a>(
-    raw: &'a [u8],
-    cwd: Option<&[u8]>,
-    require_abs_cwd: bool,
-) -> Option<Cow<'a, [u8]>> {
+fn join_path_bytes<'a>(raw: &'a [u8], cwd: Option<&[u8]>) -> Option<Cow<'a, [u8]>> {
     if raw.starts_with(b"/") {
         return Some(Cow::Borrowed(raw));
     }
-    let base = cwd.filter(|c| {
-        if require_abs_cwd {
-            c.starts_with(b"/")
-        } else {
-            !c.is_empty()
-        }
-    })?;
+    let base = cwd.filter(|c| c.starts_with(b"/"))?;
     let base = trim_trailing_slashes_bytes(base);
     let mut joined = Vec::with_capacity(base.len() + 1 + raw.len());
     joined.extend_from_slice(base);
@@ -1709,6 +1697,13 @@ mod tests {
                 name: "non-absolute cwd rejects relative open_basedir entry",
                 raw: b"/app/src/missing.php",
                 open_basedir: b"src",
+                cwd: Some(b"app"),
+                want: false,
+            },
+            Case {
+                name: "non-absolute cwd rejects relative open_basedir entry that reaches root",
+                raw: b"/app/src/missing.php",
+                open_basedir: b"../..",
                 cwd: Some(b"relative/cwd"),
                 want: false,
             },
