@@ -376,9 +376,10 @@ void rapira_unit_wire(zend_class_entry *ce);
 void rapira_install_request_hooks(void);
 
 #if PHP_VERSION_ID >= 80500
-// In-memory VFS hooks (rapira_vfs.c). They do nothing unless rapira_bundle
+// In-memory VFS hooks (rapira_vfs*.c). They do nothing unless rapira_bundle
 // installed a VFS.
 void rapira_vfs_minit(void);
+void rapira_vfs_install_opcache_hooks(void);
 const char *rapira_vfs_get_cwd(size_t *len);
 void rapira_vfs_set_cwd_from_script(const char *script_path);
 zend_stat_t *rapira_vfs_get_stat(void);

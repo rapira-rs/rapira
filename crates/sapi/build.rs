@@ -35,7 +35,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut c_files = C_FILES.to_vec();
     if !php84 {
-        c_files.push("rapira_vfs.c");
+        c_files.extend([
+            "rapira_vfs.c",
+            "rapira_vfs_streams.c",
+            "rapira_vfs_fs.c",
+            "rapira_vfs_spl.c",
+            "rapira_vfs_glob.c",
+        ]);
     }
     rapira_php_build::compile("rapira_sapi", &c_files, &php.includes);
     php.emit_link_directives();
@@ -60,6 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let inputs: &[&str] = &[
         "rapira_sapi.h",
+        "rapira_vfs_internal.h",
         "allowed_bindings.rs",
         "rapira_arginfo.h",
         "rapira_exception_arginfo.h",

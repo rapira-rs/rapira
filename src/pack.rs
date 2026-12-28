@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail, ensure};
 use clap::Args;
 use rapira_bundle::{
-    PackOptions, binary_has_embedded_bundle, embed_into_binary, has_embedded_bundle, pack_dir,
-    validate_relative_path,
+    BaseBinary, PackOptions, has_embedded_bundle, pack_dir, validate_relative_path,
 };
 
 use crate::settings::load_file_config;
@@ -69,11 +68,8 @@ pub(crate) fn run(args: PackArgs) -> anyhow::Result<()> {
     };
     let base_bytes = fs::read(&base_path)
         .with_context(|| format!("reading base binary {}", base_path.display()))?;
-    ensure!(
-        !binary_has_embedded_bundle(&base_bytes),
-        "base binary {} already contains an embedded bundle; pass a clean rapira executable",
-        base_path.display()
-    );
+    let base_binary = BaseBinary::parse(base_bytes)
+        .with_context(|| format!("validating base binary {}", base_path.display()))?;
 
     let abs_output = std::path::absolute(&args.output)
         .with_context(|| format!("resolving output path {}", args.output.display()))?;
@@ -84,7 +80,7 @@ pub(crate) fn run(args: PackArgs) -> anyhow::Result<()> {
         skip_output: Some(abs_output.clone()),
     };
     let bundle_bytes = pack_dir(&app_dir, opts)?;
-    embed_into_binary(&base_bytes, &bundle_bytes, &abs_output)?;
+    base_binary.embed_into(&bundle_bytes, &abs_output)?;
     println!(
         "packed {} into {} ({} bytes bundle)",
         app_dir.display(),

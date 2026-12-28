@@ -26,9 +26,37 @@ impl Drop for TempPathGuard {
     fn drop(&mut self) {
         if self.active {
             if self.is_dir {
-                let _ = fs::remove_dir_all(&self.path);
+                if let Err(e) = fs::remove_dir_all(&self.path)
+                    && e.kind() == io::ErrorKind::PermissionDenied
+                {
+                    make_dirs_writable(&self.path);
+                    let _ = fs::remove_dir_all(&self.path);
+                }
             } else {
                 let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+fn make_dirs_writable(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push(entry.path());
             }
         }
     }
