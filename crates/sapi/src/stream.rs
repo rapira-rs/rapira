@@ -73,18 +73,23 @@ impl PausedTimer {
     pub(crate) unsafe fn pause() -> Result<Self, TimerExpired> {
         // SAFETY: reads the atomic `EG(timed_out)` flag on this active PHP worker thread.
         if unsafe { crate::rapira_timed_out() } {
+            // SAFETY: active PHP thread; records deferred expiry for C handoff.
+            unsafe { crate::rapira_mark_timed_out() };
             return Err(TimerExpired);
         }
         let mut saved = MaybeUninit::<crate::rapira_timer>::uninit();
         // SAFETY: the caller runs on an active PHP thread; `RAPIRA_TIMER_PAUSED` initializes `saved`.
         let pause = unsafe { crate::rapira_timer_pause(saved.as_mut_ptr()) };
-        if pause == crate::RAPIRA_TIMER_EXPIRED as c_int {
-            return Err(TimerExpired);
-        }
-        if pause != crate::RAPIRA_TIMER_PAUSED as c_int {
-            return Ok(Self {
-                state: Some(PausedState::Unarmed),
-            });
+        const PAUSED: c_int = crate::RAPIRA_TIMER_PAUSED as c_int;
+        const EXPIRED: c_int = crate::RAPIRA_TIMER_EXPIRED as c_int;
+        match pause {
+            PAUSED => {}
+            EXPIRED => return Err(TimerExpired),
+            _ => {
+                return Ok(Self {
+                    state: Some(PausedState::Unarmed),
+                });
+            }
         }
         // SAFETY: `rapira_timer_pause` returned `RAPIRA_TIMER_PAUSED`, so `saved` is initialized.
         let saved = unsafe { saved.assume_init() };
@@ -132,11 +137,9 @@ impl PausedTimer {
 
     /// Marks the paused timer expired so C triggers `zend_timeout()` after Rust returns.
     pub(crate) fn expire(mut self) {
-        let state = self.state.take();
-        if matches!(state, Some(PausedState::Cpu(_) | PausedState::Wall(_))) {
-            // SAFETY: active PHP thread; sets `EG(timed_out)`, `EG(vm_interrupt)`, and deferred expiry.
-            unsafe { crate::rapira_mark_timed_out() };
-        }
+        self.state = None;
+        // SAFETY: active PHP thread; sets `EG(timed_out)`, `EG(vm_interrupt)`, and deferred expiry.
+        unsafe { crate::rapira_mark_timed_out() };
     }
 
     /// Schedules timer resumption for C handoff, or marks timeout if wall budget reached zero.
@@ -152,10 +155,8 @@ impl PausedTimer {
 unsafe fn finish_paused_state(state: PausedState) -> Result<(), TimerExpired> {
     // SAFETY: reads the atomic `EG(timed_out)` flag on this active PHP thread.
     if unsafe { crate::rapira_timed_out() } {
-        if matches!(state, PausedState::Cpu(_) | PausedState::Wall(_)) {
-            // SAFETY: active PHP thread; keeps deferred expiry consistent for C handoff.
-            unsafe { crate::rapira_mark_timed_out() };
-        }
+        // SAFETY: active PHP thread; keeps deferred expiry consistent for C handoff.
+        unsafe { crate::rapira_mark_timed_out() };
         return Err(TimerExpired);
     }
     match state {

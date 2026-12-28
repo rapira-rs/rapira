@@ -209,6 +209,8 @@ bool rapira_cli_execute_script(const char *script_path);
 // rust glue
 // the seal of the current CGI reply (worker.rs)
 extern void rapira_rs_finish_response(bool flush_failed);
+// Seals the current CGI reply inside a nobail deferred timer scope (module.c).
+void rapira_finish_response_nobail(bool flush_failed);
 bool rapira_flush_failed(void);
 // Drops the putenv() writes of the PHP request (env.rs).
 extern void rapira_rs_env_clear(void);
@@ -401,21 +403,28 @@ ZEND_FUNCTION(rapira_sapi_is_cancelled);
 ZEND_FUNCTION(rapira_sapi_dispatcher_construct);
 ZEND_FUNCTION(rapira_sapi_host_created);
 
-// Returns from the internal function when call reports false. Rust throws
-// before it reports false, and the zend_throw_error here covers a missing
-// throw. Wraps the Rust call in a deferred timer scope so kernel signals never
-// fire across live Rust frames.
-#define RAPIRA_RETURN_THROWS_UNLESS(call, what)                                \
+// Throws a fallback error and returns from the internal function when ok is
+// false. Rust throws before it reports false, and the zend_throw_error here
+// covers a missing throw.
+#define RAPIRA_THROW_UNLESS_OK(ok, what)                                       \
     do {                                                                       \
-        bool rapira_timer_prev_ = rapira_timer_enter_rust();                   \
-        bool rapira_ok_ = (call);                                              \
-        rapira_timer_leave_rust(rapira_timer_prev_);                           \
-        if (!rapira_ok_) {                                                     \
+        if (!(ok)) {                                                           \
             if (!EG(exception)) {                                              \
                 zend_throw_error(NULL, "%s failed", what);                     \
             }                                                                  \
             RETURN_THROWS();                                                   \
         }                                                                      \
+    } while (0)
+
+// Returns from the internal function when call reports false. Wraps the Rust
+// call in a deferred timer scope so kernel signals never fire across live Rust
+// frames.
+#define RAPIRA_RETURN_THROWS_UNLESS(call, what)                                \
+    do {                                                                       \
+        bool rapira_timer_prev_ = rapira_timer_enter_rust();                   \
+        bool rapira_ok_ = (call);                                              \
+        rapira_timer_leave_rust(rapira_timer_prev_);                           \
+        RAPIRA_THROW_UNLESS_OK(rapira_ok_, what);                              \
     } while (0)
 
 // https://www.zend.com/resources/php-extensions/embedding-c-data-into-php-objects

@@ -62,10 +62,13 @@ static void log_throwable(zval *out, zend_object *obj, zend_refcounted **path,
                     }
                 }
                 if (!seen) {
+                    GC_ADDREF(prev);
                     path[depth + 1] = (zend_refcounted *)prev;
                     zval nested;
                     log_throwable(&nested, prev, path, depth + 1,
                                   chain_depth - 1);
+                    OBJ_RELEASE(prev);
+                    log_clear_exception();
                     if (EG(exception)) {
                         zval_ptr_dtor(&nested);
                         zval_ptr_dtor(&tmp);
@@ -185,18 +188,28 @@ static void log_value(zval *out, zval *value, zend_refcounted **path,
         object_init(out);
         return;
     }
-    // Snapshot properties before hooks run, then copy only public normalized
-    // entries into a clean HashTable so private IS_PTR entries never enter
-    // stdClass->properties.
-    HashTable *snapshot = zend_array_dup(source);
+    // Snapshot properties before hooks run, then normalize public entries in
+    // place and remove private or write-only entries so IS_PTR slots never
+    // reach stdClass->properties.
+    HashTable *copy = zend_array_dup(source);
     zend_release_properties(source);
-    HashTable *out_ht = zend_new_array(zend_hash_num_elements(snapshot));
     zend_ulong index;
     zend_string *key;
     zval *entry;
-    ZEND_HASH_FOREACH_KEY_VAL(snapshot, index, key, entry) {
-        if (key != NULL && ZSTR_LEN(key) > 0 && ZSTR_VAL(key)[0] == '\0')
+    ZEND_HASH_FOREACH_KEY_VAL(copy, index, key, entry) {
+        if (key != NULL && ZSTR_LEN(key) > 0 && ZSTR_VAL(key)[0] == '\0') {
+            zend_hash_del(copy, key);
+            log_clear_exception();
+            if (EG(exception)) {
+                break;
+            }
             continue;
+        }
+        if (Z_TYPE_P(entry) != IS_PTR && !Z_ISREF_P(entry) &&
+            Z_TYPE_P(entry) != IS_ARRAY && Z_TYPE_P(entry) != IS_OBJECT &&
+            !(Z_TYPE_P(entry) == IS_DOUBLE && !isfinite(Z_DVAL_P(entry)))) {
+            continue;
+        }
         zval tmp, input, normalized;
         ZVAL_UNDEF(&tmp);
         zval *data = entry;
@@ -204,6 +217,11 @@ static void log_value(zval *out, zval *value, zend_refcounted **path,
             zend_property_info *info = Z_PTR_P(data);
             if ((info->flags & ZEND_ACC_VIRTUAL) &&
                 !info->hooks[ZEND_PROPERTY_HOOK_GET]) {
+                if (key != NULL) {
+                    zend_hash_del(copy, key);
+                } else {
+                    zend_hash_index_del(copy, index);
+                }
                 continue;
             }
             data = zend_read_property_ex(info->ce, obj, info->name, true, &tmp);
@@ -222,18 +240,20 @@ static void log_value(zval *out, zval *value, zend_refcounted **path,
             zval_ptr_dtor(&normalized);
             break;
         }
-        if (key != NULL)
-            zend_hash_update(out_ht, key, &normalized);
-        else
-            zend_hash_index_update(out_ht, index, &normalized);
+        zval old = *entry;
+        ZVAL_COPY_VALUE(entry, &normalized);
+        zval_ptr_dtor(&old);
+        log_clear_exception();
+        if (EG(exception)) {
+            break;
+        }
     }
     ZEND_HASH_FOREACH_END();
-    zend_array_destroy(snapshot);
     if (EG(exception)) {
-        zend_array_destroy(out_ht);
+        zend_array_destroy(copy);
         return;
     }
-    ZVAL_ARR(out, out_ht);
+    ZVAL_ARR(out, copy);
     convert_to_object(out);
 }
 

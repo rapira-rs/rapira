@@ -89,14 +89,23 @@ void rapira_flush(void *server_context) {
     }
 }
 
-// Sets the flag on a bailout and closes the observer frames the longjmp skips.
+// Sets the flag on a bailout, restores any deferred timer scope, and closes
+// the observer frames the longjmp skips.
 #define RAPIRA_GUARD(stmt, flag, base)                                         \
     zend_try { stmt; }                                                         \
     zend_catch {                                                               \
         (flag) = RAPIRA_BAILOUT;                                               \
+        rapira_timer_leave_rust_nobail(false);                                 \
         rapira_observer_end_to(base);                                          \
     }                                                                          \
     zend_end_try()
+
+void rapira_finish_response_nobail(bool flush_failed) {
+    rapira_timer_clear_deferred();
+    bool prev = rapira_timer_enter_rust();
+    rapira_rs_finish_response(flush_failed);
+    rapira_timer_leave_rust_nobail(prev);
+}
 
 static bool rapira_report_uncaught(bool call_handler);
 
@@ -126,10 +135,7 @@ PHP_FUNCTION(rapira_finish_request) {
     }
     zend_catch {
         rapira_finishing = false;
-        rapira_timer_clear_deferred();
-        bool prev = rapira_timer_enter_rust();
-        rapira_rs_finish_response(true);
-        rapira_timer_leave_rust_nobail(prev);
+        rapira_finish_response_nobail(true);
         zend_bailout();
     }
     zend_end_try();
@@ -801,6 +807,7 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
 
     // a destructor sweep per unit would run __destruct on live objects
     php_call_shutdown_functions();
+    rapira_timer_leave_rust_nobail(false);
     rapira_observer_end_to(observed_base);
     // the internal frame of handle_request is live, so zend_call_function
     // leaves a throw of a shutdown function pending (Zend/zend_execute_API.c)
@@ -809,6 +816,7 @@ int rapira_run_handler(zend_fcall_info *fci, zend_fcall_info_cache *fcc) {
         observed_base);
     // the table release frees closure captures, which can run __destruct
     php_free_shutdown_functions();
+    rapira_timer_leave_rust_nobail(false);
     rapira_observer_end_to(observed_base);
 
     // this must follow every step that runs app code, or the exception is
@@ -920,11 +928,8 @@ int rapira_request_teardown(void) {
     // lock serves the old session to a request that starts when the response
     // arrives
     RAPIRA_GUARD(rapira_reset_session(), outcome, observed_base);
-    rapira_timer_clear_deferred();
-    bool prev = rapira_timer_enter_rust();
-    rapira_rs_finish_response(failed || outcome == RAPIRA_BAILOUT ||
-                              CG(unclean_shutdown));
-    rapira_timer_leave_rust_nobail(prev);
+    rapira_finish_response_nobail(failed || outcome == RAPIRA_BAILOUT ||
+                                  CG(unclean_shutdown));
     // the internal frame of handle_request is live, so a throw of the
     // teardown flush or of the save handler stays pending. It gets only the
     // fatal record. The record comes after the seal, so it does not cut a

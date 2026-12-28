@@ -174,12 +174,12 @@ unsafe extern "C" fn import(array: *mut zval) {
 
 /// # Safety
 /// When `ptr` is non-null and `len > 0`, `ptr` must point to `len` readable bytes.
-unsafe fn bytes<'a>(ptr: *const c_char, len: usize) -> &'a [u8] {
+unsafe fn bytes<'a>(ptr: *const c_char, len: usize) -> Option<&'a [u8]> {
     if ptr.is_null() || len == 0 {
-        return &[];
+        return None;
     }
     // SAFETY: `ptr` is non-null and the caller gives a live buffer of `len` bytes.
-    unsafe { std::slice::from_raw_parts(ptr.cast(), len) }
+    Some(unsafe { std::slice::from_raw_parts(ptr.cast(), len) })
 }
 
 /// Returns the permanent string of `name` from the table of the pool, or null. A `putenv()` write hides the table. A written value goes to the output pointers, and a removal leaves them unchanged. The written value is a C string. It stays valid until the next `putenv()` or the end of this PHP request.
@@ -193,11 +193,10 @@ pub unsafe extern "C" fn rapira_rs_env_get(
     value: *mut *const c_char,
     value_len: *mut usize,
 ) -> *mut zend_string {
-    if name.is_null() || name_len == 0 {
+    // SAFETY: `bytes` rejects null and empty inputs; otherwise `name` holds `name_len` readable bytes.
+    let Some(name) = (unsafe { bytes(name, name_len) }) else {
         return null_mut();
-    }
-    // SAFETY: `name` is non-null and the caller gives a live buffer of `name_len` bytes.
-    let name = unsafe { bytes(name, name_len) };
+    };
     let written = WRITES.with_borrow(|writes| {
         let Some((_, write)) = writes.iter().find(|(n, _)| **n == *name) else {
             return false;
@@ -231,11 +230,10 @@ pub unsafe extern "C" fn rapira_rs_env_put(
     name_len: usize,
     value: *const c_char,
 ) {
-    if name.is_null() || name_len == 0 {
+    // SAFETY: `bytes` rejects null and empty inputs; otherwise `name` holds `name_len` readable bytes.
+    let Some(name) = (unsafe { bytes(name, name_len) }) else {
         return;
-    }
-    // SAFETY: `name` is non-null and the caller gives a live buffer of `name_len` bytes.
-    let name = unsafe { bytes(name, name_len) };
+    };
     // SAFETY: the caller gives a C string when value is not null.
     let value = (!value.is_null()).then(|| unsafe { CStr::from_ptr(value) }.into());
     WRITES.with_borrow_mut(
