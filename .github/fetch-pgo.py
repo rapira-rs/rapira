@@ -100,7 +100,7 @@ def fetch_bytes(url: str, *, retries: int = 3, timeout: float = 30.0) -> bytes:
     raise last_exc
 
 
-def select_profile(index: object, *, target: str, rustc_release: str, llvm_version: str) -> dict | None:
+def select_profile(index: dict, *, target: str, rustc_release: str, llvm_version: str) -> dict | None:
     if not isinstance(index, dict) or index.get("schema") != INDEX_SCHEMA:
         schema = index.get("schema") if isinstance(index, dict) else type(index).__name__
         raise ProfileUnavailableError(f"unsupported PGO index schema {schema!r}")
@@ -250,20 +250,21 @@ def write_outputs(output_path: Path | None, values: dict[str, str]) -> None:
             f.write(f"{key}={value}\n")
 
 
-def fetch_index(index_url: str, *, fetcher=fetch_bytes, allow_missing: bool = False) -> object | None:
+def fetch_index(index_url: str, *, fetcher=fetch_bytes, allow_missing: bool = False) -> dict | None:
     try:
         raw_index = fetcher(index_url)
-    except urllib.error.HTTPError as exc:
-        if allow_missing and exc.code == 404:
+    except FETCH_ERRORS as exc:
+        if allow_missing and isinstance(exc, urllib.error.HTTPError) and exc.code == 404:
             print(f"PGO index returned HTTP 404 at {index_url}.")
             return None
         raise ProfileUnavailableError(f"failed to fetch PGO index from {index_url}: {exc}") from None
-    except FETCH_ERRORS as exc:
-        raise ProfileUnavailableError(f"failed to fetch PGO index from {index_url}: {exc}") from None
     try:
-        return json.loads(raw_index.decode("utf-8"))
+        index = json.loads(raw_index.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ProfileUnavailableError(f"invalid JSON in PGO index {index_url}: {exc}") from None
+    if not isinstance(index, dict):
+        raise ProfileUnavailableError(f"unsupported PGO index schema {type(index).__name__!r}")
+    return index
 
 
 def resolve_pgo(
