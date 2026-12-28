@@ -268,7 +268,7 @@ fn capacity_cap_128_enforces_backpressure_and_control_plane() -> anyhow::Result<
     }
     let probe = probe.expect("probe response");
     assert_eq!(probe["activeAtCap"], 128);
-    assert_eq!(probe["activeAfterCancel"], 128);
+    assert_eq!(probe["activeAfterCancel"], 127);
     assert_eq!(probe["tryAtCap"], "null");
     assert_eq!(probe["zeroAtCap"], "timeout");
     assert!(
@@ -390,7 +390,7 @@ fn cancelled_multipart_unit_keeps_spool_until_drop_and_counts_once() -> anyhow::
     assert_eq!(second.status, 200);
     assert_eq!(
         String::from_utf8_lossy(&second.body),
-        "active0=1;before=PAYLOAD_ONE;after=PAYLOAD_ONE;active1=2;exists=no"
+        "active0=0;before=PAYLOAD_ONE;after=PAYLOAD_ONE;active1=1;exists=no"
     );
     assert!(
         wait_log_contains(&srv, "discarded an unfinalized unit", WAIT),

@@ -57,10 +57,10 @@ impl Worker {
         }
     }
 
-    /// Moves settled units from `live` into `retired` and returns the remaining unsettled count (`<= MAX_CONCURRENT_UNITS`).
+    /// Moves settled units from `live` into `retired`.
     /// # Safety
     /// Must not be called while a plugin holds an active `&mut` to any `Held` unit.
-    pub(super) unsafe fn compact_live(&self) -> usize {
+    pub(super) unsafe fn compact_live(&self) {
         let mut live = self.live.borrow_mut();
         let mut retired = None;
         let mut i = 0;
@@ -75,13 +75,34 @@ impl Worker {
                 i += 1;
             }
         }
-        live.len()
     }
 
-    /// Counts unsettled units currently held by this worker (`<= MAX_CONCURRENT_UNITS`).
-    #[inline]
-    pub(super) fn active_count(&self) -> usize {
-        self.unsettled.get()
+    /// Counts unfinalized units currently held by this worker (`<= MAX_CONCURRENT_UNITS`).
+    /// # Safety
+    /// Must not be called while a plugin holds an active `&mut` to any `Held` unit.
+    pub(super) unsafe fn active_count(&self) -> usize {
+        if self.unsettled.get() == 0 {
+            return 0;
+        }
+        self.live
+            .borrow()
+            .iter()
+            .filter(|&&ptr| {
+                // SAFETY: every pointer in `live` owns a leaked `Held` box until `forget_held` or `reclaim_all`, and no plugin holds `&mut` here.
+                unsafe { !(*ptr).is_finalized() }
+            })
+            .count()
+    }
+
+    /// Returns true while this worker holds at least one unfinalized unit.
+    /// # Safety
+    /// Must not be called while a plugin holds an active `&mut` to any `Held` unit.
+    pub(super) unsafe fn has_active(&self) -> bool {
+        self.unsettled.get() > 0
+            && self.live.borrow().iter().any(|&ptr| {
+                // SAFETY: every pointer in `live` owns a leaked `Held` box until `forget_held` or `reclaim_all`, and no plugin holds `&mut` here.
+                unsafe { !(*ptr).is_finalized() }
+            })
     }
 
     /// Non-blocking pull for a worker with active units: yields to idle peers and skips cancelled units.
@@ -152,11 +173,6 @@ impl Worker {
             return false;
         }
         self.reload_for_opcache_restart();
-        if self.live.borrow().len() >= MAX_CONCURRENT_UNITS {
-            // SAFETY: no plugin holds `&mut Held` during `receive_into`.
-            let _ = unsafe { self.compact_live() };
-        }
-        let has_active = self.unsettled.get() > 0;
         if !self.ended() {
             if self.opcache_restart_ran() {
                 info!(target: "rapira", "the OPcache restart has run; restarting the app");
@@ -170,8 +186,8 @@ impl Worker {
             }
         }
         if self.ended() {
-            // SAFETY: active PHP worker thread; preserve any pending timeout state.
-            if !has_active && !unsafe { crate::rapira_timed_out() } {
+            // SAFETY: active PHP worker thread; preserve any pending timeout state and no plugin holds `&mut Held`.
+            if !unsafe { self.has_active() } && !unsafe { crate::rapira_timed_out() } {
                 self.pool.record_worker(self.index, Event::Idle);
                 unsafe { rapira_receive_untimed() };
             }
@@ -197,7 +213,8 @@ impl Worker {
             RecvMode::Wait(t) => Wait::For(Duration::from_micros(t as u64)),
         };
 
-        let got = if has_active {
+        // SAFETY: no plugin holds `&mut Held` during `receive_into`.
+        let got = if unsafe { self.has_active() } {
             match mode {
                 RecvMode::Try | RecvMode::Wait(0) => self.next_pull_busy_try(),
                 RecvMode::Wait(_) => self.pull_busy_interruptible(wait),
@@ -253,6 +270,9 @@ impl Worker {
         unsafe {
             match got {
                 Pull::Unit(unit) => {
+                    if self.live.borrow().len() >= MAX_CONCURRENT_UNITS {
+                        self.compact_live();
+                    }
                     self.tick_quota();
                     self.unsettled.set(self.unsettled.get() + 1);
                     let ptr = NonNull::from(Box::leak(unit.into_held()));

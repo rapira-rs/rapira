@@ -67,9 +67,9 @@ pub unsafe extern "C" fn rapira_rs_try_receive(rv: *mut zval) -> bool {
     })
 }
 
-/// Writes the two counts of a `DispatcherInfo` object: intake depth and unsettled units held by this worker.
+/// Writes the two counts of a `DispatcherInfo` object: intake depth and unfinalized units held by this worker.
 /// # Safety
-/// `pending` and `active` are writable.
+/// `pending` and `active` are writable, the engine is active on this thread, and no plugin holds `&mut Held`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rapira_rs_dispatcher_counts(pending: *mut i64, active: *mut i64) {
     guard((), || unsafe {
