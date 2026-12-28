@@ -388,12 +388,13 @@ static bool rapira_glob_is_plain_dot_next(char next, bool brace) {
 }
 
 static bool rapira_glob_has_plain_tail(const char *s, size_t len, bool brace) {
+    size_t no_close_before = 0;
     for (size_t i = 0; i < len; i++) {
         char c = s[i];
         if (c == '\\') {
             return false;
         }
-        if (c == '[') {
+        if (brace && c == '[' && i >= no_close_before) {
             // Skip [...] only when ']' closes it in the same path segment.
             // An unclosed '[' lets php_glob split on ',' or '}' inside it.
             size_t j = i + 1;
@@ -407,6 +408,7 @@ static bool rapira_glob_has_plain_tail(const char *s, size_t len, bool brace) {
                 i = j;
                 continue;
             }
+            no_close_before = j;
         }
         if (c == '.' && i > 0) {
             char prev = s[i - 1];
@@ -432,13 +434,22 @@ static bool rapira_glob_is_plain_host(const char *pattern, size_t len,
         if (rapira_vfs_cwd_len != 0) {
             return false;
         }
+        bool had_dot_slash = false;
         while (len >= 2 && pattern[0] == '.' && pattern[1] == '/') {
             pattern += 2;
             len -= 2;
+            had_dot_slash = true;
         }
-        if (len == 0 || pattern[0] == '/' || pattern[0] == '.' ||
-            (brace && pattern[0] == '{') ||
-            !rapira_glob_has_plain_tail(pattern, len, brace)) {
+        if (len == 0 || pattern[0] == '/') {
+            return false;
+        }
+        if (had_dot_slash) {
+            // pattern[-1] is '/' from the stripped "./" prefix.
+            if (!rapira_glob_has_plain_tail(pattern - 1, len + 1, brace)) {
+                return false;
+            }
+        } else if (pattern[0] == '.' || (brace && pattern[0] == '{') ||
+                   !rapira_glob_has_plain_tail(pattern, len, brace)) {
             return false;
         }
         char cwd[MAXPATHLEN];

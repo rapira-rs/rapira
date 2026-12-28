@@ -1559,12 +1559,26 @@ try {
         $globRelHostDotSlash = glob('./*.php');
         $globRelHostBrace = glob('*.{php,txt}', GLOB_BRACE);
         $globRelHostBraceExt = glob('./{a,missing}.php', GLOB_BRACE);
+        $globRelHostDotEnv = glob('./.env*');
+        $globRelHostBraceDot = glob('./{.env,.htaccess}', GLOB_BRACE);
         $globRelHostDirs = glob('*', GLOB_ONLYDIR);
         $globRelBraceAbsApp = glob('{/app/public/inc.php,no-such}', GLOB_BRACE);
         $globRelBraceEmptySlashApp = glob('{,x}/app/public/inc.php', GLOB_BRACE);
+        $globManyOpenBracketsHandle = @opendir('glob://' . $realHostTmp . '/' . str_repeat('[', 50000) . 'x');
+        $globManyOpenBrackets = false;
+        if (is_resource($globManyOpenBracketsHandle)) {
+            $globManyOpenBrackets = [];
+            while (($entry = readdir($globManyOpenBracketsHandle)) !== false) {
+                $globManyOpenBrackets[] = $entry;
+            }
+            closedir($globManyOpenBracketsHandle);
+        }
         chdir('/usr');
         $globRelDotSlashDotdotApp = glob('./../app/public/inc.php');
         $globRelDotSlashDotBracketApp = glob('./.[.]/app/public/inc.php');
+        $globRelDotSlashBraceDotdotApp = glob('./{..}/app/public/inc.php', GLOB_BRACE);
+        $globRelDotSlashBraceDotApp = glob('./{.}/../app/public/inc.php', GLOB_BRACE);
+        $globRelDotSlashBraceEmptyDotApp = glob('./{,.}./app/public/inc.php', GLOB_BRACE);
         $globRelBraceDotdotApp = glob('bin{/,}../../app/public/inc.php', GLOB_BRACE);
         $globRelBraceLeadingDotApp = glob('{,.}./app/public/inc.php', GLOB_BRACE);
         chdir('/');
@@ -1662,11 +1676,17 @@ try {
             'glob_rel_host_dot_slash' => $globRelHostDotSlash,
             'glob_rel_host_brace' => $globRelHostBrace,
             'glob_rel_host_brace_ext' => $globRelHostBraceExt,
+            'glob_rel_host_dot_env' => $globRelHostDotEnv,
+            'glob_rel_host_brace_dot' => $globRelHostBraceDot,
             'glob_rel_host_dirs' => $globRelHostDirs,
             'glob_rel_brace_abs_app' => $globRelBraceAbsApp,
             'glob_rel_brace_empty_slash_app' => $globRelBraceEmptySlashApp,
+            'glob_many_open_brackets' => $globManyOpenBrackets,
             'glob_rel_dot_slash_dotdot_app' => $globRelDotSlashDotdotApp,
             'glob_rel_dot_slash_dot_bracket_app' => $globRelDotSlashDotBracketApp,
+            'glob_rel_dot_slash_brace_dotdot_app' => $globRelDotSlashBraceDotdotApp,
+            'glob_rel_dot_slash_brace_dot_app' => $globRelDotSlashBraceDotApp,
+            'glob_rel_dot_slash_brace_empty_dot_app' => $globRelDotSlashBraceEmptyDotApp,
             'glob_rel_brace_dotdot_app' => $globRelBraceDotdotApp,
             'glob_rel_brace_leading_dot_app' => $globRelBraceLeadingDotApp,
             'glob_root_rel_app' => $globRootRelApp,
@@ -2003,6 +2023,16 @@ try {
         serde_json::json!(["./a.php"]),
         "{v}"
     );
+    assert_eq!(
+        v["glob_rel_host_dot_env"],
+        serde_json::json!(["./.env"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_rel_host_brace_dot"],
+        serde_json::json!(["./.env", "./.htaccess"]),
+        "{v}"
+    );
     assert_eq!(v["glob_rel_host_dirs"], serde_json::json!(["sub"]), "{v}");
     assert_eq!(
         v["glob_rel_brace_abs_app"],
@@ -2015,12 +2045,32 @@ try {
         "{v}"
     );
     assert_eq!(
+        v["glob_many_open_brackets"],
+        serde_json::json!([]),
+        "{v}"
+    );
+    assert_eq!(
         v["glob_rel_dot_slash_dotdot_app"],
         serde_json::json!(["./../app/public/inc.php"]),
         "{v}"
     );
     assert_eq!(
         v["glob_rel_dot_slash_dot_bracket_app"],
+        serde_json::json!(["./../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_rel_dot_slash_brace_dotdot_app"],
+        serde_json::json!(["./../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_rel_dot_slash_brace_dot_app"],
+        serde_json::json!(["././../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_rel_dot_slash_brace_empty_dot_app"],
         serde_json::json!(["./../app/public/inc.php"]),
         "{v}"
     );
