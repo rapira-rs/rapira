@@ -100,13 +100,6 @@ void rapira_flush(void *server_context) {
     }                                                                          \
     zend_end_try()
 
-void rapira_finish_response_nobail(bool flush_failed) {
-    rapira_timer_clear_deferred();
-    bool prev = rapira_timer_enter_rust();
-    rapira_rs_finish_response(flush_failed);
-    rapira_timer_leave_rust_nobail(prev);
-}
-
 static bool rapira_report_uncaught(bool call_handler);
 
 PHP_FUNCTION(rapira_finish_request) {
@@ -235,6 +228,18 @@ void rapira_timer_clear_deferred(void) {
 
 void rapira_timer_set_rshutdown(bool active) {
     rapira_timer_rshutdown = active;
+}
+
+void rapira_finish_response_nobail(bool flush_failed) {
+    // RSHUTDOWN runs after php_request_shutdown() disarms the execution timer.
+    // Clear stale deferred state only in RSHUTDOWN so a bailout inside
+    // rapira_finish_request() restores its paused timer before re-throwing.
+    if (rapira_timer_rshutdown) {
+        rapira_timer_clear_deferred();
+    }
+    (void)rapira_timer_enter_rust();
+    rapira_rs_finish_response(flush_failed);
+    rapira_timer_leave_rust_nobail(false);
 }
 
 bool rapira_timed_out(void) {

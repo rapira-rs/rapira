@@ -250,16 +250,7 @@ impl Vfs {
         !matches!(self.lookup_bytes(raw, cwd, false), VfsLookup::Outside)
     }
 
-    /// Checks whether PHP's `open_basedir` list allows `path` inside the virtual namespace.
-    pub fn check_open_basedir(&self, path: &str, open_basedir: &str, cwd: Option<&str>) -> bool {
-        self.check_open_basedir_bytes(
-            path.as_bytes(),
-            open_basedir.as_bytes(),
-            cwd.map(str::as_bytes),
-        )
-    }
-
-    /// Byte-slice equivalent of `check_open_basedir`, handling non-UTF-8 paths and skipping non-UTF-8 host entries without failing the whole list.
+    /// Checks whether PHP's `open_basedir` list allows `path` inside the virtual namespace, handling non-UTF-8 paths and skipping non-UTF-8 host entries without failing the whole list.
     pub fn check_open_basedir_bytes(
         &self,
         path: &[u8],
@@ -1181,7 +1172,11 @@ pub(super) mod tests {
         ];
 
         for case in cases {
-            let got = vfs.check_open_basedir(case.raw, case.open_basedir, None);
+            let got = vfs.check_open_basedir_bytes(
+                case.raw.as_bytes(),
+                case.open_basedir.as_bytes(),
+                None,
+            );
             assert_eq!(got, case.want, "{}", case.name);
         }
     }
