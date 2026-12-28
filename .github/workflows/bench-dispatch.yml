@@ -28,7 +28,15 @@ jobs:
                   set -euo pipefail
                   CARGO_VER=$(GH_TOKEN="$REPO_TOKEN" gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/contents/.release-please-manifest.json?ref=${SHA}" | jq -er '.["."]')
                   TAG="v${CARGO_VER}"
-                  TAG_SHA=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq '.sha' 2>/dev/null || true)
+                  TAG_ERR="${RUNNER_TEMP}/tag-commit.err"
+                  if ! TAG_SHA=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq '.sha' 2>"$TAG_ERR"); then
+                      if grep -qE 'HTTP (404|422)' "$TAG_ERR"; then
+                          echo "Skipping release benchmark: tag ${TAG} does not exist yet."
+                          exit 0
+                      fi
+                      cat "$TAG_ERR" >&2
+                      exit 1
+                  fi
                   if [ "$TAG_SHA" != "$SHA" ]; then
                       echo "Skipping release benchmark: tag ${TAG} points to '${TAG_SHA}', not ${SHA}."
                       exit 0
@@ -82,7 +90,16 @@ jobs:
                       echo "run=false" >> "$GITHUB_OUTPUT"
                       exit 0
                   fi
-                  NIGHTLY_SHA=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/commits/nightly" --jq '.sha' 2>/dev/null || true)
+                  NIGHTLY_ERR="${RUNNER_TEMP}/nightly-commit.err"
+                  if ! NIGHTLY_SHA=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/commits/nightly" --jq '.sha' 2>"$NIGHTLY_ERR"); then
+                      if grep -qE 'HTTP (404|422)' "$NIGHTLY_ERR"; then
+                          echo "Skipping nightly PGO dispatch: nightly tag does not exist yet."
+                          echo "run=false" >> "$GITHUB_OUTPUT"
+                          exit 0
+                      fi
+                      cat "$NIGHTLY_ERR" >&2
+                      exit 1
+                  fi
                   if [ "$NIGHTLY_SHA" != "$SHA" ]; then
                       echo "Skipping nightly PGO dispatch: nightly tag points to '${NIGHTLY_SHA}', not ${SHA}."
                       echo "run=false" >> "$GITHUB_OUTPUT"
