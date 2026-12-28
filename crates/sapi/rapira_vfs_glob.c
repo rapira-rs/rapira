@@ -226,17 +226,43 @@ static inline size_t rapira_sat_mul(size_t a, size_t b, size_t cap) {
     return a > cap / b ? cap : a * b;
 }
 
+// Computes the discrete AM-GM upper bound on leaf expansions for a pattern with
+// opens unescaped '{' and commas unescaped ',', saturating at cap.
+static size_t rapira_brace_upper_bound(size_t opens, size_t commas,
+                                       size_t cap) {
+    if (opens == 0 || commas == 0) {
+        return 1;
+    }
+    size_t q = commas / opens;
+    size_t r = commas % opens;
+    size_t hi = q >= cap ? cap : q + 2;
+    size_t lo = q >= cap ? cap : q + 1;
+    size_t total = 1;
+    for (size_t i = 0; i < r && total < cap; i++) {
+        total = rapira_sat_mul(total, hi, cap);
+    }
+    if (lo > 1) {
+        for (size_t i = 0; i < opens - r && total < cap; i++) {
+            total = rapira_sat_mul(total, lo, cap);
+        }
+    }
+    return total;
+}
+
 // Counts GLOB_BRACE alternatives in O(len) time and saturates at cap.
+// Falls back to the discrete AM-GM bound when a bracket group hides '{' or '}'.
 static size_t rapira_glob_brace_count(const char *pattern, size_t len,
-                                      bool noescape, bool scan_brackets,
-                                      size_t cap) {
+                                      bool noescape, size_t cap) {
     rapira_brace_frame_t stack_buf[128];
     rapira_brace_frame_t *stack = stack_buf;
     size_t stack_cap = sizeof(stack_buf) / sizeof(stack_buf[0]);
     size_t depth = 0;
     size_t sum = 0;
     size_t prod = 1;
-    bool unclosed_bracket = !scan_brackets;
+    size_t total_opens = 0;
+    size_t total_commas = 0;
+    bool unclosed_bracket = false;
+    bool has_bracket_brace = false;
     size_t total = 1;
 
     for (size_t i = 0; i < len; i++) {
@@ -250,22 +276,38 @@ static size_t rapira_glob_brace_count(const char *pattern, size_t len,
         if (c == '[' && depth > 0 && !unclosed_bracket) {
             size_t j = i + 1;
             bool closed = false;
+            size_t bracket_opens = 0;
+            size_t bracket_commas = 0;
+            bool bracket_brace = false;
             while (j < len) {
-                if (pattern[j] == ']') {
+                char bc = pattern[j];
+                if (bc == ']') {
                     closed = true;
                     break;
                 }
-                if (pattern[j] == '\\' && !noescape && j + 1 < len) {
+                if (bc == '\\' && !noescape) {
+                    if (j + 1 < len) {
+                        j++;
+                    }
                     j++;
+                    continue;
+                }
+                if (bc == '{') {
+                    bracket_opens++;
+                    bracket_brace = true;
+                } else if (bc == '}') {
+                    bracket_brace = true;
+                } else if (bc == ',') {
+                    bracket_commas++;
                 }
                 j++;
             }
             if (closed) {
-                // php_glob re-expands braces inside bracket expressions after
-                // the enclosing brace group finishes.
-                size_t inner = rapira_glob_brace_count(
-                    pattern + i + 1, j - i - 1, noescape, false, cap);
-                prod = rapira_sat_mul(prod, inner, cap);
+                total_opens += bracket_opens;
+                total_commas += bracket_commas;
+                if (bracket_brace) {
+                    has_bracket_brace = true;
+                }
                 i = j;
                 continue;
             }
@@ -273,6 +315,7 @@ static size_t rapira_glob_brace_count(const char *pattern, size_t len,
             continue;
         }
         if (c == '{') {
+            total_opens++;
             if (depth == stack_cap) {
                 size_t next_cap = stack_cap * 2;
                 rapira_brace_frame_t *next =
@@ -292,9 +335,12 @@ static size_t rapira_glob_brace_count(const char *pattern, size_t len,
             stack[depth++] = (rapira_brace_frame_t){.sum = sum, .prod = prod};
             sum = 0;
             prod = 1;
-        } else if (c == ',' && depth > 0) {
-            sum = rapira_sat_add(sum, prod, cap);
-            prod = 1;
+        } else if (c == ',') {
+            total_commas++;
+            if (depth > 0) {
+                sum = rapira_sat_add(sum, prod, cap);
+                prod = 1;
+            }
         } else if (c == '}' && depth > 0) {
             size_t group = rapira_sat_add(sum, prod, cap);
             depth--;
@@ -307,8 +353,12 @@ static size_t rapira_glob_brace_count(const char *pattern, size_t len,
         }
     }
 
-    // An unclosed '{' causes php_glob to truncate at that '{'.
-    total = depth > 0 ? stack[0].prod : prod;
+    if (has_bracket_brace) {
+        total = rapira_brace_upper_bound(total_opens, total_commas, cap);
+    } else {
+        // An unclosed '{' causes php_glob to truncate at that '{'.
+        total = depth > 0 ? stack[0].prod : prod;
+    }
 
 done:
     if (stack != stack_buf) {
@@ -378,7 +428,7 @@ static int rapira_glob_paths(const char *pattern, size_t pattern_len,
     }
     if ((flags & PHP_GLOB_BRACE) != 0 &&
         rapira_glob_brace_count(
-            pattern, pattern_len, (flags & PHP_GLOB_NOESCAPE) != 0, true,
+            pattern, pattern_len, (flags & PHP_GLOB_NOESCAPE) != 0,
             RAPIRA_GLOB_MAX_VISITS + 1) > RAPIRA_GLOB_MAX_VISITS) {
         return RAPIRA_VFS_NOT_FOUND;
     }

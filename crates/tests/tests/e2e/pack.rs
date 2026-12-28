@@ -1532,6 +1532,10 @@ try {
         $globVisitBomb = glob('/app/' . str_repeat('{,}', 17), GLOB_BRACE);
         $globBraceBomb = glob('/app/' . str_repeat('{,}', 35), GLOB_BRACE);
         $globBracketBraceBomb = glob('/app/{a,[' . str_repeat('{,}', 35) . ']}', GLOB_BRACE);
+        $globBracketUnclosedBomb = glob('/app/{a,[{b,' . str_repeat('{,}', 35) . ',x]}}', GLOB_BRACE);
+        $globBracketSplitBomb = glob('/app/{a,[{b,' . str_repeat('{,}', 10) . ',x]}}' . str_repeat('{,}', 10), GLOB_BRACE);
+        $globBracketDepthBomb = glob('/app/' . str_repeat('{[{][}]a},b}', 35), GLOB_BRACE);
+        $globBracketSmallValid = glob('/app/{[a{b],public}/inc.php', GLOB_BRACE);
         $globExitBraceBomb = glob('/app/../tmp/' . str_repeat('{,}', 30) . '/*', GLOB_BRACE);
         $globExitFanoutBomb = glob('/app/..' . $realHostTmp . '/fanout/' . str_repeat('{,}', 10) . '*/*', GLOB_BRACE);
         $globRootUsrParent = glob('/usr/../[a]pp/public/inc.php');
@@ -1606,6 +1610,10 @@ try {
             'glob_visit_bomb' => $globVisitBomb,
             'glob_brace_bomb' => $globBraceBomb,
             'glob_bracket_brace_bomb' => $globBracketBraceBomb,
+            'glob_bracket_unclosed_bomb' => $globBracketUnclosedBomb,
+            'glob_bracket_split_bomb' => $globBracketSplitBomb,
+            'glob_bracket_depth_bomb' => $globBracketDepthBomb,
+            'glob_bracket_small_valid' => $globBracketSmallValid,
             'glob_exit_brace_bomb' => $globExitBraceBomb,
             'glob_exit_fanout_bomb' => $globExitFanoutBomb,
             'glob_root_usr_parent' => $globRootUsrParent,
@@ -1837,6 +1845,23 @@ try {
     assert_eq!(
         v["glob_bracket_brace_bomb"], false,
         "bracket-wrapped GLOB_BRACE bomb must be rejected before php_glob expansion: {v}"
+    );
+    assert_eq!(
+        v["glob_bracket_unclosed_bomb"], false,
+        "bracket-hidden unclosed brace bomb must be rejected before php_glob expansion: {v}"
+    );
+    assert_eq!(
+        v["glob_bracket_split_bomb"], false,
+        "split bracket-hidden brace bomb must be rejected before php_glob expansion: {v}"
+    );
+    assert_eq!(
+        v["glob_bracket_depth_bomb"], false,
+        "bracket-shifted depth brace bomb must be rejected before php_glob expansion: {v}"
+    );
+    assert_eq!(
+        v["glob_bracket_small_valid"],
+        serde_json::json!(["/app/public/inc.php"]),
+        "small valid pattern with bracket-hidden brace must still match: {v}"
     );
     assert_eq!(
         v["glob_exit_brace_bomb"], false,
