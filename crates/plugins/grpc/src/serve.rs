@@ -887,7 +887,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[tokio::test(flavor = "current_thread")]
     async fn streaming_span_finishes_on_terminal_frame_drop_across_protocols() {
         use std::sync::Mutex;
 
@@ -925,6 +925,7 @@ mod tests {
             end_with_fail: bool,
             /// Number of `poll_frame` calls before dropping `ResponseBody` (without polling `None`).
             polls_before_drop: usize,
+            want_exported_before_drop: usize,
             want_status_code: &'static str,
             want_error_type: Option<&'static str>,
         }
@@ -937,6 +938,7 @@ mod tests {
                 send_message: false,
                 end_with_fail: false,
                 polls_before_drop: 1,
+                want_exported_before_drop: 1,
                 want_status_code: "ok",
                 want_error_type: None,
             },
@@ -948,6 +950,7 @@ mod tests {
                 send_message: true,
                 end_with_fail: false,
                 polls_before_drop: 2,
+                want_exported_before_drop: 1,
                 want_status_code: "ok",
                 want_error_type: None,
             },
@@ -959,6 +962,7 @@ mod tests {
                 send_message: false,
                 end_with_fail: true,
                 polls_before_drop: 1,
+                want_exported_before_drop: 1,
                 want_status_code: "not_found",
                 want_error_type: None,
             },
@@ -970,6 +974,7 @@ mod tests {
                 send_message: false,
                 end_with_fail: false,
                 polls_before_drop: 1,
+                want_exported_before_drop: 1,
                 want_status_code: "OK",
                 want_error_type: None,
             },
@@ -981,6 +986,7 @@ mod tests {
                 send_message: true,
                 end_with_fail: true,
                 polls_before_drop: 2,
+                want_exported_before_drop: 1,
                 want_status_code: "NOT_FOUND",
                 want_error_type: None,
             },
@@ -992,6 +998,7 @@ mod tests {
                 send_message: true,
                 end_with_fail: false,
                 polls_before_drop: 1,
+                want_exported_before_drop: 0,
                 want_status_code: "canceled",
                 want_error_type: None,
             },
@@ -1003,6 +1010,7 @@ mod tests {
                 send_message: true,
                 end_with_fail: false,
                 polls_before_drop: 1,
+                want_exported_before_drop: 0,
                 want_status_code: "CANCELLED",
                 want_error_type: None,
             },
@@ -1136,10 +1144,12 @@ mod tests {
                     case.name
                 );
             }
-            if case.with_deadline {
-                // Advance past the deadline after the terminal frame leaves `poll_frame` so an open span records DEADLINE_EXCEEDED on drop.
-                tokio::time::advance(Duration::from_secs(61)).await;
-            }
+            assert_eq!(
+                exported.lock().unwrap().len(),
+                case.want_exported_before_drop,
+                "{}",
+                case.name
+            );
             drop(body);
 
             let _ = provider.shutdown();
