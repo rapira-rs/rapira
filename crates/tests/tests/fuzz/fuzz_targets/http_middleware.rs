@@ -23,11 +23,15 @@ fn verify_round_trip(mut encoder: Box<dyn BodyEncoder>, encoding: &[u8], payload
     encoder
         .encode(&payload[..split1], FlushMode::None, &mut wire)
         .expect("encode None chunk");
+    let before_sync = wire.len();
     encoder
         .encode(&payload[split1..split2], FlushMode::Sync, &mut wire)
         .expect("encode Sync chunk");
     if split2 > 0 {
-        assert!(!wire.is_empty(), "FlushMode::Sync must emit buffered bytes");
+        assert!(
+            wire.len() > before_sync,
+            "FlushMode::Sync must emit buffered bytes"
+        );
     }
     encoder
         .encode(&payload[split2..], FlushMode::Finish, &mut wire)
