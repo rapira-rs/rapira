@@ -17,14 +17,17 @@ listen = "127.0.0.1:8000"    # host:port, ":port" for all interfaces, or "unix:/
 # max_file_size_mb = 2
 # max_files = 20
 
+# Containment root for sendFile(), for dispatcher mode only. With an explicit table under another mode, the boot fails.
+# In dispatcher mode, the root directory must exist and be searchable at boot.
 # [http.sendfile]
-# root = "public"            # sendFile() containment; defaults to the entrypoint's directory
+# root = "public"            # relative paths resolve against this file's directory; defaults to the entrypoint's directory
 
 # Serve files from a directory before PHP. A miss falls through to PHP. Dotfiles always fall through to PHP.
 # Requires "static" in http.middleware.
 # The HTTP plugin caches up to 16 MiB of files. Each file must be at most 256 KiB. Entries stay fresh for one second.
+# When the cache reaches its limit, it removes expired entries first and then runs CLOCK eviction.
 # [http.static]
-# root = "public"            # required; the directory must exist; relative paths resolve against this file's directory
+# root = "public"            # required; the directory must exist and be searchable; relative paths resolve against this file's directory
 # forbid = [".php"]          # file-name suffixes the server never serves; an explicit list replaces this default
 
 # Compress eligible HTTP responses with zstd or gzip based on Accept-Encoding.
