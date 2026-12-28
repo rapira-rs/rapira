@@ -174,10 +174,6 @@ impl CallSlot {
                     return ResponseAction::ReplaceDeadlineExceeded;
                 }
                 let has_deadline = inner.deadline.is_some();
-                if !has_deadline && inner.span.is_none() {
-                    inner.phase = CallPhase::Done;
-                    return ResponseAction::Done;
-                }
                 inner.phase = CallPhase::Streaming { step_polled: false };
                 ResponseAction::Stream { has_deadline }
             }
@@ -1133,11 +1129,11 @@ mod tests {
             provider.tracer_with_scope(InstrumentationScope::builder("rapira-test").build());
         let path: Arc<str> = Arc::from("Echo/Watch");
 
-        // Untimed and unsampled stream needs no per-frame tracking on ResponseBody.
-        let slot = CallSlot::new();
-        slot.attach(None, None);
-        slot.stage_stream_head();
-        assert!(matches!(slot.on_response(), ResponseAction::Done));
+        // An unattached slot needs no per-frame tracking on ResponseBody.
+        assert!(matches!(
+            CallSlot::new().on_response(),
+            ResponseAction::Done
+        ));
 
         // Untimed stream with a recording span uses span-only stream tracking.
         let mut ctx =
