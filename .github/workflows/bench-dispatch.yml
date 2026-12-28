@@ -76,7 +76,7 @@ jobs:
                   SHA: ${{ github.event.workflow_run.head_sha }}
               run: |
                   set -euo pipefail
-                  GUARD_CONCLUSION=$(GH_TOKEN="$REPO_TOKEN" gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100" --jq '[.[].jobs[] | select(.name == "guard") | .conclusion] | first // ""')
+                  GUARD_CONCLUSION=$(GH_TOKEN="$REPO_TOKEN" gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100" | jq -r '[.[].jobs[] | select(.name == "guard") | .conclusion] | first // ""')
                   if [ "$GUARD_CONCLUSION" != "success" ]; then
                       echo "Skipping nightly PGO dispatch: Nightly guard job conclusion is '${GUARD_CONCLUSION}'."
                       echo "run=false" >> "$GITHUB_OUTPUT"

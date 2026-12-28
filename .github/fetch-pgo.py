@@ -100,7 +100,7 @@ def fetch_bytes(url: str, *, retries: int = 3, timeout: float = 30.0) -> bytes:
     raise last_exc
 
 
-def select_profile(index: dict, *, target: str, rustc_release: str, llvm_version: str) -> dict | None:
+def select_profile(index: object, *, target: str, rustc_release: str, llvm_version: str) -> dict | None:
     if not isinstance(index, dict) or index.get("schema") != INDEX_SCHEMA:
         schema = index.get("schema") if isinstance(index, dict) else type(index).__name__
         raise ProfileUnavailableError(f"unsupported PGO index schema {schema!r}")
@@ -250,6 +250,22 @@ def write_outputs(output_path: Path | None, values: dict[str, str]) -> None:
             f.write(f"{key}={value}\n")
 
 
+def fetch_index(index_url: str, *, fetcher=fetch_bytes, allow_missing: bool = False) -> object | None:
+    try:
+        raw_index = fetcher(index_url)
+    except urllib.error.HTTPError as exc:
+        if allow_missing and exc.code == 404:
+            print(f"PGO index returned HTTP 404 at {index_url}.")
+            return None
+        raise ProfileUnavailableError(f"failed to fetch PGO index from {index_url}: {exc}") from None
+    except FETCH_ERRORS as exc:
+        raise ProfileUnavailableError(f"failed to fetch PGO index from {index_url}: {exc}") from None
+    try:
+        return json.loads(raw_index.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ProfileUnavailableError(f"invalid JSON in PGO index {index_url}: {exc}") from None
+
+
 def resolve_pgo(
     *,
     mode: str,
@@ -278,14 +294,8 @@ def resolve_pgo(
     rustc_banner, rustc_release, llvm_version = rustc_info or detect_rustc()
 
     try:
-        try:
-            raw_index = fetcher(index_url)
-        except FETCH_ERRORS as exc:
-            raise ProfileUnavailableError(f"failed to fetch PGO index from {index_url}: {exc}") from None
-        try:
-            index = json.loads(raw_index.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ProfileUnavailableError(f"invalid JSON in PGO index {index_url}: {exc}") from None
+        index = fetch_index(index_url, fetcher=fetcher)
+        assert index is not None
 
         entry = select_profile(index, target=target, rustc_release=rustc_release, llvm_version=llvm_version)
         if entry is None:
@@ -336,14 +346,9 @@ def check_index(
     fetcher=fetch_bytes,
 ) -> list[str]:
     _, rustc_release, llvm_version = rustc_info or detect_rustc()
-    try:
-        raw_index = fetcher(index_url)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            print(f"PGO index returned HTTP 404 at {index_url}.")
-            return sorted(targets)
-        raise
-    index = json.loads(raw_index.decode("utf-8"))
+    index = fetch_index(index_url, fetcher=fetcher, allow_missing=True)
+    if index is None:
+        return sorted(targets)
     return [
         target
         for target in sorted(targets)
@@ -372,23 +377,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.check_index:
         if args.mode is not None or args.target or args.out_root or args.github_output:
             parser.error("--check-index cannot be combined with --mode, --target, --out-root, or --github-output")
-        try:
-            rustc_info = load_rustc_vv(args.rustc_vv_file) if args.rustc_vv_file else detect_rustc()
-            missing = check_index(index_url=args.index_url, rustc_info=rustc_info)
-        except (OSError, ValueError, RuntimeError) as exc:
-            print(f"::error::{exc}", file=sys.stderr)
-            return 1
-        _, rustc_release, llvm_version = rustc_info
-        if missing:
-            print(f"Missing PGO profiles for rustc {rustc_release} / LLVM {llvm_version}: {', '.join(missing)}")
-            return MISSING_PGO_EXIT
-        print(f"PGO profiles already exist for rustc {rustc_release} / LLVM {llvm_version}.")
-        return 0
-
-    if args.mode is None or not args.target or not args.out_root:
+    elif args.mode is None or not args.target or not args.out_root:
         parser.error("--mode, --target, and --out-root are required unless --check-index is set")
 
     try:
+        if args.check_index:
+            rustc_info = load_rustc_vv(args.rustc_vv_file) if args.rustc_vv_file else detect_rustc()
+            missing = check_index(index_url=args.index_url, rustc_info=rustc_info)
+            _, rustc_release, llvm_version = rustc_info
+            if missing:
+                print(f"Missing PGO profiles for rustc {rustc_release} / LLVM {llvm_version}: {', '.join(missing)}")
+                return MISSING_PGO_EXIT
+            print(f"PGO profiles already exist for rustc {rustc_release} / LLVM {llvm_version}.")
+            return 0
         rustc_info = load_rustc_vv(args.rustc_vv_file) if args.rustc_vv_file and args.mode != "off" else None
         outputs = resolve_pgo(
             mode=args.mode,
