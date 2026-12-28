@@ -1,11 +1,12 @@
 //! The shared listener sends each HTTP connection to one local Tokio runtime.
 
-use std::cell::Cell;
-
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{self, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
@@ -43,10 +44,101 @@ struct Shared {
     closing: AtomicBool,
 }
 
+struct DrainWaiters {
+    slots: Vec<Option<Waker>>,
+    free: Vec<usize>,
+}
+
+/// Shard-local drain broadcast with zero locks or atomics.
+struct ShardDrain {
+    closed: Cell<bool>,
+    waiters: RefCell<DrainWaiters>,
+}
+
+impl ShardDrain {
+    fn new() -> Self {
+        Self {
+            closed: Cell::new(false),
+            waiters: RefCell::new(DrainWaiters {
+                slots: Vec::new(),
+                free: Vec::new(),
+            }),
+        }
+    }
+
+    fn trigger(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        let slots = {
+            let mut waiters = self.waiters.borrow_mut();
+            waiters.free.clear();
+            std::mem::take(&mut waiters.slots)
+        };
+        for waker in slots.into_iter().flatten() {
+            waker.wake();
+        }
+    }
+
+    fn wait(&self) -> DrainWait<'_> {
+        DrainWait {
+            drain: self,
+            slot: None,
+        }
+    }
+}
+
+struct DrainWait<'a> {
+    drain: &'a ShardDrain,
+    slot: Option<usize>,
+}
+
+impl Future for DrainWait<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<()> {
+        if self.drain.closed.get() {
+            return Poll::Ready(());
+        }
+        let mut waiters = self.drain.waiters.borrow_mut();
+        let waker = cx.waker();
+        if let Some(idx) = self.slot {
+            match &mut waiters.slots[idx] {
+                Some(existing) if existing.will_wake(waker) => {}
+                slot => *slot = Some(waker.clone()),
+            }
+        } else if let Some(idx) = waiters.free.pop() {
+            waiters.slots[idx] = Some(waker.clone());
+            self.slot = Some(idx);
+        } else {
+            let idx = waiters.slots.len();
+            waiters.slots.push(Some(waker.clone()));
+            self.slot = Some(idx);
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for DrainWait<'_> {
+    fn drop(&mut self) {
+        let Some(idx) = self.slot.take() else {
+            return;
+        };
+        // After trigger(), slots is empty and new waits resolve immediately.
+        if self.drain.closed.get() {
+            return;
+        }
+        let mut waiters = self.drain.waiters.borrow_mut();
+        waiters.slots[idx] = None;
+        waiters.free.push(idx);
+    }
+}
+
 struct Shard {
     shared: Arc<Shared>,
     otel: crate::otel::ServerInfo,
     inflight: Rc<Cell<usize>>,
+    drain: Rc<ShardDrain>,
 }
 
 struct Connection {
@@ -152,8 +244,8 @@ struct Accepted {
     socket: Socket,
     remote: PeerAddr,
     server: PeerAddr,
-    // Tracks open connections and signals graceful_shutdown() when drain starts.
-    drain: watch::Receiver<bool>,
+    // Keeps the connection counted in Serving::open until serve() ends.
+    open: watch::Receiver<()>,
 }
 
 impl Connection {
@@ -168,10 +260,10 @@ impl Connection {
         // Register the socket on this thread. Hyper uses the concrete stream for all IO.
         match accepted.socket {
             Socket::Tcp(s) => {
-                tokio::task::spawn_local(conn.serve(TcpStream::from_std(s), accepted.drain))
+                tokio::task::spawn_local(conn.serve(TcpStream::from_std(s), accepted.open))
             }
             Socket::Unix(s) => {
-                tokio::task::spawn_local(conn.serve(UnixStream::from_std(s), accepted.drain))
+                tokio::task::spawn_local(conn.serve(UnixStream::from_std(s), accepted.open))
             }
         };
     }
@@ -179,7 +271,7 @@ impl Connection {
     async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         self: Rc<Self>,
         stream: std::io::Result<S>,
-        mut drain: watch::Receiver<bool>,
+        _open: watch::Receiver<()>,
     ) {
         let stream = match stream {
             Ok(stream) => stream,
@@ -199,7 +291,7 @@ impl Connection {
         let mut conn = std::pin::pin!(shared.builder.serve_connection(io, svc));
         let res = tokio::select! {
             biased;
-            _ = drain.wait_for(|&closing| closing) => {
+            () = self.shard.drain.wait() => {
                 conn.as_mut().graceful_shutdown();
                 conn.await
             }
@@ -226,6 +318,7 @@ fn run_shard(
     id: usize,
     shared: Arc<Shared>,
     mut rx: mpsc::UnboundedReceiver<Accepted>,
+    mut drain: watch::Receiver<bool>,
     ready: oneshot::Sender<std::io::Result<()>>,
     exited: mpsc::UnboundedSender<usize>,
 ) -> usize {
@@ -249,11 +342,18 @@ fn run_shard(
         ),
         shared,
         inflight: Rc::default(),
+        drain: Rc::new(ShardDrain::new()),
     });
     let run = async move {
         let tasks = LocalSet::new();
         tasks
             .run_until(async {
+                let shard_drain = Rc::clone(&shard.drain);
+                tokio::task::spawn_local(async move {
+                    if drain.wait_for(|&closing| closing).await.is_ok() {
+                        shard_drain.trigger();
+                    }
+                });
                 while let Some(accepted) = rx.recv().await {
                     Connection::spawn(&shard, accepted);
                 }
@@ -271,6 +371,7 @@ fn run_shard(
 struct Serving {
     shared: Arc<Shared>,
     drain: watch::Sender<bool>,
+    open: watch::Sender<()>,
     senders: Vec<mpsc::UnboundedSender<Accepted>>,
     threads: Vec<thread::JoinHandle<usize>>,
     next: AtomicUsize,
@@ -309,6 +410,7 @@ impl Serving {
         let mut serving = Self {
             shared,
             drain: watch::Sender::new(false),
+            open: watch::Sender::new(()),
             senders: Vec::with_capacity(count),
             threads: Vec::with_capacity(count),
             next: AtomicUsize::new(0),
@@ -318,10 +420,11 @@ impl Serving {
             let (tx, rx) = mpsc::unbounded_channel();
             let (started, status) = oneshot::channel();
             let shared = Arc::clone(&serving.shared);
+            let drain = serving.drain.subscribe();
             let exited = exit_tx.clone();
             let thread = thread::Builder::new()
                 .name(format!("rapira-io-{i}"))
-                .spawn(move || run_shard(i, shared, rx, started, exited))
+                .spawn(move || run_shard(i, shared, rx, drain, started, exited))
                 .with_context(|| format!("spawning HTTP IO thread {i}"))?;
             serving.senders.push(tx);
             serving.threads.push(thread);
@@ -342,10 +445,10 @@ impl Serving {
             return Err(err);
         }
         self.shared.closing.store(true, Ordering::Release);
-        let open = self.drain.receiver_count();
+        let open = self.open.receiver_count();
         let _ = self.drain.send_replace(true);
         tracing::info!(target: "http", "draining {open} open connections");
-        let _ = tokio::time::timeout(grace, self.drain.closed()).await;
+        let _ = tokio::time::timeout(grace, self.open.closed()).await;
         self.senders.clear();
         let stranded = tokio::task::spawn_blocking(move || self.join()).await??;
         ensure!(
@@ -362,7 +465,7 @@ impl Serving {
             socket,
             remote,
             server,
-            drain: self.drain.subscribe(),
+            open: self.open.subscribe(),
         });
     }
 
@@ -822,6 +925,112 @@ mod tests {
                 (want, got) => panic!("{}: want={want:?}, got={got:?}", case.name),
             }
         }
+    }
+
+    #[test]
+    fn shard_drain_wakes_waiters_reuses_dropped_slots_and_resolves_after_trigger() {
+        use std::task::Wake;
+
+        struct CountWake(AtomicUsize);
+
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn make_waker() -> (Arc<CountWake>, Waker) {
+            let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            (counter, waker)
+        }
+
+        let drain = ShardDrain::new();
+        let (c1, waker1) = make_waker();
+        let (c1_next, waker1_next) = make_waker();
+        let (c2, waker2) = make_waker();
+        let (c3, waker3) = make_waker();
+        let (c4, waker4) = make_waker();
+
+        let mut w1 = std::pin::pin!(drain.wait());
+        let mut w2 = Box::pin(drain.wait());
+        let mut w3 = std::pin::pin!(drain.wait());
+        assert_eq!(
+            w1.as_mut().poll(&mut task::Context::from_waker(&waker1)),
+            Poll::Pending
+        );
+        assert_eq!(
+            w2.as_mut().poll(&mut task::Context::from_waker(&waker2)),
+            Poll::Pending
+        );
+        assert_eq!(
+            w3.as_mut().poll(&mut task::Context::from_waker(&waker3)),
+            Poll::Pending
+        );
+        assert_eq!(drain.waiters.borrow().slots.len(), 3);
+        assert!(drain.waiters.borrow().free.is_empty());
+
+        // Drop a parked waiter and verify its slot is released and reused.
+        drop(w2);
+        assert!(drain.waiters.borrow().slots[1].is_none());
+        assert_eq!(drain.waiters.borrow().free, [1]);
+
+        let mut w4 = Box::pin(drain.wait());
+        assert_eq!(
+            w4.as_mut().poll(&mut task::Context::from_waker(&waker4)),
+            Poll::Pending
+        );
+        assert_eq!(w4.slot, Some(1));
+        assert_eq!(drain.waiters.borrow().slots.len(), 3);
+        assert!(drain.waiters.borrow().free.is_empty());
+
+        // Re-poll with the same waker and then replace it.
+        assert_eq!(
+            w1.as_mut().poll(&mut task::Context::from_waker(&waker1)),
+            Poll::Pending
+        );
+        assert_eq!(
+            w1.as_mut()
+                .poll(&mut task::Context::from_waker(&waker1_next)),
+            Poll::Pending
+        );
+
+        drain.trigger();
+        assert!(drain.waiters.borrow().slots.is_empty());
+        assert!(drain.waiters.borrow().free.is_empty());
+        assert_eq!(c1.0.load(Ordering::Relaxed), 0);
+        assert_eq!(c1_next.0.load(Ordering::Relaxed), 1);
+        assert_eq!(c2.0.load(Ordering::Relaxed), 0);
+        assert_eq!(c3.0.load(Ordering::Relaxed), 1);
+        assert_eq!(c4.0.load(Ordering::Relaxed), 1);
+
+        // Drop one triggered waiter before re-polling it.
+        drop(w4);
+        assert_eq!(
+            w1.as_mut()
+                .poll(&mut task::Context::from_waker(&waker1_next)),
+            Poll::Ready(())
+        );
+        assert_eq!(
+            w3.as_mut().poll(&mut task::Context::from_waker(&waker3)),
+            Poll::Ready(())
+        );
+
+        // Triggering again is a no-op.
+        drain.trigger();
+        assert_eq!(c1_next.0.load(Ordering::Relaxed), 1);
+        assert_eq!(c3.0.load(Ordering::Relaxed), 1);
+
+        // A waiter created after trigger resolves immediately without allocating a slot.
+        let mut w5 = std::pin::pin!(drain.wait());
+        let (c5, waker5) = make_waker();
+        assert_eq!(
+            w5.as_mut().poll(&mut task::Context::from_waker(&waker5)),
+            Poll::Ready(())
+        );
+        assert_eq!(w5.slot, None);
+        assert_eq!(c5.0.load(Ordering::Relaxed), 0);
+        assert!(drain.waiters.borrow().slots.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
