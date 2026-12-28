@@ -20,6 +20,25 @@ use crate::{format_timeout_duration, redis_tcp_settings, should_skip_refresh};
 
 pub(crate) const SENTINEL_REFRESH_COOLDOWN: Duration = Duration::from_millis(500);
 const MAX_CONCURRENT_SENTINEL_LOOKUPS: usize = 3;
+const MIN_SENTINEL_LOOKUP_TIMEOUT: Duration = Duration::from_millis(50);
+
+fn sentinel_lookup_timeout(connect_timeout: Duration, sentinel_count: usize) -> Duration {
+    let waves = sentinel_count
+        .div_ceil(MAX_CONCURRENT_SENTINEL_LOOKUPS)
+        .max(1);
+    if waves == 1 {
+        return connect_timeout;
+    }
+    let per_wave = connect_timeout / u32::try_from(waves).unwrap_or(u32::MAX);
+    per_wave.max(MIN_SENTINEL_LOOKUP_TIMEOUT.min(connect_timeout))
+}
+
+fn next_sentinel_start(start: usize, sentinel_count: usize) -> usize {
+    if sentinel_count == 0 {
+        return 0;
+    }
+    (start + MAX_CONCURRENT_SENTINEL_LOOKUPS) % sentinel_count
+}
 
 enum SentinelLookupResult {
     Found(ConnectionInfo),
@@ -143,6 +162,7 @@ struct SentinelResolver {
     cached_conns: Vec<Option<MultiplexedConnection>>,
     primary: PrimaryTemplate,
     connect_timeout: Duration,
+    next_start: usize,
 }
 
 impl SentinelResolver {
@@ -175,38 +195,65 @@ impl SentinelResolver {
                 tcp_settings,
             },
             connect_timeout: spec.connect_timeout,
+            next_start: 0,
         }
     }
 
-    fn conn_config(&self) -> AsyncConnectionConfig {
+    fn conn_config(timeout: Duration) -> AsyncConnectionConfig {
+        // Enforce one per-lookup deadline in resolve_primary across Sentinel and primary ROLE calls.
         AsyncConnectionConfig::new()
-            .set_connection_timeout(Some(self.connect_timeout))
-            .set_response_timeout(Some(self.connect_timeout))
+            .set_connection_timeout(Some(timeout))
+            .set_response_timeout(None)
     }
 
     async fn resolve_primary(&mut self) -> RedisResult<Client> {
-        let cfg = self.conn_config();
+        let len = self.sentinels.len();
+        if len == 0 {
+            return Err((
+                ErrorKind::MasterNameNotFoundBySentinel,
+                "Master with given name not found in sentinel",
+            )
+                .into());
+        }
+        let start = self.next_start % len;
+        self.next_start = next_sentinel_start(start, len);
+
+        let lookup_timeout = sentinel_lookup_timeout(self.connect_timeout, len);
+        let cfg = Self::conn_config(lookup_timeout);
         let primary = &self.primary;
-        let lookups: Vec<_> = self
-            .sentinels
+        let (head_info, tail_info) = self.sentinels.split_at(start);
+        let (head_cached, tail_cached) = self.cached_conns.split_at_mut(start);
+        let lookups: Vec<_> = tail_info
             .iter()
-            .zip(self.cached_conns.iter_mut())
+            .zip(tail_cached.iter_mut())
+            .chain(head_info.iter().zip(head_cached.iter_mut()))
             .map(|(info, cached)| {
                 let cfg = cfg.clone();
                 async move {
-                    let mut cmd = Cmd::new();
-                    cmd.arg("SENTINEL").arg("MASTERS");
-                    let masters: Vec<HashMap<String, String>> =
-                        match query_single_sentinel(cmd, info, cached, &cfg).await {
-                            Ok(masters) => masters,
-                            Err(err) => return SentinelLookupResult::SentinelOrMissingErr(err),
-                        };
-                    match primary.find_valid_master(masters, &cfg).await {
-                        Ok(primary_info) => SentinelLookupResult::Found(primary_info),
-                        Err(err) if err.kind() == ErrorKind::MasterNameNotFoundBySentinel => {
-                            SentinelLookupResult::SentinelOrMissingErr(err)
+                    let lookup = async {
+                        let mut cmd = Cmd::new();
+                        cmd.arg("SENTINEL").arg("MASTERS");
+                        let masters: Vec<HashMap<String, String>> =
+                            match query_single_sentinel(cmd, info, cached, &cfg).await {
+                                Ok(masters) => masters,
+                                Err(err) => return SentinelLookupResult::SentinelOrMissingErr(err),
+                            };
+                        match primary.find_valid_master(masters, &cfg).await {
+                            Ok(primary_info) => SentinelLookupResult::Found(primary_info),
+                            Err(err) if err.kind() == ErrorKind::MasterNameNotFoundBySentinel => {
+                                SentinelLookupResult::SentinelOrMissingErr(err)
+                            }
+                            Err(err) => SentinelLookupResult::MasterErr(err),
                         }
-                        Err(err) => SentinelLookupResult::MasterErr(err),
+                    };
+                    match tokio::time::timeout(lookup_timeout, lookup).await {
+                        Ok(res) => res,
+                        Err(_) => SentinelLookupResult::SentinelOrMissingErr(RedisError::from(
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "sentinel lookup timed out",
+                            ),
+                        )),
                     }
                 }
             })
@@ -299,6 +346,13 @@ async fn verify_primary_role(
         .await?;
     match redis::cmd("ROLE").query_async::<Role>(&mut conn).await {
         Ok(role) => Ok(matches!(role, Role::Primary { .. })),
+        Err(role_err)
+            if role_err.is_timeout()
+                || role_err.is_io_error()
+                || role_err.is_unrecoverable_error() =>
+        {
+            Err(role_err)
+        }
         Err(role_err) => {
             let info_text: String = match redis::cmd("INFO")
                 .arg("REPLICATION")
@@ -742,6 +796,148 @@ mod tests {
                 "case: {}",
                 case.name
             );
+        }
+    }
+
+    #[test]
+    fn sentinel_lookup_timeout_keeps_single_wave_exact_and_divides_multi_wave() {
+        struct Case {
+            name: &'static str,
+            connect_timeout: Duration,
+            sentinel_count: usize,
+            want: Duration,
+        }
+        let cases = [
+            Case {
+                name: "zero sentinels keeps connect timeout",
+                connect_timeout: Duration::from_millis(2000),
+                sentinel_count: 0,
+                want: Duration::from_millis(2000),
+            },
+            Case {
+                name: "one sentinel keeps exact connect timeout",
+                connect_timeout: Duration::from_millis(2000),
+                sentinel_count: 1,
+                want: Duration::from_millis(2000),
+            },
+            Case {
+                name: "single wave below floor keeps exact connect timeout",
+                connect_timeout: Duration::from_millis(30),
+                sentinel_count: 2,
+                want: Duration::from_millis(30),
+            },
+            Case {
+                name: "three sentinels form one wave",
+                connect_timeout: Duration::from_millis(2000),
+                sentinel_count: 3,
+                want: Duration::from_millis(2000),
+            },
+            Case {
+                name: "four sentinels divide across two waves",
+                connect_timeout: Duration::from_millis(2000),
+                sentinel_count: 4,
+                want: Duration::from_millis(1000),
+            },
+            Case {
+                name: "six sentinels divide across two waves",
+                connect_timeout: Duration::from_millis(600),
+                sentinel_count: 6,
+                want: Duration::from_millis(300),
+            },
+            Case {
+                name: "seven sentinels divide across three waves",
+                connect_timeout: Duration::from_millis(900),
+                sentinel_count: 7,
+                want: Duration::from_millis(300),
+            },
+            Case {
+                name: "multi-wave timeout applies minimum floor",
+                connect_timeout: Duration::from_millis(80),
+                sentinel_count: 4,
+                want: Duration::from_millis(50),
+            },
+            Case {
+                name: "multi-wave floor never exceeds connect timeout",
+                connect_timeout: Duration::from_millis(30),
+                sentinel_count: 4,
+                want: Duration::from_millis(30),
+            },
+            Case {
+                name: "many sentinels stay at minimum floor",
+                connect_timeout: Duration::from_millis(100),
+                sentinel_count: 10,
+                want: Duration::from_millis(50),
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                sentinel_lookup_timeout(case.connect_timeout, case.sentinel_count),
+                case.want,
+                "case: {}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn next_sentinel_start_rotates_by_wave_width() {
+        struct Case {
+            name: &'static str,
+            sentinel_count: usize,
+            want_starts: &'static [usize],
+        }
+        let cases = [
+            Case {
+                name: "empty list stays at zero",
+                sentinel_count: 0,
+                want_starts: &[0, 0],
+            },
+            Case {
+                name: "one sentinel stays at zero",
+                sentinel_count: 1,
+                want_starts: &[0, 0],
+            },
+            Case {
+                name: "two sentinels alternate",
+                sentinel_count: 2,
+                want_starts: &[0, 1, 0],
+            },
+            Case {
+                name: "three sentinels stay in single wave",
+                sentinel_count: 3,
+                want_starts: &[0, 0],
+            },
+            Case {
+                name: "four sentinels rotate through index 3 first",
+                sentinel_count: 4,
+                want_starts: &[0, 3, 2, 1, 0],
+            },
+            Case {
+                name: "five sentinels visit every start index",
+                sentinel_count: 5,
+                want_starts: &[0, 3, 1, 4, 2, 0],
+            },
+            Case {
+                name: "six sentinels alternate both waves",
+                sentinel_count: 6,
+                want_starts: &[0, 3, 0],
+            },
+            Case {
+                name: "seven sentinels advance wave by wave",
+                sentinel_count: 7,
+                want_starts: &[0, 3, 6, 2, 5, 1, 4, 0],
+            },
+        ];
+
+        for case in cases {
+            let mut cur = 0;
+            let mut got = Vec::with_capacity(case.want_starts.len());
+            for _ in 0..case.want_starts.len() {
+                got.push(cur);
+                cur = next_sentinel_start(cur, case.sentinel_count);
+            }
+            assert_eq!(got, case.want_starts, "case: {}", case.name);
         }
     }
 }

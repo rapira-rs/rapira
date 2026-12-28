@@ -3,12 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use futures_util::future::try_join_all;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use redis::aio::ConnectionLike;
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo, SingleNodeRoutingInfo, Slot};
 use redis::{Cmd, ErrorKind, RedisError, RedisResult, Value};
+use tokio::sync::Semaphore;
 
 use crate::MAX_CLUSTER_BATCH_CONCURRENCY;
 use crate::cluster::PrimaryEndpoint;
@@ -85,12 +85,28 @@ pub(crate) async fn run_cluster_unlink_cmds(
     cluster: &ClusterConnection,
     cmds: Vec<Cmd>,
 ) -> RedisResult<()> {
+    run_cluster_unlink_cmds_with_permits(cluster, cmds, None).await
+}
+
+async fn run_cluster_unlink_cmds_with_permits(
+    cluster: &ClusterConnection,
+    cmds: Vec<Cmd>,
+    permits: Option<&Semaphore>,
+) -> RedisResult<()> {
     if cmds.is_empty() {
         return Ok(());
     }
     stream::iter(cmds.into_iter().map(|cmd| {
         let mut conn = cluster.clone();
         async move {
+            let _permit = match permits {
+                Some(sem) => Some(
+                    sem.acquire()
+                        .await
+                        .expect("cluster clear semaphore is never closed"),
+                ),
+                None => None,
+            };
             let _: i64 = cmd.query_async(&mut conn).await?;
             Ok::<(), RedisError>(())
         }
@@ -100,9 +116,13 @@ pub(crate) async fn run_cluster_unlink_cmds(
     .await
 }
 
-async fn unlink_cluster_keys(cluster: &ClusterConnection, keys: Vec<Vec<u8>>) -> RedisResult<()> {
+async fn unlink_cluster_keys(
+    cluster: &ClusterConnection,
+    keys: Vec<Vec<u8>>,
+    permits: &Semaphore,
+) -> RedisResult<()> {
     let cmds = build_slot_unlink_cmds(keys.iter().map(Vec::as_slice), b"");
-    run_cluster_unlink_cmds(cluster, cmds).await
+    run_cluster_unlink_cmds_with_permits(cluster, cmds, Some(permits)).await
 }
 
 struct NodeEndpoint<'a> {
@@ -325,12 +345,14 @@ pub(crate) async fn clear_cluster(
     .await?;
 
     let pattern_arc: Arc<[u8]> = Arc::from(pattern);
+    let permits = Arc::new(Semaphore::new(MAX_CLUSTER_BATCH_CONCURRENCY));
     let scan_futs = scanned.into_iter().map(|node| {
         let mut node_conn = conn.clone();
         let pattern = Arc::clone(&pattern_arc);
+        let permits = Arc::clone(&permits);
         async move {
             let (mut cursor, keys): (Vec<u8>, Vec<Vec<u8>>) = redis::from_redis_value(node.reply)?;
-            unlink_cluster_keys(&node_conn, keys).await?;
+            unlink_cluster_keys(&node_conn, keys, &permits).await?;
             if cursor == b"0" {
                 return Ok::<(), RedisError>(());
             }
@@ -339,24 +361,33 @@ pub(crate) async fn clear_cluster(
             let port = endpoint.port;
 
             while cursor != b"0" {
-                let next = node_conn
-                    .route_command(
-                        build_scan_cmd(&cursor, &pattern),
-                        RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
-                            host: host.clone(),
-                            port,
-                        }),
-                    )
-                    .await?
-                    .extract_error()?;
+                let next = {
+                    let _permit = permits
+                        .acquire()
+                        .await
+                        .expect("cluster clear semaphore is never closed");
+                    node_conn
+                        .route_command(
+                            build_scan_cmd(&cursor, &pattern),
+                            RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                                host: host.clone(),
+                                port,
+                            }),
+                        )
+                        .await?
+                }
+                .extract_error()?;
                 let (next_cursor, keys): (Vec<u8>, Vec<Vec<u8>>) = redis::from_redis_value(next)?;
-                unlink_cluster_keys(&node_conn, keys).await?;
+                unlink_cluster_keys(&node_conn, keys, &permits).await?;
                 cursor = next_cursor;
             }
             Ok(())
         }
     });
-    try_join_all(scan_futs).await?;
+    stream::iter(scan_futs)
+        .buffer_unordered(MAX_CLUSTER_BATCH_CONCURRENCY)
+        .try_for_each(|()| async { Ok(()) })
+        .await?;
     Ok(())
 }
 
