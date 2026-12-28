@@ -201,57 +201,29 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             "path without '..' must not report host_exit_offset: {body:?} -> {resolve:?}"
         );
     }
-    if body == b"/app/.." || body.starts_with(b"/app/../") {
+    let expected_exit = if let Some(local) = local_file_path(body) {
+        if local.starts_with(b"/app/") && !has_parent_seg(local) {
+            assert!(
+                !matches!(lookup_bytes, VfsLookup::Outside),
+                "path under /app without .. must not escape mount: {body:?}"
+            );
+        }
+        (local == b"/app/.." || local.starts_with(b"/app/../"))
+            .then_some(body.len() - local.len() + 7)
+    } else if cwd_bytes == Some(b"/app") && (body == b".." || body.starts_with(b"../")) {
+        Some(2)
+    } else {
+        None
+    };
+    if let Some(expected) = expected_exit {
         assert!(
             matches!(
                 resolve,
                 VfsResolve::Outside {
-                    host_exit_offset: Some(7)
-                }
+                    host_exit_offset: Some(off)
+                } if off == expected
             ),
-            "expected host_exit_offset Some(7) for {body:?}, got {resolve:?}"
-        );
-    }
-    if body == b"file:///app/.." || body.starts_with(b"file:///app/../") {
-        assert!(
-            matches!(
-                resolve,
-                VfsResolve::Outside {
-                    host_exit_offset: Some(14)
-                }
-            ),
-            "expected host_exit_offset Some(14) for {body:?}, got {resolve:?}"
-        );
-    }
-    if body == b"file://localhost/app/.." || body.starts_with(b"file://localhost/app/../") {
-        assert!(
-            matches!(
-                resolve,
-                VfsResolve::Outside {
-                    host_exit_offset: Some(23)
-                }
-            ),
-            "expected host_exit_offset Some(23) for {body:?}, got {resolve:?}"
-        );
-    }
-    if cwd_bytes == Some(b"/app") && (body == b".." || body.starts_with(b"../")) {
-        assert!(
-            matches!(
-                resolve,
-                VfsResolve::Outside {
-                    host_exit_offset: Some(2)
-                }
-            ),
-            "expected host_exit_offset Some(2) for relative {body:?}, got {resolve:?}"
-        );
-    }
-    if let Some(local) = local_file_path(body)
-        && local.starts_with(b"/app/")
-        && !has_parent_seg(local)
-    {
-        assert!(
-            !matches!(lookup_bytes, VfsLookup::Outside),
-            "path under /app without .. must not escape mount: {body:?}"
+            "expected host_exit_offset Some({expected}) for {body:?}, got {resolve:?}"
         );
     }
     if let VfsLookup::Found { canonical, node } = lookup_bytes {

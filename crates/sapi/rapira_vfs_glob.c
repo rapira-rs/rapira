@@ -262,7 +262,8 @@ static size_t rapira_brace_upper_bound(size_t opens, size_t commas,
 }
 
 // Counts GLOB_BRACE alternatives in O(len) time and saturates at cap.
-// Falls back to the discrete AM-GM bound when a bracket group hides '{' or '}'.
+// Falls back to the discrete AM-GM bound when a bracket group hides '{', '}',
+// or ','.
 static size_t rapira_glob_brace_count(const char *pattern, size_t len,
                                       bool noescape, size_t cap) {
     rapira_brace_frame_t stack_buf[128];
@@ -317,7 +318,7 @@ static size_t rapira_glob_brace_count(const char *pattern, size_t len,
             if (closed) {
                 total_opens += bracket_opens;
                 total_commas += bracket_commas;
-                if (bracket_brace) {
+                if (bracket_brace || bracket_commas > 0) {
                     has_bracket_brace = true;
                 }
                 i = j;
@@ -388,27 +389,10 @@ static bool rapira_glob_is_plain_dot_next(char next, bool brace) {
 }
 
 static bool rapira_glob_has_plain_tail(const char *s, size_t len, bool brace) {
-    size_t no_close_before = 0;
     for (size_t i = 0; i < len; i++) {
         char c = s[i];
         if (c == '\\') {
             return false;
-        }
-        if (brace && c == '[' && i >= no_close_before) {
-            // Skip [...] only when ']' closes it in the same path segment.
-            // An unclosed '[' lets php_glob split on ',' or '}' inside it.
-            size_t j = i + 1;
-            while (j < len && s[j] != ']' && s[j] != '/') {
-                if (s[j] == '\\') {
-                    return false;
-                }
-                j++;
-            }
-            if (j < len && s[j] == ']') {
-                i = j;
-                continue;
-            }
-            no_close_before = j;
         }
         if (c == '.' && i > 0) {
             char prev = s[i - 1];
@@ -448,7 +432,10 @@ static bool rapira_glob_is_plain_host(const char *pattern, size_t len,
             if (!rapira_glob_has_plain_tail(pattern - 1, len + 1, brace)) {
                 return false;
             }
-        } else if (pattern[0] == '.' || (brace && pattern[0] == '{') ||
+        } else if ((pattern[0] == '.' &&
+                    (len < 2 ||
+                     !rapira_glob_is_plain_dot_next(pattern[1], brace))) ||
+                   (brace && pattern[0] == '{') ||
                    !rapira_glob_has_plain_tail(pattern, len, brace)) {
             return false;
         }

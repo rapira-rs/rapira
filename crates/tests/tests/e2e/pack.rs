@@ -1537,6 +1537,8 @@ try {
         $globBracketUnclosedBomb = glob('/app/{a,[{b,' . str_repeat('{,}', 35) . ',x]}}', GLOB_BRACE);
         $globBracketSplitBomb = glob('/app/{a,[{b,' . str_repeat('{,}', 10) . ',x]}}' . str_repeat('{,}', 10), GLOB_BRACE);
         $globBracketDepthBomb = glob('/app/' . str_repeat('{[{][}]a},b}', 35), GLOB_BRACE);
+        $globBracketCommaBomb = glob('/app/' . str_repeat('{[,,]}', 35), GLOB_BRACE);
+        $globExitBracketCommaBomb = glob('/usr/../tmp/' . str_repeat('{[,,]}', 35), GLOB_BRACE);
         $globBracketSmallValid = glob('/app/{[a{b],public}/inc.php', GLOB_BRACE);
         $globExitBraceBomb = glob('/app/../tmp/' . str_repeat('{,}', 30) . '/*', GLOB_BRACE);
         $globExitFanoutBomb = glob('/app/..' . $realHostTmp . '/fanout/' . str_repeat('{,}', 10) . '*/*', GLOB_BRACE);
@@ -1560,6 +1562,8 @@ try {
         $globRelHostBrace = glob('*.{php,txt}', GLOB_BRACE);
         $globRelHostBraceExt = glob('./{a,missing}.php', GLOB_BRACE);
         $globRelHostDotEnv = glob('./.env*');
+        $globRelHostBareDotEnv = glob('.env*');
+        $globRelHostBareDotBrace = glob('.env{,.local}', GLOB_BRACE);
         $globRelHostBraceDot = glob('./{.env,.htaccess}', GLOB_BRACE);
         $globRelHostDirs = glob('*', GLOB_ONLYDIR);
         $globRelBraceAbsApp = glob('{/app/public/inc.php,no-such}', GLOB_BRACE);
@@ -1574,11 +1578,15 @@ try {
             closedir($globManyOpenBracketsHandle);
         }
         chdir('/usr');
+        $globBraceSplitsBrackets = count(glob('/tmp/{[x,y]}', GLOB_BRACE | GLOB_NOCHECK)) > 1;
         $globRelDotSlashDotdotApp = glob('./../app/public/inc.php');
         $globRelDotSlashDotBracketApp = glob('./.[.]/app/public/inc.php');
+        $globRelBareDotBracketApp = glob('.[.]/app/public/inc.php');
+        $globRelBareDotBraceApp = glob('.{.,x}/app/public/inc.php', GLOB_BRACE);
         $globRelDotSlashBraceDotdotApp = glob('./{..}/app/public/inc.php', GLOB_BRACE);
         $globRelDotSlashBraceDotApp = glob('./{.}/../app/public/inc.php', GLOB_BRACE);
         $globRelDotSlashBraceEmptyDotApp = glob('./{,.}./app/public/inc.php', GLOB_BRACE);
+        $globRelDotSlashBraceBracketDotdotApp = glob('./{[x,..,y]}/app/public/inc.php', GLOB_BRACE);
         $globRelBraceDotdotApp = glob('bin{/,}../../app/public/inc.php', GLOB_BRACE);
         $globRelBraceLeadingDotApp = glob('{,.}./app/public/inc.php', GLOB_BRACE);
         chdir('/');
@@ -1588,9 +1596,10 @@ try {
         $globAbsBraceCloseDotApp = glob('/usr/{,a}../app/public/inc.php', GLOB_BRACE);
         $globAbsBraceOpenDotApp = glob('/usr/{.,a}./app/public/inc.php', GLOB_BRACE);
         $globAbsBraceSlashCloseDotApp = glob('/usr/bin{/,}../../app/public/inc.php', GLOB_BRACE);
+        $globAbsBraceBracketDotdotApp = glob('/usr/{[x,..,y]}/app/public/inc.php', GLOB_BRACE);
         $globAbsBraceUnclosedBracketApp = glob('/usr/{a,[.,..}/app/public/inc.php', GLOB_BRACE);
         $globAbsBraceManyUnclosedBracketsApp = glob('/usr/{a,' . str_repeat('[', 800) . ',..}/app/public/inc.php', GLOB_BRACE);
-        $globHostManyUnclosedBracketsThenClosed = glob($realHostTmp . '/' . str_repeat('[', 700) . '/plain-glob/[a].php', GLOB_BRACE);
+        $globAbsBraceCrossSegmentBracketsApp = glob('/usr/{a,' . str_repeat('[', 700) . '/[x],..}/app/public/inc.php', GLOB_BRACE);
         $globAbsBraceEmptyDotApp = glob('/usr/{,x}.{,x}./app/public/inc.php', GLOB_BRACE);
         $globAbsDotBracketApp = glob('/usr/.[.]/app/public/inc.php');
 
@@ -1660,6 +1669,8 @@ try {
             'glob_bracket_unclosed_bomb' => $globBracketUnclosedBomb,
             'glob_bracket_split_bomb' => $globBracketSplitBomb,
             'glob_bracket_depth_bomb' => $globBracketDepthBomb,
+            'glob_bracket_comma_bomb' => $globBracketCommaBomb,
+            'glob_exit_bracket_comma_bomb' => $globExitBracketCommaBomb,
             'glob_bracket_small_valid' => $globBracketSmallValid,
             'glob_exit_brace_bomb' => $globExitBraceBomb,
             'glob_exit_fanout_bomb' => $globExitFanoutBomb,
@@ -1679,16 +1690,22 @@ try {
             'glob_rel_host_brace' => $globRelHostBrace,
             'glob_rel_host_brace_ext' => $globRelHostBraceExt,
             'glob_rel_host_dot_env' => $globRelHostDotEnv,
+            'glob_rel_host_bare_dot_env' => $globRelHostBareDotEnv,
+            'glob_rel_host_bare_dot_brace' => $globRelHostBareDotBrace,
             'glob_rel_host_brace_dot' => $globRelHostBraceDot,
             'glob_rel_host_dirs' => $globRelHostDirs,
             'glob_rel_brace_abs_app' => $globRelBraceAbsApp,
             'glob_rel_brace_empty_slash_app' => $globRelBraceEmptySlashApp,
             'glob_many_open_brackets' => $globManyOpenBrackets,
+            'glob_brace_splits_brackets' => $globBraceSplitsBrackets,
             'glob_rel_dot_slash_dotdot_app' => $globRelDotSlashDotdotApp,
             'glob_rel_dot_slash_dot_bracket_app' => $globRelDotSlashDotBracketApp,
+            'glob_rel_bare_dot_bracket_app' => $globRelBareDotBracketApp,
+            'glob_rel_bare_dot_brace_app' => $globRelBareDotBraceApp,
             'glob_rel_dot_slash_brace_dotdot_app' => $globRelDotSlashBraceDotdotApp,
             'glob_rel_dot_slash_brace_dot_app' => $globRelDotSlashBraceDotApp,
             'glob_rel_dot_slash_brace_empty_dot_app' => $globRelDotSlashBraceEmptyDotApp,
+            'glob_rel_dot_slash_brace_bracket_dotdot_app' => $globRelDotSlashBraceBracketDotdotApp,
             'glob_rel_brace_dotdot_app' => $globRelBraceDotdotApp,
             'glob_rel_brace_leading_dot_app' => $globRelBraceLeadingDotApp,
             'glob_root_rel_app' => $globRootRelApp,
@@ -1696,9 +1713,10 @@ try {
             'glob_abs_brace_close_dot_app' => $globAbsBraceCloseDotApp,
             'glob_abs_brace_open_dot_app' => $globAbsBraceOpenDotApp,
             'glob_abs_brace_slash_close_dot_app' => $globAbsBraceSlashCloseDotApp,
+            'glob_abs_brace_bracket_dotdot_app' => $globAbsBraceBracketDotdotApp,
             'glob_abs_brace_unclosed_bracket_app' => $globAbsBraceUnclosedBracketApp,
             'glob_abs_brace_many_unclosed_brackets_app' => $globAbsBraceManyUnclosedBracketsApp,
-            'glob_host_many_unclosed_brackets_then_closed' => $globHostManyUnclosedBracketsThenClosed,
+            'glob_abs_brace_cross_segment_brackets_app' => $globAbsBraceCrossSegmentBracketsApp,
             'glob_abs_brace_empty_dot_app' => $globAbsBraceEmptyDotApp,
             'glob_abs_dot_bracket_app' => $globAbsDotBracketApp,
             'obd_fopen' => $obdFopen,
@@ -1938,6 +1956,14 @@ try {
         "bracket-shifted depth brace bomb must be rejected before php_glob expansion: {v}"
     );
     assert_eq!(
+        v["glob_bracket_comma_bomb"], false,
+        "bracket-hidden comma brace bomb must be rejected before php_glob expansion: {v}"
+    );
+    assert_eq!(
+        v["glob_exit_bracket_comma_bomb"], false,
+        "VFS-exiting bracket-hidden comma brace bomb must be rejected before php_glob expansion: {v}"
+    );
+    assert_eq!(
         v["glob_bracket_small_valid"],
         serde_json::json!(["/app/public/inc.php"]),
         "small valid pattern with bracket-hidden brace must still match: {v}"
@@ -2033,6 +2059,16 @@ try {
         "{v}"
     );
     assert_eq!(
+        v["glob_rel_host_bare_dot_env"],
+        serde_json::json!([".env"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_rel_host_bare_dot_brace"],
+        serde_json::json!([".env"]),
+        "{v}"
+    );
+    assert_eq!(
         v["glob_rel_host_brace_dot"],
         serde_json::json!(["./.env", "./.htaccess"]),
         "{v}"
@@ -2060,6 +2096,16 @@ try {
         "{v}"
     );
     assert_eq!(
+        v["glob_rel_bare_dot_bracket_app"],
+        serde_json::json!(["../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_rel_bare_dot_brace_app"],
+        serde_json::json!(["../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
         v["glob_rel_dot_slash_brace_dotdot_app"],
         serde_json::json!(["./../app/public/inc.php"]),
         "{v}"
@@ -2072,6 +2118,16 @@ try {
     assert_eq!(
         v["glob_rel_dot_slash_brace_empty_dot_app"],
         serde_json::json!(["./../app/public/inc.php"]),
+        "{v}"
+    );
+    let splits_brackets = v["glob_brace_splits_brackets"].as_bool().unwrap();
+    assert_eq!(
+        v["glob_rel_dot_slash_brace_bracket_dotdot_app"],
+        if splits_brackets {
+            serde_json::json!(["./../app/public/inc.php"])
+        } else {
+            serde_json::json!([])
+        },
         "{v}"
     );
     assert_eq!(
@@ -2110,6 +2166,15 @@ try {
         "{v}"
     );
     assert_eq!(
+        v["glob_abs_brace_bracket_dotdot_app"],
+        if splits_brackets {
+            serde_json::json!(["/usr/../app/public/inc.php"])
+        } else {
+            serde_json::json!([])
+        },
+        "{v}"
+    );
+    assert_eq!(
         v["glob_abs_brace_unclosed_bracket_app"],
         serde_json::json!(["/usr/../app/public/inc.php"]),
         "{v}"
@@ -2119,10 +2184,10 @@ try {
         serde_json::json!(["/usr/../app/public/inc.php"]),
         "{v}"
     );
-    // php_glob closes the first '[' at the later ']', so no host entry matches.
+    // Both OpenBSD php_glob and glibc expand the .. alternative to the VFS file.
     assert_eq!(
-        v["glob_host_many_unclosed_brackets_then_closed"],
-        serde_json::json!([]),
+        v["glob_abs_brace_cross_segment_brackets_app"],
+        serde_json::json!(["/usr/../app/public/inc.php"]),
         "{v}"
     );
     assert_eq!(

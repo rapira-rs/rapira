@@ -468,13 +468,18 @@ impl Vfs {
         if stripped.is_empty() {
             return None;
         }
-        if stripped == b"/"
-            || (stripped.starts_with(b"/")
-                && !is_mount_path_bytes(stripped)
-                && !stripped.ends_with(b"/")
-                && !stripped.windows(2).any(|w| w == b"//" || w == b"/."))
+        let trimmed = trim_trailing_slashes_bytes(stripped);
+        let candidate = if trimmed.is_empty() && stripped.starts_with(b"/") {
+            b"/".as_slice()
+        } else {
+            trimmed
+        };
+        if candidate == b"/"
+            || (candidate.starts_with(b"/")
+                && !is_mount_path_bytes(candidate)
+                && !candidate.windows(2).any(|w| w == b"//" || w == b"/."))
         {
-            return Some(Cow::Borrowed(stripped));
+            return Some(Cow::Borrowed(candidate));
         }
         let joined = join_path_bytes(stripped, cwd)?;
         match self.walk_bytes(&joined, WalkMode::LexicalOpenBasedir) {
@@ -1725,6 +1730,131 @@ mod tests {
         }
         assert!(vfs.check_open_basedir_missing_bytes(b"/app/src/dangling_in", b"/app/src", None));
         assert!(!vfs.check_open_basedir_missing_bytes(b"/app/src/dangling_out", b"/app/src", None));
+    }
+
+    #[test]
+    fn resolve_open_basedir_lexical_fast_path_and_fallback() {
+        let vfs = mem_vfs(&[Spec::File("rapira.toml", b""), Spec::Dir("public")]);
+        struct Case {
+            name: &'static str,
+            raw: &'static [u8],
+            cwd: Option<&'static [u8]>,
+            want: Option<&'static [u8]>,
+            borrowed: bool,
+        }
+        let cases = [
+            Case {
+                name: "root stays borrowed",
+                raw: b"/",
+                cwd: None,
+                want: Some(b"/"),
+                borrowed: true,
+            },
+            Case {
+                name: "repeated root slashes stay borrowed as single slash",
+                raw: b"///",
+                cwd: None,
+                want: Some(b"/"),
+                borrowed: true,
+            },
+            Case {
+                name: "clean host path stays borrowed",
+                raw: b"/tmp",
+                cwd: None,
+                want: Some(b"/tmp"),
+                borrowed: true,
+            },
+            Case {
+                name: "trailing slash host path stays borrowed",
+                raw: b"/tmp/",
+                cwd: None,
+                want: Some(b"/tmp"),
+                borrowed: true,
+            },
+            Case {
+                name: "repeated trailing slashes host path stay borrowed",
+                raw: b"/tmp//",
+                cwd: None,
+                want: Some(b"/tmp"),
+                borrowed: true,
+            },
+            Case {
+                name: "file scheme trailing slash host path stays borrowed",
+                raw: b"file:///tmp/",
+                cwd: None,
+                want: Some(b"/tmp"),
+                borrowed: true,
+            },
+            Case {
+                name: "interior double slash falls back to owned walk",
+                raw: b"/tmp/a//b/",
+                cwd: None,
+                want: Some(b"/tmp/a/b"),
+                borrowed: false,
+            },
+            Case {
+                name: "parent segment falls back to owned walk",
+                raw: b"/tmp/../var",
+                cwd: None,
+                want: Some(b"/var"),
+                borrowed: false,
+            },
+            Case {
+                name: "mount root falls back to owned walk",
+                raw: b"/app/",
+                cwd: None,
+                want: Some(b"/app"),
+                borrowed: false,
+            },
+            Case {
+                name: "mount subpath falls back to owned walk",
+                raw: b"/app/public/",
+                cwd: None,
+                want: Some(b"/app/public"),
+                borrowed: false,
+            },
+            Case {
+                name: "relative path with absolute cwd falls back to owned walk",
+                raw: b"sub",
+                cwd: Some(b"/tmp"),
+                want: Some(b"/tmp/sub"),
+                borrowed: false,
+            },
+            Case {
+                name: "relative path with non-absolute cwd returns none",
+                raw: b"sub",
+                cwd: Some(b"rel"),
+                want: None,
+                borrowed: false,
+            },
+        ];
+        for case in cases {
+            let got = vfs.resolve_open_basedir_lexical(case.raw, case.cwd);
+            match (&got, case.want) {
+                (Some(Cow::Borrowed(b)), Some(w)) => {
+                    assert!(case.borrowed, "{}: expected owned", case.name);
+                    assert_eq!(*b, w, "{}", case.name);
+                }
+                (Some(Cow::Owned(b)), Some(w)) => {
+                    assert!(!case.borrowed, "{}: expected borrowed", case.name);
+                    assert_eq!(b.as_slice(), w, "{}", case.name);
+                }
+                (None, None) => {}
+                (other, want) => panic!("{}: got {other:?}, want {want:?}", case.name),
+            }
+            if let Some(stripped) = strip_file_scheme_bytes(case.raw)
+                && let Some(joined) = join_path_bytes(stripped, case.cwd)
+                && let WalkResult::Lexical(walked) =
+                    vfs.walk_bytes(&joined, WalkMode::LexicalOpenBasedir)
+            {
+                assert_eq!(
+                    got.as_deref(),
+                    Some(walked.as_slice()),
+                    "{}: fast path must match walk_bytes",
+                    case.name
+                );
+            }
+        }
     }
 
     #[test]
