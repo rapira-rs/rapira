@@ -234,13 +234,58 @@ enum MultipartStep {
     Done(Box<MultipartBody>),
 }
 
+/// Coalesces small raw body frames while keeping single-frame bodies allocation-free.
+#[derive(Default)]
+struct RawBodyBuf {
+    first: Option<Bytes>,
+    parts: Vec<Bytes>,
+    small: BytesMut,
+}
+
+impl RawBodyBuf {
+    fn push(&mut self, data: Bytes) {
+        if self.parts.is_empty() && self.small.is_empty() {
+            let Some(prev) = self.first.take() else {
+                self.first = Some(data);
+                return;
+            };
+            if prev.len() < COALESCE_MAX && data.len() < COALESCE_MAX {
+                self.small.reserve(prev.len() + data.len());
+                self.small.extend_from_slice(&prev);
+            } else {
+                self.parts.push(prev);
+            }
+        }
+        self.push_multi(data);
+    }
+
+    fn push_multi(&mut self, data: Bytes) {
+        if data.len() < COALESCE_MAX {
+            self.small.extend_from_slice(&data);
+            if self.small.len() >= COALESCE_MAX {
+                self.parts.push(self.small.split().freeze());
+            }
+            return;
+        }
+        if !self.small.is_empty() {
+            self.parts.push(self.small.split().freeze());
+        }
+        self.parts.push(data);
+    }
+
+    fn into_chunks(mut self) -> Chunks {
+        if let Some(one) = self.first {
+            return Chunks::single(one);
+        }
+        if !self.small.is_empty() {
+            self.parts.push(self.small.split().freeze());
+        }
+        Chunks::new(self.parts)
+    }
+}
+
 enum BodyMode<'a> {
-    Raw {
-        /// Holds the first frame inline without allocating `Vec` or `BytesMut` for single-frame bodies.
-        first: Option<Bytes>,
-        parts: Vec<Bytes>,
-        small: BytesMut,
-    },
+    Raw(RawBodyBuf),
     /// Opened lazily on the first non-empty body byte so an empty POST reaches PHP raw.
     /// Runs `multipart::Parser` on the blocking thread pool so file spooling and error-path unlinks run outside the IO task.
     Multipart {
@@ -344,43 +389,7 @@ async fn read_request_body(
             continue;
         }
         match &mut mode {
-            BodyMode::Raw {
-                first,
-                parts,
-                small,
-            } => {
-                if parts.is_empty() && small.is_empty() {
-                    if let Some(prev) = first.take() {
-                        if prev.len() < COALESCE_MAX && data.len() < COALESCE_MAX {
-                            small.reserve(prev.len() + data.len());
-                            small.extend_from_slice(&prev);
-                            small.extend_from_slice(&data);
-                            if small.len() >= COALESCE_MAX {
-                                parts.push(small.split().freeze());
-                            }
-                        } else {
-                            parts.push(prev);
-                            if data.len() < COALESCE_MAX {
-                                small.extend_from_slice(&data);
-                            } else {
-                                parts.push(data);
-                            }
-                        }
-                    } else {
-                        *first = Some(data);
-                    }
-                } else if data.len() < COALESCE_MAX {
-                    small.extend_from_slice(&data);
-                    if small.len() >= COALESCE_MAX {
-                        parts.push(small.split().freeze());
-                    }
-                } else {
-                    if !small.is_empty() {
-                        parts.push(small.split().freeze());
-                    }
-                    parts.push(data);
-                }
-            }
+            BodyMode::Raw(raw) => raw.push(data),
             BodyMode::Multipart {
                 content_type,
                 uploads,
@@ -435,19 +444,7 @@ async fn read_request_body(
     }
 
     match mode {
-        BodyMode::Raw {
-            first: Some(one), ..
-        } => Ok(ReadBody::raw(Chunks::single(one))),
-        BodyMode::Raw {
-            first: None,
-            mut parts,
-            mut small,
-        } => {
-            if !small.is_empty() {
-                parts.push(small.split().freeze());
-            }
-            Ok(ReadBody::raw(Chunks::new(parts)))
-        }
+        BodyMode::Raw(raw) => Ok(ReadBody::raw(raw.into_chunks())),
         BodyMode::Multipart { mut parser, .. } => {
             let Some(parser) = parser.0.take() else {
                 return Ok(ReadBody::default());
@@ -519,11 +516,7 @@ impl PendingIntake {
                         .and_then(|n| usize::try_from(n).ok()),
                     parser: ParserGuard(None),
                 },
-                _ => BodyMode::Raw {
-                    first: None,
-                    parts: Vec::new(),
-                    small: BytesMut::new(),
-                },
+                _ => BodyMode::Raw(RawBodyBuf::default()),
             };
             read_request_body(body, mode, limits.max_body_size, limits.body_timeout).await?
         };

@@ -1,25 +1,24 @@
 //! The shared listener sends each HTTP connection to one local Tokio runtime.
 
-use std::cell::Cell;
-
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{self, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use futures_util::StreamExt as _;
-use futures_util::stream::FuturesUnordered;
 use http::{Method, Request as HttpRequest, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use rapira_http_middleware::{MiddlewareChain, Peer, PeerAddr};
+use rapira_http_middleware::{Peer, PeerAddr};
 use rapira_net::{ListenAddr, Serve};
-use rapira_otel::Otel;
 use rapira_otel::opentelemetry_sdk::trace::SdkTracer;
+use rapira_otel::{Otel, SamplerHint};
 use rapira_sapi::CgiExchange;
 use rapira_sapi::work::{Intake, Refused, Unit, now_unix_f64};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -39,16 +38,107 @@ const MAX_HEADER_BYTES: usize = 64 << 10;
 struct Shared {
     cfg: Config,
     intake: Intake,
-    chain: MiddlewareChain,
     builder: http1::Builder,
     tracer: Option<SdkTracer>,
+    sampler_hint: SamplerHint,
     closing: AtomicBool,
+}
+
+struct DrainWaiters {
+    slots: Vec<Option<Waker>>,
+    free: Vec<usize>,
+}
+
+/// Shard-local drain broadcast with zero locks or atomics.
+struct ShardDrain {
+    closed: Cell<bool>,
+    waiters: RefCell<DrainWaiters>,
+}
+
+impl ShardDrain {
+    fn new() -> Self {
+        Self {
+            closed: Cell::new(false),
+            waiters: RefCell::new(DrainWaiters {
+                slots: Vec::new(),
+                free: Vec::new(),
+            }),
+        }
+    }
+
+    fn trigger(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+        let slots = {
+            let mut waiters = self.waiters.borrow_mut();
+            waiters.free.clear();
+            std::mem::take(&mut waiters.slots)
+        };
+        for waker in slots.into_iter().flatten() {
+            waker.wake();
+        }
+    }
+
+    fn wait(&self) -> DrainWait<'_> {
+        DrainWait {
+            drain: self,
+            slot: None,
+        }
+    }
+}
+
+struct DrainWait<'a> {
+    drain: &'a ShardDrain,
+    slot: Option<usize>,
+}
+
+impl Future for DrainWait<'_> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<()> {
+        if self.drain.closed.get() {
+            return Poll::Ready(());
+        }
+        let mut waiters = self.drain.waiters.borrow_mut();
+        let waker = cx.waker();
+        if let Some(idx) = self.slot {
+            match &mut waiters.slots[idx] {
+                Some(existing) if existing.will_wake(waker) => {}
+                slot => *slot = Some(waker.clone()),
+            }
+        } else if let Some(idx) = waiters.free.pop() {
+            waiters.slots[idx] = Some(waker.clone());
+            self.slot = Some(idx);
+        } else {
+            let idx = waiters.slots.len();
+            waiters.slots.push(Some(waker.clone()));
+            self.slot = Some(idx);
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for DrainWait<'_> {
+    fn drop(&mut self) {
+        let Some(idx) = self.slot.take() else {
+            return;
+        };
+        // After trigger(), slots is empty and new waits resolve immediately.
+        if self.drain.closed.get() {
+            return;
+        }
+        let mut waiters = self.drain.waiters.borrow_mut();
+        waiters.slots[idx] = None;
+        waiters.free.push(idx);
+    }
 }
 
 struct Shard {
     shared: Arc<Shared>,
     otel: crate::otel::ServerInfo,
     inflight: Rc<Cell<usize>>,
+    drain: Rc<ShardDrain>,
 }
 
 struct Connection {
@@ -94,9 +184,9 @@ async fn handle_request(
         uploads: shared.cfg.uploads.as_ref(),
     };
 
-    let prepared = match intake::admit(req, peer, &shared.chain, &limits) {
+    let prepared = match intake::admit(req, peer, &shared.cfg.middleware, &limits) {
         Ok(Admit::Ready(dispatch)) => Ok(Prepared::Dispatch(dispatch)),
-        Ok(Admit::Pending(pending)) => pending.finish(&shared.chain, &limits).await,
+        Ok(Admit::Pending(pending)) => pending.finish(&shared.cfg.middleware, &limits).await,
         Err(status) => Err(status),
     };
     let Dispatch {
@@ -109,7 +199,7 @@ async fn handle_request(
         Ok(Prepared::Short(reply)) => {
             let closing = shared.closing.load(Ordering::Acquire);
             return Ok(
-                match build_short_response(&shared.chain, is_head, closing, reply).await {
+                match build_short_response(&shared.cfg.middleware, is_head, closing, reply).await {
                     Ok(resp) => scope.track(resp),
                     Err(status) => scope.refuse(status),
                 },
@@ -137,7 +227,8 @@ async fn handle_request(
 
     let closing = shared.closing.load(Ordering::Acquire);
     Ok(
-        match build_php_response(&shared.chain, is_head, closing, &extensions, start).await {
+        match build_php_response(&shared.cfg.middleware, is_head, closing, &extensions, start).await
+        {
             Ok(resp) => scope.track(resp),
             Err(status) => scope.refuse(status),
         },
@@ -153,7 +244,7 @@ struct Accepted {
     socket: Socket,
     remote: PeerAddr,
     server: PeerAddr,
-    // Count the connection from acceptance until the task releases the socket.
+    // Keeps the connection counted in Serving::open until serve() ends.
     open: watch::Receiver<()>,
 }
 
@@ -197,16 +288,39 @@ impl Connection {
             shared.cfg.write_timeout,
         );
         let svc = service_fn(|req| handle_request(Rc::clone(&self), req));
-        if let Err(err) = shared.builder.serve_connection(io, svc).await {
+        let mut conn = std::pin::pin!(shared.builder.serve_connection(io, svc));
+        let res = tokio::select! {
+            biased;
+            () = self.shard.drain.wait() => {
+                conn.as_mut().graceful_shutdown();
+                conn.await
+            }
+            res = conn.as_mut() => res,
+        };
+        if let Err(err) = res {
             tracing::debug!(target: "http", "connection closed with error: {err}");
         }
     }
 }
 
+struct ShardExitGuard {
+    id: usize,
+    tx: mpsc::UnboundedSender<usize>,
+}
+
+impl Drop for ShardExitGuard {
+    fn drop(&mut self) {
+        let _ = self.tx.send(self.id);
+    }
+}
+
 fn run_shard(
+    id: usize,
     shared: Arc<Shared>,
     mut rx: mpsc::UnboundedReceiver<Accepted>,
+    mut drain: watch::Receiver<bool>,
     ready: oneshot::Sender<std::io::Result<()>>,
+    exited: mpsc::UnboundedSender<usize>,
 ) -> usize {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -218,16 +332,28 @@ fn run_shard(
             return 0;
         }
     };
+    let _exit_guard = ShardExitGuard { id, tx: exited };
     let _ = ready.send(Ok(()));
     let shard = Rc::new(Shard {
-        otel: crate::otel::ServerInfo::new(&shared.cfg.server_name, shared.cfg.server_port),
+        otel: crate::otel::ServerInfo::new(
+            &shared.cfg.server_name,
+            shared.cfg.server_port,
+            shared.sampler_hint,
+        ),
         shared,
         inflight: Rc::default(),
+        drain: Rc::new(ShardDrain::new()),
     });
     let run = async move {
         let tasks = LocalSet::new();
         tasks
             .run_until(async {
+                let shard_drain = Rc::clone(&shard.drain);
+                tokio::task::spawn_local(async move {
+                    if drain.wait_for(|&closing| closing).await.is_ok() {
+                        shard_drain.trigger();
+                    }
+                });
                 while let Some(accepted) = rx.recv().await {
                     Connection::spawn(&shard, accepted);
                 }
@@ -244,6 +370,7 @@ fn run_shard(
 
 struct Serving {
     shared: Arc<Shared>,
+    drain: watch::Sender<bool>,
     open: watch::Sender<()>,
     senders: Vec<mpsc::UnboundedSender<Accepted>>,
     threads: Vec<thread::JoinHandle<usize>>,
@@ -260,31 +387,30 @@ async fn wait_shards_ready(ready: Vec<oneshot::Receiver<std::io::Result<()>>>) -
     Ok(())
 }
 
-/// Waits for the first shard receiver to close unexpectedly.
-async fn wait_shard_exit(senders: &[mpsc::UnboundedSender<Accepted>]) -> Result<()> {
-    let mut pending: FuturesUnordered<_> = senders
-        .iter()
-        .enumerate()
-        .map(|(i, tx)| async move {
-            tx.closed().await;
-            i
-        })
-        .collect();
-    let i = pending
-        .next()
+/// Waits for the first shard thread to exit unexpectedly while serving.
+async fn wait_shard_exit(exit_rx: &mut mpsc::UnboundedReceiver<usize>) -> Result<()> {
+    let i = exit_rx
+        .recv()
         .await
         .expect("serving starts at least one HTTP IO shard");
     Err(anyhow::anyhow!("HTTP IO thread {i} exited while serving"))
 }
 
+struct StartedServing {
+    serving: Serving,
+    exit_rx: mpsc::UnboundedReceiver<usize>,
+}
+
 impl Serving {
-    async fn start(shared: Arc<Shared>) -> Result<Self> {
+    async fn start(shared: Arc<Shared>) -> Result<StartedServing> {
         let count = thread::available_parallelism()
             .map_or(1, usize::from)
             .min(16);
+        let (exit_tx, exit_rx) = mpsc::unbounded_channel();
         let mut serving = Self {
             shared,
-            open: watch::Sender::default(),
+            drain: watch::Sender::new(false),
+            open: watch::Sender::new(()),
             senders: Vec::with_capacity(count),
             threads: Vec::with_capacity(count),
             next: AtomicUsize::new(0),
@@ -294,20 +420,25 @@ impl Serving {
             let (tx, rx) = mpsc::unbounded_channel();
             let (started, status) = oneshot::channel();
             let shared = Arc::clone(&serving.shared);
+            let drain = serving.drain.subscribe();
+            let exited = exit_tx.clone();
             let thread = thread::Builder::new()
                 .name(format!("rapira-io-{i}"))
-                .spawn(move || run_shard(shared, rx, started))
+                .spawn(move || run_shard(i, shared, rx, drain, started, exited))
                 .with_context(|| format!("spawning HTTP IO thread {i}"))?;
             serving.senders.push(tx);
             serving.threads.push(thread);
             ready.push(status);
         }
+        drop(exit_tx);
         wait_shards_ready(ready).await?;
-        Ok(serving)
+        Ok(StartedServing { serving, exit_rx })
     }
 
     async fn stop(mut self, result: Result<()>, grace: Duration) -> Result<()> {
         if let Err(err) = result {
+            self.shared.closing.store(true, Ordering::Release);
+            let _ = self.drain.send_replace(true);
             self.senders.clear();
             // Report the failure now. The server starts its stop deadline on this error.
             tokio::task::spawn_blocking(move || drop(self));
@@ -315,6 +446,7 @@ impl Serving {
         }
         self.shared.closing.store(true, Ordering::Release);
         let open = self.open.receiver_count();
+        let _ = self.drain.send_replace(true);
         tracing::info!(target: "http", "draining {open} open connections");
         let _ = tokio::time::timeout(grace, self.open.closed()).await;
         self.senders.clear();
@@ -329,7 +461,6 @@ impl Serving {
 
     fn dispatch(&self, socket: Socket, remote: PeerAddr, server: PeerAddr) {
         let i = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
-        // The listener monitors receiver closure even when no connection arrives.
         let _ = self.senders[i].send(Accepted {
             socket,
             remote,
@@ -398,10 +529,7 @@ pub(crate) async fn serve(
     stop: watch::Receiver<bool>,
     drain_grace: Duration,
 ) -> Result<()> {
-    let Server {
-        mut config,
-        prepared,
-    } = server;
+    let Server { config, prepared } = server;
     let mut builder = http1::Builder::new();
     builder
         .keep_alive(true)
@@ -412,17 +540,22 @@ pub(crate) async fn serve(
         .header_read_timeout(None);
     let shared = Arc::new(Shared {
         builder,
-        chain: MiddlewareChain::new(std::mem::take(&mut config.middleware)),
         tracer: otel.as_deref().map(Otel::tracer),
+        sampler_hint: otel
+            .as_deref()
+            .map_or(SamplerHint::NeverRecord, Otel::sampler_hint),
         closing: AtomicBool::new(false),
         cfg: config,
         intake,
     });
-    let serving = Serving::start(shared).await?;
+    let StartedServing {
+        serving,
+        mut exit_rx,
+    } = Serving::start(shared).await?;
     let result = tokio::select! {
         biased;
         result = prepared.run(stop, &serving) => result,
-        result = wait_shard_exit(&serving.senders) => result,
+        result = wait_shard_exit(&mut exit_rx) => result,
     };
     serving.stop(result, drain_grace).await
 }
@@ -437,7 +570,8 @@ mod tests {
     use bytes::Bytes;
     use http::Extensions;
     use rapira_http_middleware::{
-        BodyEncoder, Middleware, Phases, RequestCtx, RequestStep, ResponseHead, ShortResponse,
+        BodyEncoder, FlushMode, Middleware, MiddlewareChain, Phases, RequestCtx, RequestStep,
+        ResponseHead, ShortResponse,
     };
     use rapira_sapi::queue::PoolQueue;
 
@@ -466,7 +600,7 @@ mod tests {
     }
 
     impl BodyEncoder for BlockingEncoder {
-        fn write(&mut self, chunk: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        fn encode(&mut self, chunk: &[u8], _mode: FlushMode, out: &mut Vec<u8>) -> io::Result<()> {
             if let Some(tx) = self.started.take() {
                 let _ = tx.send(());
             }
@@ -474,10 +608,6 @@ mod tests {
                 let _ = rx.recv_timeout(Duration::from_millis(1200));
             }
             out.extend_from_slice(chunk);
-            Ok(())
-        }
-
-        fn finish(&mut self, _out: &mut Vec<u8>) -> io::Result<()> {
             Ok(())
         }
     }
@@ -561,9 +691,9 @@ mod tests {
                 superglobals: false,
                 write_timeout: Duration::from_secs(5),
                 keepalive_timeout: Duration::from_secs(5),
-                middleware,
+                middleware: MiddlewareChain::new(middleware),
                 uploads: None,
-                sendfile_root: PathBuf::from("."),
+                sendfile_root: Some(PathBuf::from(".")),
             };
             let mut builder = http1::Builder::new();
             builder
@@ -575,13 +705,14 @@ mod tests {
                 .header_read_timeout(None);
             let shared = Arc::new(Shared {
                 builder,
-                chain: MiddlewareChain::new(config.middleware.clone()),
                 tracer: None,
+                sampler_hint: SamplerHint::NeverRecord,
                 closing: AtomicBool::new(false),
                 cfg: config,
                 intake,
             });
-            let serving = Serving::start(shared).await.expect("start serving");
+            let StartedServing { serving, .. } =
+                Serving::start(shared).await.expect("start serving");
 
             let _client = if case.block_encode {
                 let (mut client, server_stream) = UnixStream::pair().expect("unix socketpair");
@@ -625,6 +756,96 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn stop_closes_idle_keepalive_connections_immediately() {
+        use std::io::Read as _;
+
+        struct OkMw;
+        impl Middleware for OkMw {
+            fn phases(&self) -> Phases {
+                Phases::REQUEST
+            }
+            fn on_request<'a>(&'a self, _req: &'a mut RequestCtx) -> RequestStep<'a> {
+                RequestStep::Async(Box::pin(async {
+                    Some(ShortResponse::full(
+                        ResponseHead::new(200),
+                        Bytes::from_static(b"ok"),
+                    ))
+                }))
+            }
+        }
+
+        let (_queue, intake) = PoolQueue::new();
+        let middleware: Vec<Arc<dyn Middleware>> = vec![Arc::new(OkMw)];
+        let config = Config {
+            listen: ListenAddr::Unix(PathBuf::from("test.sock")),
+            server_name: "localhost".to_owned(),
+            server_port: 80,
+            max_body_size: 1024 * 1024,
+            superglobals: false,
+            write_timeout: Duration::from_secs(5),
+            keepalive_timeout: Duration::from_secs(5),
+            middleware: MiddlewareChain::new(middleware),
+            uploads: None,
+            sendfile_root: Some(PathBuf::from(".")),
+        };
+        let mut builder = http1::Builder::new();
+        builder
+            .keep_alive(true)
+            .auto_date_header(true)
+            .writev(true)
+            .max_buf_size(MAX_HEADER_BYTES)
+            .max_header_size(MAX_HEADER_BYTES)
+            .header_read_timeout(None);
+        let shared = Arc::new(Shared {
+            builder,
+            tracer: None,
+            sampler_hint: SamplerHint::NeverRecord,
+            closing: AtomicBool::new(false),
+            cfg: config,
+            intake,
+        });
+        let StartedServing { serving, .. } = Serving::start(shared).await.expect("start serving");
+
+        // Fresh idle connection (never sent a request).
+        let (mut fresh_client, fresh_server) = UnixStream::pair().expect("unix socketpair");
+        fresh_client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("fresh timeout");
+        fresh_server.set_nonblocking(true).expect("nonblocking");
+        serving.spawn_unix(fresh_server, None);
+
+        // Keep-alive idle connection (completed one exchange and parked).
+        let (mut used_client, used_server) = UnixStream::pair().expect("unix socketpair");
+        used_server.set_nonblocking(true).expect("nonblocking");
+        serving.spawn_unix(used_server, None);
+        used_client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write request");
+        used_client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut buf = [0u8; 256];
+        let n = used_client.read(&mut buf).expect("read response");
+        assert!(
+            std::str::from_utf8(&buf[..n])
+                .expect("utf8")
+                .contains("200 OK"),
+            "unexpected response"
+        );
+
+        let start = Instant::now();
+        let res = serving.stop(Ok(()), Duration::from_secs(2)).await;
+        let elapsed = start.elapsed();
+        assert!(res.is_ok(), "stop failed: {res:?}");
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "idle connections stalled stop for {elapsed:?}"
+        );
+        assert_eq!(fresh_client.read(&mut buf).expect("fresh eof"), 0);
+        assert_eq!(used_client.read(&mut buf).expect("used eof"), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn wait_shard_exit_reports_first_closed_shard() {
         enum Action {
             KeepOpen,
@@ -665,17 +886,20 @@ mod tests {
         ];
 
         for case in cases {
-            let mut senders = Vec::with_capacity(case.shards);
-            let mut receivers = Vec::with_capacity(case.shards);
-            for _ in 0..case.shards {
-                let (tx, rx) = mpsc::unbounded_channel();
-                senders.push(tx);
-                receivers.push(Some(rx));
-            }
+            let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+            let mut guards: Vec<Option<ShardExitGuard>> = (0..case.shards)
+                .map(|id| {
+                    Some(ShardExitGuard {
+                        id,
+                        tx: exit_tx.clone(),
+                    })
+                })
+                .collect();
+            drop(exit_tx);
             if let Action::CloseBeforePoll(i) = case.action {
-                receivers[i].take();
+                guards[i].take();
             }
-            let mut wait = std::pin::pin!(wait_shard_exit(&senders));
+            let mut wait = std::pin::pin!(wait_shard_exit(&mut exit_rx));
             let early = tokio::select! {
                 biased;
                 res = &mut wait => Some(res),
@@ -688,7 +912,7 @@ mod tests {
                 Action::KeepOpen | Action::CloseBeforePoll(_) => early,
                 Action::CloseAfterPoll(i) => {
                     assert!(early.is_none(), "{}: resolved early: {early:?}", case.name);
-                    receivers[i].take();
+                    guards[i].take();
                     Some(wait.await)
                 }
             };
@@ -701,6 +925,112 @@ mod tests {
                 (want, got) => panic!("{}: want={want:?}, got={got:?}", case.name),
             }
         }
+    }
+
+    #[test]
+    fn shard_drain_wakes_waiters_reuses_dropped_slots_and_resolves_after_trigger() {
+        use std::task::Wake;
+
+        struct CountWake(AtomicUsize);
+
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn make_waker() -> (Arc<CountWake>, Waker) {
+            let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            (counter, waker)
+        }
+
+        let drain = ShardDrain::new();
+        let (c1, waker1) = make_waker();
+        let (c1_next, waker1_next) = make_waker();
+        let (c2, waker2) = make_waker();
+        let (c3, waker3) = make_waker();
+        let (c4, waker4) = make_waker();
+
+        let mut w1 = std::pin::pin!(drain.wait());
+        let mut w2 = Box::pin(drain.wait());
+        let mut w3 = std::pin::pin!(drain.wait());
+        assert_eq!(
+            w1.as_mut().poll(&mut task::Context::from_waker(&waker1)),
+            Poll::Pending
+        );
+        assert_eq!(
+            w2.as_mut().poll(&mut task::Context::from_waker(&waker2)),
+            Poll::Pending
+        );
+        assert_eq!(
+            w3.as_mut().poll(&mut task::Context::from_waker(&waker3)),
+            Poll::Pending
+        );
+        assert_eq!(drain.waiters.borrow().slots.len(), 3);
+        assert!(drain.waiters.borrow().free.is_empty());
+
+        // Drop a parked waiter and verify its slot is released and reused.
+        drop(w2);
+        assert!(drain.waiters.borrow().slots[1].is_none());
+        assert_eq!(drain.waiters.borrow().free, [1]);
+
+        let mut w4 = Box::pin(drain.wait());
+        assert_eq!(
+            w4.as_mut().poll(&mut task::Context::from_waker(&waker4)),
+            Poll::Pending
+        );
+        assert_eq!(w4.slot, Some(1));
+        assert_eq!(drain.waiters.borrow().slots.len(), 3);
+        assert!(drain.waiters.borrow().free.is_empty());
+
+        // Re-poll with the same waker and then replace it.
+        assert_eq!(
+            w1.as_mut().poll(&mut task::Context::from_waker(&waker1)),
+            Poll::Pending
+        );
+        assert_eq!(
+            w1.as_mut()
+                .poll(&mut task::Context::from_waker(&waker1_next)),
+            Poll::Pending
+        );
+
+        drain.trigger();
+        assert!(drain.waiters.borrow().slots.is_empty());
+        assert!(drain.waiters.borrow().free.is_empty());
+        assert_eq!(c1.0.load(Ordering::Relaxed), 0);
+        assert_eq!(c1_next.0.load(Ordering::Relaxed), 1);
+        assert_eq!(c2.0.load(Ordering::Relaxed), 0);
+        assert_eq!(c3.0.load(Ordering::Relaxed), 1);
+        assert_eq!(c4.0.load(Ordering::Relaxed), 1);
+
+        // Drop one triggered waiter before re-polling it.
+        drop(w4);
+        assert_eq!(
+            w1.as_mut()
+                .poll(&mut task::Context::from_waker(&waker1_next)),
+            Poll::Ready(())
+        );
+        assert_eq!(
+            w3.as_mut().poll(&mut task::Context::from_waker(&waker3)),
+            Poll::Ready(())
+        );
+
+        // Triggering again is a no-op.
+        drain.trigger();
+        assert_eq!(c1_next.0.load(Ordering::Relaxed), 1);
+        assert_eq!(c3.0.load(Ordering::Relaxed), 1);
+
+        // A waiter created after trigger resolves immediately without allocating a slot.
+        let mut w5 = std::pin::pin!(drain.wait());
+        let (c5, waker5) = make_waker();
+        assert_eq!(
+            w5.as_mut().poll(&mut task::Context::from_waker(&waker5)),
+            Poll::Ready(())
+        );
+        assert_eq!(w5.slot, None);
+        assert_eq!(c5.0.load(Ordering::Relaxed), 0);
+        assert!(drain.waiters.borrow().slots.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

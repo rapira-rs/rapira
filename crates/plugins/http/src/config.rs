@@ -26,8 +26,7 @@ pub struct Section {
     pub write_timeout_secs: Option<u64>,
     pub keepalive_timeout_secs: Option<u64>,
     pub uploads: Option<UploadsSection>,
-    #[serde(default)]
-    pub sendfile: SendfileSection,
+    pub sendfile: Option<SendfileSection>,
     #[serde(default)]
     pub middleware: Vec<String>,
     pub r#static: Option<rapira_static_files::Section>,
@@ -66,8 +65,8 @@ pub struct Settings {
     pub keepalive_timeout: Duration,
     /// The multipart limits of a dispatcher pool. It is None in the other modes.
     pub uploads: Option<Limits>,
-    /// The containment root of sendFile(). The default is the entrypoint directory.
-    pub sendfile_root: PathBuf,
+    /// The containment root of sendFile() in dispatcher mode. It is None in the other modes.
+    pub sendfile_root: Option<PathBuf>,
     middleware: Vec<Middleware>,
     pub pool: PoolSettings,
 }
@@ -78,13 +77,16 @@ enum Middleware {
     Compress(rapira_compress::Settings),
 }
 
-/// Check the entrypoint and the static root before the server starts.
+/// Check the entrypoint, sendfile root, and static root before the server starts.
 pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
     let settings = settings(section, dir)?;
     check_entrypoint("http.pool", &settings.pool.entrypoint)?;
+    if let Some(root) = &settings.sendfile_root {
+        check_dir_root("http.sendfile.root", root)?;
+    }
     for stage in &settings.middleware {
         if let Middleware::Static(st) = stage {
-            check_static_root(&st.root)?;
+            check_dir_root("http.static.root", &st.root)?;
         }
     }
     Ok(settings)
@@ -127,13 +129,23 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
         None
     };
 
-    let sendfile_root = match opt_path(dir, section.sendfile.root.as_deref())? {
-        Some(r) => r,
-        None => pool
-            .entrypoint
-            .parent()
-            .unwrap_or(Path::new("/"))
-            .to_path_buf(),
+    let sendfile_root = if pool.mode == Mode::Dispatcher {
+        let configured = section.sendfile.as_ref().and_then(|s| s.root.as_deref());
+        Some(match opt_path(dir, configured)? {
+            Some(r) => r,
+            None => pool
+                .entrypoint
+                .parent()
+                .unwrap_or(Path::new("/"))
+                .to_path_buf(),
+        })
+    } else if section.sendfile.is_some() {
+        bail!(
+            "http.sendfile applies to dispatcher mode only (http.pool.mode = \"{}\")",
+            pool.mode
+        );
+    } else {
+        None
     };
 
     let mut static_files = section
@@ -162,14 +174,13 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
     let mut middleware = Vec::with_capacity(section.middleware.len());
     for name in &section.middleware {
         let stage = match name.as_str() {
-            "static" => {
-                let Some(settings) = static_files.take() else {
-                    bail!("http.middleware lists \"static\" but [http.static] is missing");
-                };
-                Middleware::Static(settings)
-            }
+            "static" => Middleware::Static(
+                static_files
+                    .take()
+                    .expect("check_stages requires [http.static]"),
+            ),
             "compress" => Middleware::Compress(compress_table.take().unwrap_or_default()),
-            other => bail!("http.middleware entry \"{other}\" is unknown"),
+            other => unreachable!("check_stages validated http.middleware entry \"{other}\""),
         };
         middleware.push(stage);
     }
@@ -217,28 +228,19 @@ fn resolve_uploads(section: UploadsSection, config_dir: &Path) -> Result<Limits>
     })
 }
 
-fn check_static_root(root: &Path) -> Result<()> {
+fn check_dir_root(key: &str, root: &Path) -> Result<()> {
     if let Some(res) = rapira_bundle::vfs_stat(root) {
-        let meta =
-            res.map_err(|e| anyhow!("http.static.root {} is not accessible: {e}", root.display()))?;
-        ensure!(
-            meta.is_dir,
-            "http.static.root {} is not a directory",
-            root.display()
-        );
+        let meta = res.map_err(|e| anyhow!("{key} {} is not accessible: {e}", root.display()))?;
+        ensure!(meta.is_dir, "{key} {} is not a directory", root.display());
         return Ok(());
     }
     // is_dir() returns false for every stat error, and metadata keeps the errno visible.
     let meta = std::fs::metadata(root)
-        .map_err(|e| anyhow!("http.static.root {} is not accessible: {e}", root.display()))?;
-    ensure!(
-        meta.is_dir(),
-        "http.static.root {} is not a directory",
-        root.display()
-    );
-    // The middleware needs search permission on the root, not read permission. A stat of the dot entry inside the root proves it.
+        .map_err(|e| anyhow!("{key} {} is not accessible: {e}", root.display()))?;
+    ensure!(meta.is_dir(), "{key} {} is not a directory", root.display());
+    // Search permission on the root is required. A stat of the dot entry inside the root proves it.
     std::fs::metadata(root.join("."))
-        .map_err(|e| anyhow!("http.static.root {} is not accessible: {e}", root.display()))?;
+        .map_err(|e| anyhow!("{key} {} is not accessible: {e}", root.display()))?;
     Ok(())
 }
 
@@ -292,7 +294,7 @@ impl Server {
             write_timeout: settings.write_timeout,
             superglobals: settings.pool.mode != Mode::Dispatcher,
             keepalive_timeout: settings.keepalive_timeout,
-            middleware,
+            middleware: rapira_http_middleware::MiddlewareChain::new(middleware),
             uploads,
             sendfile_root: settings.sendfile_root,
         };
@@ -407,6 +409,16 @@ mod tests {
                 error: "http.uploads applies to dispatcher mode only (http.pool.mode = \"worker\")",
             },
             Case {
+                name: "sendfile under classic mode",
+                toml: "[pool]\nentrypoint = \"a.php\"\nmode = \"classic\"\n[sendfile]\nroot = \"files\"\n",
+                error: "http.sendfile applies to dispatcher mode only (http.pool.mode = \"classic\")",
+            },
+            Case {
+                name: "sendfile under worker mode",
+                toml: "[pool]\nentrypoint = \"a.php\"\nmode = \"worker\"\n[sendfile]\nroot = \"files\"\n",
+                error: "http.sendfile applies to dispatcher mode only (http.pool.mode = \"worker\")",
+            },
+            Case {
                 name: "static without root",
                 toml: "[pool]\nentrypoint = \"a.php\"\n[static]\n",
                 error: "http.static.root is required",
@@ -456,7 +468,7 @@ mod tests {
     struct Want {
         listen: &'static str,
         max_body_size: usize,
-        sendfile_root: &'static str,
+        sendfile_root: Option<&'static str>,
     }
 
     /// What `[pool]\nentrypoint = "a.php"` resolves to.
@@ -464,7 +476,7 @@ mod tests {
         Want {
             listen: "127.0.0.1:8000",
             max_body_size: 8 * 1024 * 1024,
-            sendfile_root: "/w",
+            sendfile_root: Some("/w"),
         }
     }
 
@@ -518,7 +530,7 @@ mod tests {
                 name: "sendfile root follows the entrypoint",
                 toml: "[pool]\nentrypoint = \"public/index.php\"\n",
                 want: Want {
-                    sendfile_root: "/w/public",
+                    sendfile_root: Some("/w/public"),
                     ..base()
                 },
             },
@@ -526,7 +538,15 @@ mod tests {
                 name: "sendfile root resolves against the config dir",
                 toml: "[pool]\nentrypoint = \"public/index.php\"\n[sendfile]\nroot = \"assets\"\n",
                 want: Want {
-                    sendfile_root: "/w/assets",
+                    sendfile_root: Some("/w/assets"),
+                    ..base()
+                },
+            },
+            ResolveCase {
+                name: "classic mode has no sendfile root",
+                toml: "[pool]\nentrypoint = \"public/index.php\"\nmode = \"classic\"\n",
+                want: Want {
+                    sendfile_root: None,
                     ..base()
                 },
             },
@@ -536,8 +556,8 @@ mod tests {
             assert_eq!(got.listen.to_string(), case.want.listen, "{}", case.name);
             assert_eq!(got.max_body_size, case.want.max_body_size, "{}", case.name);
             assert_eq!(
-                got.sendfile_root,
-                Path::new(case.want.sendfile_root),
+                got.sendfile_root.as_deref(),
+                case.want.sendfile_root.map(Path::new),
                 "{}",
                 case.name
             );
@@ -696,6 +716,6 @@ mod tests {
             Path::new("/srv/app/dispatcher-sync.php")
         );
         assert_eq!(http.pool.mode, Mode::Dispatcher);
-        assert_eq!(http.sendfile_root, Path::new("/srv/app"));
+        assert_eq!(http.sendfile_root.as_deref(), Some(Path::new("/srv/app")));
     }
 }

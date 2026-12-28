@@ -65,11 +65,7 @@ fn set_length(st: &ExchangeState, head: &mut ResponseHead, len: Option<u64>) {
 }
 
 /// Emits the committed or implicit 200 response head onto the wire.
-pub(super) fn emit_head(
-    st: &mut ExchangeState,
-    first_file: Option<&super::sendfile::FileSlice>,
-    eos: bool,
-) -> Result<(), Closed> {
+pub(super) fn emit_head(st: &mut ExchangeState, no_transform: bool) -> Result<(), Closed> {
     let (mut head, needs_hop_strip) = match std::mem::replace(&mut st.phase, Phase::Sent) {
         Phase::Open => (ResponseHead::new(200), false),
         Phase::Committed(committed) => (committed.head, committed.has_hop_by_hop),
@@ -78,12 +74,8 @@ pub(super) fn emit_head(
             return Ok(());
         }
     };
-    head.no_transform = first_file.is_some_and(|file| file.is_slice);
-    set_length(
-        st,
-        &mut head,
-        eos.then_some(first_file).flatten().map(|file| file.len),
-    );
+    head.no_transform = no_transform;
+    set_length(st, &mut head, None);
     let Some(responder) = st.responder.as_mut() else {
         return Err(Closed);
     };
@@ -157,7 +149,8 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_trailers(
     })
 }
 
-pub(super) fn write_head_core(st: &mut ExchangeState, status: u16, split: SplitHead) -> Verb {
+/// The contract calls an interim head advisory. HTTP/1.1 from PHP carries no interim head, so the plugin drops it here.
+pub(super) fn write_interim_head_core(st: &mut ExchangeState) -> Verb {
     if st.cancelled() {
         discard_unit(st);
         return Verb::Discarded;
@@ -165,9 +158,13 @@ pub(super) fn write_head_core(st: &mut ExchangeState, status: u16, split: SplitH
     if !matches!(st.phase, Phase::Open) {
         return Verb::HeadWritten;
     }
-    // The contract calls an interim head advisory. HTTP/1.1 from PHP carries no interim head, so the plugin drops it here.
-    if status != 101 && (100..200).contains(&status) {
-        return Verb::Ok;
+    Verb::Ok
+}
+
+pub(super) fn write_head_core(st: &mut ExchangeState, status: u16, split: SplitHead) -> Verb {
+    let check = write_interim_head_core(st);
+    if check != Verb::Ok {
+        return check;
     }
     let declared_cl = match split.declared_cl {
         Ok(cl) => cl,
@@ -206,6 +203,14 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_head(
             );
             return false;
         }
+        let status = status as u16;
+        if status != 101 && (100..200).contains(&status) {
+            if let Err(msg) = visit_head_table(headers, |_, _| {}) {
+                zend::throw_value_error(msg);
+                return false;
+            }
+            return throw_verb(write_interim_head_core(st));
+        }
         let split = match walk_response_head(headers) {
             Ok(split) => split,
             Err(msg) => {
@@ -213,31 +218,33 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_head(
                 return false;
             }
         };
-        throw_verb(write_head_core(st, status as u16, split))
+        throw_verb(write_head_core(st, status, split))
     })
 }
 
-/// Sends a one-shot response (head + optional body) without allocating a stream channel and seals the exchange.
-fn send_complete(st: &mut ExchangeState, body: &[u8], accepted_len: u64) -> Verb {
+/// Sends a one-shot response without allocating a stream channel and seals the exchange.
+pub(super) fn finish_one_shot(
+    st: &mut ExchangeState,
+    accepted_len: u64,
+    no_transform: bool,
+    send: impl FnOnce(&mut HttpResponder, ResponseHead, bool) -> Result<(), ()>,
+) -> Verb {
     st.unlink_spools();
     let (mut head, needs_hop_strip) = match std::mem::replace(&mut st.phase, Phase::Open) {
         Phase::Open => (ResponseHead::new(200), false),
         Phase::Committed(committed) => (committed.head, committed.has_hop_by_hop),
         other => {
             st.phase = other;
-            unreachable!("send_complete requires Open or Committed phase");
+            unreachable!("finish_one_shot requires Open or Committed phase");
         }
     };
+    head.no_transform = no_transform;
     set_length(st, &mut head, Some(accepted_len));
     let Some(mut responder) = st.responder.take() else {
         discard_unit(st);
         return Verb::Discarded;
     };
-    let wire_body = if st.bodiless { &[] } else { body };
-    if responder
-        .write_complete(head, wire_body, false, needs_hop_strip)
-        .is_err()
-    {
+    if send(&mut responder, head, needs_hop_strip).is_err() {
         st.phase = Phase::Discarded;
         Outcome::Failure.record();
         return Verb::Discarded;
@@ -246,6 +253,15 @@ fn send_complete(st: &mut ExchangeState, body: &[u8], accepted_len: u64) -> Verb
     st.phase = Phase::Sealed;
     Outcome::Success.record();
     Verb::Ok
+}
+
+fn send_complete(st: &mut ExchangeState, body: &[u8], accepted_len: u64) -> Verb {
+    finish_one_shot(
+        st,
+        accepted_len,
+        false,
+        |responder, head, needs_hop_strip| responder.write_complete(head, body, needs_hop_strip),
+    )
 }
 
 /// # Safety
@@ -286,7 +302,7 @@ pub(super) unsafe fn write_body_core(st: &mut ExchangeState, bytes: &[u8], eos: 
         return Verb::ContentLengthExceeded;
     }
 
-    if emit_head(st, None, eos).is_err() {
+    if emit_head(st, false).is_err() {
         discard_unit(st);
         return Verb::Discarded;
     }
@@ -337,7 +353,7 @@ pub(super) fn flush_core(st: &mut ExchangeState) -> Verb {
     if let Some(verb) = closed(st) {
         return verb;
     }
-    match emit_head(st, None, false) {
+    match emit_head(st, false) {
         Ok(()) => Verb::Ok,
         Err(Closed) => {
             discard_unit(st);

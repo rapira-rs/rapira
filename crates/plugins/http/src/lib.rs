@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rapira_http_middleware::Middleware;
+use rapira_http_middleware::MiddlewareChain;
 use rapira_net::{ListenAddr, PreparedListener};
 use rapira_sapi::plugin::{Plugin, ServeFuture};
 use rapira_sapi::rapira_plugin;
@@ -32,11 +32,11 @@ pub struct Config {
     pub write_timeout: Duration,
     pub keepalive_timeout: Duration,
     /// `[http].middleware` in config order. The first entry is outermost.
-    pub middleware: Vec<Arc<dyn Middleware>>,
+    pub middleware: MiddlewareChain,
     /// The multipart limits and the process spool directory for dispatcher mode.
     pub uploads: Option<Arc<multipart::Uploads>>,
-    /// The containment root of sendFile().
-    pub sendfile_root: PathBuf,
+    /// The containment root of sendFile() in dispatcher mode.
+    pub sendfile_root: Option<PathBuf>,
 }
 
 pub struct Server {
@@ -59,7 +59,9 @@ impl Plugin for Server {
         let sendfile_root = self.config.sendfile_root.clone();
         Arc::new(move || {
             identity.enter();
-            php::set_sendfile_root(sendfile_root.clone());
+            if let Some(root) = &sendfile_root {
+                php::set_sendfile_root(root.clone());
+            }
         })
     }
 

@@ -12,13 +12,13 @@ use http::header::{
 };
 use http::{Extensions, HeaderMap, Response, StatusCode};
 use rapira_http_middleware::{
-    BodyEncoder, BodyStream, MiddlewareChain, ResponseHead, ShortCircuit,
+    BodyEncoder, BodyStream, FlushMode, MiddlewareChain, ResponseHead, ShortCircuit,
 };
 use tokio::sync::mpsc;
 
 use body::{StreamBody, encode};
 
-/// The blocking pool encodes complete bodies above this size.
+/// The blocking pool encodes complete bodies and interactive chunks above this size.
 const INLINE_ENCODE_MAX: usize = 128 << 10;
 
 pub(crate) use body::ResponseBody;
@@ -93,6 +93,11 @@ enum ResponseSource {
         body: Bytes,
         truncated: bool,
     },
+    SingleFile {
+        file: std::fs::File,
+        offset: u64,
+        len: u64,
+    },
     PhpStream {
         rx: mpsc::Receiver<Chunk>,
     },
@@ -117,8 +122,13 @@ async fn encode_complete(
     let Some(mut encoder) = encoder else {
         return Ok(body);
     };
+    let mode = if finish {
+        FlushMode::Finish
+    } else {
+        FlushMode::Sync
+    };
     let inline = body.len() <= INLINE_ENCODE_MAX;
-    let mut run = move || encode(encoder.as_mut(), &body, finish);
+    let mut run = move || encode(encoder.as_mut(), &body, mode);
     if inline {
         run()
     } else {
@@ -172,6 +182,7 @@ async fn build_response(
                 truncated: true, ..
             } => None,
             ResponseSource::Complete { body, .. } => declared_len.or(Some(body.len() as u64)),
+            ResponseSource::SingleFile { len, .. } => declared_len.or(Some(*len)),
             ResponseSource::PhpStream { .. } | ResponseSource::MiddlewareStream { .. } => {
                 declared_len
             }
@@ -221,6 +232,9 @@ async fn build_response(
                     }
                 }
             }
+            ResponseSource::SingleFile { file, offset, len } => ResponseBody::Stream(Box::new(
+                StreamBody::single_file(file, offset, len, encoder, declared_len),
+            )),
             ResponseSource::PhpStream { rx } => {
                 if encoder.is_none() && head.known_len == Some(0) {
                     ResponseBody::Empty
@@ -294,6 +308,18 @@ pub(crate) async fn build_php_response(
             head,
             outer_depth: None,
             source: ResponseSource::Complete { body, truncated },
+            needs_hop_strip,
+        },
+        Start::File {
+            head,
+            file,
+            offset,
+            len,
+            needs_hop_strip,
+        } => ResponseSpec {
+            head,
+            outer_depth: None,
+            source: ResponseSource::SingleFile { file, offset, len },
             needs_hop_strip,
         },
         Start::Stream {

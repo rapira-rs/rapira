@@ -577,6 +577,16 @@ if (is_string($out) && $out !== '') {
     assert_eq!(status, 200, "{}", diagnostics(&srv));
     assert_eq!(body, b"0123456789abcdef");
 
+    let StatusBody { status, body } =
+        http_get(srv.addr, "/sendfile-root-cwd", REQ).expect("GET sendfile-root-cwd");
+    assert_eq!(status, 200, "{}", diagnostics(&srv));
+    assert_eq!(body, b"0123456789abcdef");
+
+    let StatusBody { status, body } =
+        http_get(srv.addr, "/sendfile-file-scheme", REQ).expect("GET sendfile-file-scheme");
+    assert_eq!(status, 404, "{}", diagnostics(&srv));
+    assert_eq!(body, b"rejected-file-scheme");
+
     // 5. open_basedir enforcement in VFS dir_opener, glob(), and GlobIterator.
     let StatusBody { status, body } =
         http_get(srv.addr, "/open-basedir", REQ).expect("GET /open-basedir");

@@ -348,7 +348,11 @@ fn compression_preserves_the_bytes_that_php_hashed() {
 fn compress_and_static_follow_config_onion_order() {
     let root = scratch_dir();
     let css = "body { color: red; }\n".repeat(200);
+    let large_cached_css = "/* cached-200k */ body { color: blue; }\n".repeat(5_200);
+    let disk_stream_css = "/* stream-300k */ body { color: green; }\n".repeat(7_600);
     std::fs::write(root.join("app.css"), &css).expect("write app.css");
+    std::fs::write(root.join("cached.css"), &large_cached_css).expect("write cached.css");
+    std::fs::write(root.join("stream.css"), &disk_stream_css).expect("write stream.css");
 
     struct Case {
         name: &'static str,
@@ -399,6 +403,38 @@ fn compress_and_static_follow_config_onion_order() {
             _ => static_resp.body,
         };
         assert_eq!(String::from_utf8_lossy(&decoded), css, "{}", case.name);
+
+        if case.static_encoded.is_some() {
+            for (target, expected, coding) in [
+                ("/cached.css", &large_cached_css, "gzip"),
+                ("/cached.css", &large_cached_css, "zstd"),
+                ("/stream.css", &disk_stream_css, "gzip"),
+                ("/stream.css", &disk_stream_css, "zstd"),
+            ] {
+                let resp = send(
+                    srv.addr,
+                    Method::GET,
+                    target,
+                    &[("Accept-Encoding", coding)],
+                );
+                assert_eq!(resp.status(), 200, "{target} ({coding})");
+                assert_eq!(
+                    resp.header("content-encoding").as_deref(),
+                    Some(coding),
+                    "{target} ({coding})"
+                );
+                let decoded = match coding {
+                    "gzip" => gunzip(&resp.body),
+                    "zstd" => unzstd(&resp.body),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    String::from_utf8_lossy(&decoded),
+                    *expected,
+                    "{target} ({coding})"
+                );
+            }
+        }
 
         let php_resp = send(
             srv.addr,

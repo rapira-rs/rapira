@@ -2068,6 +2068,73 @@ fn sendfile_of_a_shrunken_file_ends_short() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `[http.sendfile].root` uses the same boot validation as `[http.static].root`: missing, unreadable, non-searchable, or non-directory roots refuse to boot.
+#[test]
+fn a_bad_sendfile_root_refuses_to_boot() {
+    use std::os::unix::fs::PermissionsExt;
+    enum Root {
+        Missing,
+        Dir(u32),
+        File,
+    }
+    struct Case {
+        name: &'static str,
+        root: Root,
+        log: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "missing",
+            root: Root::Missing,
+            log: "is not accessible",
+        },
+        Case {
+            name: "unreadable (000)",
+            root: Root::Dir(0o000),
+            log: "is not accessible",
+        },
+        Case {
+            name: "no search permission (0400)",
+            root: Root::Dir(0o400),
+            log: "is not accessible",
+        },
+        Case {
+            name: "not a directory",
+            root: Root::File,
+            log: "is not a directory",
+        },
+    ];
+    for case in cases {
+        let dir = crate::harness::scratch_dir();
+        let root = dir.join("sendfile-root");
+        match case.root {
+            Root::Missing => {}
+            Root::Dir(mode) => {
+                std::fs::create_dir(&root).expect("create root");
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode))
+                    .expect("chmod root");
+            }
+            Root::File => std::fs::write(&root, "x").expect("write file root"),
+        }
+        // Root bypasses permission checks; the permission rows cannot occur for that user.
+        if std::fs::metadata(root.join(".")).is_ok() {
+            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755));
+            continue;
+        }
+        let crate::harness::Exited { status, log } =
+            Spawn::http(Mode::Dispatcher, fixture("dispatcher/stream-worker.php"))
+                .http_extra(&format!("[http.sendfile]\nroot = \"{}\"", root.display()))
+                .boot_failure();
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755));
+        assert_eq!(status.code(), Some(1), "{}: {log}", case.name);
+        assert!(
+            log.contains("http.sendfile.root") && log.contains(case.log),
+            "{}: {log}",
+            case.name
+        );
+    }
+}
+
 /// The decoded data of a chunked body.
 struct Dechunked {
     data: Vec<u8>,

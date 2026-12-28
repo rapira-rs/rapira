@@ -63,6 +63,27 @@ while (true) {
         $ex->sendFile('downloads/sub/link.bin');
         continue;
     }
+    if ($path === '/sendfile-root-cwd') {
+        $prev = getcwd();
+        chdir('/');
+        try {
+            $ex->sendFile('app/downloads/report.bin');
+        } finally {
+            if (is_string($prev)) {
+                chdir($prev);
+            }
+        }
+        continue;
+    }
+    if ($path === '/sendfile-file-scheme') {
+        try {
+            $ex->sendFile('file:///app/downloads/report.bin');
+        } catch (\Rapira\Http\Exception\FileNotSendableException) {
+            $ex->writeHead(404, ['content-type' => ['text/plain']]);
+            $ex->writeBody('rejected-file-scheme');
+        }
+        continue;
+    }
     if ($path === '/sub/secret.php' || $path === '/escape.css' || $path === '/php-link.css') {
         $ex->writeHead(200, ['content-type' => ['text/plain']]);
         $ex->writeBody('routed-to-php');

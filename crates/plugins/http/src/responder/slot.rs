@@ -1,9 +1,9 @@
-//! The response slot, pool of large buffers and `HttpResponder` connect PHP to the connection task.
+//! The response slot and `HttpResponder` connect PHP to the connection task.
 
 use std::cell::{RefCell, UnsafeCell};
 use std::fs::File;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
@@ -15,39 +15,9 @@ use tokio::sync::mpsc;
 const STREAM_CHANNEL_CAP: usize = 16;
 const SMALL_BODY_MAX: usize = 4 << 10;
 const SMALL_BODY_SLAB_BYTES: usize = 16 << 10;
-const POOL_MIN_BYTES: usize = 32 << 10;
-const POOL_MAX_BYTES: usize = 4 << 20;
-const POOL_MAX_BUFS: usize = 32;
 
 thread_local! {
     static SMALL_BODY_SLAB: RefCell<Option<BytesMut>> = const { RefCell::new(None) };
-}
-
-static BUF_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-
-/// Owned buffer returned to `BUF_POOL` when `hyper` drops the `Bytes` after `writev()`.
-pub(super) struct PooledBuf {
-    pub(super) buf: Vec<u8>,
-}
-
-impl AsRef<[u8]> for PooledBuf {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        &self.buf
-    }
-}
-
-impl Drop for PooledBuf {
-    fn drop(&mut self) {
-        if self.buf.capacity() >= POOL_MIN_BYTES
-            && self.buf.capacity() <= POOL_MAX_BYTES
-            && let Ok(mut pool) = BUF_POOL.lock()
-            && pool.len() < POOL_MAX_BUFS
-        {
-            self.buf.clear();
-            pool.push(std::mem::take(&mut self.buf));
-        }
-    }
 }
 
 /// Copies small PHP bodies into a worker-local 16 KiB `BytesMut` slab so responses share one backing allocation.
@@ -60,7 +30,7 @@ fn copy_small_response_bytes(src: &[u8]) -> Bytes {
     })
 }
 
-/// Copies a PHP slice into `Bytes`, slicing a worker slab for small bodies or pooled storage for large ones.
+/// Copies a PHP slice into `Bytes`, using a worker-local slab for small bodies.
 fn copy_response_bytes(src: &[u8]) -> Bytes {
     if src.is_empty() {
         return Bytes::new();
@@ -68,30 +38,7 @@ fn copy_response_bytes(src: &[u8]) -> Bytes {
     if src.len() <= SMALL_BODY_MAX {
         return copy_small_response_bytes(src);
     }
-    if src.len() < POOL_MIN_BYTES || src.len() > POOL_MAX_BYTES {
-        return Bytes::copy_from_slice(src);
-    }
-    let mut buf = take_pooled_buf(src.len());
-    buf.extend_from_slice(src);
-    Bytes::from_owner(PooledBuf { buf })
-}
-
-pub(super) fn take_pooled_buf(min_cap: usize) -> Vec<u8> {
-    let popped = if let Ok(mut pool) = BUF_POOL.lock() {
-        if let Some(pos) = pool.iter().position(|b| b.capacity() >= min_cap) {
-            return pool.swap_remove(pos);
-        }
-        pool.pop()
-    } else {
-        None
-    };
-    match popped {
-        Some(mut b) => {
-            b.reserve(min_cap);
-            b
-        }
-        None => Vec::with_capacity(min_cap),
-    }
+    Bytes::copy_from_slice(src)
 }
 
 const SLOT_EMPTY: u8 = 0;
@@ -300,7 +247,15 @@ pub(crate) enum Start {
         truncated: bool,
         needs_hop_strip: bool,
     },
-    /// Streamed response (created lazily only on `flush()`, multi-chunk writes, or `sendFile()`).
+    /// One-shot `sendFile()` response streamed directly from an open file (no `mpsc` channel allocated).
+    File {
+        head: ResponseHead,
+        file: File,
+        offset: u64,
+        len: u64,
+        needs_hop_strip: bool,
+    },
+    /// Streamed response (created lazily only on `flush()` or multi-chunk writes).
     Stream {
         head: ResponseHead,
         rx: mpsc::Receiver<Chunk>,
@@ -347,12 +302,28 @@ impl HttpResponder {
         self.slot.is_cancelled()
     }
 
+    /// Sends a one-shot response with owned `Bytes` without allocating a stream channel.
+    pub(crate) fn write_complete_bytes(
+        &mut self,
+        head: ResponseHead,
+        body: Bytes,
+        needs_hop_strip: bool,
+    ) -> Result<(), ()> {
+        let bodiless = self.bodiless || super::is_bodiless_status(head.status);
+        let bytes = if bodiless { Bytes::new() } else { body };
+        self.send_start(Start::Complete {
+            head,
+            body: bytes,
+            truncated: false,
+            needs_hop_strip,
+        })
+    }
+
     /// Sends a one-shot response without allocating a stream channel.
     pub(crate) fn write_complete(
         &mut self,
         head: ResponseHead,
         body: &[u8],
-        truncated: bool,
         needs_hop_strip: bool,
     ) -> Result<(), ()> {
         let bodiless = self.bodiless || super::is_bodiless_status(head.status);
@@ -364,7 +335,34 @@ impl HttpResponder {
         self.send_start(Start::Complete {
             head,
             body: bytes,
-            truncated,
+            truncated: false,
+            needs_hop_strip,
+        })
+    }
+
+    /// Sends a one-shot `sendFile()` response directly over `ResponseSlot` without allocating a stream channel.
+    pub(crate) fn write_file(
+        &mut self,
+        head: ResponseHead,
+        file: File,
+        offset: u64,
+        len: u64,
+        needs_hop_strip: bool,
+    ) -> Result<(), ()> {
+        if self.bodiless || super::is_bodiless_status(head.status) || len == 0 {
+            self.bodiless = true;
+            return self.send_start(Start::Complete {
+                head,
+                body: Bytes::new(),
+                truncated: false,
+                needs_hop_strip,
+            });
+        }
+        self.send_start(Start::File {
+            head,
+            file,
+            offset,
+            len,
             needs_hop_strip,
         })
     }

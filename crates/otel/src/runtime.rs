@@ -43,9 +43,14 @@ pub struct Endpoint {
 impl Endpoint {
     /// Builds an endpoint from a socket address.
     pub fn from_addr(sa: SocketAddr) -> Self {
+        Self::from_host_port(sa.ip().to_string(), sa.port())
+    }
+
+    /// Builds an endpoint from a host name or IP string and port.
+    pub fn from_host_port(host: impl Into<Arc<str>>, port: u16) -> Self {
         Self {
-            addr: StringValue::from(Arc::<str>::from(sa.ip().to_string())),
-            port: i64::from(sa.port()),
+            addr: StringValue::from(host.into()),
+            port: i64::from(port),
         }
     }
 }
@@ -619,6 +624,10 @@ mod tests {
         let v6 = Endpoint::from_addr(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 8443)));
         assert_eq!(v6.addr.as_str(), "::1");
         assert_eq!(v6.port, 8443);
+
+        let host = Endpoint::from_host_port("api.example.com", 443);
+        assert_eq!(host.addr.as_str(), "api.example.com");
+        assert_eq!(host.port, 443);
     }
 
     #[test]
