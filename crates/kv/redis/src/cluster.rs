@@ -54,7 +54,6 @@ struct ClusterState {
 
 pub(crate) struct ClusterLease {
     pub(crate) conn: ClusterConnection,
-    pub(crate) primary_hint: Option<PrimaryEndpoint>,
     pub(crate) generation: u64,
 }
 
@@ -189,7 +188,6 @@ impl ClusterConn {
             if let Some(conn) = &state.conn {
                 return Ok(ClusterLease {
                     conn: conn.clone(),
-                    primary_hint: state.primary_hint.clone(),
                     generation: state.generation,
                 });
             }
@@ -210,11 +208,18 @@ impl ClusterConn {
         if let Some(conn) = &state.conn {
             return Ok(ClusterLease {
                 conn: conn.clone(),
-                primary_hint: state.primary_hint.clone(),
                 generation: state.generation,
             });
         }
         Err(KvError::new("Redis cluster connection is unavailable"))
+    }
+
+    pub(crate) fn primary_hint(&self) -> Option<PrimaryEndpoint> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .primary_hint
+            .clone()
     }
 
     pub(crate) fn generation(&self) -> u64 {

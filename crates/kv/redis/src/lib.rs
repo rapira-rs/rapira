@@ -716,8 +716,9 @@ impl KvDriver for RedisDriver {
                 }
                 RedisBackend::Cluster(cluster) => {
                     let mut lease = cluster.get().await?;
+                    let primary_hint = cluster.primary_hint();
                     if let Err(err) =
-                        clear_cluster(&mut lease.conn, lease.primary_hint.as_ref(), &prefix).await
+                        clear_cluster(&mut lease.conn, primary_hint.as_ref(), &prefix).await
                     {
                         cluster.maybe_refresh(lease.generation, &err);
                         return Err(map_redis_error(err));
