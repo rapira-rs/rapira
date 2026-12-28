@@ -37,39 +37,71 @@ fn parked_receive_outlives_the_execution_budget() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Checks the budget around a write that parks on a full frame channel. The park does not use the budget, and after the park the timer has the time that it had left before the park.
-/// The budget is 3 s. The unit works before and after the write. The client reads the first byte of the response, then reads nothing for 3.5 s, so the write parks for more than the budget.
+/// Checks the budget around a write that parks on a full frame channel.
+/// Under `execution_clock = "cpu"` (or `ITIMER_PROF`), the park does not use the CPU budget and preserves the unused remainder.
+/// Under `execution_clock = "wall"`, the park counts against the wall-clock budget and times out when the park exceeds it.
 #[test]
 fn parked_write_keeps_the_unused_budget() -> anyhow::Result<()> {
     struct Case {
         name: &'static str,
+        pool: &'static str,
+        work_clock: &'static str,
         target: &'static str,
+        park: Duration,
         killed: bool,
     }
-    let cases = [
+    let mut cases = vec![
         Case {
-            name: "0.9 s of work before and after a park longer than the budget completes",
+            name: "cpu clock: 0.9 s of work before and after a park longer than the budget completes",
+            pool: if cfg!(php_execution_timers) {
+                "execution_clock = \"cpu\""
+            } else {
+                ""
+            },
+            work_clock: "cpu",
             target: "/?before=900&after=900",
+            park: Duration::from_millis(3500),
             killed: false,
         },
         Case {
-            name: "2 s of work before and after the park time out, because the park does not reset the budget",
+            name: "cpu clock: 2 s of work before and after the park time out, because the park does not reset the budget",
+            pool: if cfg!(php_execution_timers) {
+                "execution_clock = \"cpu\""
+            } else {
+                ""
+            },
+            work_clock: "cpu",
             target: "/?before=2000&after=2000",
+            park: Duration::from_millis(3500),
             killed: true,
         },
     ];
+    if cfg!(php_execution_timers) {
+        cases.push(Case {
+            name: "wall clock: a park longer than the budget times out",
+            pool: "execution_clock = \"wall\"",
+            work_clock: "wall",
+            target: "/?before=500&after=0",
+            park: Duration::from_millis(3500),
+            killed: true,
+        });
+        cases.push(Case {
+            name: "wall clock: work and park within the budget complete",
+            pool: "execution_clock = \"wall\"",
+            work_clock: "wall",
+            target: "/?before=400&after=400",
+            park: Duration::from_millis(400),
+            killed: false,
+        });
+    }
 
-    let clock = if cfg!(php_execution_timers) {
-        "wall"
-    } else {
-        "cpu"
-    };
     let ini = format!("{}\nmax_execution_time = 3\n", timeout_ini());
     for c in cases {
         let srv = Spawn::http(
             Mode::Dispatcher,
             fixture("timeout_tests/park-dispatcher.php"),
         )
+        .http_pool(c.pool)
         .php_ini(&ini)
         .json_log()
         .spawn();
@@ -78,13 +110,13 @@ fn parked_write_keeps_the_unused_budget() -> anyhow::Result<()> {
         client.set_read_timeout(Some(Duration::from_secs(20)))?;
         write!(
             client,
-            "GET {}&clock={clock} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
-            c.target
+            "GET {}&clock={} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
+            c.target, c.work_clock
         )?;
         // The first byte arrives when the work before the write ends.
         let mut resp = vec![0];
         std::io::Read::read_exact(&mut client, &mut resp)?;
-        std::thread::sleep(Duration::from_millis(3500));
+        std::thread::sleep(c.park);
         // A killed unit ends the stream early, and the read can end with a reset. The bytes read before it stay in resp.
         let _ = std::io::Read::read_to_end(&mut client, &mut resp);
 

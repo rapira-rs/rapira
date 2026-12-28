@@ -296,8 +296,11 @@ static bool grpc_stream_send(const rapira_held *held, zval *value) {
                                  zend_zval_value_name(value));
         return false;
     }
-    return rapira_rs_grpc_stream_send(held, ZSTR_VAL(Z_STR_P(value)),
-                                      ZSTR_LEN(Z_STR_P(value)));
+    bool prev = rapira_timer_enter_rust();
+    bool sent = rapira_rs_grpc_stream_send(held, ZSTR_VAL(Z_STR_P(value)),
+                                           ZSTR_LEN(Z_STR_P(value)));
+    rapira_timer_leave_rust(prev);
+    return sent;
 }
 
 // Runs a generator to completion below this C frame so a PHP bailout crosses no
@@ -378,7 +381,9 @@ ZEND_METHOD(Rapira_Internal_Grpc_ServerStreamingCall, respond) {
     // did not close stays unfinalized, and fail() can end it. With none, the
     // host closed the call, so no outcome goes out.
     if (grpc_run_generator(messages, held)) {
+        bool prev = rapira_timer_enter_rust();
         rapira_rs_grpc_stream_end(held);
+        rapira_timer_leave_rust(prev);
     } else {
         rapira_rs_grpc_stream_leave(held);
     }

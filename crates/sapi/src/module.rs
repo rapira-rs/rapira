@@ -84,7 +84,7 @@ pub(crate) fn build_sapi_module(cli: bool) -> sapi_module_struct {
             rapira_flush
         }),
         get_stat: None,
-        getenv: Some(rapira_sapi_getenv),
+        getenv: if cli { None } else { Some(rapira_sapi_getenv) },
         header_handler: None,
         send_headers: Some(callbacks::send_headers),
         send_header: None,

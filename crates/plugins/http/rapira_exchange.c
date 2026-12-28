@@ -90,13 +90,15 @@ ZEND_METHOD(Rapira_Internal_Http_Exchange, sendFile) {
     }
 
     const rapira_held *held = rapira_held_of(Z_OBJ_P(ZEND_THIS));
+    bool prev = rapira_timer_enter_rust();
     bool sent = rapira_rs_exchange_send_file(
         held, ZSTR_VAL(path), path_len, vfs_cwd ? vfs_cwd : cwd,
         (int64_t)offset, (int64_t)length, length_is_null, eos);
     if (cwd) {
         efree(cwd);
     }
-    RAPIRA_RETURN_THROWS_UNLESS(sent, "sendFile");
+    rapira_timer_leave_rust(prev);
+    RAPIRA_THROW_UNLESS_OK(sent, "sendFile");
 }
 
 ZEND_METHOD(Rapira_Internal_Http_Exchange, writeTrailers) {

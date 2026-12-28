@@ -226,11 +226,13 @@ ZEND_FUNCTION(rapira_sapi_receive) {
         zend_timeout();
     }
     bool timed_out = false;
+    bool prev = rapira_timer_enter_rust();
     bool ok = rapira_rs_receive((int64_t)timeout, return_value, &timed_out);
+    rapira_timer_leave_rust(prev);
     if (timed_out || rapira_timed_out()) {
         zend_timeout();
     }
-    RAPIRA_RETURN_THROWS_UNLESS(ok, "receive");
+    RAPIRA_THROW_UNLESS_OK(ok, "receive");
 }
 
 ZEND_FUNCTION(rapira_sapi_try_receive) {

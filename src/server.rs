@@ -14,7 +14,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::pidfile::PidFile;
 use crate::settings::Settings;
-use crate::signals::Signals;
+use crate::signals::{SERVER_SIGNALS, Signals};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -147,7 +147,7 @@ fn raise_nofile_limit() {
 
 pub fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<()> {
     // Block server and timer signals before spawning any threads so every child thread inherits the mask.
-    let signals = Signals::block()?;
+    let signals = Signals::block(&SERVER_SIGNALS)?;
     rapira_sapi::block_timer_signal()?;
     raise_nofile_limit();
     info!(target: "rapira", "rapira_core v{} starting", env!("CARGO_PKG_VERSION"));

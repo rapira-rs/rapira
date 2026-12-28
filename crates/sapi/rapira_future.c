@@ -80,8 +80,10 @@ ZEND_METHOD(Rapira_Internal_Future, await) {
     }
 
     zend_class_entry *ex_ce = NULL;
+    bool prev = rapira_timer_enter_rust();
     int status = rapira_rs_future_await(&obj->handle, (int64_t)timeout,
                                         &obj->memo, &ex_ce);
+    rapira_timer_leave_rust(prev);
     if (status == RAPIRA_FUTURE_AWAIT_INTERRUPTED || rapira_timed_out()) {
         zend_timeout();
     }

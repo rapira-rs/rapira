@@ -258,12 +258,12 @@ impl Vfs {
         let mut blocked = false;
         let only_dirs = flags & GLOB_ONLYDIR != 0;
         if !open_basedir.is_empty() || only_dirs {
-            let allowed = str::from_utf8(open_basedir);
+            let cwd_bytes = cwd.map(str::as_bytes);
             paths.retain(|item| {
                 let GlobItem::Path(path) = item else {
                     return true; // PHP checks the host matches.
                 };
-                if !allowed.is_ok_and(|dirs| self.check_open_basedir(path, dirs, cwd)) {
+                if !self.check_open_basedir_bytes(path.as_bytes(), open_basedir, cwd_bytes) {
                     blocked = true;
                     return false;
                 }
@@ -1686,6 +1686,69 @@ mod tests {
                     case.flags,
                     b"",
                     &mut GlobLimits::new(case.path_max),
+                ),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn glob_handles_non_utf8_open_basedir_entries() {
+        let vfs = mem_vfs(&[
+            Spec::File("rapira.toml", b""),
+            Spec::File("sub/a.php", b"a"),
+            Spec::File("other/b.php", b"b"),
+        ]);
+
+        struct Case {
+            name: &'static str,
+            pattern: &'static [u8],
+            cwd: Option<&'static str>,
+            open_basedir: &'static [u8],
+            want: GlobLookup,
+        }
+        let cases = [
+            Case {
+                name: "non-UTF-8 host entry still allows matching /app subdir",
+                pattern: b"/app/sub/*.php",
+                cwd: None,
+                open_basedir: b"/tmp/\xff:/app/sub",
+                want: GlobLookup::Matches {
+                    paths: vec!["/app/sub/a.php".into()],
+                    blocked: false,
+                },
+            },
+            Case {
+                name: "non-UTF-8 host entry with relative cwd allows matching /app subdir",
+                pattern: b"*.php",
+                cwd: Some("/app/sub"),
+                open_basedir: b"/tmp/\xff:/app/sub",
+                want: GlobLookup::Matches {
+                    paths: vec!["a.php".into()],
+                    blocked: false,
+                },
+            },
+            Case {
+                name: "non-UTF-8 host entry still blocks disallowed /app subdir",
+                pattern: b"/app/sub/*.php",
+                cwd: None,
+                open_basedir: b"/tmp/\xff:/app/other",
+                want: GlobLookup::Matches {
+                    paths: vec![],
+                    blocked: true,
+                },
+            },
+        ];
+        for case in cases {
+            assert_eq!(
+                vfs.glob(
+                    case.pattern,
+                    case.cwd,
+                    0,
+                    case.open_basedir,
+                    &mut GlobLimits::new(4096),
                 ),
                 case.want,
                 "{}",

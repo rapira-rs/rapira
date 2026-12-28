@@ -1,12 +1,12 @@
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::symlink;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::harness::{php_extension, rapira_bin, scratch_dir, signal};
+use crate::harness::{BOOT, php_extension, rapira_bin, scratch_dir, signal};
 
 const SIG_WAIT: Duration = Duration::from_secs(3);
 
@@ -476,4 +476,109 @@ fn php_sigint_and_sigterm_terminate_immediately() {
             .expect("rapira php did not terminate promptly on signal");
         assert_eq!(status.code(), Some(case.want_code), "case={}", case.name);
     }
+}
+
+#[test]
+fn php_putenv_is_inherited_by_child_processes() {
+    let work = scratch_dir();
+    let script = work.join("putenv_child.php");
+    fs::write(
+        &script,
+        r#"<?php
+putenv('RAPIRA_CLI_CHILD_VAR=inherited-ok');
+echo getenv('RAPIRA_CLI_CHILD_VAR') . '|' . trim((string) shell_exec('sh -c \'printf %s "$RAPIRA_CLI_CHILD_VAR"\''));
+"#,
+    )
+    .unwrap();
+
+    let out = run_php(&work, &[script.to_str().unwrap()], None, &[]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "inherited-ok|inherited-ok"
+    );
+}
+
+#[test]
+fn php_sigusr1_keeps_default_os_disposition() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let work = scratch_dir();
+    let ready = work.join("ready_usr1");
+    let script = work.join("sleep_usr1.php");
+    fs::write(
+        &script,
+        format!(
+            "<?php file_put_contents({:?}, 'ok'); sleep(30);\n",
+            ready.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let mut guard = ChildGuard(
+        Command::new(rapira_bin())
+            .arg("php")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleeping rapira php"),
+    );
+
+    let booted = tests::poll(BOOT, || ready.exists().then_some(())).is_some();
+    assert!(booted, "script did not reach sleep");
+
+    signal(guard.0.id(), libc::SIGUSR1);
+    let status = tests::poll(SIG_WAIT, || guard.0.try_wait().expect("try_wait"));
+    assert_eq!(
+        status
+            .expect("rapira php swallowed SIGUSR1 instead of keeping default OS disposition")
+            .signal(),
+        Some(libc::SIGUSR1)
+    );
+}
+
+#[test]
+fn php_finish_request_throws_error_in_cli_mode() {
+    let work = scratch_dir();
+    let script = work.join("finish_cli.php");
+    fs::write(
+        &script,
+        r#"<?php
+try {
+    rapira_finish_request();
+    echo 'returned';
+} catch (\Error $e) {
+    echo 'caught:' . $e->getMessage();
+}
+"#,
+    )
+    .unwrap();
+
+    let out = run_php(&work, &[script.to_str().unwrap()], None, &[]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("caught:") && stdout.contains("CLI mode"),
+        "expected Error in CLI mode, got {stdout:?}"
+    );
 }

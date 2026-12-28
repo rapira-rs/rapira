@@ -311,3 +311,97 @@ fn log_preserves_exit_from_a_serializer() {
         "exit() must terminate the script, not be cleared (got: {body:?})"
     );
 }
+
+/// Throwable diagnostic fields go through value normalization, reference previous is dereferenced, cyclic previous is cut, and clearing outer previous keeps nested previous pinned.
+#[test]
+fn log_context_normalizes_throwable_fields_and_previous_chains() {
+    let AppRecord {
+        level,
+        message,
+        context,
+    } = app_record("app_logger/app-logger-throwable-hostile.php");
+    assert_eq!(level, Level::ERROR);
+    assert_eq!(message, "hostile-throwables");
+    let v: serde_json::Value = serde_json::from_str(&context).expect("valid JSON context");
+    assert_eq!(v["bad"]["class"], "HostileException");
+    assert!(
+        v["bad"]["message"].is_null(),
+        "NAN message must normalize to null: {v}"
+    );
+    assert!(
+        v["bad"]["code"].is_null(),
+        "pure enum code must normalize to null: {v}"
+    );
+    assert_eq!(v["ref"]["class"], "Exception");
+    assert_eq!(v["ref"]["previous"]["class"], "RuntimeException");
+    assert_eq!(v["ref"]["previous"]["message"], "ref-inner");
+    assert_eq!(v["ref"]["previous"]["code"], 9);
+    assert_eq!(v["cycle"]["class"], "Exception");
+    assert_eq!(v["cycle"]["message"], "cycle-node");
+    assert!(
+        v["cycle"].get("previous").is_none(),
+        "cyclic previous reference must be cut: {v}"
+    );
+    assert_eq!(v["detached"]["class"], "Exception");
+    assert_eq!(v["detached"]["message"], "detaching-outer");
+    assert_eq!(v["detached"]["previous"]["class"], "Exception");
+    assert_eq!(v["detached"]["previous"]["message"], "detached-message");
+    assert_eq!(
+        v["detached"]["previous"]["code"], 42,
+        "previous Throwable must stay pinned after outer->previous is cleared: {v}"
+    );
+}
+
+/// exit() inside a hooked property bails immediately without running later hooks or emitting a log record.
+#[test]
+fn log_context_bails_immediately_on_exit_in_hook() {
+    let mut srv = Spawn::http(
+        Mode::Classic,
+        fixture("app_logger/app-logger-exit-in-hook.php"),
+    )
+    .json_log()
+    .rust_log("info,app=trace,php=trace")
+    .spawn();
+    let marker = srv.dir.join("second-hook-ran");
+    let path = format!("/?marker={}", marker.display());
+    let StatusBody { status, body } = drain(submit(srv.addr, req(&path)).expect("dispatch"));
+    srv.stop();
+
+    assert_eq!(status, 200);
+    assert!(body.contains("exiting-in-hook"), "got: {body:?}");
+    assert!(!body.contains("after-log"), "got: {body:?}");
+    assert!(
+        !marker.exists(),
+        "later property hook must not execute after exit()"
+    );
+    let records = server_log::app_records(&srv.log_file()).records;
+    assert!(
+        records.is_empty(),
+        "no app log record may be emitted when a hook exits, got {records:?}"
+    );
+}
+
+/// Failing object property lookup (lazy ghost throwing initializer) emits null, and private/protected hooks never leak or corrupt stdClass properties.
+#[test]
+fn log_context_emits_null_when_properties_fail_and_skips_private_hooks() {
+    let AppRecord {
+        level,
+        message,
+        context,
+    } = app_record("app_logger/app-logger-lazy-and-private-hooks.php");
+    assert_eq!(level, Level::ERROR);
+    assert_eq!(message, "lazy-and-hooks");
+    let v: serde_json::Value = serde_json::from_str(&context).expect("valid JSON context");
+    assert!(
+        v["ghost"].is_null(),
+        "throwing lazy ghost must emit null, got {v}"
+    );
+    assert_eq!(
+        v["hooked"],
+        serde_json::json!({
+            "visible": "public-ok",
+            "publicHook": "hooked-public",
+        })
+    );
+    assert_eq!(v["keep"], true);
+}

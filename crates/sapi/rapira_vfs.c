@@ -519,14 +519,34 @@ static const char *rapira_vfs_skip_root_dots(const char *path) {
     return path;
 }
 
+// Checks whether a literal filesystem path resolves under /app without
+// stripping or skipping stream URL prefixes such as file:// or a://.
+static bool rapira_vfs_is_under_root_literal(const char *path, size_t len,
+                                             const char *cwd, size_t cwd_len) {
+    if (len == 0 || !php_is_stream_path(path)) {
+        return rapira_rs_vfs_is_under_root(path, len, cwd, cwd_len);
+    }
+    char stack_buf[MAXPATHLEN + 2];
+    char *buf = len + 2 <= sizeof(stack_buf) ? stack_buf : emalloc(len + 2);
+    buf[0] = '.';
+    buf[1] = '/';
+    memcpy(buf + 2, path, len);
+    bool under = rapira_rs_vfs_is_under_root(buf, len + 2, cwd, cwd_len);
+    if (buf != stack_buf) {
+        efree(buf);
+    }
+    return under;
+}
+
 // A virtual symlink can lead to /app. Its parent is the host root, even
 // when PHP still has a different host working directory.
-static const char *rapira_vfs_mount_exit(const char *path, bool glob) {
+static const char *rapira_vfs_mount_exit_ex(const char *path, bool glob,
+                                            bool literal) {
     if (*path == '/') {
         if (strncmp(rapira_vfs_skip_root_dots(path), "/app/", 5) != 0) {
             return path;
         }
-    } else if (!rapira_vfs_cwd_len || php_is_stream_path(path)) {
+    } else if (!rapira_vfs_cwd_len || (!literal && php_is_stream_path(path))) {
         return path;
     }
     size_t cwd_len;
@@ -538,12 +558,21 @@ static const char *rapira_vfs_mount_exit(const char *path, bool glob) {
         if (glob && !rapira_glob_visit()) {
             return NULL;
         }
-        if (!rapira_rs_vfs_is_under_root(path, (size_t)(p - path) + 2, cwd,
-                                         cwd_len)) {
+        size_t prefix_len = (size_t)(p - path) + 2;
+        bool under =
+            literal
+                ? rapira_vfs_is_under_root_literal(path, prefix_len, cwd,
+                                                   cwd_len)
+                : rapira_rs_vfs_is_under_root(path, prefix_len, cwd, cwd_len);
+        if (!under) {
             return p[2] ? p + 2 : "/";
         }
     }
     return path;
+}
+
+static const char *rapira_vfs_mount_exit(const char *path, bool glob) {
+    return rapira_vfs_mount_exit_ex(path, glob, false);
 }
 
 static const char *rapira_vfs_strip_file_url(const char *path) {
@@ -1152,13 +1181,18 @@ static void rapira_vfs_wrapper_error(php_stream_wrapper *wrapper,
 #endif
 }
 
-static bool rapira_vfs_deny_write(const char *url, const char *url2,
-                                  int report_flags) {
+static bool rapira_vfs_deny_write_ex(const char *url, const char *url2,
+                                     int report_flags, bool literal) {
     size_t cwd_len;
     const char *cwd = rapira_vfs_get_cwd(&cwd_len);
-    bool under = rapira_rs_vfs_is_under_root(url, strlen(url), cwd, cwd_len) ||
-                 (url2 != NULL && rapira_rs_vfs_is_under_root(
-                                      url2, strlen(url2), cwd, cwd_len));
+    bool under =
+        literal ? rapira_vfs_is_under_root_literal(url, strlen(url), cwd,
+                                                   cwd_len) ||
+                      (url2 != NULL && rapira_vfs_is_under_root_literal(
+                                           url2, strlen(url2), cwd, cwd_len))
+                : rapira_rs_vfs_is_under_root(url, strlen(url), cwd, cwd_len) ||
+                      (url2 != NULL && rapira_rs_vfs_is_under_root(
+                                           url2, strlen(url2), cwd, cwd_len));
     if (!under) {
         return false;
     }
@@ -1173,6 +1207,11 @@ static bool rapira_vfs_deny_write(const char *url, const char *url2,
         }
     }
     return true;
+}
+
+static bool rapira_vfs_deny_write(const char *url, const char *url2,
+                                  int report_flags) {
+    return rapira_vfs_deny_write_ex(url, url2, report_flags, false);
 }
 
 static bool rapira_vfs_file_url(const char *path, size_t len) {
@@ -1267,21 +1306,41 @@ rapira_vfs_stream_opener(php_stream_wrapper *wrapper, const char *path,
     }
 
     bool persistent = (flags & (unsigned int)STREAM_OPEN_PERSISTENT) != 0;
+    char *persistent_id = NULL;
+    if (persistent) {
+        int open_flags = 0;
+        if (php_stream_parse_fopen_modes(mode, &open_flags) == FAILURE) {
+            open_flags = 0;
+        }
+        spprintf(&persistent_id, 0, "rapira_vfs_%d_%.*s", open_flags,
+                 (int)file.canonical_len, file.canonical);
+        php_stream *reused = NULL;
+        switch (php_stream_from_persistent_id(persistent_id, &reused)) {
+        case PHP_STREAM_PERSISTENT_SUCCESS:
+            if (opened_path != NULL) {
+                *opened_path =
+                    zend_string_init(file.canonical, file.canonical_len, false);
+            }
+            efree(persistent_id);
+            return reused;
+        case PHP_STREAM_PERSISTENT_FAILURE:
+            efree(persistent_id);
+            return NULL;
+        default:
+            break;
+        }
+    }
     rapira_vfs_file_handle_t *h = pemalloc(sizeof(*h), persistent);
     h->data = file.data;
     h->len = file.len;
     h->pos = 0;
     h->stat = file.stat;
 
-    char persistent_buf[48];
-    const char *persistent_id = NULL;
-    if (persistent) {
-        snprintf(persistent_buf, sizeof(persistent_buf), "rapira_vfs:%p",
-                 (void *)h);
-        persistent_id = persistent_buf;
-    }
     php_stream *stream = php_stream_alloc_rel(&rapira_vfs_file_stream_ops, h,
                                               persistent_id, mode);
+    if (persistent_id != NULL) {
+        efree(persistent_id);
+    }
     if (stream == NULL) {
         pefree(h, persistent);
         return NULL;
@@ -1750,7 +1809,7 @@ static const char *rapira_vfs_resolve_host_arg(const char *path,
         return NULL;
     }
     return allow_file_url ? rapira_vfs_mount_exit_url(path)
-                          : rapira_vfs_mount_exit(path, false);
+                          : rapira_vfs_mount_exit_ex(path, false, true);
 }
 
 // Forward an escaping mount path to a PHP hook without using the host cwd.
@@ -2175,7 +2234,8 @@ static ZEND_NAMED_FUNCTION(rapira_vfs_symlink) {
     (void)target_len;
     (void)link_len;
 
-    if (rapira_vfs_deny_write(link, NULL, REPORT_ERRORS)) {
+    // symlink() treats stream URLs as literal relative paths, not file:// URLs.
+    if (rapira_vfs_deny_write_ex(link, NULL, REPORT_ERRORS, true)) {
         RETURN_FALSE;
     }
     // Keep the symlink target literal. Only translate the link path.
@@ -2196,7 +2256,8 @@ static ZEND_NAMED_FUNCTION(rapira_vfs_link) {
     (void)target_len;
     (void)link_len;
 
-    if (rapira_vfs_deny_write(target, link, REPORT_ERRORS)) {
+    // link() treats stream URLs as literal relative paths, not file:// URLs.
+    if (rapira_vfs_deny_write_ex(target, link, REPORT_ERRORS, true)) {
         RETURN_FALSE;
     }
     rapira_vfs_call_with_paths(INTERNAL_FUNCTION_PARAM_PASSTHRU, orig_link, 1,

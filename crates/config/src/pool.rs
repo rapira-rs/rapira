@@ -2,8 +2,9 @@ use anyhow::bail;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::num::NonZero;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -128,8 +129,12 @@ pub fn check_entrypoint(table: &str, entrypoint: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     // The entrypoint is fixed for the pool's lifetime, so one open at boot covers every request.
-    // The open proves read permission; the metadata check rejects a directory.
-    let meta = File::open(entrypoint)
+    // O_NONBLOCK prevents blocking when the path is a FIFO with no writer.
+    // The open proves read permission; the metadata check rejects non-regular files.
+    let meta = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(entrypoint)
         .and_then(|f| f.metadata())
         .map_err(|e| {
             anyhow::anyhow!(

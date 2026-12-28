@@ -93,3 +93,46 @@ fn boot_server_follows_the_cli() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// A FIFO entrypoint must fail boot immediately with "is not a regular file" instead of blocking in open().
+#[test]
+fn fifo_entrypoint_fails_fast_without_hanging() -> anyhow::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let work = crate::harness::scratch_dir();
+    let fifo = work.join("worker.fifo");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes())?;
+    // SAFETY: `c_fifo` is a NUL-terminated path for `mkfifo`.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let cfg = work.join("rapira.toml");
+    std::fs::write(
+        &cfg,
+        "[http]\nlisten = \"127.0.0.1:0\"\n[http.pool]\nentrypoint = \"worker.fifo\"\n",
+    )?;
+
+    let mut child = Command::new(crate::harness::rapira_bin())
+        .args(["serve", cfg.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let exited = tests::poll(Duration::from_secs(3), || child.try_wait().unwrap());
+    if exited.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("rapira serve hung while opening FIFO entrypoint");
+    }
+    let out = child.wait_with_output()?;
+    assert!(!out.status.success(), "FIFO entrypoint must fail boot");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is not a regular file"),
+        "expected regular-file error, got stderr={stderr:?}"
+    );
+    Ok(())
+}

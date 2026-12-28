@@ -3,7 +3,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_int};
-use std::mem::MaybeUninit;
 use std::path::Path;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::Arc;
@@ -22,6 +21,7 @@ use crate::pool::{Event, Pool};
 use crate::queue::{Pull, Wait, WorkerSlot};
 use crate::reload::OpcacheCoordinator;
 use crate::start::run_script;
+use crate::stream::PausedTimer;
 use crate::types::CgiExchange;
 use crate::work::{Held, HeldPtr};
 use crate::{
@@ -459,37 +459,22 @@ impl Worker {
     }
 
     /// Pulls for a blocking `receive()` while active units exist: pauses the execution timer across the park so
-    /// macOS `SIGALRM` cannot longjmp across Rust frames, and honors watchdog interrupts and wall-clock budget.
+    /// `SIGALRM` cannot longjmp across Rust frames, and honors watchdog interrupts and wall-clock budget.
     fn pull_busy_interruptible(&self, wait: Wait) -> Pull {
         let fast = self.next_pull_busy_try();
         if !matches!(fast, Pull::NoUnit) {
             return fast;
         }
-        let mut saved = MaybeUninit::<crate::rapira_timer>::uninit();
         // SAFETY: called on an active PHP worker thread.
-        let pause = unsafe { crate::rapira_timer_pause(saved.as_mut_ptr()) };
-        if pause == crate::RAPIRA_TIMER_EXPIRED as c_int {
+        let Ok(timer) = (unsafe { PausedTimer::pause() }) else {
             return Pull::Interrupted;
-        }
-        let paused = pause == crate::RAPIRA_TIMER_PAUSED as c_int;
-        // SAFETY: `rapira_is_cpu_clock` reads per-thread SAPI TLS on this PHP worker thread.
-        let wall_budget = if paused && !unsafe { crate::rapira_is_cpu_clock() } {
-            // SAFETY: `rapira_timer_pause` returned `RAPIRA_TIMER_PAUSED`, initializing `saved`.
-            let ns = unsafe { crate::rapira_timer_remaining_ns(saved.as_ptr()) };
-            Some(Duration::from_nanos(ns))
-        } else {
-            None
         };
-        let park_start = Instant::now();
-        let budget_deadline = wall_budget.map(|b| park_start + b);
+        let park_start = timer.park_start();
         let user_deadline = match wait {
             Wait::For(t) => Some(park_start + t),
             _ => None,
         };
-        let deadline = match (user_deadline, budget_deadline) {
-            (Some(u), Some(b)) => Some(u.min(b)),
-            (u, b) => u.or(b),
-        };
+        let deadline = timer.deadline(user_deadline);
 
         let got = self.pull_loop(deadline, false, |t| {
             self.slot.recv_interruptible(t, || {
@@ -498,31 +483,17 @@ impl Worker {
             })
         });
 
-        if matches!(got, Pull::Interrupted)
-            || (matches!(got, Pull::NoUnit) && budget_deadline.is_some_and(|b| Instant::now() >= b))
+        if matches!(got, Pull::Interrupted) || (matches!(got, Pull::NoUnit) && timer.wall_expired())
         {
+            timer.expire();
             return Pull::Interrupted;
         }
-        if paused {
-            if let Some(budget) = wall_budget {
-                let rem = budget.saturating_sub(park_start.elapsed());
-                if rem.is_zero() {
-                    if matches!(got, Pull::Unit(_)) {
-                        // SAFETY: active PHP worker thread; arm 1 ns so PHP times out cleanly after handover.
-                        unsafe { crate::rapira_timer_resume_ns(1) };
-                    } else {
-                        return Pull::Interrupted;
-                    }
-                } else {
-                    // SAFETY: active PHP worker thread; restores the remaining wall-clock budget.
-                    unsafe {
-                        crate::rapira_timer_resume_ns(rem.as_nanos().min(u64::MAX as u128) as u64);
-                    }
-                }
-            } else {
-                // SAFETY: `rapira_timer_pause` returned `RAPIRA_TIMER_PAUSED`, initializing `saved`.
-                unsafe { crate::rapira_timer_resume(saved.as_ptr()) };
+        if timer.finish().is_err() {
+            if let Pull::Unit(unit) = got {
+                unit.shed();
+                self.pool.record_worker(self.index, Event::Shed);
             }
+            return Pull::Interrupted;
         }
         got
     }

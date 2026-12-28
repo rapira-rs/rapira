@@ -1032,3 +1032,114 @@ async fn a_stream_past_the_drain_grace_fails_the_drain() {
         "{error:?}"
     );
 }
+
+#[derive(Debug, PartialEq, Eq)]
+struct PollOutcome {
+    saw_timeout: bool,
+    saw_escaped: bool,
+}
+
+async fn run_parked_grpc_timeout_case(probe: &str, grpc_pool_cfg: &str, php_ini: &str) {
+    let mut spawn = Spawn::grpc(fixture("grpc/stream-worker.php"))
+        .workers(1)
+        .php_ini(php_ini)
+        .json_log();
+    if !grpc_pool_cfg.is_empty() {
+        spawn = spawn.grpc_pool(grpc_pool_cfg);
+    }
+    let srv = spawn.spawn();
+    let log = srv.log_file();
+    let mut conn = Conn::open(&listen(&srv), Wire::H2).await.expect("connect");
+    // Hold the response stream without reading so the server fills the HTTP/2 flow-control window and parks in stream::send().
+    let _stalled = conn
+        .request(Method::POST, WATCH_PATH, GRPC, &envelope(&echo(probe)))
+        .await
+        .unwrap();
+
+    let log_for_wait = log.clone();
+    let timed_out = tokio::task::spawn_blocking(move || {
+        poll(Duration::from_secs(6), || {
+            let records = server_log::records(&log_for_wait);
+            let saw_timeout = records
+                .iter()
+                .any(|e| e.target == "php" && e.message.contains("Maximum execution time"));
+            let saw_escaped = records.iter().any(|e| {
+                e.target == "app"
+                    && matches!(
+                        e.message.as_str(),
+                        "discarded-on-timeout" | "after-respond-timeout"
+                    )
+            });
+            (saw_timeout || saw_escaped).then_some(PollOutcome {
+                saw_timeout,
+                saw_escaped,
+            })
+        })
+    })
+    .await
+    .unwrap();
+    drop(_stalled);
+
+    assert_eq!(
+        timed_out,
+        Some(PollOutcome {
+            saw_timeout: true,
+            saw_escaped: false,
+        }),
+        "{probe}: parked gRPC stream write must trigger Maximum execution time without continuing in PHP; records={:?}",
+        server_log::records(&log)
+    );
+
+    // Worker recycles cleanly and serves the next call.
+    let next = conn
+        .grpc(WATCH_PATH, &[], &envelope(&echo("count")))
+        .await
+        .unwrap();
+    assert_eq!(next.grpc_status(), Some("0"), "{probe}: {next:?}");
+    let srv = stop(srv).await;
+    let records = server_log::records(&srv.log_file());
+    if probe == "end-park-timeout" {
+        assert!(
+            records
+                .iter()
+                .any(|e| e.target == "app" && e.message == "generator-finished"),
+            "{probe}: generator must finish before parking in stream_end; records={records:?}"
+        );
+    }
+    assert!(
+        !records.iter().any(|e| {
+            e.target == "app"
+                && matches!(
+                    e.message.as_str(),
+                    "discarded-on-timeout" | "after-respond-timeout"
+                )
+        }),
+        "{probe}: PHP code must not run after timeout; records={records:?}"
+    );
+}
+
+/// A parked gRPC server-streaming write (both `stream_send` and `stream_end`) must trigger a PHP `max_execution_time` timeout immediately without delivering `WorkDiscardedException` or continuing past `respond()`.
+#[tokio::test]
+async fn parked_grpc_stream_write_triggers_max_execution_time() {
+    for probe in ["flood-catch", "end-park-timeout"] {
+        run_parked_grpc_timeout_case(
+            probe,
+            "",
+            "display_errors = Off\nlog_errors = On\nmax_execution_time = 2\nmax_input_time = -1\n",
+        )
+        .await;
+    }
+}
+
+/// When `max_execution_time = 0` leaves `PausedTimer` unarmed, a watchdog timeout during a parked `stream::send()` must still trigger a `zend_timeout()` fatal instead of a catchable `WorkDiscardedException`.
+#[tokio::test]
+async fn parked_grpc_stream_write_triggers_watchdog_with_zero_max_execution_time() {
+    for probe in ["flood-catch", "end-park-timeout"] {
+        run_parked_grpc_timeout_case(
+            probe,
+            "request_terminate_timeout_secs = 2",
+            "display_errors = Off\nlog_errors = On\nmax_execution_time = 0\nmax_input_time = -1\n",
+        )
+        .await;
+    }
+}

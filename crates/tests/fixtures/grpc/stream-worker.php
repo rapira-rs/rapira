@@ -185,6 +185,32 @@ function serve(ServerStreamingCall $call): void
                 'cancelled' => $call->isCancelled(),
             ]);
             return;
+        case 'flood-catch':
+            $call->respond((function () {
+                for ($i = 0; $i < 200; $i++) {
+                    try {
+                        yield str_repeat(chr($i), 65536);
+                    } catch (WorkDiscardedException $e) {
+                        \Rapira\log('discarded-on-timeout', context: ['class' => $e::class]);
+                        return;
+                    }
+                }
+            })());
+            \Rapira\log('after-respond-timeout');
+            return;
+        case 'end-park-timeout':
+            $call->respond((function () {
+                // 8 MiB exceeds the client HTTP/2 connection window; the 64 KiB
+                // messages exceed ConnectRPC's 16 KiB batch threshold so they
+                // fill the pending frame and 1-slot channel without batching
+                // Part::End into the same poll.
+                yield str_repeat('x', 8 * 1024 * 1024);
+                yield str_repeat('y', 65536);
+                yield str_repeat('z', 65536);
+                \Rapira\log('generator-finished');
+            })());
+            \Rapira\log('after-respond-timeout');
+            return;
         case 'buffered':
             $call->respond((function () {
                 // The first message exceeds the 2 MiB stream window even after gzip.

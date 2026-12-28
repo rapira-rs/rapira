@@ -2,7 +2,7 @@ use std::io;
 use std::sync::{OnceLock, mpsc};
 use std::thread;
 
-const HOST: [libc::c_int; 6] = [
+pub const SERVER_SIGNALS: [libc::c_int; 6] = [
     libc::SIGTERM,
     libc::SIGINT,
     libc::SIGQUIT,
@@ -10,6 +10,9 @@ const HOST: [libc::c_int; 6] = [
     libc::SIGUSR1,
     libc::SIGUSR2,
 ];
+
+pub const CLI_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGTERM, libc::SIGINT, libc::SIGQUIT, libc::SIGHUP];
 
 /// Opaque POSIX thread handle for the dedicated signal thread.
 struct SignalThread(libc::pthread_t);
@@ -33,16 +36,16 @@ extern "C" fn forward(sig: libc::c_int) {
 pub struct Signals(libc::sigset_t);
 
 impl Signals {
-    /// Blocks the host signals on the main thread before it creates any thread, and installs the handler for them. Each new thread inherits the mask. https://man7.org/linux/man-pages/man3/pthread_sigmask.3.html
-    pub fn block() -> io::Result<Self> {
+    /// Blocks `sigs` on the main thread before it creates any thread, and installs the handler for them. Each new thread inherits the mask. https://man7.org/linux/man-pages/man3/pthread_sigmask.3.html
+    pub fn block(sigs: &[libc::c_int]) -> io::Result<Self> {
         // SAFETY: sigemptyset initializes both sets. pthread_sigmask and sigaction copy their arguments.
         unsafe {
             let mut set = std::mem::zeroed();
             libc::sigemptyset(&mut set);
-            for sig in HOST {
+            for &sig in sigs {
                 libc::sigaddset(&mut set, sig);
             }
-            // Block host signals before installing `forward` so startup signals stay pending until `sigwait` starts.
+            // Block target signals before installing `forward` so startup signals stay pending until `sigwait` starts.
             let err = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
             if err != 0 {
                 return Err(io::Error::from_raw_os_error(err));
@@ -52,7 +55,7 @@ impl Signals {
             // An interrupted system call of a PHP thread starts again.
             action.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&mut action.sa_mask);
-            for sig in HOST {
+            for &sig in sigs {
                 if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -69,7 +72,12 @@ impl Signals {
             .name("rapira-sig".into())
             .spawn(move || {
                 // SAFETY: `pthread_self` returns the thread ID of this long-lived signal thread.
-                let _ = SIGNAL_THREAD.set(SignalThread(unsafe { libc::pthread_self() }));
+                assert!(
+                    SIGNAL_THREAD
+                        .set(SignalThread(unsafe { libc::pthread_self() }))
+                        .is_ok(),
+                    "signal thread must start only once"
+                );
                 let _ = ready_tx.send(());
                 loop {
                     let mut sig = 0;
@@ -84,7 +92,8 @@ impl Signals {
                                 "waiting for a host signal failed: {}",
                                 io::Error::from_raw_os_error(err)
                             );
-                            break;
+                            // Terminate the process so `SIGNAL_THREAD` never points to an exited detached thread.
+                            rapira_sapi::exit::exit(1);
                         }
                     }
                 }

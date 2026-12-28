@@ -89,6 +89,9 @@ static void rapira_env_swap(const char *name, size_t len, zif_handler handler) {
 // https://github.com/php/php-src/blob/php-8.6.0/Zend/zend_ini_parser.y#L172-L193
 #if PHP_VERSION_ID >= 80700
 zend_string *rapira_sapi_getenv(const char *name, size_t name_len) {
+    if (name == NULL || name_len == 0) {
+        return NULL;
+    }
     const char *value = NULL;
     size_t value_len = 0;
     zend_string *fixed = rapira_rs_env_get(name, name_len, &value, &value_len);
@@ -99,6 +102,9 @@ zend_string *rapira_sapi_getenv(const char *name, size_t name_len) {
 }
 #else
 char *rapira_sapi_getenv(const char *name, size_t name_len) {
+    if (name == NULL || name_len == 0) {
+        return NULL;
+    }
     const char *value = NULL;
     size_t value_len = 0;
     zend_string *fixed = rapira_rs_env_get(name, name_len, &value, &value_len);

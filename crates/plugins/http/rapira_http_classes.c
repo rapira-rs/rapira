@@ -17,7 +17,11 @@ rapira_plugin rapira_http_plugin;
 
 ZEND_METHOD(Rapira_Internal_Http_DispatcherInfo, serverName) {
     ZEND_PARSE_PARAMETERS_NONE();
-    RETURN_STR_COPY(rapira_rs_http_server_name());
+    zend_string *name = rapira_rs_http_server_name();
+    if (name == NULL) {
+        RETURN_EMPTY_STRING();
+    }
+    RETURN_STR_COPY(name);
 }
 
 ZEND_METHOD(Rapira_Internal_Http_DispatcherInfo, serverPort) {

@@ -1,16 +1,19 @@
-//! Checks `Vfs::lookup`, `Vfs::check_open_basedir`, `Vfs::glob`, and `has_non_file_scheme` on arbitrary paths and patterns.
+//! Checks `Vfs::lookup`, `Vfs::check_open_basedir_bytes`, `Vfs::glob`, and `has_non_file_scheme` on arbitrary paths and patterns.
 //! Byte 0 selects `cwd` and `follow_last`. Byte 1 selects the `GLOB_*` flags. The rest is a path or a byte pattern.
 
 #![no_main]
 
+use std::ffi::OsStr;
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
+use rapira_bundle::vfs::has_non_file_scheme_bytes;
 use rapira_bundle::{
     Bundle, Entry, EntryKind, GLOB_BRACE, GLOB_MARK, GLOB_NOCHECK, GLOB_NOESCAPE, GLOB_NOSORT,
-    GLOB_ONLYDIR, GlobItem, GlobLimits, GlobLookup, Manifest, Vfs, VfsLookup, VfsNode,
+    GLOB_ONLYDIR, GlobItem, GlobLimits, GlobLookup, Manifest, Vfs, VfsDirError, VfsLookup, VfsNode,
     has_non_file_scheme,
 };
 
@@ -115,6 +118,149 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         paths,
         blocked: false,
     };
+    let cwd_bytes: Option<&[u8]> = if ctrl & 8 != 0 {
+        match ctrl & 3 {
+            0 => Some(b"/tmp/\xff"),
+            1 => Some(b"/app/\xff"),
+            2 => Some(b"/tmp/\xfe/sub"),
+            _ => Some(b"/app/public/\xff"),
+        }
+    } else {
+        match ctrl & 3 {
+            0 => None,
+            1 => Some(b"/app"),
+            2 => Some(b"/app/public"),
+            _ => Some(b"/tmp"),
+        }
+    };
+    let follow = ctrl & 4 != 0;
+
+    // Exercise all byte-slice VFS APIs on both UTF-8 and non-UTF-8 inputs and cwds.
+    let lookup_b = vfs.lookup_bytes(body, cwd_bytes, follow);
+    let lookup_b_follow = vfs.lookup_bytes(body, cwd_bytes, true);
+    let under_b = vfs.is_under_mount_bytes(body, cwd_bytes);
+    assert_eq!(
+        under_b,
+        !matches!(vfs.lookup_bytes(body, cwd_bytes, false), VfsLookup::Outside),
+        "is_under_mount_bytes disagrees with lookup_bytes(follow=false)"
+    );
+    if has_non_file_scheme_bytes(body) {
+        assert!(
+            matches!(lookup_b, VfsLookup::Outside),
+            "non-file scheme must stay outside VFS: {body:?}"
+        );
+        assert!(
+            !under_b,
+            "non-file scheme must not be under mount: {body:?}"
+        );
+    }
+    let has_parent_seg = |p: &[u8]| p.split(|&b| b == b'/').any(|s| s == b"..");
+    if body.starts_with(b"/app/") && !has_parent_seg(body) {
+        assert!(
+            under_b && !matches!(lookup_b, VfsLookup::Outside),
+            "path under /app without .. escaped mount: {body:?}"
+        );
+    }
+    if body
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"file://"))
+    {
+        let rest = &body[7..];
+        let local = if rest.starts_with(b"/") {
+            Some(rest)
+        } else if rest
+            .get(..10)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"localhost/"))
+        {
+            Some(&rest[9..])
+        } else {
+            None
+        };
+        if let Some(local) = local
+            && local.starts_with(b"/app/")
+            && !has_parent_seg(local)
+        {
+            assert!(
+                under_b && !matches!(lookup_b, VfsLookup::Outside),
+                "file:// path under /app without .. escaped mount: {body:?}"
+            );
+        }
+    }
+    if let VfsLookup::Found { canonical, node } = lookup_b {
+        assert!(
+            canonical == "/app" || canonical.starts_with("/app/"),
+            "canonical path escaped /app: {canonical:?}"
+        );
+        assert!(
+            !canonical.ends_with('/') && !canonical.contains("//"),
+            "canonical path is not normalized: {canonical:?}"
+        );
+        assert!(
+            canonical.split('/').all(|s| s != "." && s != ".."),
+            "canonical path contains dot segments: {canonical:?}"
+        );
+        if follow {
+            assert!(
+                !matches!(node, VfsNode::Symlink { .. }),
+                "lookup_bytes(follow=true) returned symlink for {body:?}"
+            );
+        }
+        match vfs.lookup_bytes(canonical.as_bytes(), None, false) {
+            VfsLookup::Found { canonical: c2, .. } => {
+                assert_eq!(c2, canonical, "canonical lookup_bytes must be idempotent");
+            }
+            other => panic!("re-lookup_bytes of canonical {canonical:?} failed: {other:?}"),
+        }
+    }
+    match (
+        &lookup_b_follow,
+        vfs.list_dir_with_canonical_bytes(body, cwd_bytes),
+    ) {
+        (VfsLookup::Outside, Ok(None))
+        | (VfsLookup::NotFound, Err(VfsDirError::NotFound))
+        | (VfsLookup::Loop, Err(VfsDirError::Loop)) => {}
+        (
+            VfsLookup::Found {
+                canonical,
+                node: VfsNode::Dir { .. },
+            },
+            Ok(Some((c2, _))),
+        ) => assert_eq!(c2, *canonical),
+        (VfsLookup::Found { node, .. }, Err(VfsDirError::NotDir))
+            if !matches!(node, VfsNode::Dir { .. }) => {}
+        (l, d) => panic!("list_dir_with_canonical_bytes mismatch for {body:?}: {l:?} vs {d:?}"),
+    }
+    let io_expected = vfs.lookup_bytes(body, None, true);
+    match (
+        &io_expected,
+        vfs.lookup_io(Path::new(OsStr::from_bytes(body))),
+    ) {
+        (VfsLookup::Outside, None) => {}
+        (VfsLookup::NotFound, Some(Err(e))) if e.kind() == ErrorKind::NotFound => {}
+        (VfsLookup::Loop, Some(Err(_))) => {}
+        (VfsLookup::Found { canonical, .. }, Some(Ok((c2, _)))) => {
+            assert_eq!(c2, *canonical);
+        }
+        (l, io_res) => panic!("lookup_io mismatch for {body:?}: {l:?} vs {io_res:?}"),
+    }
+    assert!(
+        vfs.check_open_basedir_bytes(body, b"", cwd_bytes),
+        "empty open_basedir must allow all byte paths"
+    );
+    let obd_public_bytes = vfs.check_open_basedir_bytes(body, b"/app/public", cwd_bytes);
+    let obd_mixed_bytes = vfs.check_open_basedir_bytes(body, b"/tmp/\xff:/app/public", cwd_bytes);
+    if let VfsLookup::Found { canonical, .. } = lookup_b_follow {
+        let want_public = canonical == "/app/public" || canonical.starts_with("/app/public/");
+        assert_eq!(
+            obd_public_bytes, want_public,
+            "check_open_basedir_bytes(/app/public) mismatch for {body:?} -> {canonical:?}"
+        );
+        assert_eq!(
+            obd_mixed_bytes, want_public,
+            "non-UTF-8 host open_basedir entry broke /app/public check for {body:?} -> {canonical:?}"
+        );
+    }
+
     let Ok(raw) = std::str::from_utf8(body) else {
         if body.len() < 4096 && !body.contains(&0) {
             if !body.starts_with(b"/")
@@ -186,9 +332,24 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         2 => Some("/app/public"),
         _ => Some("/tmp"),
     };
-    let follow = ctrl & 4 != 0;
 
     let lookup = vfs.lookup(raw, cwd, follow);
+    if ctrl & 8 == 0 {
+        match (&lookup, &lookup_b) {
+            (VfsLookup::Outside, VfsLookup::Outside)
+            | (VfsLookup::NotFound, VfsLookup::NotFound)
+            | (VfsLookup::Loop, VfsLookup::Loop) => {}
+            (VfsLookup::Found { canonical: a, .. }, VfsLookup::Found { canonical: b, .. }) => {
+                assert_eq!(a, b, "lookup_bytes disagreed with lookup for {raw:?}");
+            }
+            (a, b) => panic!("lookup_bytes disagreed with lookup for {raw:?}: {a:?} vs {b:?}"),
+        }
+        assert_eq!(
+            has_non_file_scheme_bytes(body),
+            has_non_file_scheme(raw),
+            "has_non_file_scheme_bytes disagreed with has_non_file_scheme"
+        );
+    }
     if raw.trim_end_matches('/') == "/app/public" {
         assert!(matches!(
             lookup,
@@ -276,39 +437,40 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         }
     }
 
+    let cwd_utf8 = cwd.map(str::as_bytes);
     assert!(
-        vfs.check_open_basedir(raw, "", cwd),
+        vfs.check_open_basedir_bytes(raw.as_bytes(), b"", cwd_utf8),
         "empty open_basedir must allow all paths"
     );
     if let VfsLookup::Found { canonical, .. } = vfs.lookup(raw, cwd, true) {
         let want_public = canonical == "/app/public" || canonical.starts_with("/app/public/");
         assert_eq!(
-            vfs.check_open_basedir(canonical, "/app/public", cwd),
+            vfs.check_open_basedir_bytes(canonical.as_bytes(), b"/app/public", cwd_utf8),
             want_public,
             "open_basedir(/app/public) mismatch for {canonical:?}"
         );
         assert_eq!(
-            vfs.check_open_basedir(raw, "/app/public", cwd),
+            vfs.check_open_basedir_bytes(raw.as_bytes(), b"/app/public", cwd_utf8),
             want_public,
             "open_basedir(/app/public) raw mismatch for {raw:?} -> {canonical:?}"
         );
         assert!(
-            vfs.check_open_basedir(canonical, canonical, cwd),
+            vfs.check_open_basedir_bytes(canonical.as_bytes(), canonical.as_bytes(), cwd_utf8),
             "canonical self open_basedir must allow {canonical:?}"
         );
         if !raw.contains(':') {
             assert!(
-                vfs.check_open_basedir(raw, raw, cwd),
+                vfs.check_open_basedir_bytes(raw.as_bytes(), raw.as_bytes(), cwd_utf8),
                 "raw self open_basedir must allow {raw:?} -> {canonical:?}"
             );
         }
     }
     assert!(
-        !vfs.check_open_basedir("/app/public/dangling_out", "/app/public", cwd),
+        !vfs.check_open_basedir_bytes(b"/app/public/dangling_out", b"/app/public", cwd_utf8),
         "dangling symlink escaping open_basedir must be rejected"
     );
     assert!(
-        vfs.check_open_basedir("/app/public/dangling_in", "/app/public", cwd),
+        vfs.check_open_basedir_bytes(b"/app/public/dangling_in", b"/app/public", cwd_utf8),
         "dangling symlink staying inside open_basedir must be allowed"
     );
 
@@ -535,31 +697,45 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         && let GlobLookup::Matches { paths, .. } = &result
     {
         let blocked = paths.iter().any(|entry| {
-            matches!(entry, GlobItem::Path(path) if !vfs.check_open_basedir(path, "/app/public", cwd))
+            matches!(entry, GlobItem::Path(path) if !vfs.check_open_basedir_bytes(path.as_bytes(), b"/app/public", cwd_utf8))
         });
         let restricted: Vec<GlobItem> = paths
             .iter()
             .filter_map(|entry| match entry {
-                GlobItem::Path(path) if vfs.check_open_basedir(path, "/app/public", cwd) => {
+                GlobItem::Path(path)
+                    if vfs.check_open_basedir_bytes(path.as_bytes(), b"/app/public", cwd_utf8) =>
+                {
                     Some(GlobItem::Path(path.clone()))
                 }
                 GlobItem::Path(_) => None,
                 GlobItem::NativePattern(pat) => Some(GlobItem::NativePattern(pat.clone())),
             })
             .collect();
+        let obd_res = vfs.glob(
+            body,
+            cwd,
+            glob_flags,
+            b"/app/public",
+            &mut GlobLimits::new(4096),
+        );
         assert_eq!(
-            vfs.glob(
-                body,
-                cwd,
-                glob_flags,
-                b"/app/public",
-                &mut GlobLimits::new(4096)
-            ),
+            obd_res,
             GlobLookup::Matches {
                 paths: restricted,
                 blocked,
             },
             "open_basedir filter without GLOB_ONLYDIR for {raw:?}"
+        );
+        assert_eq!(
+            vfs.glob(
+                body,
+                cwd,
+                glob_flags,
+                b"/tmp/\xff:/app/public",
+                &mut GlobLimits::new(4096)
+            ),
+            obd_res,
+            "non-UTF-8 host open_basedir filter without GLOB_ONLYDIR for {raw:?}"
         );
     }
     if glob_flags & GLOB_ONLYDIR != 0
@@ -567,7 +743,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     {
         // A denied file or fallback counts even if only directories can reach PHP.
         let blocked = paths.iter().any(|entry| {
-            matches!(entry, GlobItem::Path(path) if !vfs.check_open_basedir(path, "/app/public", cwd))
+            matches!(entry, GlobItem::Path(path) if !vfs.check_open_basedir_bytes(path.as_bytes(), b"/app/public", cwd_utf8))
         });
         paths.retain(|entry| match entry {
             GlobItem::Path(path) => {
@@ -593,7 +769,9 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         };
         assert_eq!(dirs, &paths, "onlydir for {raw:?}");
         paths.retain(|entry| match entry {
-            GlobItem::Path(path) => vfs.check_open_basedir(path, "/app/public", cwd),
+            GlobItem::Path(path) => {
+                vfs.check_open_basedir_bytes(path.as_bytes(), b"/app/public", cwd_utf8)
+            }
             GlobItem::NativePattern(_) => true,
         });
         assert_eq!(

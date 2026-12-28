@@ -4,9 +4,9 @@
 
 namespace {
     /**
-     * Classic and worker modes. Flush the response to the client early; the script may
-     * keep working after it. In dispatcher mode the unit that receive() returned
-     * finalizes instead, so the call throws.
+     * Classic and worker modes only. Flush the response to the client early; the script
+     * can keep running after it. In dispatcher mode the unit that receive() returned
+     * finalizes instead, so the call throws \Error. CLI mode also throws \Error.
      */
     function rapira_finish_request(): bool {}
 }
