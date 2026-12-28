@@ -560,22 +560,17 @@ while (true) {
     }
 
     // GLOB_ONLYDIR post-filtering must not consume the shared glob visit budget and fail a completed glob.
-    $onlyDirBase = $tmpDir . '/onlydir-budget';
-    mkdir($onlyDirBase);
-    for ($i = 0; $i < 50; $i++) {
-        mkdir(sprintf('%s/d%02d', $onlyDirBase, $i));
-    }
-    // 2043 alternatives of 32 visits each = 65376 visits; leaves 160 visits for native glob
-    // (~117 visits for 50 dirs), leaving ~43 visits (< 50 * 2 post-filter stats if counted).
-    $burnSeg = '/app/' . str_repeat('./', 31);
+    // 65500 VFS brace alternatives leave only 36 visits out of 65536, so counting post-filter stats drops 65464 matches.
     $burnAlts = [];
-    foreach ([10, 9, 8, 7, 6, 5, 4, 3, 1, 0] as $bits) {
-        $burnAlts[] = $burnSeg . str_repeat('{,}', $bits);
+    foreach ([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 4, 3, 2] as $bits) {
+        $burnAlts[] = '/app/config' . str_repeat('{,}', $bits);
     }
-    $onlyDirPat = '{' . implode(',', $burnAlts) . ',..' . $onlyDirBase . '/d*}';
+    $onlyDirPat = '{' . implode(',', $burnAlts) . '}';
     $onlyDirBudgetRes = glob($onlyDirPat, GLOB_BRACE | GLOB_ONLYDIR);
     $onlyDirBudgetOk = is_array($onlyDirBudgetRes)
-        && count(array_filter($onlyDirBudgetRes, static fn (string $p): bool => str_contains($p, '/onlydir-budget/d'))) === 50;
+        && count($onlyDirBudgetRes) === 65500
+        && $onlyDirBudgetRes[0] === '/app/config'
+        && $onlyDirBudgetRes[65499] === '/app/config';
 
     $parentCwd = chdir('..') ? getcwd() : false;
     chdir('/app');

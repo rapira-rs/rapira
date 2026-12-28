@@ -1106,13 +1106,6 @@ fn packed_binary_blocks_non_utf8_app_escape_and_keeps_symlink_file_url_literal()
         r#"<?php
 declare(strict_types=1);
 
-final class ThrowingIncludeWrapper {
-    public $context;
-    public function url_stat(string $path, int $flags): array|false {
-        throw new \RuntimeException('wrapper-boom');
-    }
-}
-
 $hostTmp = getenv('RAPIRA_TEST_HOST_DIR');
 $d = \Rapira\get_dispatcher();
 try {
@@ -1299,15 +1292,32 @@ fn packed_binary_opcache_fast_path_host_parent_resolution_and_dir_metadata() {
     let app = work.join("app");
     let host_tmp = work.join("host-tmp");
     fs::create_dir_all(app.join("v1")).unwrap();
-    fs::create_dir_all(app.join("v2")).unwrap();
+    fs::create_dir_all(app.join("v2/v2_dir")).unwrap();
     fs::create_dir_all(app.join("public")).unwrap();
     fs::create_dir_all(app.join("restricted_dir")).unwrap();
+    fs::create_dir_all(app.join("readonly_dir/sub")).unwrap();
     fs::create_dir_all(host_tmp.join("nested/deep")).unwrap();
+    fs::create_dir_all(host_tmp.join("file:/example.com")).unwrap();
+    fs::create_dir_all(host_tmp.join("plain-glob/sub")).unwrap();
+    for i in 0..65 {
+        let dir = host_tmp.join(format!("fanout/d{i:02}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), "x").unwrap();
+    }
     let host_tmp = host_tmp.canonicalize().unwrap();
+    fs::write(
+        host_tmp.join("host_only.php"),
+        "<?php return 'host-only';\n",
+    )
+    .unwrap();
+    fs::write(host_tmp.join("v2_dir"), "<?php return 'host-dir-file';\n").unwrap();
+    fs::write(host_tmp.join("plain-glob/a.php"), "<?php\n").unwrap();
+    fs::write(host_tmp.join("plain-glob/b.txt"), "x\n").unwrap();
 
     // Set specific directory mode and mtime to test extract_to_dir preservation.
     let dir_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_123);
     fs::write(app.join("restricted_dir/item.txt"), "ok").unwrap();
+    fs::write(app.join("readonly_dir/sub/item.txt"), "ro").unwrap();
     fs::File::open(app.join("restricted_dir"))
         .unwrap()
         .set_modified(dir_mtime)
@@ -1317,6 +1327,12 @@ fn packed_binary_opcache_fast_path_host_parent_resolution_and_dir_metadata() {
         fs::Permissions::from_mode(0o750),
     )
     .unwrap();
+    fs::set_permissions(
+        app.join("readonly_dir/sub"),
+        fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    fs::set_permissions(app.join("readonly_dir"), fs::Permissions::from_mode(0o555)).unwrap();
 
     fs::write(
         app.join("rapira.toml"),
@@ -1365,6 +1381,13 @@ final class ThrowingIncludeWrapper {
     public $context;
     public function url_stat(string $path, int $flags): array|false {
         throw new \RuntimeException('wrapper-boom');
+    }
+}
+
+final class StatIncludeWrapper {
+    public $context;
+    public function url_stat(string $path, int $flags): array|false {
+        return str_ends_with($path, '/foo.php') ? ['mode' => 0100644, 'size' => 1] : false;
     }
 }
 
@@ -1419,6 +1442,25 @@ try {
         $hitsAfterThrow = opcache_get_status(false)['opcache_statistics']['hits'] ?? -1;
         $wrapperThrowHitDelta = $hitsAfterThrow - $hitsBeforeThrow;
 
+        // 1d. Unresolved relative VFS includes must not hit a previously cached host file in OPcache.
+        $realHostTmp = (string) realpath($hostTmp);
+        chdir($realHostTmp);
+        $hostOnlyCached = include 'host_only.php';
+        $hostDirCached = include 'v2_dir';
+        set_include_path('/app/public');
+        chdir('/app/v2');
+        $vfsMissingInclude = @include 'host_only.php';
+        $vfsDirInclude = @include 'v2_dir';
+        set_include_path($savedInc);
+        chdir('/app');
+
+        // 1e. stream_resolve_include_path() must return the stream URL for wrapper include_path entries.
+        stream_wrapper_register('rapirastat', StatIncludeWrapper::class);
+        set_include_path('rapirastat://dir');
+        $wrapperResolved = stream_resolve_include_path('foo.php');
+        set_include_path($savedInc);
+        stream_wrapper_unregister('rapirastat');
+
         ProbeFileWrapper::$opens = 0;
         stream_wrapper_unregister('file');
         stream_wrapper_register('file', ProbeFileWrapper::class);
@@ -1462,7 +1504,6 @@ try {
         ];
 
         // Host symlink parent traversal resolves against the symlink's real depth, not lexical depth.
-        $realHostTmp = (string) realpath($hostTmp);
         $depth = count(array_filter(explode('/', $realHostTmp), static fn (string $s): bool => $s !== ''));
         $symlinkLexicalHit = $realHostTmp . '/deep-link/' . str_repeat('../', $depth + 1) . 'app/worker.php';
         $symlinkRealHit = $realHostTmp . '/deep-link/' . str_repeat('../', $depth + 2) . 'app/worker.php';
@@ -1472,7 +1513,15 @@ try {
             'real_depth_realpath' => realpath($symlinkRealHit),
         ];
 
-        // 3. GLOB_ERR is preserved through php_glob, and VFS visit budget bounds brace bombs.
+        // 2b. Remote file:// URLs with '..' must not join to host cwd and resolve into /app.
+        chdir($realHostTmp);
+        $remoteUrl = 'file://example.com/' . str_repeat('../', $depth + 2) . 'app/worker.php';
+        $remoteCopy = @copy($remoteUrl, $realHostTmp . '/remote-copy.txt');
+        $remoteChmodErr = $roErr(static fn (): bool => @chmod($remoteUrl, 0644));
+        chdir('/app');
+
+        // 3. Keep GLOB_ERR through php_glob, synthesize /app for non-canonical root globs,
+        // keep plain host wildcard globs accurate, and enforce the VFS visit limit.
         $unreadable = $realHostTmp . '/unreadable';
         @mkdir($unreadable, 0755);
         chmod($unreadable, 0000);
@@ -1481,17 +1530,47 @@ try {
         $globWithErr = glob($globErrPattern, GLOB_ERR);
         chmod($unreadable, 0755);
         $globVisitBomb = glob('/app/' . str_repeat('{,}', 17), GLOB_BRACE);
+        $globBraceBomb = glob('/app/' . str_repeat('{,}', 35), GLOB_BRACE);
+        $globBracketBraceBomb = glob('/app/{a,[' . str_repeat('{,}', 35) . ']}', GLOB_BRACE);
+        $globExitBraceBomb = glob('/app/../tmp/' . str_repeat('{,}', 30) . '/*', GLOB_BRACE);
+        $globExitFanoutBomb = glob('/app/..' . $realHostTmp . '/fanout/' . str_repeat('{,}', 10) . '*/*', GLOB_BRACE);
+        $globRootUsrParent = glob('/usr/../[a]pp/public/inc.php');
+        $globRootDot = glob('/./[a]pp/public/inc.php');
+        $globRootDoubleSlash = glob('//[a]pp/public/inc.php');
+        chdir('/usr');
+        $globRootRelative = glob('../[a]pp/public/inc.php');
+        chdir('/app');
+        $globPlainHostPhp = glob($realHostTmp . '/plain-glob/*.php');
+        $globPlainHostDirs = glob($realHostTmp . '/plain-glob/*', GLOB_ONLYDIR);
 
-        // 4. open_basedir warnings consistently report the caller's raw path.
+        // 4. open_basedir warnings report the caller path for failed realpath and loop exits,
+        // and cached host files stay blocked.
+        chdir($realHostTmp);
+        chdir('/app/public');
         ini_set('open_basedir', '/app/public');
-        $warns = [];
-        set_error_handler(static function (int $no, string $str) use (&$warns): bool {
-            $warns[] = $str;
-            return true;
-        });
-        $obdFopen = fopen('/app/public/escape-link.php', 'rb');
-        restore_error_handler();
-        $warnMsg = implode(' | ', $warns);
+        $captureWarns = static function (callable $fn): array {
+            $warns = [];
+            set_error_handler(static function (int $no, string $str) use (&$warns): bool {
+                $warns[] = $str;
+                return true;
+            });
+            try {
+                $res = $fn();
+            } finally {
+                restore_error_handler();
+            }
+            return ['res' => $res, 'warn' => implode(' | ', $warns)];
+        };
+        $obdEsc = $captureWarns(static fn () => fopen('/app/public/escape-link.php', 'rb'));
+        $obdFopen = $obdEsc['res'];
+        $warnMsg = $obdEsc['warn'];
+        $missingSecret = '/rapira-no-such-dir-' . getmypid() . '/../app/v1/cfg.php';
+        $obdMissingGlob = glob($missingSecret, GLOB_NOCHECK);
+        $obdMissingFopen = $captureWarns(static fn () => fopen($missingSecret, 'rb'));
+        $loopBounce = str_repeat('/app/../usr/..', 35) . '/app/public/inc.php';
+        $obdLoopGlob = glob($loopBounce, GLOB_NOCHECK);
+        $obdLoopFopen = $captureWarns(static fn () => fopen($loopBounce, 'rb'));
+        $obdHostCachedInclude = @include 'host_only.php';
 
         $ex->writeHead(200, ['content-type' => ['application/json']]);
         $ex->writeBody(json_encode([
@@ -1512,15 +1591,36 @@ try {
             'fresh_v2_again' => $freshV2Again,
             'wrapper_throw' => $wrapperThrow,
             'wrapper_throw_hit_delta' => $wrapperThrowHitDelta,
+            'host_only_cached' => $hostOnlyCached,
+            'host_dir_cached' => $hostDirCached,
+            'vfs_missing_include' => $vfsMissingInclude,
+            'vfs_dir_include' => $vfsDirInclude,
+            'wrapper_resolved' => $wrapperResolved,
             'missing' => $missingChecks,
             'valid_host_parent' => $validHostParent,
             'symlink_parent' => $symlinkParentChecks,
+            'remote_copy' => $remoteCopy,
+            'remote_chmod_err' => $remoteChmodErr,
             'glob_without_err' => $globWithoutErr,
             'glob_with_err' => $globWithErr,
             'glob_visit_bomb' => $globVisitBomb,
-            'is_root' => function_exists('posix_geteuid') && posix_geteuid() === 0,
+            'glob_brace_bomb' => $globBraceBomb,
+            'glob_bracket_brace_bomb' => $globBracketBraceBomb,
+            'glob_exit_brace_bomb' => $globExitBraceBomb,
+            'glob_exit_fanout_bomb' => $globExitFanoutBomb,
+            'glob_root_usr_parent' => $globRootUsrParent,
+            'glob_root_dot' => $globRootDot,
+            'glob_root_double_slash' => $globRootDoubleSlash,
+            'glob_root_relative' => $globRootRelative,
+            'glob_plain_host_php' => $globPlainHostPhp,
+            'glob_plain_host_dirs' => $globPlainHostDirs,
             'obd_fopen' => $obdFopen,
             'obd_warn' => $warnMsg,
+            'obd_missing_glob' => $obdMissingGlob,
+            'obd_missing_fopen' => $obdMissingFopen,
+            'obd_loop_glob' => $obdLoopGlob,
+            'obd_loop_fopen' => $obdLoopFopen,
+            'obd_host_cached_include' => $obdHostCachedInclude,
         ], JSON_THROW_ON_ERROR));
     }
 } catch (\Rapira\Exception\ClosedException) {
@@ -1537,17 +1637,24 @@ try {
         "--php-ini",
         "php.ini",
     ]);
+    // Restore write permissions on the source fixtures so scratch_dir cleanup succeeds.
+    fs::set_permissions(app.join("readonly_dir"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        app.join("readonly_dir/sub"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     assert!(
         out.status.success(),
         "pack failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Check extract_to_dir preserves directory mode and mtime.
+    // Verify that extract_to_dir keeps directory mode and mtime and removes read-only staging directories on failure.
     let extract_dir = work.join("extracted");
     let extracted_srv_run = work.join("run-extract");
     fs::create_dir_all(&extracted_srv_run).unwrap();
-    {
+    let hash_name = {
         let mut srv = Spawn::packed(&packed, "http")
             .work_dir(&extracted_srv_run)
             .args(["--extract-dir", extract_dir.to_str().unwrap()])
@@ -1575,7 +1682,48 @@ try {
             1_700_000_123,
             "extracted directory mtime must be preserved"
         );
-    }
+        let ro_meta = fs::metadata(hash_dir.join("readonly_dir")).unwrap();
+        assert_eq!(
+            ro_meta.permissions().mode() & 0o777,
+            0o555,
+            "extracted read-only directory mode must be preserved"
+        );
+        fs::set_permissions(
+            hash_dir.join("readonly_dir"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::set_permissions(
+            hash_dir.join("readonly_dir/sub"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        hash_dir.file_name().unwrap().to_os_string()
+    };
+
+    // Trigger a rename failure on a bundle with 0o555 directories. Verify that TempPathGuard removes all .tmp-* directories.
+    let extract_dir_fail = work.join("extracted-fail");
+    fs::create_dir_all(extract_dir_fail.join(&hash_name)).unwrap();
+    fs::write(extract_dir_fail.join(&hash_name).join("blocker"), b"busy").unwrap();
+    let fail_out = Command::new(&packed)
+        .args(["--extract-dir", extract_dir_fail.to_str().unwrap()])
+        .output()
+        .expect("run packed binary for extract cleanup check");
+    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        !fail_out.status.success() && fail_stderr.contains("publishing extracted bundle"),
+        "expected extract rename failure when target dir is non-empty without config, stderr: {fail_stderr}"
+    );
+    let leftover_tmps: Vec<String> = fs::read_dir(&extract_dir_fail)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".tmp-"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "TempPathGuard must remove read-only staging directories on drop, left {leftover_tmps:?}"
+    );
 
     // Check in-memory VFS runtime behaviors.
     let run_dir = work.join("run-vfs");
@@ -1611,6 +1759,20 @@ try {
     assert_eq!(
         v["wrapper_throw_hit_delta"], 0,
         "throwing wrapper in include_path must not invoke OPcache: {v}"
+    );
+    assert_eq!(v["host_only_cached"], "host-only", "{v}");
+    assert_eq!(v["host_dir_cached"], "host-dir-file", "{v}");
+    assert_eq!(
+        v["vfs_missing_include"], false,
+        "missing relative VFS include must not hit cached host script in OPcache: {v}"
+    );
+    assert_eq!(
+        v["vfs_dir_include"], false,
+        "VFS directory relative include must not hit cached host script in OPcache: {v}"
+    );
+    assert_eq!(
+        v["wrapper_resolved"], "rapirastat://dir/foo.php",
+        "stream_resolve_include_path must return stream wrapper URL under OPcache: {v}"
     );
 
     assert_eq!(v["missing"]["file_exists"], false, "{v}");
@@ -1648,11 +1810,72 @@ try {
         v["symlink_parent"]["real_depth_realpath"], "/app/worker.php",
         "{v}"
     );
-    if v["is_root"] == false {
+    assert_eq!(
+        v["remote_copy"], false,
+        "remote file:// URL with .. must not read VFS file: {v}"
+    );
+    assert!(
+        !host_tmp.join("remote-copy.txt").exists(),
+        "remote file:// copy must not create destination file"
+    );
+    assert!(
+        !v["remote_chmod_err"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Read-only file system"),
+        "remote file:// URL with .. must not classify under /app: {v}"
+    );
+    if unsafe { libc::geteuid() } != 0 {
         assert_eq!(v["glob_without_err"], serde_json::json!([]), "{v}");
         assert_eq!(v["glob_with_err"], false, "{v}");
     }
     assert_eq!(v["glob_visit_bomb"], false, "{v}");
+    assert_eq!(
+        v["glob_brace_bomb"], false,
+        "literal GLOB_BRACE bomb must be rejected before php_glob expansion: {v}"
+    );
+    assert_eq!(
+        v["glob_bracket_brace_bomb"], false,
+        "bracket-wrapped GLOB_BRACE bomb must be rejected before php_glob expansion: {v}"
+    );
+    assert_eq!(
+        v["glob_exit_brace_bomb"], false,
+        "VFS-exiting GLOB_BRACE bomb must be rejected before php_glob expansion: {v}"
+    );
+    assert_eq!(
+        v["glob_exit_fanout_bomb"], false,
+        "VFS-exiting glob fanout must consume VFS visit budget: {v}"
+    );
+    assert_eq!(
+        v["glob_root_usr_parent"],
+        serde_json::json!(["/usr/../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_root_dot"],
+        serde_json::json!(["/./app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_root_double_slash"],
+        serde_json::json!(["//app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_root_relative"],
+        serde_json::json!(["../app/public/inc.php"]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_plain_host_php"],
+        serde_json::json!([format!("{}/plain-glob/a.php", host_tmp.display())]),
+        "{v}"
+    );
+    assert_eq!(
+        v["glob_plain_host_dirs"],
+        serde_json::json!([format!("{}/plain-glob/sub", host_tmp.display())]),
+        "{v}"
+    );
 
     assert_eq!(v["obd_fopen"], false, "{v}");
     assert!(
@@ -1661,5 +1884,33 @@ try {
             .unwrap_or("")
             .contains("File(/app/public/escape-link.php)"),
         "open_basedir warning must report caller raw path, got {v}"
+    );
+    assert_eq!(
+        v["obd_missing_glob"], false,
+        "open_basedir must block missing-parent lexical /app path in glob GLOB_NOCHECK: {v}"
+    );
+    assert_eq!(v["obd_missing_fopen"]["res"], false, "{v}");
+    assert!(
+        v["obd_missing_fopen"]["warn"]
+            .as_str()
+            .unwrap_or("")
+            .contains("open_basedir restriction in effect"),
+        "open_basedir warning expected for missing-parent lexical /app path, got {v}"
+    );
+    assert_eq!(
+        v["obd_loop_glob"], false,
+        "open_basedir must block >64-iteration loop exit in glob GLOB_NOCHECK: {v}"
+    );
+    assert_eq!(v["obd_loop_fopen"]["res"], false, "{v}");
+    assert!(
+        v["obd_loop_fopen"]["warn"]
+            .as_str()
+            .unwrap_or("")
+            .contains("open_basedir restriction in effect"),
+        "open_basedir warning expected for >64-iteration loop exit, got {v}"
+    );
+    assert_eq!(
+        v["obd_host_cached_include"], false,
+        "missing relative VFS include under open_basedir must not hit cached host script: {v}"
     );
 }
