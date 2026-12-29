@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
+use crate::driver::PreparedStorage;
 use anyhow::{Result, bail, ensure};
-use rapira_kv_driver::{KvDriverFactory, PreparedStorage};
 use serde::Deserialize;
 
 /// The `[kv]` table: each entry maps a storage name to its driver subtable, preserving TOML order.
@@ -44,12 +44,8 @@ impl Settings {
     }
 }
 
-/// Validates `[kv]` against `drivers` in TOML configuration order.
-pub fn resolve(
-    section: Section,
-    config_dir: &Path,
-    drivers: &[&dyn KvDriverFactory],
-) -> Result<Settings> {
+/// Validates `[kv]` against built-in drivers in TOML configuration order.
+pub fn resolve(section: Section, config_dir: &Path) -> Result<Settings> {
     ensure!(
         !section.storages.is_empty(),
         "kv configures no storages: add at least one [kv.<name>] table or remove [kv]"
@@ -73,12 +69,12 @@ pub fn resolve(
             }
         };
 
-        let Some(factory) = drivers
+        let Some(factory) = crate::drivers::DRIVERS
             .iter()
             .copied()
             .find(|f| f.driver_name() == driver_name)
         else {
-            let known: Vec<String> = drivers
+            let known: Vec<String> = crate::drivers::DRIVERS
                 .iter()
                 .map(|f| format!("\"{}\"", f.driver_name()))
                 .collect();
@@ -102,12 +98,9 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rapira_kv_memory::MemoryDriverFactory;
 
     #[test]
     fn kv_config_preserves_order_and_validates_drivers() {
-        let factories: [&dyn KvDriverFactory; 1] = [&MemoryDriverFactory];
-
         struct Case {
             name: &'static str,
             toml: &'static str,
@@ -149,7 +142,9 @@ mod tests {
                 name: "unknown driver lists known drivers",
                 toml: "[cache]\ndriver = \"bogus\"\n",
                 want_names: None,
-                want_err: Some("kv.cache.driver \"bogus\" is unknown; known drivers: \"memory\""),
+                want_err: Some(
+                    "kv.cache.driver \"bogus\" is unknown; known drivers: \"memory\", \"redis\"",
+                ),
             },
             Case {
                 name: "unknown driver-specific key forwarded and rejected",
@@ -161,7 +156,7 @@ mod tests {
 
         for case in cases {
             let section: Section = toml::from_str(case.toml).expect(case.name);
-            let res = resolve(section, Path::new("/w"), &factories);
+            let res = resolve(section, Path::new("/w"));
             match (res, case.want_names, case.want_err) {
                 (Ok(got), Some(want), None) => {
                     let names: Vec<&str> = got.storages.iter().map(|s| s.name.as_str()).collect();
@@ -179,8 +174,6 @@ mod tests {
 
     #[test]
     fn settings_debug_formats_storage_names_in_order() {
-        let factories: [&dyn KvDriverFactory; 1] = [&MemoryDriverFactory];
-
         struct Case {
             name: &'static str,
             toml: Option<&'static str>,
@@ -207,7 +200,7 @@ mod tests {
                 },
                 Some(raw) => {
                     let section: Section = toml::from_str(raw).expect(case.name);
-                    resolve(section, Path::new("/w"), &factories).expect(case.name)
+                    resolve(section, Path::new("/w")).expect(case.name)
                 }
             };
             assert_eq!(format!("{settings:?}"), case.want, "{}", case.name);

@@ -2463,9 +2463,6 @@ dependencies = [
  "rapira_grpc",
  "rapira_http",
  "rapira_kv",
- "rapira_kv_driver",
- "rapira_kv_memory",
- "rapira_kv_redis",
  "rapira_observability",
  "rapira_otel",
  "rapira_php_build",
@@ -2563,47 +2560,12 @@ name = "rapira_kv"
 version = "0.12.0"
 dependencies = [
  "anyhow",
- "rapira_kv_driver",
- "rapira_kv_memory",
- "rapira_php_build",
- "rapira_sapi",
- "serde",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "rapira_kv_driver"
-version = "0.12.0"
-dependencies = [
- "anyhow",
  "bytes",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "rapira_kv_memory"
-version = "0.12.0"
-dependencies = [
- "anyhow",
+ "futures-util",
  "quick_cache",
  "rapira_config",
- "rapira_kv_driver",
- "serde",
- "tokio",
- "toml",
- "tracing",
-]
-
-[[package]]
-name = "rapira_kv_redis"
-version = "0.12.0"
-dependencies = [
- "anyhow",
- "futures-util",
- "rapira_config",
- "rapira_kv_driver",
+ "rapira_php_build",
+ "rapira_sapi",
  "redis",
  "serde",
  "tokio",

@@ -1,6 +1,8 @@
 //! The KV client plugin of Rapira: process-wide storage registry and PHP/C FFI bridge.
 
 pub mod config;
+pub(crate) mod driver;
+mod drivers;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -11,8 +13,8 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use crate::driver::{KvBytes, KvDriver, KvEntry, KvError, KvKey, KvStep, StorageLimits};
 use anyhow::{Context as _, anyhow};
-use rapira_kv_driver::{KvBytes, KvDriver, KvEntry, KvError, KvKey, KvStep, StorageLimits};
 use rapira_sapi::callbacks::guard;
 use rapira_sapi::future::{FutureError, FutureOutput, FuturePtr, attach_rejected, attach_spawned};
 use rapira_sapi::zend::{Key, entries, ptr_or_empty, throw_error, zstr_bytes, zval_type};

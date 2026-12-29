@@ -11,12 +11,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
-use futures_util::stream::{self, StreamExt, TryStreamExt};
-use rapira_kv_driver::{
+use crate::driver::{
     KvBytes, KvDriver, KvDriverFactory, KvEntry, KvError, KvKey, KvStep, PreparedStorage,
     StorageLimits,
 };
+use anyhow::{Context, Result, anyhow};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::cluster_routing::Slot;
 use redis::io::tcp::TcpSettings;
@@ -736,9 +736,9 @@ mod tests {
 
     use redis::{ErrorKind, ServerErrorKind};
 
+    use super::cluster::{CLUSTER_REFRESH_COOLDOWN, is_cluster_recovery_error};
+    use super::sentinel::{SENTINEL_REFRESH_COOLDOWN, is_sentinel_failover_error};
     use super::*;
-    use crate::cluster::{CLUSTER_REFRESH_COOLDOWN, is_cluster_recovery_error};
-    use crate::sentinel::{SENTINEL_REFRESH_COOLDOWN, is_sentinel_failover_error};
 
     #[test]
     fn ttl_rounds_up_to_at_least_one_millisecond() {

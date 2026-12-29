@@ -24,9 +24,6 @@ members = [
     "crates/bundle",
     "crates/config",
     "crates/http_middleware",
-    "crates/kv_driver",
-    "crates/kv/memory",
-    "crates/kv/redis",
     "crates/tests",
     "crates/observability",
     "crates/php_build",
@@ -53,9 +50,6 @@ rapira_sapi = { path = "crates/sapi" }
 rapira_php_build = { path = "crates/php_build" }
 rapira_config = { path = "crates/config" }
 rapira_http_middleware = { path = "crates/http_middleware" }
-rapira_kv_driver = { path = "crates/kv_driver" }
-rapira_kv_memory = { path = "crates/kv/memory" }
-rapira_kv_redis = { path = "crates/kv/redis" }
 rapira_compress = { path = "crates/middleware/compress" }
 rapira_static_files = { path = "crates/middleware/static_files" }
 rapira_grpc_auth = { path = "crates/interceptors/auth" }
@@ -120,9 +114,6 @@ rapira_config = { workspace = true }
 rapira_http = { workspace = true }
 rapira_grpc = { workspace = true }
 rapira_kv = { workspace = true }
-rapira_kv_driver = { workspace = true }
-rapira_kv_memory = { workspace = true }
-rapira_kv_redis = { workspace = true }
 rapira_temporal = { workspace = true, optional = true }
 rapira_otel = { workspace = true }
 rapira_observability = { workspace = true }

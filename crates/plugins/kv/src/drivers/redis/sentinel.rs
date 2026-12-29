@@ -16,7 +16,7 @@ use redis::{
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 
-use crate::{format_timeout_duration, redis_tcp_settings, should_skip_refresh};
+use super::{format_timeout_duration, redis_tcp_settings, should_skip_refresh};
 
 pub(crate) const SENTINEL_REFRESH_COOLDOWN: Duration = Duration::from_millis(500);
 const MAX_CONCURRENT_SENTINEL_LOOKUPS: usize = 3;
