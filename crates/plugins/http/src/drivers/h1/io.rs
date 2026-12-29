@@ -1,6 +1,7 @@
 //! HTTP connection driver: `TimedIo<S>` timeouts, `ConnPhase` flush completion, and `TrackBody<B>`.
 
 #[cfg(test)]
+#[path = "io_tests.rs"]
 mod tests;
 
 use std::cell::{Cell, RefCell};
@@ -57,13 +58,13 @@ struct State {
 }
 
 /// The socket and the response body share this state on one HTTP IO thread.
-pub(crate) struct ConnPhase {
+pub(super) struct ConnPhase {
     state: RefCell<State>,
     inflight: Rc<Cell<usize>>,
 }
 
 impl ConnPhase {
-    pub(crate) fn new(inflight: Rc<Cell<usize>>) -> Rc<Self> {
+    pub(super) fn new(inflight: Rc<Cell<usize>>) -> Rc<Self> {
         Rc::new(Self {
             state: RefCell::default(),
             inflight,
@@ -150,7 +151,7 @@ impl Drop for ConnPhase {
 }
 
 /// Tracks one request from admission through the last response frame.
-pub(crate) struct RequestScope {
+pub(super) struct RequestScope {
     phase: Rc<ConnPhase>,
     slot: Option<Arc<ResponseSlot>>,
     span: Option<Box<HttpSpan>>,
@@ -182,7 +183,7 @@ impl Drop for RequestScope {
 }
 
 impl RequestScope {
-    pub(crate) fn new(phase: Rc<ConnPhase>) -> Self {
+    pub(super) fn new(phase: Rc<ConnPhase>) -> Self {
         Self {
             slot: phase.enter_request(),
             phase,
@@ -199,17 +200,17 @@ impl RequestScope {
     }
 
     #[inline]
-    pub(crate) fn attach_span(&mut self, span: HttpSpan) {
+    pub(super) fn attach_span(&mut self, span: HttpSpan) {
         self.span = Some(Box::new(span));
     }
 
     #[inline]
-    pub(crate) fn response_slot(&mut self) -> Arc<ResponseSlot> {
+    pub(super) fn response_slot(&mut self) -> Arc<ResponseSlot> {
         Arc::clone(self.slot.get_or_insert_with(ResponseSlot::new))
     }
 
     /// Awaits the initial `Start` message directly on the attached `ResponseSlot` without cloning `Arc`.
-    pub(crate) async fn wait_start(&mut self) -> Result<Start, ()> {
+    pub(super) async fn wait_start(&mut self) -> Result<Start, ()> {
         std::future::poll_fn(|cx| {
             self.slot
                 .as_ref()
@@ -221,7 +222,7 @@ impl RequestScope {
 
     /// Wraps a normal HTTP response so `ConnPhase` arms completion once the full body is ready and cancels on abort or drop.
     #[inline]
-    pub(crate) fn track(
+    pub(super) fn track(
         mut self,
         resp: Response<ResponseBody>,
     ) -> Response<TrackBody<ResponseBody>> {
@@ -233,7 +234,7 @@ impl RequestScope {
         resp.map(|body| TrackBody { body, scope: self })
     }
 
-    pub(crate) fn refuse(mut self, status: StatusCode) -> Response<TrackBody<ResponseBody>> {
+    pub(super) fn refuse(mut self, status: StatusCode) -> Response<TrackBody<ResponseBody>> {
         if let Some(slot) = self.slot.take() {
             slot.close_receiver();
         }
@@ -242,7 +243,7 @@ impl RequestScope {
 }
 
 /// `http_body::Body` adapter that tracks request inflight count, `ConnPhase` arming, and abort cancellation.
-pub(crate) struct TrackBody<B> {
+pub(super) struct TrackBody<B> {
     body: B,
     scope: RequestScope,
 }
@@ -285,7 +286,7 @@ impl<B: Body + Unpin> Body for TrackBody<B> {
 }
 
 /// `hyper::rt::{Read, Write}` wrapper that allocates and arms timers lazily only on `Poll::Pending`.
-pub(crate) struct TimedIo<S> {
+pub(super) struct TimedIo<S> {
     io: TokioIo<S>,
     phase: Rc<ConnPhase>,
     keepalive_timeout: Duration,
@@ -300,7 +301,7 @@ pub(crate) struct TimedIo<S> {
 }
 
 impl<S> TimedIo<S> {
-    pub(crate) fn new(
+    pub(super) fn new(
         raw: S,
         phase: Rc<ConnPhase>,
         keepalive_timeout: Duration,

@@ -12,8 +12,8 @@ use rapira_sapi::work::Intake;
 use tokio::sync::watch;
 
 pub mod config;
+mod drivers;
 pub mod intake;
-mod io;
 pub mod middleware;
 pub mod multipart;
 pub mod otel;

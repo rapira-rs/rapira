@@ -15,7 +15,6 @@ use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{Extensions, HeaderMap, Request as HttpRequest, StatusCode, Version};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
 use rapira_sapi::Request;
 use rapira_sapi::types::{Authority, Chunks, RequestUri};
 
@@ -40,15 +39,15 @@ pub(crate) struct IntakeLimits<'a> {
 }
 
 /// Result of synchronous head admission: either ready immediately on the empty-body fast path, or pending async work.
-pub(crate) enum Admit {
+pub(crate) enum Admit<B> {
     Ready(Dispatch),
-    Pending(PendingIntake),
+    Pending(PendingIntake<B>),
 }
 
 /// Request waiting on Phase-1 middleware or non-empty body reads.
-pub(crate) struct PendingIntake {
+pub(crate) struct PendingIntake<B> {
     ctx: RequestCtx,
-    body: Incoming,
+    body: B,
     admitted: AdmittedHead,
 }
 
@@ -356,8 +355,8 @@ fn finish_multipart(mp: Box<MultipartBody>, total: usize) -> ReadBody {
     }
 }
 
-fn frame_data(
-    frame: Result<Frame<Bytes>, hyper::Error>,
+fn frame_data<E>(
+    frame: Result<Frame<Bytes>, E>,
     total: &mut usize,
     max_body_size: usize,
 ) -> Result<Bytes, StatusCode> {
@@ -373,8 +372,8 @@ fn frame_data(
     Ok(data)
 }
 
-async fn read_request_body(
-    mut body: Incoming,
+async fn read_request_body<B: Body<Data = Bytes> + Unpin>(
+    mut body: B,
     mut mode: BodyMode<'_>,
     max_body_size: usize,
     timeout: Duration,
@@ -460,12 +459,12 @@ async fn read_request_body(
 }
 
 /// Runs synchronous head admission; returns `Admit::Ready` immediately when no Phase-1 middleware or body read is needed.
-pub(crate) fn admit(
-    req: HttpRequest<Incoming>,
+pub(crate) fn admit<B: Body<Data = Bytes> + Unpin>(
+    req: HttpRequest<B>,
     peer: Peer,
     chain: &MiddlewareChain,
     limits: &IntakeLimits<'_>,
-) -> Result<Admit, StatusCode> {
+) -> Result<Admit<B>, StatusCode> {
     let (mut parts, body) = req.into_parts();
     let admitted = check_request(&mut parts, limits.superglobals, limits.max_body_size)?;
     let ctx = RequestCtx::new(parts, peer);
@@ -486,7 +485,7 @@ pub(crate) fn admit(
     }))
 }
 
-impl PendingIntake {
+impl<B: Body<Data = Bytes> + Unpin> PendingIntake<B> {
     /// Completes Phase-1 middleware, body/multipart reading, and SAPI `Request` construction.
     pub(crate) async fn finish(
         self,
