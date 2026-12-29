@@ -36,8 +36,8 @@ The HTTP pool shares 1,024 intake slots and a 64 MiB budget for pending request 
 - `rapira_exchange.c`: the method shells of `Exchange`.
 - `src/lib.rs`: `Config`, `Server` and its `Plugin` impl.
 - `src/config.rs`: `Section` (the `[http]` table), `Settings`, `resolve` with the boot checks, and `Server::from_settings`.
-- `src/serve.rs`: the accept loop, dedicated single-threaded `LocalSet` IO threads running `hyper` 1.x, and the drain.
-- `src/io/`: the per-connection `TimedIo`, `ConnPhase`, `RequestScope`, `TrackBody`, keepalive/write timeouts, and flush completion (`mod.rs`, `tests.rs`).
+- `src/serve.rs`: the accept loop, dedicated single-threaded `LocalSet` IO threads, optional TLS handshakes, and the drain.
+- `src/drivers/h1/`: the HTTP/1.x driver running `hyper` 1.x (`mod.rs`), plus per-connection `TimedIo`, `ConnPhase`, `RequestScope`, `TrackBody`, keepalive/write timeouts, and flush completion (`io.rs`, `io_tests.rs`).
 - `src/intake/`: head admission checks (`Host`, field names, declared length), Phase-1 middleware execution, request body reading, SAPI `Request` construction, and multipart offload (`mod.rs`, `tests.rs`).
 - `src/responder/`: the response normalizer (`mod.rs`), lock-free `ResponseSlot` and `HttpResponder` (`slot.rs`), unified `ResponseBody`/`StreamBody`, `sendFile` reads, and `BodyEncoder` framing (`body.rs`), plus unit tests (`tests.rs`).
 - `src/multipart/`: the streaming multipart parser (`mod.rs`), MIME parameter parsing (`params.rs`), spool directories of dispatcher mode (`spool.rs`), and unit tests (`tests.rs`).

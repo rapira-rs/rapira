@@ -10,38 +10,26 @@ use std::task::{self, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
-use crate::middleware::{Peer, PeerAddr};
+use crate::drivers::{ConnPeer, h1};
+use crate::middleware::PeerAddr;
 use anyhow::{Context, Result, ensure};
-use http::{Method, Request as HttpRequest, Response, StatusCode};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
 use rapira_net::{ListenAddr, Serve};
 use rapira_otel::opentelemetry_sdk::trace::SdkTracer;
 use rapira_otel::{Otel, SamplerHint};
-use rapira_sapi::CgiExchange;
-use rapira_sapi::work::{Intake, Refused, Unit, now_unix_f64};
-use tokio::io::{AsyncRead, AsyncWrite};
+use rapira_sapi::work::Intake;
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::LocalSet;
 
-use crate::intake::{self, Admit, Dispatch, IntakeLimits, Prepared};
-use crate::io::{ConnPhase, RequestScope, TimedIo, TrackBody};
-use crate::php::ExchangeState;
-use crate::responder::{HttpResponder, ResponseBody, build_php_response, build_short_response};
 use crate::{Config, Server};
 
-/// Maximum HTTP/1.x request head size in bytes (`431 Request Header Fields Too Large` above this).
-const MAX_HEADER_BYTES: usize = 64 << 10;
-
-struct Shared {
-    cfg: Config,
-    intake: Intake,
-    builder: http1::Builder,
-    tracer: Option<SdkTracer>,
-    sampler_hint: SamplerHint,
-    closing: AtomicBool,
+pub(crate) struct Shared {
+    pub(crate) cfg: Config,
+    pub(crate) intake: Intake,
+    pub(crate) h1: h1::Builder,
+    pub(crate) tracer: Option<SdkTracer>,
+    pub(crate) sampler_hint: SamplerHint,
+    pub(crate) closing: AtomicBool,
 }
 
 struct DrainWaiters {
@@ -50,7 +38,7 @@ struct DrainWaiters {
 }
 
 /// Shard-local drain broadcast with zero locks or atomics.
-struct ShardDrain {
+pub(crate) struct ShardDrain {
     closed: Cell<bool>,
     waiters: RefCell<DrainWaiters>,
 }
@@ -80,7 +68,7 @@ impl ShardDrain {
         }
     }
 
-    fn wait(&self) -> DrainWait<'_> {
+    pub(crate) fn wait(&self) -> DrainWait<'_> {
         DrainWait {
             drain: self,
             slot: None,
@@ -88,7 +76,7 @@ impl ShardDrain {
     }
 }
 
-struct DrainWait<'a> {
+pub(crate) struct DrainWait<'a> {
     drain: &'a ShardDrain,
     slot: Option<usize>,
 }
@@ -134,107 +122,11 @@ impl Drop for DrainWait<'_> {
     }
 }
 
-struct Shard {
-    shared: Arc<Shared>,
-    otel: crate::otel::ServerInfo,
-    inflight: Rc<Cell<usize>>,
-    drain: Rc<ShardDrain>,
-}
-
-struct Connection {
-    shard: Rc<Shard>,
-    phase: Rc<ConnPhase>,
-    otel: crate::otel::ConnCache,
-    remote: PeerAddr,
-    server: PeerAddr,
-    tls: Option<Arc<rapira_net::TlsInfo>>,
-}
-
-async fn handle_request(
-    conn: Rc<Connection>,
-    mut req: HttpRequest<Incoming>,
-) -> Result<Response<TrackBody<ResponseBody>>, std::convert::Infallible> {
-    let mut scope = RequestScope::new(Rc::clone(&conn.phase));
-    let shared = &conn.shard.shared;
-    if let Some(tracer) = &shared.tracer {
-        let (mut parts, body) = req.into_parts();
-        if let Some(span) = crate::otel::start_request(
-            tracer,
-            &mut parts,
-            conn.tls.is_some(),
-            &conn.remote,
-            &conn.otel,
-            &conn.shard.otel,
-        ) {
-            scope.attach_span(span);
-        }
-        req = HttpRequest::from_parts(parts, body);
-    }
-    let is_head = req.method() == Method::HEAD;
-
-    let peer = Peer {
-        remote: conn.remote.clone(),
-        server: conn.server.clone(),
-        tls: conn.tls.clone(),
-        received_at: now_unix_f64(),
-    };
-
-    let limits = IntakeLimits {
-        superglobals: shared.cfg.superglobals,
-        max_body_size: shared.cfg.max_body_size,
-        body_timeout: shared.cfg.keepalive_timeout,
-        uploads: shared.cfg.uploads.as_ref(),
-    };
-
-    let prepared = match intake::admit(req, peer, &shared.cfg.middleware, &limits) {
-        Ok(Admit::Ready(dispatch)) => Ok(Prepared::Dispatch(dispatch)),
-        Ok(Admit::Pending(pending)) => pending.finish(&shared.cfg.middleware, &limits).await,
-        Err(status) => Err(status),
-    };
-    let Dispatch {
-        request,
-        multipart,
-        budget_bytes,
-        extensions,
-    } = match prepared {
-        Ok(Prepared::Dispatch(dispatch)) => dispatch,
-        Ok(Prepared::Short(reply)) => {
-            let closing = shared.closing.load(Ordering::Acquire);
-            return Ok(
-                match build_short_response(&shared.cfg.middleware, is_head, closing, reply).await {
-                    Ok(resp) => scope.track(resp),
-                    Err(status) => scope.refuse(status),
-                },
-            );
-        }
-        Err(status) => return Ok(scope.refuse(status)),
-    };
-
-    let responder = HttpResponder::with_slot(scope.response_slot(), is_head);
-    let unit = if shared.cfg.superglobals {
-        Unit::Cgi(Box::new(CgiExchange::new(request, Box::new(responder))))
-    } else {
-        Unit::Dispatcher(Box::new(ExchangeState::new(request, multipart, responder)))
-    };
-    if let Err(refused) = shared.intake.submit(unit, budget_bytes).await {
-        let status = match refused {
-            Refused::OverBudget | Refused::Saturated => StatusCode::SERVICE_UNAVAILABLE,
-        };
-        return Ok(scope.refuse(status));
-    }
-    let start = match scope.wait_start().await {
-        Ok(start) => start,
-        Err(()) => return Ok(scope.refuse(StatusCode::BAD_GATEWAY)),
-    };
-
-    let closing = shared.closing.load(Ordering::Acquire);
-    Ok(
-        match build_php_response(&shared.cfg.middleware, is_head, closing, &extensions, start).await
-        {
-            Ok(resp) => scope.track(resp),
-            Err(status) => scope.refuse(status),
-        },
-    )
+pub(crate) struct Shard {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) otel: crate::otel::ServerInfo,
+    pub(crate) inflight: Rc<Cell<usize>>,
+    pub(crate) drain: Rc<ShardDrain>,
 }
 
 enum Socket {
@@ -260,96 +152,65 @@ fn register_stream<S>(res: std::io::Result<S>, remote: &PeerAddr) -> Option<S> {
     }
 }
 
-impl Connection {
-    fn new(
-        shard: Rc<Shard>,
-        remote: PeerAddr,
-        server: PeerAddr,
-        tls: Option<Arc<rapira_net::TlsInfo>>,
-    ) -> Rc<Self> {
-        Rc::new(Self {
-            phase: ConnPhase::new(Rc::clone(&shard.inflight)),
-            shard,
-            otel: crate::otel::ConnCache::default(),
-            remote,
-            server,
-            tls,
-        })
-    }
-
-    fn spawn(shard: &Rc<Shard>, accepted: Accepted) {
-        // Register the socket on this thread. Hyper uses the concrete stream for all IO.
-        match accepted.socket {
-            Socket::Tcp(s) => {
-                let Some(stream) = register_stream(TcpStream::from_std(s), &accepted.remote) else {
-                    return;
-                };
-                match shard.shared.cfg.tls.clone() {
-                    Some(acceptor) => {
-                        let shard = Rc::clone(shard);
-                        tokio::task::spawn_local(async move {
-                            let (tls_stream, tls_info) = tokio::select! {
-                                biased;
-                                () = shard.drain.wait() => return,
-                                res = acceptor.accept(stream) => match res {
-                                    Ok(pair) => pair,
-                                    Err(e) => {
-                                        tracing::debug!(
-                                            target: "http",
-                                            "TLS handshake from {:?} failed: {e}",
-                                            accepted.remote
-                                        );
-                                        return;
-                                    }
-                                },
-                            };
-                            let conn =
-                                Self::new(shard, accepted.remote, accepted.server, Some(tls_info));
-                            conn.serve(tls_stream, accepted.open).await;
-                        });
-                    }
-                    None => {
-                        let conn =
-                            Self::new(Rc::clone(shard), accepted.remote, accepted.server, None);
-                        tokio::task::spawn_local(conn.serve(stream, accepted.open));
-                    }
+fn spawn_connection(shard: &Rc<Shard>, accepted: Accepted) {
+    // Register the socket on this shard thread before driving TLS or protocol IO.
+    match accepted.socket {
+        Socket::Tcp(s) => {
+            let Some(stream) = register_stream(TcpStream::from_std(s), &accepted.remote) else {
+                return;
+            };
+            match shard.shared.cfg.tls.clone() {
+                Some(acceptor) => {
+                    let shard = Rc::clone(shard);
+                    tokio::task::spawn_local(async move {
+                        let (tls_stream, tls_info) = tokio::select! {
+                            biased;
+                            () = shard.drain.wait() => return,
+                            res = acceptor.accept(stream) => match res {
+                                Ok(pair) => pair,
+                                Err(e) => {
+                                    tracing::debug!(
+                                        target: "http",
+                                        "TLS handshake from {:?} failed: {e}",
+                                        accepted.remote
+                                    );
+                                    return;
+                                }
+                            },
+                        };
+                        let peer = ConnPeer {
+                            remote: accepted.remote,
+                            server: accepted.server,
+                            tls: Some(tls_info),
+                        };
+                        h1::serve(shard, peer, tls_stream, accepted.open).await;
+                    });
+                }
+                None => {
+                    let peer = ConnPeer {
+                        remote: accepted.remote,
+                        server: accepted.server,
+                        tls: None,
+                    };
+                    tokio::task::spawn_local(h1::serve(
+                        Rc::clone(shard),
+                        peer,
+                        stream,
+                        accepted.open,
+                    ));
                 }
             }
-            Socket::Unix(s) => {
-                let Some(stream) = register_stream(UnixStream::from_std(s), &accepted.remote)
-                else {
-                    return;
-                };
-                let conn = Self::new(Rc::clone(shard), accepted.remote, accepted.server, None);
-                tokio::task::spawn_local(conn.serve(stream, accepted.open));
-            }
         }
-    }
-
-    async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
-        self: Rc<Self>,
-        stream: S,
-        _open: watch::Receiver<()>,
-    ) {
-        let shared = &self.shard.shared;
-        let io = TimedIo::new(
-            stream,
-            Rc::clone(&self.phase),
-            shared.cfg.keepalive_timeout,
-            shared.cfg.write_timeout,
-        );
-        let svc = service_fn(|req| handle_request(Rc::clone(&self), req));
-        let mut conn = std::pin::pin!(shared.builder.serve_connection(io, svc));
-        let res = tokio::select! {
-            biased;
-            () = self.shard.drain.wait() => {
-                conn.as_mut().graceful_shutdown();
-                conn.await
-            }
-            res = conn.as_mut() => res,
-        };
-        if let Err(err) = res {
-            tracing::debug!(target: "http", "connection closed with error: {err}");
+        Socket::Unix(s) => {
+            let Some(stream) = register_stream(UnixStream::from_std(s), &accepted.remote) else {
+                return;
+            };
+            let peer = ConnPeer {
+                remote: accepted.remote,
+                server: accepted.server,
+                tls: None,
+            };
+            tokio::task::spawn_local(h1::serve(Rc::clone(shard), peer, stream, accepted.open));
         }
     }
 }
@@ -406,7 +267,7 @@ fn run_shard(
                     }
                 });
                 while let Some(accepted) = rx.recv().await {
-                    Connection::spawn(&shard, accepted);
+                    spawn_connection(&shard, accepted);
                 }
             })
             .await;
@@ -581,16 +442,8 @@ pub(crate) async fn serve(
     drain_grace: Duration,
 ) -> Result<()> {
     let Server { config, prepared } = server;
-    let mut builder = http1::Builder::new();
-    builder
-        .keep_alive(true)
-        .auto_date_header(true)
-        .writev(true)
-        .max_buf_size(MAX_HEADER_BYTES)
-        .max_header_size(MAX_HEADER_BYTES)
-        .header_read_timeout(None);
     let shared = Arc::new(Shared {
-        builder,
+        h1: h1::builder(),
         tracer: otel.as_deref().map(Otel::tracer),
         sampler_hint: otel
             .as_deref()
@@ -747,16 +600,8 @@ mod tests {
                 uploads: None,
                 sendfile_root: Some(PathBuf::from(".")),
             };
-            let mut builder = http1::Builder::new();
-            builder
-                .keep_alive(true)
-                .auto_date_header(true)
-                .writev(true)
-                .max_buf_size(MAX_HEADER_BYTES)
-                .max_header_size(MAX_HEADER_BYTES)
-                .header_read_timeout(None);
             let shared = Arc::new(Shared {
-                builder,
+                h1: h1::builder(),
                 tracer: None,
                 sampler_hint: SamplerHint::NeverRecord,
                 closing: AtomicBool::new(false),
@@ -841,16 +686,8 @@ mod tests {
             uploads: None,
             sendfile_root: Some(PathBuf::from(".")),
         };
-        let mut builder = http1::Builder::new();
-        builder
-            .keep_alive(true)
-            .auto_date_header(true)
-            .writev(true)
-            .max_buf_size(MAX_HEADER_BYTES)
-            .max_header_size(MAX_HEADER_BYTES)
-            .header_read_timeout(None);
         let shared = Arc::new(Shared {
-            builder,
+            h1: h1::builder(),
             tracer: None,
             sampler_hint: SamplerHint::NeverRecord,
             closing: AtomicBool::new(false),
