@@ -3,12 +3,12 @@
 
 use http::{HeaderValue, Method, Version, header};
 use httpdate::HttpDate;
-use rapira_compress::{Compress, Settings};
-use rapira_http_middleware::{
+use rapira_http::middleware::compress::{Compress, Settings};
+use rapira_http::middleware::static_files::{Selection, StaticFiles, select};
+use rapira_http::middleware::{
     BodyEncoder, FlushMode, Middleware, Peer, PeerAddr, RepresentationMeta, RequestCtx,
     ResponseHead,
 };
-use rapira_static_files::{Selection, StaticFiles, select};
 use std::io::Read as _;
 use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};

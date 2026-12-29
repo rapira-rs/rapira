@@ -2428,18 +2428,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rapira_compress"
-version = "0.12.0"
-dependencies = [
- "anyhow",
- "flate2",
- "http",
- "rapira_http_middleware",
- "serde",
- "zstd 0.14.5",
-]
-
-[[package]]
 name = "rapira_config"
 version = "0.12.0"
 dependencies = [
@@ -2510,37 +2498,33 @@ name = "rapira_http"
 version = "0.12.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "bytes",
+ "flate2",
  "http",
  "http-body",
  "http-body-util",
  "httparse",
+ "httpdate",
  "hyper",
  "hyper-util",
  "libc",
  "memchr",
+ "mime_guess",
+ "percent-encoding",
  "rapira_bundle",
- "rapira_compress",
  "rapira_config",
- "rapira_http_middleware",
  "rapira_net",
  "rapira_otel",
  "rapira_php_build",
  "rapira_sapi",
- "rapira_static_files",
  "serde",
+ "sha2",
  "tokio",
+ "tokio-util",
  "toml",
  "tracing",
-]
-
-[[package]]
-name = "rapira_http_middleware"
-version = "0.12.0"
-dependencies = [
- "bytes",
- "http",
- "rapira_net",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -2635,27 +2619,6 @@ dependencies = [
  "rapira_otel",
  "rapira_php_build",
  "tokio",
- "tracing",
-]
-
-[[package]]
-name = "rapira_static_files"
-version = "0.12.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "bytes",
- "http",
- "httpdate",
- "mime_guess",
- "percent-encoding",
- "rapira_bundle",
- "rapira_config",
- "rapira_http_middleware",
- "serde",
- "sha2",
- "tokio",
- "tokio-util",
  "tracing",
 ]
 

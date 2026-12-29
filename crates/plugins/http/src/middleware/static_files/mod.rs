@@ -11,14 +11,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use bytes::{Buf, Bytes, BytesMut};
-use http::{HeaderMap, HeaderValue, Method, header};
-use httpdate::HttpDate;
-use rapira_http_middleware::coding::{NegotiatedEncoding, compressible};
-use rapira_http_middleware::{
+use crate::middleware::coding::{NegotiatedEncoding, compressible};
+use crate::middleware::{
     BodyStream, Middleware, Phases, RepresentationMeta, RequestCtx, RequestStep, ResponseHead,
     ShortResponse,
 };
+use bytes::{Buf, Bytes, BytesMut};
+use http::{HeaderMap, HeaderValue, Method, header};
+use httpdate::HttpDate;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf, SeekFrom, Take};
 
 use cache::{CachedFile, CachingBackend, FileBody, SyncLookup, VfsBackend};
@@ -832,7 +832,7 @@ mod tests {
 
     #[test]
     fn select_checks_representation_length_and_coding() {
-        use rapira_http_middleware::coding::Encoding;
+        use crate::middleware::coding::Encoding;
 
         struct Case {
             name: &'static str,

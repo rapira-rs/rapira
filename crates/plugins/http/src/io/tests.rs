@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use crate::middleware::{MiddlewareChain, PeerAddr, ResponseHead};
 use bytes::Bytes;
 use http::{Extensions, Request as HttpRequest, StatusCode};
 use http_body::Body as _;
 use hyper::rt::{Read, ReadBuf, Write};
-use rapira_http_middleware::{MiddlewareChain, PeerAddr, ResponseHead};
 use rapira_otel::opentelemetry::trace::{Status, TracerProvider as _};
 use rapira_otel::opentelemetry::{InstrumentationScope, Value};
 use rapira_otel::opentelemetry_sdk::error::OTelSdkResult;

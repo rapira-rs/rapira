@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::task::{Context, Poll, Waker};
 
+use crate::middleware::ResponseHead;
 use bytes::{Bytes, BytesMut};
-use rapira_http_middleware::ResponseHead;
 use rapira_sapi::CgiResponder;
 use rapira_sapi::types::parse_declared_content_length;
 use tokio::sync::mpsc;

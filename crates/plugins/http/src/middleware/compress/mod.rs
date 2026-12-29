@@ -11,17 +11,17 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
+use crate::middleware::coding::{Encoding, NegotiatedEncoding, compressible};
+use crate::middleware::{
+    BodyEncoder, FlushMode, Middleware, Phases, RepresentationMeta, RequestCtx, RequestStep,
+    ResponseHead,
+};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::Extensions;
 use http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_TYPE, ETAG, HeaderValue, VARY,
-};
-use rapira_http_middleware::coding::{Encoding, NegotiatedEncoding, compressible};
-use rapira_http_middleware::{
-    BodyEncoder, FlushMode, Middleware, Phases, RepresentationMeta, RequestCtx, RequestStep,
-    ResponseHead,
 };
 use zstd::zstd_safe::{self, CParameter, InBuffer, OutBuffer, ResetDirective};
 

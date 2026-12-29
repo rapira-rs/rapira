@@ -22,11 +22,8 @@ httpdate = "1"
 httparse = "1"
 libfuzzer-sys = "0.4"
 rapira_bundle = { path = "../../../bundle" }
-rapira_compress = { path = "../../../middleware/compress" }
-rapira_static_files = { path = "../../../middleware/static_files" }
 rapira_grpc = { path = "../../../plugins/grpc" }
 rapira_http = { path = "../../../plugins/http" }
-rapira_http_middleware = { path = "../../../http_middleware" }
 rapira_otel = { path = "../../../otel" }
 rapira_sapi = { path = "../../../sapi" }
 serde = "1"

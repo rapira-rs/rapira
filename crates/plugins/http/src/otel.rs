@@ -3,9 +3,9 @@
 use std::cell::{OnceCell, RefCell};
 use std::str::FromStr as _;
 
+use crate::middleware::PeerAddr;
 use http::uri::Authority;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts};
-use rapira_http_middleware::PeerAddr;
 use rapira_otel::opentelemetry::trace::{Span as _, SpanBuilder, SpanKind, Status, Tracer as _};
 use rapira_otel::opentelemetry::{KeyValue, StringValue};
 use rapira_otel::opentelemetry_sdk::trace::{SdkTracer, Span};

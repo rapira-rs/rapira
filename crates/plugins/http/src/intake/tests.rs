@@ -1,6 +1,6 @@
+use crate::middleware::PeerAddr;
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
-use rapira_http_middleware::PeerAddr;
 
 use super::*;
 

@@ -10,12 +10,12 @@ use std::task::{self, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
+use crate::middleware::{Peer, PeerAddr};
 use anyhow::{Context, Result, ensure};
 use http::{Method, Request as HttpRequest, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use rapira_http_middleware::{Peer, PeerAddr};
 use rapira_net::{ListenAddr, Serve};
 use rapira_otel::opentelemetry_sdk::trace::SdkTracer;
 use rapira_otel::{Otel, SamplerHint};
@@ -567,12 +567,12 @@ mod tests {
     use std::sync::{Mutex, mpsc as std_mpsc};
     use std::time::Instant;
 
-    use bytes::Bytes;
-    use http::Extensions;
-    use rapira_http_middleware::{
+    use crate::middleware::{
         BodyEncoder, FlushMode, Middleware, MiddlewareChain, Phases, RequestCtx, RequestStep,
         ResponseHead, ShortResponse,
     };
+    use bytes::Bytes;
+    use http::Extensions;
     use rapira_sapi::queue::PoolQueue;
 
     use super::*;

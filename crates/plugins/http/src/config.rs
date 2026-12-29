@@ -12,6 +12,7 @@ use rapira_config::{
 };
 use serde::Deserialize;
 
+use crate::middleware::{self, MiddlewareChain, compress, static_files};
 use crate::multipart::{Limits, Uploads};
 use crate::{Config, Server};
 
@@ -29,8 +30,8 @@ pub struct Section {
     pub sendfile: Option<SendfileSection>,
     #[serde(default)]
     pub middleware: Vec<String>,
-    pub r#static: Option<rapira_static_files::Section>,
-    pub compress: Option<rapira_compress::Section>,
+    pub r#static: Option<static_files::Section>,
+    pub compress: Option<compress::Section>,
     #[serde(default)]
     pub pool: PoolSection,
 }
@@ -73,8 +74,8 @@ pub struct Settings {
 
 #[derive(Debug)]
 enum Middleware {
-    Static(rapira_static_files::Settings),
-    Compress(rapira_compress::Settings),
+    Static(static_files::Settings),
+    Compress(compress::Settings),
 }
 
 /// Check the entrypoint, sendfile root, and static root before the server starts.
@@ -150,9 +151,9 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
 
     let mut static_files = section
         .r#static
-        .map(|s| rapira_static_files::resolve(s, dir))
+        .map(|s| static_files::resolve(s, dir))
         .transpose()?;
-    let mut compress_table = section.compress.map(rapira_compress::resolve).transpose()?;
+    let mut compress_table = section.compress.map(compress::resolve).transpose()?;
     check_stages(
         "http",
         "middleware",
@@ -247,7 +248,7 @@ fn check_dir_root(key: &str, root: &Path) -> Result<()> {
 impl Server {
     /// Prepares the HTTP listener and its settings before the workers start.
     pub fn from_settings(settings: Settings) -> Result<Self> {
-        let mut middleware: Vec<std::sync::Arc<dyn rapira_http_middleware::Middleware>> =
+        let mut middleware: Vec<std::sync::Arc<dyn middleware::Middleware>> =
             Vec::with_capacity(settings.middleware.len());
         for stage in settings.middleware {
             match stage {
@@ -258,7 +259,7 @@ impl Server {
                         st.root.display(),
                         st.forbid
                     );
-                    middleware.push(std::sync::Arc::new(rapira_static_files::StaticFiles::new(
+                    middleware.push(std::sync::Arc::new(static_files::StaticFiles::new(
                         st.root, st.forbid,
                     )));
                 }
@@ -270,7 +271,7 @@ impl Server {
                         c.gzip_level,
                         c.zstd_level
                     );
-                    middleware.push(std::sync::Arc::new(rapira_compress::Compress::new(c)));
+                    middleware.push(std::sync::Arc::new(compress::Compress::new(c)));
                 }
             }
         }
@@ -294,7 +295,7 @@ impl Server {
             write_timeout: settings.write_timeout,
             superglobals: settings.pool.mode != Mode::Dispatcher,
             keepalive_timeout: settings.keepalive_timeout,
-            middleware: rapira_http_middleware::MiddlewareChain::new(middleware),
+            middleware: MiddlewareChain::new(middleware),
             uploads,
             sendfile_root: settings.sendfile_root,
         };

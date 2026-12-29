@@ -1000,7 +1000,7 @@ fn cached_entries_answer_until_they_go_stale() {
     );
     assert_eq!(head_field(&raw, "x-rapira-target"), "");
 
-    // An entry is fresh for one second (TTL in crates/middleware/static_files/src/cache.rs).
+    // An entry is fresh for one second (TTL in crates/plugins/http/src/middleware/static_files/cache.rs).
     std::thread::sleep(Duration::from_millis(1100));
 
     let after = get("/rewrite.css", &[]);

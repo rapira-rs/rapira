@@ -8,9 +8,9 @@ use std::os::fd::AsRawFd as _;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+use crate::middleware::{BodyEncoder, BodyStream, FlushMode};
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
-use rapira_http_middleware::{BodyEncoder, BodyStream, FlushMode};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
