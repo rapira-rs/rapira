@@ -617,13 +617,13 @@ fn tls_boot_failures_report_clear_errors() {
             "http.tls missing cert",
             false,
             missing_cert_http,
-            "validating http.tls files",
+            "reading TLS certificate",
         ),
         (
             "http.tls mismatched key",
             false,
             bad_key_http,
-            "validating http.tls files",
+            "configuring TLS certificate and private key",
         ),
         (
             "http.tls required without client_ca",

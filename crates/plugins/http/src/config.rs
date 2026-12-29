@@ -80,13 +80,10 @@ enum Middleware {
     Compress(compress::Settings),
 }
 
-/// Check the entrypoint, TLS files, sendfile root, and static root before the server starts.
+/// Check the entrypoint, sendfile root, and static root before the server starts.
 pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
     let settings = settings(section, dir)?;
     check_entrypoint("http.pool", &settings.pool.entrypoint)?;
-    if let Some(tls) = &settings.tls {
-        rapira_net::tls::validate_files(tls, "http")?;
-    }
     if let Some(root) = &settings.sendfile_root {
         check_dir_root("http.sendfile.root", root)?;
     }

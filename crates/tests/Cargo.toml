@@ -35,7 +35,6 @@ flate2 = { workspace = true }
 http-body = { workspace = true }
 zstd = { workspace = true }
 rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
 tokio-rustls = { workspace = true }
 rcgen = { workspace = true }
 sha2 = { workspace = true }

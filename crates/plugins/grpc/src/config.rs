@@ -65,13 +65,10 @@ pub struct Settings {
     pub pool: PoolSettings,
 }
 
-/// Resolves `section` and runs the boot check of the entrypoint file and TLS files.
+/// Resolves `section` and runs the boot check of the entrypoint file.
 pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
     let settings = settings(section, dir)?;
     check_entrypoint("grpc.pool", &settings.pool.entrypoint)?;
-    if let Some(tls) = &settings.tls {
-        rapira_net::tls::validate_files(tls, "grpc")?;
-    }
     Ok(settings)
 }
 

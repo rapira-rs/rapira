@@ -3557,7 +3557,6 @@ dependencies = [
  "rapira_php_build",
  "rcgen",
  "rustls",
- "rustls-pki-types",
  "serde_json",
  "sha2",
  "tokio",
