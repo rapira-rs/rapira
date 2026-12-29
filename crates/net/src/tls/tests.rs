@@ -183,7 +183,6 @@ struct TestPki {
     client_fingerprint: String,
     client_no_org_cert_pem: Vec<u8>,
     client_no_org_key_pem: Vec<u8>,
-    client_empty_org_der: Vec<u8>,
     wrong_client_cert_pem: Vec<u8>,
     wrong_client_key_pem: Vec<u8>,
     wrong_key_pem: Vec<u8>,
@@ -218,14 +217,14 @@ fn make_leaf(
     issuer: &Issuer<'_, KeyPair>,
     sans: Vec<String>,
     serial: Vec<u8>,
-    orgs: &[&str],
+    org: Option<&str>,
 ) -> (rcgen::Certificate, KeyPair) {
     let mut params = CertificateParams::new(sans).unwrap();
     params.serial_number = Some(SerialNumber::from_slice(&serial));
-    for org in orgs {
+    if let Some(org) = org {
         params
             .distinguished_name
-            .push(DnType::OrganizationName, *org);
+            .push(DnType::OrganizationName, org);
     }
     let key = KeyPair::generate().unwrap();
     let cert = params.signed_by(&key, issuer).unwrap();
@@ -244,25 +243,19 @@ fn test_pki() -> TestPki {
         &inter_issuer,
         vec!["localhost".to_owned()],
         vec![0x01, 0x02],
-        &["Server Org"],
+        Some("Server Org"),
     );
     let (client, client_key) = make_leaf(
         &inter_issuer,
         vec!["client.local".to_owned()],
         vec![0x00, 0x8a, 0x12],
-        &["Rapira Test Org"],
+        Some("Rapira Test Org"),
     );
     let (client_no_org, client_no_org_key) = make_leaf(
         &ca_issuer,
         vec!["no-org.local".to_owned()],
         vec![0x0a, 0x0b],
-        &[],
-    );
-    let (client_empty_org, _) = make_leaf(
-        &ca_issuer,
-        vec!["empty-org.local".to_owned()],
-        vec![0x0c],
-        &["", "Second Org"],
+        None,
     );
     let (_wrong_ca, wrong_ca_params, wrong_ca_key) = make_ca("Untrusted CA");
     let wrong_issuer = Issuer::new(wrong_ca_params, wrong_ca_key);
@@ -270,7 +263,7 @@ fn test_pki() -> TestPki {
         &wrong_issuer,
         vec!["evil.local".to_owned()],
         vec![0x09],
-        &["Evil Org"],
+        Some("Evil Org"),
     );
     let wrong_key = KeyPair::generate().unwrap();
 
@@ -292,11 +285,78 @@ fn test_pki() -> TestPki {
         client_fingerprint: hex_lower(&Sha256::digest(client.der().as_ref())),
         client_no_org_cert_pem: client_no_org.pem().into_bytes(),
         client_no_org_key_pem: client_no_org_key.serialize_pem().into_bytes(),
-        client_empty_org_der: client_empty_org.der().to_vec(),
         wrong_client_cert_pem: wrong_client.pem().into_bytes(),
         wrong_client_key_pem: wrong_client_key.serialize_pem().into_bytes(),
         wrong_key_pem: wrong_key.serialize_pem().into_bytes(),
     }
+}
+
+fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + value.len());
+    out.push(tag);
+    if value.len() < 128 {
+        out.push(value.len() as u8);
+    } else if value.len() < 256 {
+        out.push(0x81);
+        out.push(value.len() as u8);
+    } else {
+        out.push(0x82);
+        out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(value);
+    out
+}
+
+fn cert_with_two_orgs(first: &str, second: &str) -> Vec<u8> {
+    let alg_id = der_tlv(
+        0x30,
+        &[
+            der_tlv(
+                0x06,
+                &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b],
+            ),
+            der_tlv(0x05, &[]),
+        ]
+        .concat(),
+    );
+    let org_rdn = |val: &str| {
+        let atv = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, &[0x55, 0x04, 0x0a]),
+                der_tlv(0x0c, val.as_bytes()),
+            ]
+            .concat(),
+        );
+        der_tlv(0x31, &atv)
+    };
+    let subject = der_tlv(0x30, &[org_rdn(first), org_rdn(second)].concat());
+    let validity = der_tlv(
+        0x30,
+        &[
+            der_tlv(0x17, b"260101000000Z"),
+            der_tlv(0x17, b"270101000000Z"),
+        ]
+        .concat(),
+    );
+    let spki = der_tlv(
+        0x30,
+        &[alg_id.clone(), der_tlv(0x03, &[0x00, 0x00])].concat(),
+    );
+    let tbs = der_tlv(
+        0x30,
+        &[
+            der_tlv(0xa0, &der_tlv(0x02, &[0x02])),
+            der_tlv(0x02, &[0x0c]),
+            alg_id.clone(),
+            der_tlv(0x30, &[]),
+            validity,
+            subject,
+            spki,
+        ]
+        .concat(),
+    );
+    der_tlv(0x30, &[tbs, alg_id, der_tlv(0x03, &[0x00, 0x00])].concat())
 }
 
 fn client_connector(
@@ -341,7 +401,7 @@ fn invalid_pem_inputs_are_rejected_without_leaking_key_bytes() {
         ca: Option<&'a [u8]>,
         auth: ClientAuth,
         want_err: &'static str,
-        forbid_substr: Option<&'static str>,
+        exact: bool,
     }
     let cases = [
         Case {
@@ -350,8 +410,8 @@ fn invalid_pem_inputs_are_rejected_without_leaking_key_bytes() {
             key: &pki.server_key_pem,
             ca: None,
             auth: ClientAuth::None,
-            want_err: "contains no certificates",
-            forbid_substr: None,
+            want_err: "TLS certificate file contains no certificates",
+            exact: true,
         },
         Case {
             name: "corrupt cert PEM",
@@ -360,7 +420,7 @@ fn invalid_pem_inputs_are_rejected_without_leaking_key_bytes() {
             ca: None,
             auth: ClientAuth::None,
             want_err: "parsing TLS certificate PEM: invalid base64 payload",
-            forbid_substr: Some("!!!bad!!!"),
+            exact: true,
         },
         Case {
             name: "invalid key PEM",
@@ -369,7 +429,7 @@ fn invalid_pem_inputs_are_rejected_without_leaking_key_bytes() {
             ca: None,
             auth: ClientAuth::None,
             want_err: "parsing TLS private key PEM: no PEM items found",
-            forbid_substr: Some("not a key"),
+            exact: true,
         },
         Case {
             name: "single-line key does not leak secret in illegal section start error",
@@ -378,7 +438,7 @@ fn invalid_pem_inputs_are_rejected_without_leaking_key_bytes() {
             ca: None,
             auth: ClientAuth::None,
             want_err: "parsing TLS private key PEM: illegal PEM section start",
-            forbid_substr: Some("SECRET_KEY_MATERIAL_DO_NOT_LEAK"),
+            exact: true,
         },
         Case {
             name: "unclosed key section does not leak body or marker",
@@ -387,7 +447,7 @@ fn invalid_pem_inputs_are_rejected_without_leaking_key_bytes() {
             ca: None,
             auth: ClientAuth::None,
             want_err: "parsing TLS private key PEM: missing PEM section end marker",
-            forbid_substr: Some("SECRET_BODY_DO_NOT_LEAK"),
+            exact: true,
         },
         Case {
             name: "mismatched cert and key",
@@ -396,7 +456,7 @@ fn invalid_pem_inputs_are_rejected_without_leaking_key_bytes() {
             ca: None,
             auth: ClientAuth::None,
             want_err: "configuring TLS certificate and private key",
-            forbid_substr: None,
+            exact: false,
         },
         Case {
             name: "empty client CA bundle",
@@ -405,7 +465,7 @@ fn invalid_pem_inputs_are_rejected_without_leaking_key_bytes() {
             ca: Some(b""),
             auth: ClientAuth::Required,
             want_err: "client CA bundle contains no certificates",
-            forbid_substr: None,
+            exact: true,
         },
         Case {
             name: "corrupt client CA PEM",
@@ -414,7 +474,7 @@ fn invalid_pem_inputs_are_rejected_without_leaking_key_bytes() {
             ca: Some(b"-----BEGIN CERTIFICATE-----\n!!!bad!!!\n-----END CERTIFICATE-----\n"),
             auth: ClientAuth::Required,
             want_err: "parsing client CA PEM: invalid base64 payload",
-            forbid_substr: Some("!!!bad!!!"),
+            exact: true,
         },
     ];
     for case in cases {
@@ -430,13 +490,10 @@ fn invalid_pem_inputs_are_rejected_without_leaking_key_bytes() {
             )
             .expect_err(case.name)
         );
-        assert!(err.contains(case.want_err), "{}: err={err}", case.name);
-        if let Some(secret) = case.forbid_substr {
-            assert!(
-                !err.contains(secret),
-                "{}: leaked secret in {err}",
-                case.name
-            );
+        if case.exact {
+            assert_eq!(err, case.want_err, "{}", case.name);
+        } else {
+            assert!(err.contains(case.want_err), "{}: err={err}", case.name);
         }
     }
 }
@@ -465,13 +522,19 @@ fn serial_padding_and_client_cert_metadata_edge_cases() {
         Some(hex_lower(&Sha256::digest(bad_der)).as_str())
     );
 
-    let pki = test_pki();
-    let empty_first = extract_client_cert_info(&pki.client_empty_org_der);
+    let empty_first_der = cert_with_two_orgs("", "Second Org");
+    let (_, parsed) = parse_x509_certificate(&empty_first_der).expect("parse minimal X.509 DER");
+    assert_eq!(
+        parsed.subject().iter_organization().count(),
+        2,
+        "fixture must contain two separate Organization RDNs"
+    );
+    let empty_first = extract_client_cert_info(&empty_first_der);
     assert_eq!(empty_first.serial.as_deref(), Some("0c"));
     assert_eq!(empty_first.organization.as_deref(), Some("Second Org"));
     assert_eq!(
         empty_first.fingerprint.as_deref(),
-        Some(hex_lower(&Sha256::digest(&pki.client_empty_org_der)).as_str())
+        Some(hex_lower(&Sha256::digest(&empty_first_der)).as_str())
     );
 }
 
@@ -726,6 +789,11 @@ async fn handshakes_and_mtls_populate_tls_info() {
         assert!(
             server_cfg.ticketer.enabled(),
             "{}: stateless session ticketer must be enabled",
+            case.name
+        );
+        assert!(
+            !server_cfg.session_storage.can_cache(),
+            "{}: stateful session mutex cache must be disabled",
             case.name
         );
         let acceptor = TlsAcceptor {

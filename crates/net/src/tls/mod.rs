@@ -168,6 +168,7 @@ pub(crate) fn build_server_config_from_pem(
         .context("configuring TLS certificate and private key")?;
     config.ticketer =
         rustls::crypto::aws_lc_rs::Ticketer::new().context("creating TLS session ticketer")?;
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Ok(config)
 }
