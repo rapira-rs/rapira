@@ -78,6 +78,7 @@ server_strings! {
     http_1_0: b"HTTP/1.0",
     http_1_1: b"HTTP/1.1",
     http_2_0: b"HTTP/2.0",
+    http_3_0: b"HTTP/3.0",
     empty: b"",
     slash: b"/",
     zero: b"0",
@@ -390,6 +391,7 @@ pub(crate) unsafe fn apply_proto_num(ctx: &CgiExchange) {
     let proto_num = match ctx.req().protocol {
         "HTTP/1.0" => 1000,
         "HTTP/2.0" => 2000,
+        "HTTP/3.0" => 3000,
         _ => 1001,
     };
     unsafe { (*rapira_sg()).request_info.proto_num = proto_num };

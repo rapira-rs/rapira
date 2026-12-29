@@ -422,7 +422,7 @@ impl HttpResponder {
         }
     }
 
-    pub(crate) fn with_h2(slot: Arc<ResponseSlot>, bodiless: bool) -> Self {
+    pub(crate) fn with_multiplexed(slot: Arc<ResponseSlot>, bodiless: bool) -> Self {
         Self {
             slot,
             allow_interim: true,

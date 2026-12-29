@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use h2::server::SendResponse;
 use h2::{Reason, RecvStream, SendStream};
-use http::header::{CONTENT_LENGTH, DATE, EXPECT};
+use http::header::{CONTENT_LENGTH, DATE};
 use http::{HeaderMap, Method, Request as HttpRequest, Response, StatusCode};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt as _;
@@ -19,7 +19,10 @@ use rapira_sapi::work::BudgetLease;
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, Sleep};
 
-use crate::drivers::{ConnPeer, build_unit, prepare_request, refused_status, start_request_span};
+use crate::drivers::{
+    ConnPeer, apply_alt_svc, build_unit, expects_continue, prepare_request, refused_status,
+    start_request_span,
+};
 use crate::intake::{BodyBudget, BodyReadError, Dispatch, Prepared};
 use crate::otel::HttpSpan;
 use crate::responder::{
@@ -276,14 +279,6 @@ impl Drop for H2StreamScope {
     }
 }
 
-fn expects_continue(headers: &HeaderMap) -> bool {
-    headers.get_all(EXPECT).iter().any(|v| {
-        v.as_bytes()
-            .split(|&b| b == b',')
-            .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"100-continue"))
-    })
-}
-
 fn send_informational_headers(
     send_resp: &mut SendResponse<Bytes>,
     status: StatusCode,
@@ -472,7 +467,7 @@ pub(super) async fn handle_stream(
         budget_bytes,
         budget_lease,
         extensions,
-    } = match prepare_request(req, &conn.peer, &shared.cfg, || {
+    } = match prepare_request(req, &conn.peer, &shared.cfg, async || {
         if expect_continue {
             send_informational_headers(&mut send_resp, StatusCode::CONTINUE, None);
         }
@@ -490,7 +485,14 @@ pub(super) async fn handle_stream(
             )
             .await
             {
-                Ok(resp) => resp,
+                Ok(mut resp) => {
+                    apply_alt_svc(
+                        resp.headers_mut(),
+                        shared.cfg.alt_svc.as_ref(),
+                        conn.peer.tls.is_some(),
+                    );
+                    resp
+                }
                 Err(status) => refusal(status, WireProtocol::Http2),
             };
             finish_response(
@@ -513,7 +515,7 @@ pub(super) async fn handle_stream(
     let responder = if shared.cfg.superglobals {
         HttpResponder::with_slot(scope.response_slot(), is_head)
     } else {
-        HttpResponder::with_h2(scope.response_slot(), is_head)
+        HttpResponder::with_multiplexed(scope.response_slot(), is_head)
     };
     let unit = build_unit(shared.cfg.superglobals, request, multipart, responder);
 
@@ -564,7 +566,14 @@ pub(super) async fn handle_stream(
     )
     .await
     {
-        Ok(resp) => resp,
+        Ok(mut resp) => {
+            apply_alt_svc(
+                resp.headers_mut(),
+                shared.cfg.alt_svc.as_ref(),
+                conn.peer.tls.is_some(),
+            );
+            resp
+        }
         Err(status) => refusal(status, WireProtocol::Http2),
     };
     finish_response(

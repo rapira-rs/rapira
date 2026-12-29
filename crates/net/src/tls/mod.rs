@@ -78,7 +78,89 @@ fn describe_pem_error(err: PemError) -> String {
 }
 
 pub(crate) fn build_server_config(settings: &Settings, alpn: &[&[u8]]) -> Result<ServerConfig> {
-    let ca_bytes = settings
+    let pem = read_pem_files(settings)?;
+    build_server_config_from_pem(
+        &pem.cert,
+        &pem.key,
+        pem.client_ca.as_deref(),
+        settings.client_auth,
+        settings.min_version,
+        alpn,
+    )
+}
+
+/// Loads PEM files and builds a TLS 1.3 server config for QUIC with 0-RTT disabled.
+pub fn build_quic_server_config(settings: &Settings, alpn: &[&[u8]]) -> Result<ServerConfig> {
+    let pem = read_pem_files(settings)?;
+    build_quic_server_config_from_pem(
+        &pem.cert,
+        &pem.key,
+        pem.client_ca.as_deref(),
+        settings.client_auth,
+        alpn,
+    )
+}
+
+pub(crate) fn build_quic_server_config_from_pem(
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
+    ca_bytes: Option<&[u8]>,
+    client_auth: ClientAuth,
+    alpn: &[&[u8]],
+) -> Result<ServerConfig> {
+    let mut config = build_server_config_from_pem(
+        cert_bytes,
+        key_bytes,
+        ca_bytes,
+        client_auth,
+        MinVersion::Tls13,
+        alpn,
+    )?;
+    // rustls::quic::ServerConnection::new rejects any max_early_data_size other than 0 or u32::MAX.
+    config.max_early_data_size = 0;
+    Ok(config)
+}
+
+/// Extracts the leaf certificate DER bytes from a `quinn::Connection::peer_identity()` value.
+pub fn quic_peer_leaf_der(peer_identity: Box<dyn std::any::Any>) -> Option<Vec<u8>> {
+    let mut certs = peer_identity
+        .downcast::<Vec<CertificateDer<'static>>>()
+        .ok()?;
+    if certs.is_empty() {
+        return None;
+    }
+    Some(certs.swap_remove(0).to_vec())
+}
+
+/// Builds `TlsInfo` for an established QUIC TLS 1.3 connection whose cipher suite is not exposed.
+pub fn quic_tls_info(
+    negotiated_protocol: Option<&[u8]>,
+    requested_server_name: Option<String>,
+    peer_leaf_der: Option<&[u8]>,
+) -> TlsInfo {
+    let negotiated_protocol = negotiated_protocol
+        .and_then(|p| std::str::from_utf8(p).ok())
+        .map(ToOwned::to_owned);
+    let cert = peer_leaf_der.map_or_default(extract_client_cert_info);
+    TlsInfo {
+        version: "TLSv1.3",
+        cipher: None,
+        negotiated_protocol,
+        requested_server_name,
+        cert_serial: cert.serial,
+        cert_organization: cert.organization,
+        cert_fingerprint: cert.fingerprint,
+    }
+}
+
+struct PemFiles {
+    cert: Vec<u8>,
+    key: Vec<u8>,
+    client_ca: Option<Vec<u8>>,
+}
+
+fn read_pem_files(settings: &Settings) -> Result<PemFiles> {
+    let client_ca = settings
         .client_ca
         .as_deref()
         .map(|ca_path| {
@@ -86,18 +168,15 @@ pub(crate) fn build_server_config(settings: &Settings, alpn: &[&[u8]]) -> Result
                 .with_context(|| format!("reading client CA bundle {}", ca_path.display()))
         })
         .transpose()?;
-    let cert_bytes = std::fs::read(&settings.cert)
+    let cert = std::fs::read(&settings.cert)
         .with_context(|| format!("reading TLS certificate {}", settings.cert.display()))?;
-    let key_bytes = std::fs::read(&settings.key)
+    let key = std::fs::read(&settings.key)
         .with_context(|| format!("reading TLS private key {}", settings.key.display()))?;
-    build_server_config_from_pem(
-        &cert_bytes,
-        &key_bytes,
-        ca_bytes.as_deref(),
-        settings.client_auth,
-        settings.min_version,
-        alpn,
-    )
+    Ok(PemFiles {
+        cert,
+        key,
+        client_ca,
+    })
 }
 
 pub(crate) fn build_server_config_from_pem(

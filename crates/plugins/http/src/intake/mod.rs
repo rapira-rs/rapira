@@ -136,9 +136,9 @@ fn is_valid_reg_name(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.iter().copied().all(is_reg_name_byte)
 }
 
-/// Validates an HTTP/2 `:authority` or `Host` value without heap allocation.
+/// Validates an HTTP/2 or HTTP/3 `:authority` or `Host` value without heap allocation.
 /// Rejects empty values, non-UTF-8, userinfo, empty hosts, invalid IPv6 literals, and invalid or empty ports.
-fn validate_h2_authority_bytes(raw: &[u8]) -> Option<(&str, Option<u16>)> {
+fn validate_authority_bytes(raw: &[u8]) -> Option<(&str, Option<u16>)> {
     if raw.is_empty() || raw.contains(&b'@') {
         return None;
     }
@@ -185,7 +185,7 @@ pub fn check_request(
     let uri_authority = parts.uri.authority();
 
     let authority = match parts.version {
-        Version::HTTP_2 => {
+        Version::HTTP_2 | Version::HTTP_3 => {
             if matches!(host_bytes, Some(b"")) {
                 return Err(StatusCode::BAD_REQUEST);
             }
@@ -198,23 +198,22 @@ pub fn check_request(
             }
             match (uri_authority, host_bytes) {
                 (Some(uri_auth), Some(host_raw)) => {
-                    let (u_host, u_port) =
-                        validate_h2_authority_bytes(uri_auth.as_str().as_bytes())
-                            .ok_or(StatusCode::BAD_REQUEST)?;
+                    let (u_host, u_port) = validate_authority_bytes(uri_auth.as_str().as_bytes())
+                        .ok_or(StatusCode::BAD_REQUEST)?;
                     let (h_host, h_port) =
-                        validate_h2_authority_bytes(host_raw).ok_or(StatusCode::BAD_REQUEST)?;
+                        validate_authority_bytes(host_raw).ok_or(StatusCode::BAD_REQUEST)?;
                     if !u_host.eq_ignore_ascii_case(h_host) || u_port != h_port {
                         return Err(StatusCode::BAD_REQUEST);
                     }
                     Authority::Explicit(uri_auth.clone())
                 }
                 (Some(uri_auth), None) => {
-                    validate_h2_authority_bytes(uri_auth.as_str().as_bytes())
+                    validate_authority_bytes(uri_auth.as_str().as_bytes())
                         .ok_or(StatusCode::BAD_REQUEST)?;
                     Authority::Explicit(uri_auth.clone())
                 }
                 (None, Some(host_raw)) => {
-                    validate_h2_authority_bytes(host_raw).ok_or(StatusCode::BAD_REQUEST)?;
+                    validate_authority_bytes(host_raw).ok_or(StatusCode::BAD_REQUEST)?;
                     Authority::HostHeader
                 }
                 (None, None) => return Err(StatusCode::BAD_REQUEST),
@@ -257,14 +256,15 @@ pub fn build_request(ctx: RequestCtx, authority: Authority, body: ReadBody) -> D
     let protocol = match ctx.version {
         Version::HTTP_10 => "HTTP/1.0",
         Version::HTTP_2 => "HTTP/2.0",
+        Version::HTTP_3 => "HTTP/3.0",
         _ => "HTTP/1.1",
     };
     let uri = ctx.uri;
     let target = match ctx.version {
-        Version::HTTP_2 if ctx.method == Method::CONNECT => {
+        Version::HTTP_2 | Version::HTTP_3 if ctx.method == Method::CONNECT => {
             uri.authority().map(|a| a.as_str().as_bytes().to_vec())
         }
-        Version::HTTP_2 => None,
+        Version::HTTP_2 | Version::HTTP_3 => None,
         _ => uri.authority().map(|_| uri.to_string().into_bytes()),
     };
     let req_uri = match uri.path_and_query() {
@@ -645,7 +645,7 @@ where
         self,
         chain: &MiddlewareChain,
         limits: &IntakeLimits<'_>,
-        on_read_body: impl FnOnce(),
+        on_read_body: impl AsyncFnOnce(),
     ) -> Result<Prepared, StatusCode> {
         let Self {
             mut ctx,
@@ -663,7 +663,7 @@ where
         let read = if body.is_end_stream() {
             ReadBody::default()
         } else {
-            on_read_body();
+            on_read_body().await;
             let mode = match (content_type, limits.uploads) {
                 (Some(content_type), Some(uploads)) => BodyMode::Multipart {
                     content_type,

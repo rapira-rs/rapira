@@ -77,6 +77,7 @@ fn test_shard_with_middleware(
             keepalive_interval: Duration::from_secs(2),
             keepalive_timeout: Duration::from_secs(2),
         }),
+        alt_svc: None,
         middleware,
         uploads: None,
         sendfile_root: None,
@@ -87,7 +88,7 @@ fn test_shard_with_middleware(
         shared,
         inflight: Rc::default(),
         drain: Rc::new(ShardDrain::new()),
-        date_cache: DateCache::new(),
+        date_cache: crate::drivers::DateCache::new(),
     });
     (shard, queue)
 }

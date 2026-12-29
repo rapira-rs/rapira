@@ -146,7 +146,7 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_trailers(
     })
 }
 
-/// Interim `1xx` heads are advisory. HTTP/1.x drops them, while HTTP/2 delivers `103 Early Hints`.
+/// Interim `1xx` heads are advisory. HTTP/1.x drops them, while HTTP/2 and HTTP/3 deliver `103 Early Hints`.
 pub(super) fn write_interim_head_core(st: &mut ExchangeState, interim: Option<HeaderMap>) -> Verb {
     if st.cancelled() {
         discard_unit(st);

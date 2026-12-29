@@ -34,6 +34,8 @@ pub struct Config {
     pub keepalive_timeout: Duration,
     pub tls: Option<rapira_net::tls::TlsAcceptor>,
     pub http2: Option<config::Http2Settings>,
+    /// Precomputed `Alt-Svc` response header emitted on HTTPS HTTP/1.1 and HTTP/2 responses when `[http.http3]` is enabled.
+    pub alt_svc: Option<http::HeaderValue>,
     /// `[http].middleware` in config order. The first entry is outermost.
     pub middleware: MiddlewareChain,
     /// The multipart limits and the process spool directory for dispatcher mode.
@@ -45,6 +47,7 @@ pub struct Config {
 pub struct Server {
     config: Config,
     prepared: PreparedListener,
+    prepared_h3: Option<drivers::h3::PreparedH3>,
 }
 
 impl Plugin for Server {

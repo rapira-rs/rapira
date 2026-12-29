@@ -972,3 +972,60 @@ async fn handshake_timeout_aborts_stalled_peer() {
     };
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 }
+
+#[test]
+fn build_quic_server_config_forces_tls13_and_disables_zero_rtt() {
+    let pki = test_pki();
+    let config = build_quic_server_config_from_pem(
+        &pki.server_chain_pem,
+        &pki.server_key_pem,
+        Some(&pki.ca_bundle_pem),
+        ClientAuth::Optional,
+        &[b"h3"],
+    )
+    .unwrap();
+    assert_eq!(config.max_early_data_size, 0);
+    assert_eq!(config.alpn_protocols, vec![b"h3".to_vec()]);
+    assert!(config.ticketer.enabled());
+    assert!(!config.session_storage.can_cache());
+}
+
+#[test]
+fn quic_tls_info_extracts_metadata_with_null_cipher() {
+    let pki = test_pki();
+    let leaf_der = CertificateDer::pem_slice_iter(&pki.client_chain_pem)
+        .next()
+        .unwrap()
+        .unwrap();
+
+    let with_cert = quic_tls_info(
+        Some(b"h3"),
+        Some("example.test".to_owned()),
+        Some(leaf_der.as_ref()),
+    );
+    assert_eq!(with_cert.version, "TLSv1.3");
+    assert_eq!(with_cert.cipher, None);
+    assert_eq!(with_cert.negotiated_protocol.as_deref(), Some("h3"));
+    assert_eq!(
+        with_cert.requested_server_name.as_deref(),
+        Some("example.test")
+    );
+    assert_eq!(with_cert.cert_serial.as_deref(), Some("8a12"));
+    assert_eq!(
+        with_cert.cert_organization.as_deref(),
+        Some("Rapira Test Org")
+    );
+    assert_eq!(
+        with_cert.cert_fingerprint.as_deref(),
+        Some(pki.client_fingerprint.as_str())
+    );
+
+    let without_cert = quic_tls_info(Some(&[0xff, 0xfe]), None, None);
+    assert_eq!(without_cert.version, "TLSv1.3");
+    assert_eq!(without_cert.cipher, None);
+    assert_eq!(without_cert.negotiated_protocol, None);
+    assert_eq!(without_cert.requested_server_name, None);
+    assert_eq!(without_cert.cert_serial, None);
+    assert_eq!(without_cert.cert_organization, None);
+    assert_eq!(without_cert.cert_fingerprint, None);
+}

@@ -30,6 +30,7 @@ pub(crate) use slot::{Chunk, HttpResponder, ResponseSlot, SlotEvent, Start};
 pub(crate) enum WireProtocol {
     Http1,
     Http2,
+    Http3,
 }
 
 /// True for HTTP statuses that carry no message body (RFC 9112 §6.3: 1xx, 204, 304).
@@ -52,7 +53,7 @@ pub(crate) fn is_hop_by_hop(name: &HeaderName) -> bool {
 }
 
 /// Strips hop-by-hop headers (RFC 9110 §7.6.1) plus any header names listed in `Connection`.
-/// Preserves `Trailer` on HTTP/2 so responses can declare trailing fields.
+/// Preserves `Trailer` on HTTP/2 and HTTP/3 so responses can declare trailing fields.
 pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap, wire: WireProtocol) {
     if headers.is_empty() || !headers.keys().any(is_hop_by_hop) {
         return;
@@ -216,7 +217,7 @@ async fn build_response(
         headers.insert(CONNECTION, HeaderValue::from_static("close"));
     }
 
-    let allow_trailers = wire == WireProtocol::Http2;
+    let allow_trailers = matches!(wire, WireProtocol::Http2 | WireProtocol::Http3);
     let resp_body = if bodiless {
         if is_head
             && !matches!(head.status, 204 | 304)

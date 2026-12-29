@@ -2,11 +2,15 @@
 
 pub(crate) mod h1;
 pub(crate) mod h2;
+pub(crate) mod h3;
 
+use std::cell::RefCell;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http::{Request as HttpRequest, StatusCode};
+use http::header::{ALT_SVC, EXPECT};
+use http::{HeaderMap, HeaderValue, Request as HttpRequest, StatusCode};
 use http_body::Body;
 use rapira_sapi::CgiExchange;
 use rapira_sapi::types::Request;
@@ -26,6 +30,61 @@ pub(crate) struct ConnPeer {
     pub remote: PeerAddr,
     pub server: PeerAddr,
     pub tls: Option<Arc<rapira_net::TlsInfo>>,
+}
+
+struct CachedDate {
+    secs: u64,
+    value: HeaderValue,
+}
+
+fn format_date_header(now: SystemTime) -> HeaderValue {
+    HeaderValue::from_str(&httpdate::fmt_http_date(now))
+        .expect("httpdate produces a valid HTTP header value")
+}
+
+/// Per-shard HTTP `Date` header cache formatted at most once per second.
+pub(crate) struct DateCache {
+    cached: RefCell<CachedDate>,
+}
+
+impl DateCache {
+    pub(crate) fn new() -> Self {
+        let now = SystemTime::now();
+        let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        Self {
+            cached: RefCell::new(CachedDate {
+                secs,
+                value: format_date_header(now),
+            }),
+        }
+    }
+
+    pub(crate) fn now(&self) -> HeaderValue {
+        let now = SystemTime::now();
+        let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let mut cached = self.cached.borrow_mut();
+        if cached.secs != secs {
+            cached.secs = secs;
+            cached.value = format_date_header(now);
+        }
+        cached.value.clone()
+    }
+}
+
+/// Returns true when the request asks for `100-continue` before sending its body.
+pub(crate) fn expects_continue(headers: &HeaderMap) -> bool {
+    headers.get_all(EXPECT).iter().any(|v| {
+        v.as_bytes()
+            .split(|&b| b == b',')
+            .any(|tok| tok.trim_ascii().eq_ignore_ascii_case(b"100-continue"))
+    })
+}
+
+/// Adds `Alt-Svc` on HTTPS responses when configured and not already set by the application or middleware.
+pub(crate) fn apply_alt_svc(headers: &mut HeaderMap, alt_svc: Option<&HeaderValue>, is_tls: bool) {
+    if is_tls && let Some(val) = alt_svc {
+        headers.entry(ALT_SVC).or_insert_with(|| val.clone());
+    }
 }
 
 /// Starts an OpenTelemetry server span when tracing is enabled and rewrites `traceparent` on `req`.
@@ -57,7 +116,7 @@ pub(crate) async fn prepare_request<B: Body<Data = Bytes> + BodyBudget + Unpin>(
     req: HttpRequest<B>,
     conn_peer: &ConnPeer,
     cfg: &Config,
-    on_read_body: impl FnOnce(),
+    on_read_body: impl AsyncFnOnce(),
 ) -> Result<Prepared, StatusCode>
 where
     B::Error: BodyReadError,

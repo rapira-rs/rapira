@@ -10,7 +10,7 @@ use std::task::{self, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
-use crate::drivers::{ConnPeer, h1, h2};
+use crate::drivers::{ConnPeer, DateCache, h1, h2, h3};
 use crate::middleware::PeerAddr;
 use anyhow::{Context, Result, ensure};
 use rapira_net::{ListenAddr, Serve};
@@ -127,12 +127,17 @@ pub(crate) struct Shard {
     pub(crate) otel: crate::otel::ServerInfo,
     pub(crate) inflight: Rc<Cell<usize>>,
     pub(crate) drain: Rc<ShardDrain>,
-    pub(crate) date_cache: h2::DateCache,
+    pub(crate) date_cache: DateCache,
 }
 
 enum Socket {
     Tcp(std::net::TcpStream),
     Unix(std::os::unix::net::UnixStream),
+    Quic {
+        connecting: quinn::Connecting,
+        handshake_timeout: Duration,
+        header_list_limit_bytes: u32,
+    },
 }
 
 struct Accepted {
@@ -241,6 +246,21 @@ fn spawn_connection(shard: &Rc<Shard>, accepted: Accepted) {
             };
             spawn_plaintext(Rc::clone(shard), peer, stream, accepted.open);
         }
+        Socket::Quic {
+            connecting,
+            handshake_timeout,
+            header_list_limit_bytes,
+        } => {
+            tokio::task::spawn_local(h3::serve(
+                Rc::clone(shard),
+                connecting,
+                accepted.remote,
+                accepted.server,
+                handshake_timeout,
+                header_list_limit_bytes,
+                accepted.open,
+            ));
+        }
     }
 }
 
@@ -284,7 +304,7 @@ fn run_shard(
         shared,
         inflight: Rc::default(),
         drain: Rc::new(ShardDrain::new()),
-        date_cache: h2::DateCache::new(),
+        date_cache: DateCache::new(),
     });
     let run = async move {
         let tasks = LocalSet::new();
@@ -471,7 +491,11 @@ pub(crate) async fn serve(
     stop: watch::Receiver<bool>,
     drain_grace: Duration,
 ) -> Result<()> {
-    let Server { config, prepared } = server;
+    let Server {
+        config,
+        prepared,
+        prepared_h3,
+    } = server;
     let shared = Arc::new(Shared {
         h1: h1::builder(),
         tracer: otel.as_deref().map(Otel::tracer),
@@ -482,16 +506,53 @@ pub(crate) async fn serve(
         cfg: config,
         intake,
     });
+    let h3_started = prepared_h3.map(h3::start_endpoint).transpose()?;
     let StartedServing {
         serving,
         mut exit_rx,
     } = Serving::start(shared).await?;
+    let h3_endpoint = h3_started.as_ref().map(|h| h.endpoint.clone());
+    let h3_stop = stop.clone();
+    let h3_accept = async {
+        match h3_started {
+            Some(started) => {
+                h3::run_accept(
+                    &started.endpoint,
+                    h3_stop,
+                    started.addr,
+                    started.handshake_timeout,
+                    started.header_list_limit_bytes,
+                    |connecting, remote, local, handshake_timeout, header_list_limit_bytes| {
+                        serving.dispatch(
+                            Socket::Quic {
+                                connecting,
+                                handshake_timeout,
+                                header_list_limit_bytes,
+                            },
+                            PeerAddr::Inet(remote),
+                            PeerAddr::Inet(local),
+                        );
+                    },
+                )
+                .await
+            }
+            None => std::future::pending::<Result<()>>().await,
+        }
+    };
     let result = tokio::select! {
         biased;
         result = prepared.run(stop, &serving) => result,
+        result = h3_accept => result,
         result = wait_shard_exit(&mut exit_rx) => result,
     };
-    serving.stop(result, drain_grace).await
+    if let Some(ep) = &h3_endpoint {
+        ep.set_server_config(None);
+    }
+    let stop_res = serving.stop(result, drain_grace).await;
+    if let Some(ep) = h3_endpoint {
+        ep.close(quinn::VarInt::from_u32(0), b"");
+    }
+    stop_res
 }
 
 #[cfg(test)]
@@ -641,6 +702,7 @@ pub(crate) mod tests {
                 keepalive_timeout: Duration::from_secs(5),
                 tls: None,
                 http2: None,
+                alt_svc: None,
                 middleware: MiddlewareChain::new(middleware),
                 uploads: None,
                 sendfile_root: Some(PathBuf::from(".")),
@@ -728,6 +790,7 @@ pub(crate) mod tests {
             keepalive_timeout: Duration::from_secs(5),
             tls: None,
             http2: None,
+            alt_svc: None,
             middleware: MiddlewareChain::new(middleware),
             uploads: None,
             sendfile_root: Some(PathBuf::from(".")),

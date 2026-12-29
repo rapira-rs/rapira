@@ -84,7 +84,7 @@ impl ConnCache {
         uri_authority: Option<&Authority>,
         info: &ServerInfo,
     ) -> Endpoint {
-        if version == Version::HTTP_2
+        if matches!(version, Version::HTTP_2 | Version::HTTP_3)
             && let Some(auth) = uri_authority
             && let Some(endpoint) = self.cached_endpoint(auth.as_str().as_bytes(), || {
                 endpoint_from_authority(auth, info.server_port)
@@ -101,7 +101,7 @@ impl ConnCache {
             return endpoint;
         }
 
-        if version != Version::HTTP_2
+        if !matches!(version, Version::HTTP_2 | Version::HTTP_3)
             && let Some(auth) = uri_authority
             && let Some(endpoint) = endpoint_from_authority(auth, info.server_port)
         {
@@ -281,6 +281,7 @@ fn protocol_version(version: Version) -> &'static str {
     match version {
         Version::HTTP_10 => "1.0",
         Version::HTTP_2 => "2",
+        Version::HTTP_3 => "3",
         _ => "1.1",
     }
 }
@@ -561,6 +562,15 @@ mod tests {
         assert_eq!(h2_host_fallback.addr.as_str(), "host.example");
         assert_eq!(h2_host_fallback.port, 9000);
         assert_eq!(protocol_version(Version::HTTP_2), "2");
+        let h3_server =
+            ConnCache::default().server_endpoint(Version::HTTP_3, &headers, Some(&uri_auth), &info);
+        assert_eq!(h3_server.addr.as_str(), "authority.example");
+        assert_eq!(h3_server.port, 8443);
+        let h3_host_fallback =
+            ConnCache::default().server_endpoint(Version::HTTP_3, &headers, None, &info);
+        assert_eq!(h3_host_fallback.addr.as_str(), "host.example");
+        assert_eq!(h3_host_fallback.port, 9000);
+        assert_eq!(protocol_version(Version::HTTP_3), "3");
     }
 
     #[test]

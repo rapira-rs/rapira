@@ -8,12 +8,11 @@ mod tests;
 use std::cell::{Cell, RefCell};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use bytes::Bytes;
 use h2::server::Builder;
 use h2::{Ping, PingPong, Reason};
-use http::HeaderValue;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, Sleep};
@@ -29,45 +28,6 @@ use stream::{H2Conn, H2StreamScope};
 const H2_SEND_BUFFER_BYTES: usize = 64 << 10;
 /// Upper cap for unread inbound request body bytes buffered across streams on one HTTP/2 connection.
 const H2_CONN_BODY_BUDGET_CAP: usize = 16 << 20;
-
-struct CachedDate {
-    secs: u64,
-    value: HeaderValue,
-}
-
-fn format_date_header(now: SystemTime) -> HeaderValue {
-    HeaderValue::from_str(&httpdate::fmt_http_date(now))
-        .expect("httpdate produces a valid HTTP header value")
-}
-
-/// Per-shard HTTP `Date` header cache formatted at most once per second.
-pub(crate) struct DateCache {
-    cached: RefCell<CachedDate>,
-}
-
-impl DateCache {
-    pub(crate) fn new() -> Self {
-        let now = SystemTime::now();
-        let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        Self {
-            cached: RefCell::new(CachedDate {
-                secs,
-                value: format_date_header(now),
-            }),
-        }
-    }
-
-    pub(crate) fn now(&self) -> HeaderValue {
-        let now = SystemTime::now();
-        let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let mut cached = self.cached.borrow_mut();
-        if cached.secs != secs {
-            cached.secs = secs;
-            cached.value = format_date_header(now);
-        }
-        cached.value.clone()
-    }
-}
 
 /// Sends HTTP/2 `PING` probes after `interval` without inbound bytes. Returns `true` on timeout.
 async fn drive_keepalive(
