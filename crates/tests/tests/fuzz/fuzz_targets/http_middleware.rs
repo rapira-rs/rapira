@@ -72,7 +72,6 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         peer: Peer {
             remote: PeerAddr::Unix(None),
             server: PeerAddr::Unix(None),
-            https: false,
             tls: None,
             received_at: 0.0,
         },

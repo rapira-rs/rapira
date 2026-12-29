@@ -175,7 +175,6 @@ async fn handle_request(
     let peer = Peer {
         remote: conn.remote.clone(),
         server: conn.server.clone(),
-        https: conn.tls.is_some(),
         tls: conn.tls.clone(),
         received_at: now_unix_f64(),
     };
@@ -251,7 +250,33 @@ struct Accepted {
     open: watch::Receiver<()>,
 }
 
+fn register_stream<S>(res: std::io::Result<S>, remote: &PeerAddr) -> Option<S> {
+    match res {
+        Ok(stream) => Some(stream),
+        Err(e) => {
+            tracing::debug!(target: "http", "registering connection from {remote:?}: {e}");
+            None
+        }
+    }
+}
+
 impl Connection {
+    fn new(
+        shard: Rc<Shard>,
+        remote: PeerAddr,
+        server: PeerAddr,
+        tls: Option<Arc<rapira_net::TlsInfo>>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            phase: ConnPhase::new(Rc::clone(&shard.inflight)),
+            shard,
+            otel: crate::otel::ConnCache::default(),
+            remote,
+            server,
+            tls,
+        })
+    }
+
     fn spawn(shard: &Rc<Shard>, accepted: Accepted) {
         // Register the socket on this thread. Hyper uses the concrete stream for all IO.
         match accepted.socket {
@@ -259,16 +284,10 @@ impl Connection {
                 Some(acceptor) => {
                     let shard = Rc::clone(shard);
                     tokio::task::spawn_local(async move {
-                        let stream = match TcpStream::from_std(s) {
-                            Ok(stream) => stream,
-                            Err(e) => {
-                                tracing::debug!(
-                                    target: "http",
-                                    "registering connection from {:?}: {e}",
-                                    accepted.remote
-                                );
-                                return;
-                            }
+                        let Some(stream) =
+                            register_stream(TcpStream::from_std(s), &accepted.remote)
+                        else {
+                            return;
                         };
                         let (tls_stream, tls_info) = tokio::select! {
                             biased;
@@ -285,55 +304,36 @@ impl Connection {
                                 }
                             },
                         };
-                        let conn = Rc::new(Self {
-                            phase: ConnPhase::new(Rc::clone(&shard.inflight)),
-                            shard,
-                            otel: crate::otel::ConnCache::default(),
-                            remote: accepted.remote,
-                            server: accepted.server,
-                            tls: Some(tls_info),
-                        });
-                        conn.serve(Ok(tls_stream), accepted.open).await;
+                        let conn =
+                            Self::new(shard, accepted.remote, accepted.server, Some(tls_info));
+                        conn.serve(tls_stream, accepted.open).await;
                     });
                 }
                 None => {
-                    let conn = Rc::new(Self {
-                        shard: Rc::clone(shard),
-                        phase: ConnPhase::new(Rc::clone(&shard.inflight)),
-                        otel: crate::otel::ConnCache::default(),
-                        remote: accepted.remote,
-                        server: accepted.server,
-                        tls: None,
-                    });
-                    tokio::task::spawn_local(conn.serve(TcpStream::from_std(s), accepted.open));
+                    let Some(stream) = register_stream(TcpStream::from_std(s), &accepted.remote)
+                    else {
+                        return;
+                    };
+                    let conn = Self::new(Rc::clone(shard), accepted.remote, accepted.server, None);
+                    tokio::task::spawn_local(conn.serve(stream, accepted.open));
                 }
             },
             Socket::Unix(s) => {
-                let conn = Rc::new(Self {
-                    shard: Rc::clone(shard),
-                    phase: ConnPhase::new(Rc::clone(&shard.inflight)),
-                    otel: crate::otel::ConnCache::default(),
-                    remote: accepted.remote,
-                    server: accepted.server,
-                    tls: None,
-                });
-                tokio::task::spawn_local(conn.serve(UnixStream::from_std(s), accepted.open));
+                let Some(stream) = register_stream(UnixStream::from_std(s), &accepted.remote)
+                else {
+                    return;
+                };
+                let conn = Self::new(Rc::clone(shard), accepted.remote, accepted.server, None);
+                tokio::task::spawn_local(conn.serve(stream, accepted.open));
             }
         }
     }
 
     async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         self: Rc<Self>,
-        stream: std::io::Result<S>,
+        stream: S,
         _open: watch::Receiver<()>,
     ) {
-        let stream = match stream {
-            Ok(stream) => stream,
-            Err(e) => {
-                tracing::debug!(target: "http", "registering connection from {:?}: {e}", self.remote);
-                return;
-            }
-        };
         let shared = &self.shard.shared;
         let io = TimedIo::new(
             stream,

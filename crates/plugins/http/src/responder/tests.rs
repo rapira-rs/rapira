@@ -329,7 +329,6 @@ async fn compressed_declared_under_run_aborts() {
         peer: Peer {
             remote: PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
             server: PeerAddr::Inet(([127, 0, 0, 1], 8000).into()),
-            https: false,
             tls: None,
             received_at: 0.0,
         },
@@ -792,7 +791,6 @@ async fn hop_by_hop_connection_nominations_do_not_strip_middleware_headers() {
         peer: Peer {
             remote: PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
             server: PeerAddr::Inet(([127, 0, 0, 1], 8000).into()),
-            https: false,
             tls: None,
             received_at: 0.0,
         },

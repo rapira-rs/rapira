@@ -2,9 +2,10 @@
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use http::Method;
 use http_body_util::{BodyExt, Full};
@@ -13,19 +14,22 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rapira_config::Mode;
 use rapira_net::ListenAddr;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SerialNumber};
-use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{AlertDescription, RootCertStore};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tests::fixture;
 use tests::grpc::{ECHO_PATH, echo, envelope};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::harness::{Spawn, diagnostics};
 use crate::otel_collector::{CollectorProto, MockCollector, attrs_map, find_span, wait_spans};
 use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -205,27 +209,82 @@ fn connector(
     TlsConnector::from(Arc::new(config))
 }
 
+fn received_alert(err: &anyhow::Error) -> Option<AlertDescription> {
+    for cause in err.chain() {
+        let rustls_err = cause.downcast_ref::<rustls::Error>().or_else(|| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::get_ref)
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        });
+        if let Some(rustls::Error::AlertReceived(alert)) = rustls_err {
+            return Some(*alert);
+        }
+    }
+    None
+}
+
+fn assert_tls_alert(err: &anyhow::Error, expected: &[AlertDescription], label: &str) {
+    let alert = received_alert(err)
+        .unwrap_or_else(|| panic!("{label}: expected TLS alert {expected:?}, got {err:#}"));
+    assert!(
+        expected.contains(&alert),
+        "{label}: expected TLS alert {expected:?}, got {alert:?} ({err:#})"
+    );
+}
+
+async fn with_timeout<T>(
+    fut: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    match tokio::time::timeout(IO_TIMEOUT, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(anyhow::anyhow!("TLS I/O timed out after {IO_TIMEOUT:?}")),
+    }
+}
+
+async fn tls_handshake_error(addr: SocketAddr, conn: &TlsConnector) -> anyhow::Error {
+    with_timeout(async {
+        let tcp = TcpStream::connect(addr).await?;
+        let mut tls = conn
+            .connect(ServerName::try_from("localhost")?, tcp)
+            .await?;
+        let mut buf = [0u8; 1];
+        let n = tls.read(&mut buf).await?;
+        Err::<(), anyhow::Error>(anyhow::anyhow!(
+            "expected TLS rejection alert, read {n} bytes"
+        ))
+    })
+    .await
+    .expect_err("expected TLS handshake rejection")
+}
+
 async fn https_get_json(
     addr: SocketAddr,
     conn: &TlsConnector,
     path: &str,
 ) -> anyhow::Result<Value> {
-    let tcp = TcpStream::connect(addr).await?;
-    let sni = ServerName::try_from("localhost")?;
-    let tls = conn.connect(sni, tcp).await?;
-    let (mut send, driver) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
-    tokio::spawn(async move {
-        let _ = driver.await;
-    });
-    let req = http::Request::builder()
-        .method(Method::GET)
-        .uri(path)
-        .header("host", "localhost")
-        .body(Full::new(Bytes::new()))?;
-    let resp = send.send_request(req).await?;
-    assert_eq!(resp.status(), 200);
-    let body = resp.into_body().collect().await?.to_bytes();
-    Ok(serde_json::from_slice(&body)?)
+    with_timeout(async {
+        let tcp = TcpStream::connect(addr).await?;
+        let sni = ServerName::try_from("localhost")?;
+        let tls = conn.connect(sni, tcp).await?;
+        let (mut send, driver) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+        let driver = tokio::spawn(driver);
+        let req = http::Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header("host", "localhost")
+            .body(Full::new(Bytes::new()))?;
+        let res = async {
+            let resp = send.send_request(req).await?;
+            assert_eq!(resp.status(), 200);
+            let body = resp.into_body().collect().await?.to_bytes();
+            Ok::<_, anyhow::Error>(serde_json::from_slice(&body)?)
+        }
+        .await;
+        driver.abort();
+        res
+    })
+    .await
 }
 
 fn decode_echo_json(body: &[u8]) -> Value {
@@ -300,16 +359,57 @@ fn http_tls_dispatcher_populates_request_tls_and_enforces_min_version() {
         .block_on(https_get_json(srv.addr, &tls12, "/hello"))
         .unwrap_or_else(|e| panic!("TLS 1.2 request failed: {e:#}\n{}", diagnostics(&srv)));
     assert_eq!(got12["tls"]["version"], "TLSv1.2");
+
+    // Plain HTTP on the HTTPS listener fails without HTTP/1 response or ERROR logs.
+    let plain_reply = rt
+        .block_on(with_timeout(async {
+            let mut tcp = TcpStream::connect(srv.addr).await?;
+            tcp.write_all(b"GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut buf = [0u8; 64];
+            let n = tcp.read(&mut buf).await.unwrap_or(0);
+            Ok(buf[..n].to_vec())
+        }))
+        .unwrap_or_else(|e| panic!("plain HTTP probe failed: {e:#}\n{}", diagnostics(&srv)));
+    assert!(
+        !plain_reply.starts_with(b"HTTP/1."),
+        "expected non-HTTP response or close, got {:?}",
+        String::from_utf8_lossy(&plain_reply)
+    );
+    let after_plain = rt
+        .block_on(https_get_json(srv.addr, &tls13, "/hello"))
+        .unwrap_or_else(|e| {
+            panic!(
+                "HTTPS after plain probe failed: {e:#}\n{}",
+                diagnostics(&srv)
+            )
+        });
+    assert_eq!(after_plain["tls"]["version"], "TLSv1.3");
+    let log = std::fs::read_to_string(srv.log_file()).unwrap_or_default();
+    assert!(
+        !log.contains("ERROR"),
+        "plain HTTP probe logged ERROR:\n{log}"
+    );
     drop(srv);
 
-    // min_version = "1.3" rejects TLS 1.2.
+    // min_version = "1.3" accepts TLS 1.3 and rejects TLS 1.2.
     let srv13 = Spawn::http(Mode::Dispatcher, fixture("tls/http_dispatcher.php"))
         .http_extra(&certs.tls_table("http", None, Some("1.3")))
         .spawn();
-    let err = rt.block_on(https_get_json(srv13.addr, &tls12, "/hello"));
-    assert!(
-        err.is_err(),
-        "expected TLS 1.2 rejection with min_version=1.3"
+    let got_srv13 = rt
+        .block_on(https_get_json(srv13.addr, &tls13, "/hello"))
+        .unwrap_or_else(|e| {
+            panic!(
+                "TLS 1.3 on min_version=1.3 failed: {e:#}\n{}",
+                diagnostics(&srv13)
+            )
+        });
+    assert_eq!(got_srv13["tls"]["version"], "TLSv1.3");
+    let err = rt.block_on(tls_handshake_error(srv13.addr, &tls12));
+    assert_tls_alert(
+        &err,
+        &[AlertDescription::ProtocolVersion],
+        "min_version=1.3",
     );
 }
 
@@ -331,6 +431,7 @@ fn http_tls_worker_sets_https_server_vars() {
         .unwrap_or_else(|e| panic!("worker TLS failed: {e:#}\n{}", diagnostics(&srv)));
     assert_eq!(got["https"], "on");
     assert_eq!(got["request_scheme"], "https");
+    assert_eq!(got["server_port"], srv.addr.port().to_string());
 }
 
 #[test]
@@ -350,6 +451,7 @@ fn http_mtls_modes_enforce_client_certificates() {
         cert: CertKind,
         want_ok: bool,
         want_cert_fields: bool,
+        want_alerts: &'static [AlertDescription],
     }
     let cases = [
         Case {
@@ -358,6 +460,7 @@ fn http_mtls_modes_enforce_client_certificates() {
             cert: CertKind::Valid,
             want_ok: true,
             want_cert_fields: true,
+            want_alerts: &[],
         },
         Case {
             name: "required rejects missing client cert",
@@ -365,6 +468,7 @@ fn http_mtls_modes_enforce_client_certificates() {
             cert: CertKind::None,
             want_ok: false,
             want_cert_fields: false,
+            want_alerts: &[AlertDescription::CertificateRequired],
         },
         Case {
             name: "required rejects untrusted client cert",
@@ -372,6 +476,10 @@ fn http_mtls_modes_enforce_client_certificates() {
             cert: CertKind::WrongCa,
             want_ok: false,
             want_cert_fields: false,
+            want_alerts: &[
+                AlertDescription::UnknownCA,
+                AlertDescription::BadCertificate,
+            ],
         },
         Case {
             name: "optional accepts missing client cert",
@@ -379,6 +487,7 @@ fn http_mtls_modes_enforce_client_certificates() {
             cert: CertKind::None,
             want_ok: true,
             want_cert_fields: false,
+            want_alerts: &[],
         },
         Case {
             name: "optional accepts valid client cert",
@@ -386,6 +495,7 @@ fn http_mtls_modes_enforce_client_certificates() {
             cert: CertKind::Valid,
             want_ok: true,
             want_cert_fields: true,
+            want_alerts: &[],
         },
         Case {
             name: "optional rejects untrusted client cert",
@@ -393,6 +503,10 @@ fn http_mtls_modes_enforce_client_certificates() {
             cert: CertKind::WrongCa,
             want_ok: false,
             want_cert_fields: false,
+            want_alerts: &[
+                AlertDescription::UnknownCA,
+                AlertDescription::BadCertificate,
+            ],
         },
     ];
 
@@ -418,10 +532,10 @@ fn http_mtls_modes_enforce_client_certificates() {
                 &[b"http/1.1"],
                 client_cert,
             );
-            let res = rt.block_on(https_get_json(srv.addr, &conn, "/"));
             if case.want_ok {
-                let got =
-                    res.unwrap_or_else(|e| panic!("{}: {e:#}\n{}", case.name, diagnostics(&srv)));
+                let got = rt
+                    .block_on(https_get_json(srv.addr, &conn, "/"))
+                    .unwrap_or_else(|e| panic!("{}: {e:#}\n{}", case.name, diagnostics(&srv)));
                 if case.want_cert_fields {
                     assert_eq!(got["tls"]["certSerial"], "8a12", "{}", case.name);
                     assert_eq!(
@@ -441,7 +555,8 @@ fn http_mtls_modes_enforce_client_certificates() {
                     assert!(got["tls"]["certFingerprint"].is_null(), "{}", case.name);
                 }
             } else {
-                assert!(res.is_err(), "{}: expected TLS failure", case.name);
+                let err = rt.block_on(tls_handshake_error(srv.addr, &conn));
+                assert_tls_alert(&err, case.want_alerts, case.name);
             }
         }
     }
@@ -455,7 +570,7 @@ fn grpc_tls_and_mtls_populate_context_across_reused_h2_and_http1() {
         .grpc_extra(&certs.tls_table("grpc", Some("required"), None))
         .spawn();
 
-    // Reused HTTP/2 TLS connection delivers identical Context::$tls on multiple calls.
+    // Concurrent HTTP/2 TLS calls deliver identical Context::$tls on one connection.
     let h2_conn = connector(
         &certs.ca_pem,
         &[&rustls::version::TLS13],
@@ -463,32 +578,31 @@ fn grpc_tls_and_mtls_populate_context_across_reused_h2_and_http1() {
         Some((&certs.client_cert_pem, &certs.client_key_pem)),
     );
     let (first, second) = rt
-        .block_on(async {
+        .block_on(with_timeout(async {
             let tcp = TcpStream::connect(srv.addr).await?;
             let tls = h2_conn
                 .connect(ServerName::try_from("localhost")?, tcp)
                 .await?;
-            let (mut send, driver) =
+            let (send, driver) =
                 hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
                     .await?;
-            tokio::spawn(async move {
-                let _ = driver.await;
-            });
-            let mut results = Vec::new();
-            for _ in 0..2 {
+            let driver = tokio::spawn(driver);
+            let send_one = |mut client: hyper::client::conn::http2::SendRequest<Full<Bytes>>| async move {
                 let req = http::Request::builder()
                     .method(Method::POST)
                     .uri(format!("https://localhost{ECHO_PATH}"))
                     .header("content-type", "application/grpc")
                     .header("te", "trailers")
                     .body(Full::new(Bytes::from(envelope(&echo("hi")))))?;
-                let resp = send.send_request(req).await?;
+                let resp = client.send_request(req).await?;
                 assert_eq!(resp.status(), 200);
                 let collected = resp.into_body().collect().await?;
-                results.push(decode_echo_json(&collected.to_bytes()));
-            }
-            Ok::<_, anyhow::Error>((results.remove(0), results.remove(0)))
-        })
+                Ok::<_, anyhow::Error>(decode_echo_json(&collected.to_bytes()))
+            };
+            let res = tokio::try_join!(send_one(send.clone()), send_one(send));
+            driver.abort();
+            res
+        }))
         .unwrap_or_else(|e| panic!("gRPC H2 TLS failed: {e:#}\n{}", diagnostics(&srv)));
 
     for (idx, got) in [first, second].into_iter().enumerate() {
@@ -522,67 +636,59 @@ fn grpc_tls_and_mtls_populate_context_across_reused_h2_and_http1() {
         Some((&certs.client_cert_pem, &certs.client_key_pem)),
     );
     let connect_got = rt
-        .block_on(async {
+        .block_on(with_timeout(async {
             let tcp = TcpStream::connect(srv.addr).await?;
             let tls = h1_conn
                 .connect(ServerName::try_from("localhost")?, tcp)
                 .await?;
             let (mut send, driver) =
                 hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
-            tokio::spawn(async move {
-                let _ = driver.await;
-            });
+            let driver = tokio::spawn(driver);
             let req = http::Request::builder()
                 .method(Method::POST)
                 .uri(ECHO_PATH)
                 .header("host", "localhost")
                 .header("content-type", "application/json")
                 .body(Full::new(Bytes::from_static(br#"{"text":"hi"}"#)))?;
-            let resp = send.send_request(req).await?;
-            assert_eq!(resp.status(), 200);
-            let body: Value =
-                serde_json::from_slice(&resp.into_body().collect().await?.to_bytes())?;
-            let text = body["text"].as_str().expect("Connect text field");
-            Ok::<_, anyhow::Error>(serde_json::from_str::<Value>(text)?)
-        })
+            let res = async {
+                let resp = send.send_request(req).await?;
+                assert_eq!(resp.status(), 200);
+                let body: Value =
+                    serde_json::from_slice(&resp.into_body().collect().await?.to_bytes())?;
+                let text = body["text"].as_str().expect("Connect text field");
+                Ok::<_, anyhow::Error>(serde_json::from_str::<Value>(text)?)
+            }
+            .await;
+            driver.abort();
+            res
+        }))
         .unwrap_or_else(|e| panic!("Connect HTTP/1.1 TLS failed: {e:#}\n{}", diagnostics(&srv)));
     assert_eq!(connect_got["protocol"], "connect");
     assert_eq!(connect_got["tls"]["negotiatedProtocol"], "http/1.1");
     assert_eq!(connect_got["tls"]["certSerial"], "8a12");
 
-    // Required mTLS rejects client without certificate.
-    // In TLS 1.3, the server alert can arrive after client Finished, so send a request.
+    // Required mTLS rejects a client without a certificate.
+    // Read without sending application bytes so BrokenPipe cannot race the TLS 1.3 alert.
     let no_cert = connector(&certs.ca_pem, &[&rustls::version::TLS13], &[b"h2"], None);
-    let rejected = rt.block_on(async {
-        let tcp = TcpStream::connect(srv.addr).await?;
-        let tls = no_cert
-            .connect(ServerName::try_from("localhost").expect("valid SNI"), tcp)
-            .await?;
-        let (mut send, driver) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls)).await?;
-        tokio::spawn(async move {
-            let _ = driver.await;
-        });
-        let req = http::Request::builder()
-            .method(Method::POST)
-            .uri(format!("https://localhost{ECHO_PATH}"))
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .body(Full::new(Bytes::from(envelope(&echo("hi")))))?;
-        let resp = send.send_request(req).await?;
-        let _ = resp.into_body().collect().await?;
-        Ok::<_, anyhow::Error>(())
-    });
-    assert!(
-        rejected.is_err(),
-        "expected gRPC mTLS rejection without cert"
+    let rejected = rt.block_on(tls_handshake_error(srv.addr, &no_cert));
+    assert_tls_alert(
+        &rejected,
+        &[AlertDescription::CertificateRequired],
+        "gRPC mTLS missing cert",
     );
 }
 
 #[test]
 fn tls_boot_failures_report_clear_errors() {
+    struct BootCase {
+        name: &'static str,
+        unix: bool,
+        extra: String,
+        want: &'static str,
+    }
+
     let certs = CertDir::create();
-    let unix_path = Path::new("/tmp/rapira-tls-unix-test.sock");
+    let unix_path = certs.path.join("unix-test.sock");
     let missing_cert = certs.missing_cert();
     let bad_key_http = format!(
         "[http.tls]\ncert = \"{}\"\nkey = \"{}\"\n",
@@ -607,52 +713,66 @@ fn tls_boot_failures_report_clear_errors() {
     );
 
     let http_cases = [
-        (
-            "http.tls on unix listener",
-            true,
-            certs.tls_table("http", None, None),
-            "http.tls is not supported on unix listeners",
-        ),
-        (
-            "http.tls missing cert",
-            false,
-            missing_cert_http,
-            "reading TLS certificate",
-        ),
-        (
-            "http.tls mismatched key",
-            false,
-            bad_key_http,
-            "configuring TLS certificate and private key",
-        ),
-        (
-            "http.tls required without client_ca",
-            false,
-            req_without_ca_http,
-            "http.tls.client_ca is required when http.tls.client_auth is \"required\"",
-        ),
-        (
-            "http.tls client_ca with client_auth none",
-            false,
-            ca_with_none_http,
-            "http.tls.client_ca is configured but http.tls.client_auth is \"none\"",
-        ),
+        BootCase {
+            name: "http.tls on unix listener",
+            unix: true,
+            extra: certs.tls_table("http", None, None),
+            want: "http.tls is not supported on unix listeners",
+        },
+        BootCase {
+            name: "http.tls missing cert",
+            unix: false,
+            extra: missing_cert_http,
+            want: "reading TLS certificate",
+        },
+        BootCase {
+            name: "http.tls mismatched key",
+            unix: false,
+            extra: bad_key_http,
+            want: "configuring TLS certificate and private key",
+        },
+        BootCase {
+            name: "http.tls required without client_ca",
+            unix: false,
+            extra: req_without_ca_http,
+            want: "http.tls.client_ca is required when http.tls.client_auth is \"required\"",
+        },
+        BootCase {
+            name: "http.tls client_ca with client_auth none",
+            unix: false,
+            extra: ca_with_none_http,
+            want: "http.tls.client_ca is configured but http.tls.client_auth is \"none\"",
+        },
     ];
 
-    for (name, unix, extra, want) in http_cases {
-        let mut spawn =
-            Spawn::http(Mode::Dispatcher, fixture("tls/http_dispatcher.php")).http_extra(&extra);
-        if unix {
-            spawn = spawn.http_listen(ListenAddr::Unix(unix_path.to_owned()));
+    for case in http_cases {
+        let mut spawn = Spawn::http(Mode::Dispatcher, fixture("tls/http_dispatcher.php"))
+            .http_extra(&case.extra);
+        if case.unix {
+            spawn = spawn.http_listen(ListenAddr::Unix(unix_path.clone()));
         }
         let err = spawn.boot_failure();
-        assert!(err.log.contains(want), "{name}: got={}", err.log);
+        assert!(
+            !err.status.success(),
+            "{}: expected non-zero exit",
+            case.name
+        );
+        assert!(
+            err.log.contains(case.want),
+            "{}: got={}",
+            case.name,
+            err.log
+        );
     }
 
     let grpc_err = Spawn::grpc(fixture("tls/grpc_dispatcher.php"))
-        .grpc_listen(ListenAddr::Unix(unix_path.to_owned()))
+        .grpc_listen(ListenAddr::Unix(unix_path))
         .grpc_extra(&certs.tls_table("grpc", None, None))
         .boot_failure();
+    assert!(
+        !grpc_err.status.success(),
+        "grpc.tls unix: expected non-zero exit"
+    );
     assert!(
         grpc_err
             .log

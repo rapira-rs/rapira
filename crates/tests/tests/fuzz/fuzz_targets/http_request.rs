@@ -4,7 +4,7 @@
 #![no_main]
 
 use std::str::FromStr as _;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use http::header::{HeaderName, HeaderValue};
 use http::uri::Authority as UriAuthority;
@@ -19,7 +19,7 @@ use rapira_otel::opentelemetry::trace::{
     SpanBuilder, SpanKind, TraceContextExt as _, TraceState, Tracer as _, TracerProvider as _,
 };
 use rapira_otel::opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
-use rapira_sapi::types::{BodyView, CgiBody, Chunks, Request, cgi_method};
+use rapira_sapi::types::{BodyView, CgiBody, Chunks, Request, TlsInfo, cgi_method};
 
 const MAX_BODY: usize = 1024;
 const SERVER: &str = "127.0.0.1:8000";
@@ -30,6 +30,21 @@ const SEEK_END: i32 = 2;
 
 static TRACER_ON: OnceLock<SdkTracer> = OnceLock::new();
 static TRACER_OFF: OnceLock<SdkTracer> = OnceLock::new();
+static FUZZ_TLS: OnceLock<Arc<TlsInfo>> = OnceLock::new();
+
+fn fuzz_tls() -> &'static Arc<TlsInfo> {
+    FUZZ_TLS.get_or_init(|| {
+        Arc::new(TlsInfo {
+            version: "TLSv1.3",
+            cipher: "TLS_AES_128_GCM_SHA256",
+            negotiated_protocol: None,
+            requested_server_name: None,
+            cert_serial: None,
+            cert_organization: None,
+            cert_fingerprint: None,
+        })
+    })
+}
 
 fn fuzz_tracer(sampled: bool) -> &'static SdkTracer {
     let slot = if sampled { &TRACER_ON } else { &TRACER_OFF };
@@ -392,8 +407,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let peer = Peer {
         remote: PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
         server: PeerAddr::Inet(local.parse().unwrap()),
-        https,
-        tls: None,
+        tls: https.then(|| Arc::clone(fuzz_tls())),
         received_at: 0.0,
     };
     let bytes = &wire[end..wire.len().min(end + MAX_BODY)];

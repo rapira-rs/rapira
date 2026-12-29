@@ -164,13 +164,6 @@ struct Serving {
 }
 
 impl Serving {
-    fn spawn<I>(&self, io: I, info: ConnectionInfo)
-    where
-        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        self.spawn_conn(io, info, None);
-    }
-
     fn spawn_conn<I>(
         &self,
         io: I,
@@ -316,7 +309,7 @@ impl Serve for Serving {
             Ok(stream) => {
                 let mut info = ConnectionInfo::new();
                 info.extensions_mut().insert(Addr::Unix(peer));
-                self.spawn(stream, info);
+                self.spawn_conn(stream, info, None);
             }
             Err(e) => tracing::debug!(target: "grpc", "registering unix connection: {e}"),
         }
@@ -680,7 +673,7 @@ mod tests {
         for case in cases {
             let (serving, _health, _inflight) = test_serving(make_router());
             let (server_io, mut client_io) = MemStream::pair();
-            serving.spawn(server_io, ConnectionInfo::new());
+            serving.spawn_conn(server_io, ConnectionInfo::new(), None);
 
             let mut req = format!(
                 "POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

@@ -283,7 +283,6 @@ impl Server {
             }
         }
 
-        // The spool sweep ends before the listener opens.
         let tls = settings
             .tls
             .as_ref()
@@ -293,6 +292,7 @@ impl Server {
             })
             .transpose()
             .context("plugin http: prepare failed")?;
+        // The spool sweep ends before the listener opens.
         let uploads = settings
             .uploads
             .map(Uploads::prepare)
