@@ -32,14 +32,14 @@ pub struct Section {
     pub keepalive_timeout_secs: Option<u64>,
     #[serde(default)]
     pub interceptors: Vec<String>,
-    pub auth: Option<auth::Section>,
+    auth: Option<auth::Section>,
     #[serde(default)]
     pub pool: PoolSection,
 }
 
 /// One resolved interceptor in configured chain order.
 #[derive(Debug)]
-pub enum InterceptorSettings {
+enum InterceptorSettings {
     Auth(auth::Settings),
 }
 
@@ -59,7 +59,7 @@ pub struct Settings {
     /// The wait for the PING ACK before the listener closes the connection.
     pub keepalive_timeout: Duration,
     /// The configured order. The first interceptor runs first.
-    pub interceptors: Vec<InterceptorSettings>,
+    interceptors: Vec<InterceptorSettings>,
     pub pool: PoolSettings,
 }
 

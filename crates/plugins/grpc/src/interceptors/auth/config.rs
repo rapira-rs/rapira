@@ -9,17 +9,17 @@ use serde::Deserialize;
 /// The `[grpc.auth]` table.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Section {
-    pub tokens_file: Option<String>,
+pub(crate) struct Section {
+    pub(crate) tokens_file: Option<String>,
 }
 
 #[derive(Debug)]
-pub struct Settings {
+pub(crate) struct Settings {
     /// One bearer token per line.
-    pub tokens_file: PathBuf,
+    pub(crate) tokens_file: PathBuf,
 }
 
-pub fn resolve(section: Section, dir: &Path) -> anyhow::Result<Settings> {
+pub(crate) fn resolve(section: Section, dir: &Path) -> anyhow::Result<Settings> {
     let Some(tokens_file) = opt_path(dir, section.tokens_file.as_deref())? else {
         bail!("grpc.auth.tokens_file is required");
     };

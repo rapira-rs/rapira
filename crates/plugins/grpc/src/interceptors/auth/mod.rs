@@ -2,7 +2,7 @@
 
 mod config;
 
-pub use config::{Section, Settings, resolve};
+pub(crate) use config::{Section, Settings, resolve};
 
 use anyhow::{Context, bail};
 use connectrpc::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
@@ -16,12 +16,12 @@ const HEALTH_CHECK: &str = "/grpc.health.v1.Health/Check";
 const HEALTH_WATCH: &str = "/grpc.health.v1.Health/Watch";
 
 /// Accepts a call that carries one of the configured bearer tokens.
-pub struct Auth {
+pub(crate) struct Auth {
     digests: Vec<[u8; 32]>,
 }
 
 impl Auth {
-    pub fn load(settings: &Settings) -> anyhow::Result<Auth> {
+    pub(crate) fn load(settings: &Settings) -> anyhow::Result<Auth> {
         let path = settings.tokens_file.display();
         let text = rapira_bundle::read_to_string(&settings.tokens_file)
             .with_context(|| format!("reading grpc.auth.tokens_file `{path}`"))?;
