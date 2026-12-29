@@ -6,7 +6,6 @@ use std::process::ExitCode;
 mod logging;
 mod pack;
 mod php;
-mod pidfile;
 mod server;
 mod settings;
 mod signals;

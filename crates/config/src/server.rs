@@ -1,13 +1,11 @@
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::{nonzero_timeout, opt_path};
+use crate::nonzero_timeout;
 
 #[derive(Debug)]
 pub struct ServerSettings {
     pub stop_timeout: Duration,
-    pub pidfile: Option<PathBuf>,
 }
 
 impl ServerSettings {
@@ -22,20 +20,16 @@ impl ServerSettings {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerSection {
-    pidfile: Option<String>,
     stop_timeout_secs: Option<u64>,
 }
 
-pub fn resolve_server(section: ServerSection, dir: &Path) -> anyhow::Result<ServerSettings> {
-    let pidfile = opt_path(dir, section.pidfile.as_deref())?;
-
+pub fn resolve_server(section: ServerSection) -> anyhow::Result<ServerSettings> {
     Ok(ServerSettings {
         stop_timeout: nonzero_timeout(
             "server",
             "stop_timeout_secs",
             section.stop_timeout_secs.unwrap_or(30),
         )?,
-        pidfile,
     })
 }
 
@@ -45,13 +39,7 @@ mod tests {
 
     fn server(toml: &str) -> anyhow::Result<ServerSettings> {
         let section = toml::from_str(toml)?;
-        resolve_server(section, Path::new("/w"))
-    }
-
-    #[test]
-    fn server_pidfile_resolves_against_config_dir() {
-        let s = server("pidfile = \"rapira.pid\"\n").unwrap();
-        assert_eq!(s.pidfile, Some(PathBuf::from("/w/rapira.pid")));
+        resolve_server(section)
     }
 
     struct Case {
