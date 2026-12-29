@@ -119,8 +119,8 @@ To add a plugin:
 - In the root `Cargo.toml`, add the crate to the workspace `members`, to `[workspace.dependencies]` and to the `[dependencies]` of `rapira_core`.
 - In `src/settings.rs`, add its table to `FileConfig` and its settings to `Settings`.
 - In `settings` in `src/settings.rs`, call its `resolve`. For a dispatcher plugin, add its table to the check that refuses a file with no dispatcher plugin table.
-- In `src/main.rs`, add a `PluginHooks` entry to `PLUGIN_HOOKS`. Use `PluginHooks::classes(...)` when the plugin registers classes only, or set `rshutdown` and `forget` when the plugin holds per-request PHP state or bailout scratch storage.
-- In `serve` in `src/server.rs`, start a dispatcher plugin with its pool, or start a client plugin on the shared IO runtime before pools spawn and shut it down after PHP workers stop and `RuntimeContext::drain_futures` finishes.
+- In `src/main.rs`, for a plugin with a PHP surface, add a `PluginHooks` entry to `PLUGIN_HOOKS`. Use `PluginHooks::classes(...)` when the plugin registers classes only, or set `rshutdown` and `forget` when the plugin holds per-request PHP state or bailout scratch storage. Host-listener plugins without PHP bindings skip `PLUGIN_HOOKS`.
+- In `serve` in `src/server.rs`, start a dispatcher plugin with its pool, start a client plugin on the shared IO runtime before pools spawn and shut it down after PHP workers stop and `RuntimeContext::drain_futures` finishes, or for a host-listener plugin bind the listener before `start_engine`, spawn its dedicated thread after pools start, and join it before `drop(engine)`.
 
 ## Pull requests
 
