@@ -205,6 +205,20 @@ impl ExchangeState {
         self.budget = None;
     }
 
+    #[inline]
+    pub(super) fn accepts_interim(&self) -> bool {
+        self.responder
+            .as_ref()
+            .is_some_and(HttpResponder::accepts_interim)
+    }
+
+    #[inline]
+    pub(super) fn accepts_trailers(&self) -> bool {
+        self.responder
+            .as_ref()
+            .is_some_and(HttpResponder::accepts_trailers)
+    }
+
     /// Seals a unit that PHP did not answer. Sends `status` before the head goes out; after that, dropping the responder aborts the stream without blocking.
     fn fail(&mut self, status: u16) {
         self.unlink_spools();

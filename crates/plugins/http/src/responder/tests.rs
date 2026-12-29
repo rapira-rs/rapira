@@ -38,6 +38,7 @@ fn count_waker() -> (Arc<CountWaker>, Waker) {
 #[derive(Default)]
 struct DrainedBody {
     bytes: Vec<u8>,
+    trailers: Option<HeaderMap>,
     aborted: bool,
     pending_polls: usize,
 }
@@ -47,11 +48,14 @@ fn drain_body(mut body: ResponseBody) -> DrainedBody {
     let mut result = DrainedBody::default();
     loop {
         match Pin::new(&mut body).poll_frame(&mut cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Ok(data) = frame.into_data() {
-                    result.bytes.extend_from_slice(&data);
+            Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                Ok(data) => result.bytes.extend_from_slice(&data),
+                Err(frame) => {
+                    if let Ok(trailers) = frame.into_trailers() {
+                        result.trailers = Some(trailers);
+                    }
                 }
-            }
+            },
             Poll::Ready(Some(Err(_))) => {
                 result.aborted = true;
                 return result;
@@ -345,7 +349,7 @@ async fn compressed_declared_under_run_aborts() {
             let (tx, rx) = mpsc::channel(4);
             tx.try_send(Chunk::Data(Bytes::from(vec![b'x'; case.body_len])))
                 .unwrap();
-            tx.try_send(Chunk::End).unwrap();
+            tx.try_send(Chunk::End(None)).unwrap();
             Start::Stream {
                 head,
                 rx,
@@ -357,11 +361,19 @@ async fn compressed_declared_under_run_aborts() {
                 body: Bytes::from(vec![b'x'; case.body_len]),
                 truncated: false,
                 needs_hop_strip: false,
+                trailers: None,
             }
         };
-        let resp = build_php_response(&chain, false, false, &ctx.extensions, start)
-            .await
-            .unwrap();
+        let resp = build_php_response(
+            &chain,
+            WireProtocol::Http1,
+            false,
+            false,
+            &ctx.extensions,
+            start,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             resp.headers()
                 .get(http::header::CONTENT_ENCODING)
@@ -587,6 +599,7 @@ async fn unified_normalizer_and_stream_invariants() {
                 };
                 build_short_response(
                     &chain,
+                    WireProtocol::Http1,
                     case.is_head,
                     false,
                     ShortCircuit {
@@ -600,6 +613,7 @@ async fn unified_normalizer_and_stream_invariants() {
             SourceKind::PhpComplete | SourceKind::PhpTruncated => {
                 build_php_response(
                     &chain,
+                    WireProtocol::Http1,
                     case.is_head,
                     false,
                     &ext,
@@ -608,6 +622,7 @@ async fn unified_normalizer_and_stream_invariants() {
                         body: Bytes::from_static(b"hello"),
                         truncated: matches!(case.kind, SourceKind::PhpTruncated),
                         needs_hop_strip: false,
+                        trailers: None,
                     },
                 )
                 .await
@@ -616,9 +631,10 @@ async fn unified_normalizer_and_stream_invariants() {
                 let (tx, rx) = mpsc::channel(4);
                 tx.try_send(Chunk::Data(Bytes::from_static(b"hello")))
                     .unwrap();
-                tx.try_send(Chunk::End).unwrap();
+                tx.try_send(Chunk::End(None)).unwrap();
                 build_php_response(
                     &chain,
+                    WireProtocol::Http1,
                     case.is_head,
                     false,
                     &ext,
@@ -725,6 +741,7 @@ async fn complete_response_encoding_offloads_large_bodies() {
         let payload = vec![b'a'; case.size];
         let resp = build_php_response(
             &chain,
+            WireProtocol::Http1,
             false,
             false,
             &Extensions::new(),
@@ -733,6 +750,7 @@ async fn complete_response_encoding_offloads_large_bodies() {
                 body: Bytes::from(payload.clone()),
                 truncated: false,
                 needs_hop_strip: false,
+                trailers: None,
             },
         )
         .await
@@ -812,6 +830,7 @@ async fn hop_by_hop_connection_nominations_do_not_strip_middleware_headers() {
         }
         let resp = build_php_response(
             &chain,
+            WireProtocol::Http1,
             false,
             false,
             &ctx.extensions,
@@ -820,6 +839,7 @@ async fn hop_by_hop_connection_nominations_do_not_strip_middleware_headers() {
                 body: Bytes::from(vec![b'a'; 128]),
                 truncated: false,
                 needs_hop_strip: true,
+                trailers: None,
             },
         )
         .await
@@ -972,6 +992,7 @@ async fn stream_body_offloads_file_streams_and_selects_flush_modes() {
                     .then_some(expected.len() as u64);
                 let resp = build_short_response(
                     &chain,
+                    WireProtocol::Http1,
                     false,
                     false,
                     ShortCircuit {
@@ -994,9 +1015,10 @@ async fn stream_body_offloads_file_streams_and_selects_flush_modes() {
                     .unwrap();
                 tx.try_send(Chunk::Data(Bytes::from_static(b"two")))
                     .unwrap();
-                tx.try_send(Chunk::End).unwrap();
+                tx.try_send(Chunk::End(None)).unwrap();
                 let resp = build_php_response(
                     &chain,
+                    WireProtocol::Http1,
                     false,
                     false,
                     &Extensions::new(),
@@ -1014,9 +1036,10 @@ async fn stream_body_offloads_file_streams_and_selects_flush_modes() {
                 let big = vec![b'z'; INLINE_ENCODE_MAX + 1];
                 let (tx, rx) = mpsc::channel(4);
                 tx.try_send(Chunk::Data(Bytes::from(big.clone()))).unwrap();
-                tx.try_send(Chunk::End).unwrap();
+                tx.try_send(Chunk::End(None)).unwrap();
                 let resp = build_php_response(
                     &chain,
+                    WireProtocol::Http1,
                     false,
                     false,
                     &Extensions::new(),
@@ -1063,4 +1086,172 @@ async fn stream_body_offloads_file_streams_and_selects_flush_modes() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn http2_responder_preserves_trailer_header_omits_connection_and_emits_trailers() {
+    let mut trailers = HeaderMap::new();
+    trailers.insert("x-checksum", HeaderValue::from_static("deadbeef"));
+
+    // 1. Trailers-only complete response.
+    let mut head = ResponseHead::new(200);
+    head.headers
+        .insert(TRAILER, HeaderValue::from_static("x-checksum"));
+    head.headers
+        .insert(CONNECTION, HeaderValue::from_static("keep-alive"));
+    let resp = build_php_response(
+        &MiddlewareChain::new(Vec::new()),
+        WireProtocol::Http2,
+        false,
+        true,
+        &Extensions::new(),
+        Start::Complete {
+            head,
+            body: Bytes::new(),
+            truncated: false,
+            needs_hop_strip: true,
+            trailers: Some(trailers.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!resp.headers().contains_key(CONNECTION));
+    assert_eq!(
+        resp.headers().get(TRAILER).and_then(|v| v.to_str().ok()),
+        Some("x-checksum")
+    );
+    let drained = drain_body(resp.into_body());
+    assert!(drained.bytes.is_empty());
+    assert_eq!(drained.trailers, Some(trailers.clone()));
+    assert!(!drained.aborted);
+
+    // 2. Streamed body with Content-Length and trailers waits for Chunk::End(Some(trailers)).
+    let (tx, rx) = mpsc::channel(4);
+    tx.try_send(Chunk::Data(Bytes::from_static(b"hello")))
+        .unwrap();
+    tx.try_send(Chunk::End(Some(trailers.clone()))).unwrap();
+    let mut cl_head = ResponseHead::new(200);
+    cl_head.known_len = Some(5);
+    let resp = build_php_response(
+        &MiddlewareChain::new(Vec::new()),
+        WireProtocol::Http2,
+        false,
+        false,
+        &Extensions::new(),
+        Start::Stream {
+            head: cl_head,
+            rx,
+            needs_hop_strip: false,
+        },
+    )
+    .await
+    .unwrap();
+    let drained = drain_body(resp.into_body());
+    assert_eq!(drained.bytes, b"hello");
+    assert_eq!(drained.trailers, Some(trailers.clone()));
+    assert!(!drained.aborted);
+
+    // 3. Compressed streamed body with trailers emits gzip data then trailers.
+    let compress = Arc::new(crate::middleware::compress::Compress::new(
+        crate::middleware::compress::resolve(crate::middleware::compress::Section {
+            min_size: Some(8),
+            ..Default::default()
+        })
+        .unwrap(),
+    ));
+    let chain = MiddlewareChain::new(vec![compress.clone() as Arc<dyn Middleware>]);
+    let mut req_headers = HeaderMap::new();
+    req_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+    let mut ctx = RequestCtx {
+        method: Method::GET,
+        uri: Uri::from_static("/"),
+        version: Version::HTTP_2,
+        headers: req_headers,
+        peer: Peer {
+            remote: PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
+            server: PeerAddr::Inet(([127, 0, 0, 1], 8443).into()),
+            tls: None,
+            received_at: 0.0,
+        },
+        extensions: Extensions::new(),
+    };
+    let _ = compress.on_request(&mut ctx);
+    let (tx, rx) = mpsc::channel(4);
+    tx.try_send(Chunk::Data(Bytes::from(vec![b'a'; 64])))
+        .unwrap();
+    tx.try_send(Chunk::End(Some(trailers.clone()))).unwrap();
+    let mut c_head = ResponseHead::new(200);
+    c_head
+        .headers
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    let resp = build_php_response(
+        &chain,
+        WireProtocol::Http2,
+        false,
+        false,
+        &ctx.extensions,
+        Start::Stream {
+            head: c_head,
+            rx,
+            needs_hop_strip: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resp.headers()
+            .get(http::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let drained = drain_body(resp.into_body());
+    assert!(!drained.bytes.is_empty());
+    assert_eq!(drained.trailers, Some(trailers.clone()));
+    assert!(!drained.aborted);
+
+    // 4. Bodiless 204 and HEAD drop trailers; 101 returns 502 without Connection: close.
+    for status in [204, 304] {
+        let resp = build_php_response(
+            &MiddlewareChain::new(Vec::new()),
+            WireProtocol::Http2,
+            false,
+            true,
+            &Extensions::new(),
+            Start::Complete {
+                head: ResponseHead::new(status),
+                body: Bytes::new(),
+                truncated: false,
+                needs_hop_strip: false,
+                trailers: Some(trailers.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.body().is_end_stream());
+        assert!(!resp.headers().contains_key(CONNECTION));
+        assert!(drain_body(resp.into_body()).trailers.is_none());
+    }
+    let resp_101 = build_php_response(
+        &MiddlewareChain::new(Vec::new()),
+        WireProtocol::Http2,
+        false,
+        true,
+        &Extensions::new(),
+        Start::Complete {
+            head: ResponseHead::new(101),
+            body: Bytes::new(),
+            truncated: false,
+            needs_hop_strip: false,
+            trailers: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp_101.status(), StatusCode::BAD_GATEWAY);
+    assert!(!resp_101.headers().contains_key(CONNECTION));
+    assert!(
+        !refusal(StatusCode::BAD_REQUEST, WireProtocol::Http2)
+            .headers()
+            .contains_key(CONNECTION)
+    );
 }

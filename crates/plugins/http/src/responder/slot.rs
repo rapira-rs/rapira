@@ -8,10 +8,12 @@ use std::task::{Context, Poll, Waker};
 
 use crate::middleware::ResponseHead;
 use bytes::{Bytes, BytesMut};
+use http::HeaderMap;
 use rapira_sapi::CgiResponder;
 use rapira_sapi::types::parse_declared_content_length;
 use tokio::sync::mpsc;
 
+pub(crate) const INTERIM_CHANNEL_CAP: usize = 8;
 const STREAM_CHANNEL_CAP: usize = 16;
 const SMALL_BODY_MAX: usize = 4 << 10;
 const SMALL_BODY_SLAB_BYTES: usize = 16 << 10;
@@ -246,6 +248,7 @@ pub(crate) enum Start {
         body: Bytes,
         truncated: bool,
         needs_hop_strip: bool,
+        trailers: Option<HeaderMap>,
     },
     /// One-shot `sendFile()` response streamed directly from an open file (no `mpsc` channel allocated).
     File {
@@ -268,12 +271,14 @@ pub(crate) enum Start {
 pub(crate) enum Chunk {
     Data(Bytes),
     File { file: File, offset: u64, len: u64 },
-    End,
+    End(Option<HeaderMap>),
 }
 
 /// PHP-side response sink for both dispatcher mode (`ExchangeState`) and classic/worker mode (`CgiResponder`).
 pub(crate) struct HttpResponder {
     slot: Arc<ResponseSlot>,
+    interim: Option<mpsc::Sender<HeaderMap>>,
+    allow_trailers: bool,
     sent_start: bool,
     stream: Option<mpsc::Sender<Chunk>>,
     bodiless: bool,
@@ -283,9 +288,47 @@ impl HttpResponder {
     pub(crate) fn with_slot(slot: Arc<ResponseSlot>, bodiless: bool) -> Self {
         Self {
             slot,
+            interim: None,
+            allow_trailers: false,
             sent_start: false,
             stream: None,
             bodiless,
+        }
+    }
+
+    pub(crate) fn with_h2(
+        slot: Arc<ResponseSlot>,
+        bodiless: bool,
+        interim: mpsc::Sender<HeaderMap>,
+    ) -> Self {
+        Self {
+            slot,
+            interim: Some(interim),
+            allow_trailers: true,
+            sent_start: false,
+            stream: None,
+            bodiless,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn accepts_interim(&self) -> bool {
+        self.interim.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn accepts_trailers(&self) -> bool {
+        self.allow_trailers
+    }
+
+    /// Sends an advisory interim `103` head. Returns `Err(())` only when the receiver closed.
+    pub(crate) fn send_interim(&mut self, headers: HeaderMap) -> Result<(), ()> {
+        let Some(tx) = self.interim.as_ref() else {
+            return Ok(());
+        };
+        match tx.try_send(headers) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
         }
     }
 
@@ -294,6 +337,7 @@ impl HttpResponder {
             return Err(());
         }
         self.sent_start = true;
+        self.interim = None;
         self.slot.send(start)
     }
 
@@ -316,6 +360,7 @@ impl HttpResponder {
             body: bytes,
             truncated: false,
             needs_hop_strip,
+            trailers: None,
         })
     }
 
@@ -325,6 +370,7 @@ impl HttpResponder {
         head: ResponseHead,
         body: &[u8],
         needs_hop_strip: bool,
+        trailers: Option<HeaderMap>,
     ) -> Result<(), ()> {
         let bodiless = self.bodiless || super::is_bodiless_status(head.status);
         let bytes = if bodiless {
@@ -332,11 +378,13 @@ impl HttpResponder {
         } else {
             copy_response_bytes(body)
         };
+        let trailers = (!bodiless).then_some(trailers).flatten();
         self.send_start(Start::Complete {
             head,
             body: bytes,
             truncated: false,
             needs_hop_strip,
+            trailers,
         })
     }
 
@@ -356,6 +404,7 @@ impl HttpResponder {
                 body: Bytes::new(),
                 truncated: false,
                 needs_hop_strip,
+                trailers: None,
             });
         }
         self.send_start(Start::File {
@@ -380,6 +429,7 @@ impl HttpResponder {
                 body: Bytes::new(),
                 truncated: false,
                 needs_hop_strip,
+                trailers: None,
             });
         }
         let (chunk_tx, chunk_rx) = mpsc::channel(STREAM_CHANNEL_CAP);
@@ -434,9 +484,10 @@ impl HttpResponder {
 
     /// # Safety
     /// Must run on a PHP worker thread inside the Tokio handle context (`rapira_sapi::stream::send`).
-    pub(crate) unsafe fn finish(&mut self) {
+    pub(crate) unsafe fn finish(&mut self, trailers: Option<HeaderMap>) {
         if let Some(tx) = self.stream.take() {
-            let _ = unsafe { rapira_sapi::stream::send(&tx, Chunk::End, None) };
+            let trailers = (!self.bodiless).then_some(trailers).flatten();
+            let _ = unsafe { rapira_sapi::stream::send(&tx, Chunk::End(trailers), None) };
         }
     }
 
@@ -447,6 +498,7 @@ impl HttpResponder {
     pub(crate) fn discard(&mut self) {
         if !self.sent_start {
             self.sent_start = true;
+            self.interim = None;
             self.slot.close_sender();
         }
         self.stream = None;
@@ -495,6 +547,7 @@ impl CgiResponder for HttpResponder {
             body: bytes,
             truncated,
             needs_hop_strip: true,
+            trailers: None,
         });
     }
 
@@ -523,6 +576,7 @@ impl CgiResponder for HttpResponder {
                     body: bytes,
                     truncated: false,
                     needs_hop_strip: true,
+                    trailers: None,
                 })
                 .is_ok();
         }
@@ -553,7 +607,7 @@ impl CgiResponder for HttpResponder {
 
     fn finish_stream(mut self: Box<Self>) {
         // SAFETY: CgiExchange runs on a PHP worker thread inside the Tokio handle context.
-        unsafe { HttpResponder::finish(&mut self) };
+        unsafe { HttpResponder::finish(&mut self, None) };
     }
 }
 

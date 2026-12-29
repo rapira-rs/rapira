@@ -17,7 +17,9 @@ use crate::drivers::ConnPeer;
 use crate::intake::{self, Admit, Dispatch, IntakeLimits, Prepared};
 use crate::middleware::Peer;
 use crate::php::ExchangeState;
-use crate::responder::{HttpResponder, ResponseBody, build_php_response, build_short_response};
+use crate::responder::{
+    HttpResponder, ResponseBody, WireProtocol, build_php_response, build_short_response,
+};
 use crate::serve::Shard;
 
 use io::{ConnPhase, RequestScope, TimedIo, TrackBody};
@@ -85,7 +87,7 @@ async fn handle_request(
 
     let prepared = match intake::admit(req, peer, &shared.cfg.middleware, &limits) {
         Ok(Admit::Ready(dispatch)) => Ok(Prepared::Dispatch(dispatch)),
-        Ok(Admit::Pending(pending)) => pending.finish(&shared.cfg.middleware, &limits).await,
+        Ok(Admit::Pending(pending)) => pending.finish(&shared.cfg.middleware, &limits, || ()).await,
         Err(status) => Err(status),
     };
     let Dispatch {
@@ -98,7 +100,15 @@ async fn handle_request(
         Ok(Prepared::Short(reply)) => {
             let closing = shared.closing.load(std::sync::atomic::Ordering::Acquire);
             return Ok(
-                match build_short_response(&shared.cfg.middleware, is_head, closing, reply).await {
+                match build_short_response(
+                    &shared.cfg.middleware,
+                    WireProtocol::Http1,
+                    is_head,
+                    closing,
+                    reply,
+                )
+                .await
+                {
                     Ok(resp) => scope.track(resp),
                     Err(status) => scope.refuse(status),
                 },
@@ -126,7 +136,15 @@ async fn handle_request(
 
     let closing = shared.closing.load(std::sync::atomic::Ordering::Acquire);
     Ok(
-        match build_php_response(&shared.cfg.middleware, is_head, closing, &extensions, start).await
+        match build_php_response(
+            &shared.cfg.middleware,
+            WireProtocol::Http1,
+            is_head,
+            closing,
+            &extensions,
+            start,
+        )
+        .await
         {
             Ok(resp) => scope.track(resp),
             Err(status) => scope.refuse(status),

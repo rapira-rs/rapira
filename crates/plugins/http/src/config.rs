@@ -16,6 +16,13 @@ use crate::middleware::{self, MiddlewareChain, compress, static_files};
 use crate::multipart::{Limits, Uploads};
 use crate::{Config, Server};
 
+/// Caps `http.http2.header_list_limit_bytes` at 16 MiB to match the `h2` default limit.
+const MAX_H2_HEADER_LIST_BYTES: u32 = 16 * 1024 * 1024;
+const DEFAULT_H2_CONCURRENT_STREAMS: u32 = 100;
+const DEFAULT_H2_HEADER_LIST_BYTES: u32 = 65_536;
+const DEFAULT_H2_KEEPALIVE_INTERVAL_SECS: u64 = 10;
+const DEFAULT_H2_KEEPALIVE_TIMEOUT_SECS: u64 = 10;
+
 /// The `[http]` table.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +34,7 @@ pub struct Section {
     pub write_timeout_secs: Option<u64>,
     pub keepalive_timeout_secs: Option<u64>,
     pub tls: Option<rapira_net::tls::Section>,
+    pub http2: Option<Http2Section>,
     pub uploads: Option<UploadsSection>,
     pub sendfile: Option<SendfileSection>,
     #[serde(default)]
@@ -35,6 +43,27 @@ pub struct Section {
     pub compress: Option<compress::Section>,
     #[serde(default)]
     pub pool: PoolSection,
+}
+
+/// The `[http.http2]` table.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Http2Section {
+    pub h2c: Option<bool>,
+    pub concurrent_streams_limit: Option<NonZero<u32>>,
+    pub header_list_limit_bytes: Option<NonZero<u32>>,
+    pub keepalive_interval_secs: Option<u64>,
+    pub keepalive_timeout_secs: Option<u64>,
+}
+
+/// Validated HTTP/2 settings for `[http.http2]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Http2Settings {
+    pub h2c: bool,
+    pub concurrent_streams_limit: u32,
+    pub header_list_limit_bytes: u32,
+    pub keepalive_interval: Duration,
+    pub keepalive_timeout: Duration,
 }
 
 /// The `[http.sendfile]` table.
@@ -66,6 +95,7 @@ pub struct Settings {
     pub write_timeout: Duration,
     pub keepalive_timeout: Duration,
     pub tls: Option<rapira_net::tls::Settings>,
+    pub http2: Option<Http2Settings>,
     /// The multipart limits of a dispatcher pool. It is None in the other modes.
     pub uploads: Option<Limits>,
     /// The containment root of sendFile() in dispatcher mode. It is None in the other modes.
@@ -122,6 +152,10 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
     let tls = section
         .tls
         .map(|tls| rapira_net::tls::parse(tls, dir, "http", &listen))
+        .transpose()?;
+    let http2 = section
+        .http2
+        .map(|h2| resolve_http2(h2, tls.is_some()))
         .transpose()?;
 
     let pool = resolve_pool(section.pool, "http.pool", dir)?;
@@ -202,10 +236,52 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
         write_timeout,
         keepalive_timeout,
         tls,
+        http2,
         uploads,
         sendfile_root,
         middleware,
         pool,
+    })
+}
+
+fn resolve_http2(section: Http2Section, has_tls: bool) -> Result<Http2Settings> {
+    let h2c = section.h2c.unwrap_or(false);
+    if !has_tls && !h2c {
+        bail!("[http.http2] requires [http.tls] or http.http2.h2c = true");
+    }
+    if has_tls && h2c {
+        bail!("http.http2.h2c cannot be enabled together with [http.tls]");
+    }
+    let concurrent_streams_limit = section
+        .concurrent_streams_limit
+        .map_or(DEFAULT_H2_CONCURRENT_STREAMS, NonZero::get);
+    let header_list_limit_bytes = section
+        .header_list_limit_bytes
+        .map_or(DEFAULT_H2_HEADER_LIST_BYTES, NonZero::get);
+    ensure!(
+        header_list_limit_bytes <= MAX_H2_HEADER_LIST_BYTES,
+        "http.http2.header_list_limit_bytes {header_list_limit_bytes} is too large (max {MAX_H2_HEADER_LIST_BYTES})"
+    );
+    let keepalive_interval = nonzero_timeout(
+        "http.http2",
+        "keepalive_interval_secs",
+        section
+            .keepalive_interval_secs
+            .unwrap_or(DEFAULT_H2_KEEPALIVE_INTERVAL_SECS),
+    )?;
+    let keepalive_timeout = nonzero_timeout(
+        "http.http2",
+        "keepalive_timeout_secs",
+        section
+            .keepalive_timeout_secs
+            .unwrap_or(DEFAULT_H2_KEEPALIVE_TIMEOUT_SECS),
+    )?;
+    Ok(Http2Settings {
+        h2c,
+        concurrent_streams_limit,
+        header_list_limit_bytes,
+        keepalive_interval,
+        keepalive_timeout,
     })
 }
 
@@ -283,10 +359,15 @@ impl Server {
             }
         }
 
+        let alpn: &[&[u8]] = if settings.http2.is_some() {
+            &[b"h2", b"http/1.1"]
+        } else {
+            &[b"http/1.1"]
+        };
         let tls = settings
             .tls
             .as_ref()
-            .map(|t| rapira_net::tls::TlsAcceptor::from_settings(t, &[b"http/1.1"]))
+            .map(|t| rapira_net::tls::TlsAcceptor::from_settings(t, alpn))
             .transpose()
             .context("plugin http: prepare failed")?;
         // The spool sweep ends before the listener opens.
@@ -309,6 +390,7 @@ impl Server {
             superglobals: settings.pool.mode != Mode::Dispatcher,
             keepalive_timeout: settings.keepalive_timeout,
             tls,
+            http2: settings.http2,
             middleware: MiddlewareChain::new(middleware),
             uploads,
             sendfile_root: settings.sendfile_root,
@@ -749,6 +831,87 @@ mod tests {
         let tls = got.tls.expect("tls settings present");
         assert_eq!(tls.cert, PathBuf::from("/w/s.pem"));
         assert_eq!(tls.key, PathBuf::from("/w/s.key"));
+    }
+
+    #[test]
+    fn http2_section_validates_and_resolves_defaults() {
+        let cases = [
+            Case {
+                name: "http2 requires tls or h2c",
+                toml: "[http2]\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "[http.http2] requires [http.tls] or http.http2.h2c = true",
+            },
+            Case {
+                name: "http2 rejects h2c together with tls",
+                toml: "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http2]\nh2c = true\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.http2.h2c cannot be enabled together with [http.tls]",
+            },
+            Case {
+                name: "http2 rejects header_list_limit_bytes above cap",
+                toml: "[http2]\nh2c = true\nheader_list_limit_bytes = 16777217\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.http2.header_list_limit_bytes 16777217 is too large (max 16777216)",
+            },
+            Case {
+                name: "http2 rejects zero keepalive_interval_secs",
+                toml: "[http2]\nh2c = true\nkeepalive_interval_secs = 0\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.http2.keepalive_interval_secs must be at least 1",
+            },
+            Case {
+                name: "http2 rejects zero keepalive_timeout_secs",
+                toml: "[http2]\nh2c = true\nkeepalive_timeout_secs = 0\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.http2.keepalive_timeout_secs must be at least 1",
+            },
+            Case {
+                name: "http2 rejects zero concurrent_streams_limit",
+                toml: "[http2]\nh2c = true\nconcurrent_streams_limit = 0\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "expected a nonzero u32",
+            },
+            Case {
+                name: "http2 rejects unknown key",
+                toml: "[http2]\nh2c = true\nbogus = 1\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "unknown field `bogus`",
+            },
+        ];
+        for case in cases {
+            let err = settings_of(case.toml).expect_err(case.name).to_string();
+            assert!(err.contains(case.error), "{}: {err}", case.name);
+        }
+
+        let with_tls = settings_of(
+            "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http2]\n[pool]\nentrypoint = \"a.php\"\n",
+        )
+        .expect("http2 with tls");
+        assert_eq!(
+            with_tls.http2,
+            Some(Http2Settings {
+                h2c: false,
+                concurrent_streams_limit: 100,
+                header_list_limit_bytes: 65_536,
+                keepalive_interval: Duration::from_secs(10),
+                keepalive_timeout: Duration::from_secs(10),
+            })
+        );
+
+        let unix_h2c = settings_of(
+            "listen = \"unix:/run/http.sock\"\n[http2]\nh2c = true\nconcurrent_streams_limit = 32\nheader_list_limit_bytes = 16777216\nkeepalive_interval_secs = 5\nkeepalive_timeout_secs = 7\n[pool]\nentrypoint = \"a.php\"\n",
+        )
+        .expect("unix h2c");
+        assert_eq!(
+            unix_h2c.http2,
+            Some(Http2Settings {
+                h2c: true,
+                concurrent_streams_limit: 32,
+                header_list_limit_bytes: 16_777_216,
+                keepalive_interval: Duration::from_secs(5),
+                keepalive_timeout: Duration::from_secs(7),
+            })
+        );
+
+        let tls_only = settings_of(
+            "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[pool]\nentrypoint = \"a.php\"\n",
+        )
+        .expect("tls without http2");
+        assert!(tls_only.http2.is_none());
     }
 
     /// The shipped example is the file users copy, so its `[http]` table must resolve and keep its documented values.

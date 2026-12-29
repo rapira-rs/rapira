@@ -22,7 +22,13 @@ use body::{StreamBody, encode};
 const INLINE_ENCODE_MAX: usize = 128 << 10;
 
 pub(crate) use body::ResponseBody;
-pub(crate) use slot::{Chunk, HttpResponder, ResponseSlot, Start};
+pub(crate) use slot::{Chunk, HttpResponder, INTERIM_CHANNEL_CAP, ResponseSlot, Start};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WireProtocol {
+    Http1,
+    Http2,
+}
 
 /// True for HTTP statuses that carry no message body (RFC 9112 §6.3: 1xx, 204, 304).
 /// https://www.rfc-editor.org/rfc/rfc9112#section-6.3
@@ -44,7 +50,8 @@ pub(crate) fn is_hop_by_hop(name: &HeaderName) -> bool {
 }
 
 /// Strips hop-by-hop headers (RFC 9110 §7.6.1) plus any header names listed in `Connection`.
-fn strip_hop_by_hop(headers: &mut HeaderMap) {
+/// Preserves `Trailer` on HTTP/2 so responses can declare trailing fields.
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap, wire: WireProtocol) {
     if headers.is_empty() || !headers.keys().any(is_hop_by_hop) {
         return;
     }
@@ -73,18 +80,23 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     headers.remove(CONNECTION);
     headers.remove(KEEP_ALIVE);
     headers.remove(UPGRADE);
-    headers.remove(TRAILER);
+    if wire == WireProtocol::Http1 {
+        headers.remove(TRAILER);
+    }
     headers.remove(TE);
     headers.remove(PROXY_CONNECTION);
 }
 
-/// Builds a standardized host refusal response (`Cache-Control: private, no-store`, `Connection: close`).
-pub(crate) fn refusal(status: StatusCode) -> Response<ResponseBody> {
+/// Builds a standardized host refusal response (`Cache-Control: private, no-store`).
+/// Emits `Connection: close` on HTTP/1.x only.
+pub(crate) fn refusal(status: StatusCode, wire: WireProtocol) -> Response<ResponseBody> {
     let mut res = Response::new(ResponseBody::Empty);
     *res.status_mut() = status;
     let hdrs = res.headers_mut();
     hdrs.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    hdrs.insert(CONNECTION, HeaderValue::from_static("close"));
+    if wire == WireProtocol::Http1 {
+        hdrs.insert(CONNECTION, HeaderValue::from_static("close"));
+    }
     res
 }
 
@@ -92,6 +104,7 @@ enum ResponseSource {
     Complete {
         body: Bytes,
         truncated: bool,
+        trailers: Option<HeaderMap>,
     },
     SingleFile {
         file: std::fs::File,
@@ -142,6 +155,7 @@ async fn encode_complete(
 /// Single HTTP response normalizer shared by Middleware short-circuits, CGI, and Dispatcher responses.
 async fn build_response(
     chain: &MiddlewareChain,
+    wire: WireProtocol,
     is_head: bool,
     closing: bool,
     extensions: &Extensions,
@@ -165,7 +179,7 @@ async fn build_response(
     if head.status < 200 {
         let mut res = Response::new(ResponseBody::Empty);
         *res.status_mut() = StatusCode::BAD_GATEWAY;
-        if closing || truncated_complete {
+        if wire == WireProtocol::Http1 && (closing || truncated_complete) {
             res.headers_mut()
                 .insert(CONNECTION, HeaderValue::from_static("close"));
         }
@@ -190,16 +204,17 @@ async fn build_response(
     };
 
     if needs_hop_strip {
-        strip_hop_by_hop(&mut head.headers);
+        strip_hop_by_hop(&mut head.headers, wire);
     }
     let encoder = chain.run_response_head(outer_depth, is_head, extensions, &mut head);
     let bodiless = bodiless || is_bodiless_status(head.status);
     let status = StatusCode::from_u16(head.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut headers = head.headers;
-    if closing || (truncated_complete && bodiless) {
+    if wire == WireProtocol::Http1 && (closing || (truncated_complete && bodiless)) {
         headers.insert(CONNECTION, HeaderValue::from_static("close"));
     }
 
+    let allow_trailers = wire == WireProtocol::Http2;
     let resp_body = if bodiless {
         if is_head
             && !matches!(head.status, 204 | 304)
@@ -211,24 +226,35 @@ async fn build_response(
         ResponseBody::Empty
     } else {
         match source {
-            ResponseSource::Complete { body, truncated } => {
+            ResponseSource::Complete {
+                body,
+                truncated,
+                trailers,
+            } => {
                 let under_run =
                     !truncated && declared_len.is_some_and(|cl| (body.len() as u64) < cl);
                 if truncated || under_run {
                     let hint_len = (under_run && encoder.is_none())
                         .then_some(declared_len)
                         .flatten();
-                    let wire = encode_complete(encoder, body, false).await?;
+                    let wire_bytes = encode_complete(encoder, body, false).await?;
                     ResponseBody::Stream(Box::new(StreamBody::truncated(
-                        (!wire.is_empty()).then_some(wire),
+                        (!wire_bytes.is_empty()).then_some(wire_bytes),
                         hint_len,
                     )))
                 } else {
-                    let wire = encode_complete(encoder, body, true).await?;
-                    if wire.is_empty() {
+                    let trailers = allow_trailers
+                        .then_some(trailers)
+                        .flatten()
+                        .filter(|m| !m.is_empty());
+                    let wire_bytes = encode_complete(encoder, body, true).await?;
+                    if wire_bytes.is_empty() && trailers.is_none() {
                         ResponseBody::Empty
                     } else {
-                        ResponseBody::Once(Some(wire))
+                        ResponseBody::Once {
+                            data: (!wire_bytes.is_empty()).then_some(wire_bytes),
+                            trailers,
+                        }
                     }
                 }
             }
@@ -236,10 +262,15 @@ async fn build_response(
                 StreamBody::single_file(file, offset, len, encoder, declared_len),
             )),
             ResponseSource::PhpStream { rx } => {
-                if encoder.is_none() && head.known_len == Some(0) {
+                if !allow_trailers && encoder.is_none() && head.known_len == Some(0) {
                     ResponseBody::Empty
                 } else {
-                    ResponseBody::Stream(Box::new(StreamBody::php(rx, encoder, declared_len)))
+                    ResponseBody::Stream(Box::new(StreamBody::php(
+                        rx,
+                        encoder,
+                        declared_len,
+                        allow_trailers,
+                    )))
                 }
             }
             ResponseSource::MiddlewareStream { first, rest } => ResponseBody::Stream(Box::new(
@@ -254,9 +285,10 @@ async fn build_response(
     Ok(res)
 }
 
-/// Converts a Phase-1 middleware `ShortResponse` into a `hyper` response, running outer Phase-2 hooks.
+/// Converts a Phase-1 middleware `ShortResponse` into a response, running outer Phase-2 hooks.
 pub(crate) async fn build_short_response(
     chain: &MiddlewareChain,
+    wire: WireProtocol,
     is_head: bool,
     closing: bool,
     reply: ShortCircuit,
@@ -270,10 +302,12 @@ pub(crate) async fn build_short_response(
         None => ResponseSource::Complete {
             body: short.body,
             truncated: false,
+            trailers: None,
         },
     };
     build_response(
         chain,
+        wire,
         is_head,
         closing,
         &reply.extensions,
@@ -287,9 +321,10 @@ pub(crate) async fn build_short_response(
     .await
 }
 
-/// Converts a PHP `Start` message into a `hyper` `Response<ResponseBody>`, or a refusal `StatusCode`.
+/// Converts a PHP `Start` message into a `Response<ResponseBody>`, or a refusal `StatusCode`.
 pub(crate) async fn build_php_response(
     chain: &MiddlewareChain,
+    wire: WireProtocol,
     is_head: bool,
     closing: bool,
     extensions: &Extensions,
@@ -304,10 +339,15 @@ pub(crate) async fn build_php_response(
             body,
             truncated,
             needs_hop_strip,
+            trailers,
         } => ResponseSpec {
             head,
             outer_depth: None,
-            source: ResponseSource::Complete { body, truncated },
+            source: ResponseSource::Complete {
+                body,
+                truncated,
+                trailers,
+            },
             needs_hop_strip,
         },
         Start::File {
@@ -333,5 +373,5 @@ pub(crate) async fn build_php_response(
             needs_hop_strip,
         },
     };
-    build_response(chain, is_head, closing, extensions, spec).await
+    build_response(chain, wire, is_head, closing, extensions, spec).await
 }

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 
 use super::body::CgiBody;
-use super::{Addr, Request, ResponseHeaders};
+use super::{Addr, Authority, Request, ResponseHeaders};
 
 /// CGI response head passed from classic and worker modes to [`CgiResponder`].
 #[derive(Debug)]
@@ -93,6 +93,8 @@ pub(crate) struct CgiRequest {
     pub remote: Addr,
     pub https: bool,
     pub protocol: &'static str,
+    /// Synthesized `HTTP_HOST` for HTTP/2 requests that carry `:authority` without a `Host` header.
+    pub http_host: Option<bytes::Bytes>,
     pub headers: crate::callbacks::CgiHeaders,
     pub body: CgiBody,
 }
@@ -144,6 +146,14 @@ impl From<Request> for CgiRequest {
             .headers
             .get(CONTENT_TYPE)
             .map(|v| cgi_cstring("CONTENT_TYPE", v.as_bytes()));
+        let http_host = if r.protocol == "HTTP/2.0" && !r.headers.contains_key(http::header::HOST) {
+            match &r.authority {
+                Authority::Explicit(b) => Some(b.clone()),
+                Authority::None | Authority::HostHeader => None,
+            }
+        } else {
+            None
+        };
         Self {
             method: cgi_method(&r.method),
             query,
@@ -154,6 +164,7 @@ impl From<Request> for CgiRequest {
             remote: r.remote,
             https: r.https,
             protocol: r.protocol,
+            http_host,
             headers: crate::callbacks::CgiHeaders::new(r.headers),
             body: r.body.into(),
         }
@@ -513,5 +524,77 @@ impl CgiExchange {
         };
         let head = self.head.take().unwrap_or_else(|| ResponseHead::new(200));
         responder.respond(head, body, truncated);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Chunks, RequestUri};
+    use bytes::Bytes;
+    use http::header::{HOST, HeaderValue};
+
+    #[test]
+    fn cgi_request_sets_http_host_from_authority_on_http2_only_without_host() {
+        struct Case {
+            name: &'static str,
+            protocol: &'static str,
+            authority: Authority,
+            host_header: Option<&'static str>,
+            want: Option<&'static [u8]>,
+        }
+        let cases = [
+            Case {
+                name: "http2 with explicit authority and no Host synthesizes HTTP_HOST",
+                protocol: "HTTP/2.0",
+                authority: Authority::Explicit(Bytes::from_static(b"example.test:8443")),
+                host_header: None,
+                want: Some(b"example.test:8443"),
+            },
+            Case {
+                name: "http2 with existing Host leaves http_host empty",
+                protocol: "HTTP/2.0",
+                authority: Authority::Explicit(Bytes::from_static(b"example.test:8443")),
+                host_header: Some("example.test:8443"),
+                want: None,
+            },
+            Case {
+                name: "http2 without explicit authority leaves http_host empty",
+                protocol: "HTTP/2.0",
+                authority: Authority::None,
+                host_header: None,
+                want: None,
+            },
+            Case {
+                name: "http11 with explicit authority does not synthesize HTTP_HOST",
+                protocol: "HTTP/1.1",
+                authority: Authority::Explicit(Bytes::from_static(b"example.test")),
+                host_header: None,
+                want: None,
+            },
+        ];
+
+        for case in cases {
+            let mut headers = http::HeaderMap::new();
+            if let Some(h) = case.host_header {
+                headers.insert(HOST, HeaderValue::from_static(h));
+            }
+            let req = Request {
+                method: Method::GET,
+                uri: RequestUri::Static("/"),
+                target: None,
+                authority: case.authority,
+                https: true,
+                protocol: case.protocol,
+                remote: Addr::Inet(([127, 0, 0, 1], 40000).into()),
+                server: Addr::Inet(([127, 0, 0, 1], 8443).into()),
+                tls: None,
+                headers,
+                body: Chunks::default(),
+                received_at: 0.0,
+            };
+            let cgi = CgiRequest::from(req);
+            assert_eq!(cgi.http_host.as_deref(), case.want, "{}", case.name);
+        }
     }
 }

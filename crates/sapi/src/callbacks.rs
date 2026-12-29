@@ -560,6 +560,7 @@ pub(crate) unsafe extern "C" fn register_server_variables(track_vars_array: *mut
         match reqc.protocol {
             "HTTP/1.1" => put_interned(s.server_protocol, s.http_1_1),
             "HTTP/1.0" => put_interned(s.server_protocol, s.http_1_0),
+            "HTTP/2.0" => put_interned(s.server_protocol, s.http_2_0),
             other => put(s.server_protocol, other.as_bytes()),
         }
         put_interned(s.server_software, s.rapira);
@@ -616,6 +617,9 @@ pub(crate) unsafe extern "C" fn register_server_variables(track_vars_array: *mut
                 put_bytes(name, value);
             }
         });
+        if let Some(host) = &reqc.http_host {
+            put(s.http_host, host);
+        }
     })
 }
 

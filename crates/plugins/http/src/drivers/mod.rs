@@ -1,6 +1,7 @@
 //! Protocol-specific HTTP connection drivers sharing the core intake, middleware, responder, and pool.
 
 pub(crate) mod h1;
+pub(crate) mod h2;
 
 use std::sync::Arc;
 

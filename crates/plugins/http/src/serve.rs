@@ -10,7 +10,7 @@ use std::task::{self, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
-use crate::drivers::{ConnPeer, h1};
+use crate::drivers::{ConnPeer, h1, h2};
 use crate::middleware::PeerAddr;
 use anyhow::{Context, Result, ensure};
 use rapira_net::{ListenAddr, Serve};
@@ -44,7 +44,7 @@ pub(crate) struct ShardDrain {
 }
 
 impl ShardDrain {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             closed: Cell::new(false),
             waiters: RefCell::new(DrainWaiters {
@@ -54,7 +54,7 @@ impl ShardDrain {
         }
     }
 
-    fn trigger(&self) {
+    pub(crate) fn trigger(&self) {
         if self.closed.replace(true) {
             return;
         }
@@ -127,6 +127,7 @@ pub(crate) struct Shard {
     pub(crate) otel: crate::otel::ServerInfo,
     pub(crate) inflight: Rc<Cell<usize>>,
     pub(crate) drain: Rc<ShardDrain>,
+    pub(crate) date_cache: h2::DateCache,
 }
 
 enum Socket {
@@ -150,6 +151,29 @@ fn register_stream<S>(res: std::io::Result<S>, remote: &PeerAddr) -> Option<S> {
             None
         }
     }
+}
+
+fn spawn_plaintext<S>(shard: Rc<Shard>, peer: ConnPeer, stream: S, open: watch::Receiver<()>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
+{
+    let h2_cfg = shard.shared.cfg.http2.clone().filter(|c| c.h2c);
+    let Some(h2_cfg) = h2_cfg else {
+        tokio::task::spawn_local(h1::serve(shard, peer, stream, open));
+        return;
+    };
+    tokio::task::spawn_local(async move {
+        let timeout = shard.shared.cfg.keepalive_timeout;
+        match h2::io::detect_h2c(stream, timeout, &shard.drain).await {
+            h2::io::Detected::H2(prefixed) => {
+                h2::serve(shard, peer, prefixed, open, h2_cfg).await;
+            }
+            h2::io::Detected::H1(prefixed) => {
+                h1::serve(shard, peer, prefixed, open).await;
+            }
+            h2::io::Detected::Closed => {}
+        }
+    });
 }
 
 fn spawn_connection(shard: &Rc<Shard>, accepted: Accepted) {
@@ -178,12 +202,22 @@ fn spawn_connection(shard: &Rc<Shard>, accepted: Accepted) {
                                 }
                             },
                         };
+                        let h2_cfg = if tls_info.negotiated_protocol.as_deref() == Some("h2") {
+                            shard.shared.cfg.http2.clone()
+                        } else {
+                            None
+                        };
                         let peer = ConnPeer {
                             remote: accepted.remote,
                             server: accepted.server,
                             tls: Some(tls_info),
                         };
-                        h1::serve(shard, peer, tls_stream, accepted.open).await;
+                        match h2_cfg {
+                            Some(cfg) => {
+                                h2::serve(shard, peer, tls_stream, accepted.open, cfg).await
+                            }
+                            None => h1::serve(shard, peer, tls_stream, accepted.open).await,
+                        }
                     });
                 }
                 None => {
@@ -192,12 +226,7 @@ fn spawn_connection(shard: &Rc<Shard>, accepted: Accepted) {
                         server: accepted.server,
                         tls: None,
                     };
-                    tokio::task::spawn_local(h1::serve(
-                        Rc::clone(shard),
-                        peer,
-                        stream,
-                        accepted.open,
-                    ));
+                    spawn_plaintext(Rc::clone(shard), peer, stream, accepted.open);
                 }
             }
         }
@@ -210,7 +239,7 @@ fn spawn_connection(shard: &Rc<Shard>, accepted: Accepted) {
                 server: accepted.server,
                 tls: None,
             };
-            tokio::task::spawn_local(h1::serve(Rc::clone(shard), peer, stream, accepted.open));
+            spawn_plaintext(Rc::clone(shard), peer, stream, accepted.open);
         }
     }
 }
@@ -255,6 +284,7 @@ fn run_shard(
         shared,
         inflight: Rc::default(),
         drain: Rc::new(ShardDrain::new()),
+        date_cache: h2::DateCache::new(),
     });
     let run = async move {
         let tasks = LocalSet::new();
@@ -596,6 +626,7 @@ mod tests {
                 write_timeout: Duration::from_secs(5),
                 keepalive_timeout: Duration::from_secs(5),
                 tls: None,
+                http2: None,
                 middleware: MiddlewareChain::new(middleware),
                 uploads: None,
                 sendfile_root: Some(PathBuf::from(".")),
@@ -682,6 +713,7 @@ mod tests {
             write_timeout: Duration::from_secs(5),
             keepalive_timeout: Duration::from_secs(5),
             tls: None,
+            http2: None,
             middleware: MiddlewareChain::new(middleware),
             uploads: None,
             sendfile_root: Some(PathBuf::from(".")),

@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::middleware::{MiddlewareChain, Peer, RequestCtx, ShortCircuit};
 use bytes::{Bytes, BytesMut};
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
-use http::{Extensions, HeaderMap, Request as HttpRequest, StatusCode, Version};
+use http::{Extensions, HeaderMap, Method, Request as HttpRequest, StatusCode, Version};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use rapira_sapi::Request;
@@ -96,7 +96,35 @@ pub fn drop_unsafe_field_names(headers: &mut HeaderMap) {
     }));
 }
 
-/// Validates Host and Content-Length before middleware or body reads, and extracts authority and declared length.
+/// Validates an HTTP/2 `:authority` or `Host` value: rejects userinfo, empty hosts, and invalid or empty ports.
+fn validate_h2_authority(auth: &http::uri::Authority) -> Option<(&str, Option<u16>)> {
+    let raw = auth.as_str();
+    if raw.contains('@') {
+        return None;
+    }
+    let host = auth.host();
+    if host.is_empty()
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .is_empty()
+    {
+        return None;
+    }
+    let rest = raw.strip_prefix(host)?;
+    let port = if rest.is_empty() {
+        None
+    } else {
+        let port_str = rest.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(port_str.parse::<u16>().ok()?)
+    };
+    Some((host, port))
+}
+
+/// Validates Host, `:authority`, and Content-Length before middleware or body reads.
 pub fn check_request(
     parts: &mut http::request::Parts,
     superglobals: bool,
@@ -108,16 +136,55 @@ pub fn check_request(
         return Err(StatusCode::BAD_REQUEST);
     }
     let host_bytes = first_host.map(|v| v.as_bytes().trim_ascii());
-    let uri_authority = parts.uri.authority().map(|a| a.as_str().as_bytes());
+    let uri_authority = parts.uri.authority();
 
-    let authority = match host_bytes {
-        Some(b"") | None if parts.version == Version::HTTP_11 => {
-            return Err(StatusCode::BAD_REQUEST);
+    let authority = match parts.version {
+        Version::HTTP_2 => {
+            if matches!(host_bytes, Some(b"")) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if parts.method == Method::CONNECT {
+                if uri_authority.is_none() {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+            } else if parts.uri.path_and_query().is_none() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            match (uri_authority, host_bytes) {
+                (Some(uri_auth), Some(host_raw)) => {
+                    let (u_host, u_port) =
+                        validate_h2_authority(uri_auth).ok_or(StatusCode::BAD_REQUEST)?;
+                    let host_auth = http::uri::Authority::try_from(host_raw)
+                        .map_err(|_| StatusCode::BAD_REQUEST)?;
+                    let (h_host, h_port) =
+                        validate_h2_authority(&host_auth).ok_or(StatusCode::BAD_REQUEST)?;
+                    if !u_host.eq_ignore_ascii_case(h_host) || u_port != h_port {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    Authority::Explicit(Bytes::copy_from_slice(uri_auth.as_str().as_bytes()))
+                }
+                (Some(uri_auth), None) => {
+                    validate_h2_authority(uri_auth).ok_or(StatusCode::BAD_REQUEST)?;
+                    Authority::Explicit(Bytes::copy_from_slice(uri_auth.as_str().as_bytes()))
+                }
+                (None, Some(host_raw)) => {
+                    let host_auth = http::uri::Authority::try_from(host_raw)
+                        .map_err(|_| StatusCode::BAD_REQUEST)?;
+                    validate_h2_authority(&host_auth).ok_or(StatusCode::BAD_REQUEST)?;
+                    Authority::HostHeader
+                }
+                (None, None) => return Err(StatusCode::BAD_REQUEST),
+            }
         }
-        Some(b) if !b.is_empty() => Authority::HostHeader,
-        _ => match uri_authority {
-            Some(a) if !a.is_empty() => Authority::Explicit(Bytes::copy_from_slice(a)),
-            _ => Authority::None,
+        _ => match host_bytes {
+            Some(b"") | None if parts.version == Version::HTTP_11 => {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Some(b) if !b.is_empty() => Authority::HostHeader,
+            _ => match uri_authority.map(|a| a.as_str().as_bytes()) {
+                Some(a) if !a.is_empty() => Authority::Explicit(Bytes::copy_from_slice(a)),
+                _ => Authority::None,
+            },
         },
     };
 
@@ -145,10 +212,17 @@ pub fn check_request(
 pub fn build_request(ctx: RequestCtx, authority: Authority, body: ReadBody) -> Dispatch {
     let protocol = match ctx.version {
         Version::HTTP_10 => "HTTP/1.0",
+        Version::HTTP_2 => "HTTP/2.0",
         _ => "HTTP/1.1",
     };
     let uri = ctx.uri;
-    let target = uri.authority().map(|_| uri.to_string().into_bytes());
+    let target = match ctx.version {
+        Version::HTTP_2 if ctx.method == Method::CONNECT => {
+            uri.authority().map(|a| a.as_str().as_bytes().to_vec())
+        }
+        Version::HTTP_2 => None,
+        _ => uri.authority().map(|_| uri.to_string().into_bytes()),
+    };
     let req_uri = match uri.path_and_query() {
         None => RequestUri::Static("/"),
         Some(pq) => match pq.as_str() {
@@ -491,6 +565,7 @@ impl<B: Body<Data = Bytes> + Unpin> PendingIntake<B> {
         self,
         chain: &MiddlewareChain,
         limits: &IntakeLimits<'_>,
+        on_read_body: impl FnOnce(),
     ) -> Result<Prepared, StatusCode> {
         let Self {
             mut ctx,
@@ -508,6 +583,7 @@ impl<B: Body<Data = Bytes> + Unpin> PendingIntake<B> {
         let read = if body.is_end_stream() {
             ReadBody::default()
         } else {
+            on_read_body();
             let mode = match (content_type, limits.uploads) {
                 (Some(content_type), Some(uploads)) => BodyMode::Multipart {
                     content_type,

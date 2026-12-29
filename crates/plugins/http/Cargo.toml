@@ -29,6 +29,7 @@ tracing = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
+h2 = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["fs", "rt", "net", "time", "macros", "io-util", "io-uring"] }

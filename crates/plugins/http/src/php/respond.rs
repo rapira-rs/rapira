@@ -108,7 +108,10 @@ pub(super) fn closed(st: &mut ExchangeState) -> Option<Verb> {
 
 /// # Safety
 /// The engine is active on this thread.
-pub(super) unsafe fn write_trailers_core(st: &mut ExchangeState) -> Verb {
+pub(super) unsafe fn write_trailers_core(
+    st: &mut ExchangeState,
+    trailers: Option<HeaderMap>,
+) -> Verb {
     if let Some(verb) = closed(st) {
         return verb;
     }
@@ -116,9 +119,9 @@ pub(super) unsafe fn write_trailers_core(st: &mut ExchangeState) -> Verb {
         return Verb::HeadNotWritten;
     }
     if matches!(st.phase, Phase::Committed(_)) && st.sent_body == 0 {
-        return send_complete(st, &[], 0);
+        return send_complete(st, &[], 0, trailers);
     }
-    unsafe { seal(st) };
+    unsafe { seal_with_trailers(st, trailers) };
     Verb::Ok
 }
 
@@ -130,10 +133,15 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_trailers(
     trailers: *mut HashTable,
 ) -> bool {
     guard(false, || unsafe {
-        // The plugin serves HTTP/1.1 and sends no trailer section, so only the checks read the headers.
+        let st = &mut *(*held).state::<ExchangeState>();
+        let collect = st.accepts_trailers() && !st.bodiless;
+        let mut map = collect.then(HeaderMap::new);
         let mut forbidden = false;
-        if let Err(msg) = visit_head_table(trailers, |name, _| {
+        if let Err(msg) = visit_head_table(trailers, |name, value| {
             forbidden |= forbidden_trailer(name.as_str());
+            if let Some(map) = &mut map {
+                map.append(name, value);
+            }
         }) {
             zend::throw_value_error(msg);
             return false;
@@ -144,13 +152,13 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_trailers(
             );
             return false;
         }
-        let st = &mut *(*held).state::<ExchangeState>();
-        throw_verb(write_trailers_core(st))
+        let map = map.filter(|m| !m.is_empty());
+        throw_verb(write_trailers_core(st, map))
     })
 }
 
-/// The contract calls an interim head advisory. HTTP/1.1 from PHP carries no interim head, so the plugin drops it here.
-pub(super) fn write_interim_head_core(st: &mut ExchangeState) -> Verb {
+/// Interim `1xx` heads are advisory. HTTP/1.x drops them, while HTTP/2 delivers `103 Early Hints`.
+pub(super) fn write_interim_head_core(st: &mut ExchangeState, interim: Option<HeaderMap>) -> Verb {
     if st.cancelled() {
         discard_unit(st);
         return Verb::Discarded;
@@ -158,11 +166,18 @@ pub(super) fn write_interim_head_core(st: &mut ExchangeState) -> Verb {
     if !matches!(st.phase, Phase::Open) {
         return Verb::HeadWritten;
     }
+    if let Some(headers) = interim
+        && let Some(responder) = st.responder.as_mut()
+        && responder.send_interim(headers).is_err()
+    {
+        discard_unit(st);
+        return Verb::Discarded;
+    }
     Verb::Ok
 }
 
 pub(super) fn write_head_core(st: &mut ExchangeState, status: u16, split: SplitHead) -> Verb {
-    let check = write_interim_head_core(st);
+    let check = write_interim_head_core(st, None);
     if check != Verb::Ok {
         return check;
     }
@@ -205,11 +220,19 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_head(
         }
         let status = status as u16;
         if status != 101 && (100..200).contains(&status) {
-            if let Err(msg) = visit_head_table(headers, |_, _| {}) {
+            let mut interim = (status == 103 && st.accepts_interim()).then(HeaderMap::new);
+            if let Err(msg) = visit_head_table(headers, |name, value| {
+                if let Some(map) = &mut interim {
+                    map.append(name, value);
+                }
+            }) {
                 zend::throw_value_error(msg);
                 return false;
             }
-            return throw_verb(write_interim_head_core(st));
+            if let Some(map) = &mut interim {
+                crate::responder::strip_hop_by_hop(map, crate::responder::WireProtocol::Http1);
+            }
+            return throw_verb(write_interim_head_core(st, interim));
         }
         let split = match walk_response_head(headers) {
             Ok(split) => split,
@@ -255,12 +278,19 @@ pub(super) fn finish_one_shot(
     Verb::Ok
 }
 
-fn send_complete(st: &mut ExchangeState, body: &[u8], accepted_len: u64) -> Verb {
+fn send_complete(
+    st: &mut ExchangeState,
+    body: &[u8],
+    accepted_len: u64,
+    trailers: Option<HeaderMap>,
+) -> Verb {
     finish_one_shot(
         st,
         accepted_len,
         false,
-        |responder, head, needs_hop_strip| responder.write_complete(head, body, needs_hop_strip),
+        |responder, head, needs_hop_strip| {
+            responder.write_complete(head, body, needs_hop_strip, trailers)
+        },
     )
 }
 
@@ -280,7 +310,7 @@ pub(super) unsafe fn write_body_core(st: &mut ExchangeState, bytes: &[u8], eos: 
         && matches!(st.phase, Phase::Open | Phase::Committed(_))
         && st.declared_cl.is_none_or(|cl| (len as u64) <= cl)
     {
-        return send_complete(st, bytes, len as u64);
+        return send_complete(st, bytes, len as u64, None);
     }
 
     if let Some(cl) = st.declared_cl
@@ -288,7 +318,7 @@ pub(super) unsafe fn write_body_core(st: &mut ExchangeState, bytes: &[u8], eos: 
     {
         let fit = (cl - st.sent_body) as usize;
         if st.sent_body == 0 && matches!(st.phase, Phase::Open | Phase::Committed(_)) {
-            let _ = send_complete(st, &bytes[..fit], cl);
+            let _ = send_complete(st, &bytes[..fit], cl, None);
             return Verb::ContentLengthExceeded;
         }
         if fit > 0
@@ -340,13 +370,19 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_body(
 
 /// # Safety
 /// The engine is active on this thread.
-pub(super) unsafe fn seal(st: &mut ExchangeState) {
+pub(super) unsafe fn seal_with_trailers(st: &mut ExchangeState, trailers: Option<HeaderMap>) {
     st.unlink_spools();
     st.phase = Phase::Sealed;
     Outcome::Success.record();
     if let Some(mut responder) = st.responder.take() {
-        unsafe { responder.finish() };
+        unsafe { responder.finish(trailers) };
     }
+}
+
+/// # Safety
+/// The engine is active on this thread.
+pub(super) unsafe fn seal(st: &mut ExchangeState) {
+    unsafe { seal_with_trailers(st, None) };
 }
 
 pub(super) fn flush_core(st: &mut ExchangeState) -> Verb {

@@ -18,7 +18,9 @@ use rapira_otel::opentelemetry_sdk::trace::{
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::responder::{Chunk, HttpResponder, ResponseSlot, Start, build_php_response};
+use crate::responder::{
+    Chunk, HttpResponder, ResponseSlot, Start, WireProtocol, build_php_response,
+};
 
 fn poll_read_once<S: AsyncRead + Unpin>(
     io: &mut TimedIo<S>,
@@ -130,6 +132,7 @@ async fn timed_io_keepalive_and_write_timeouts() {
                 head.known_len = Some(5);
                 let resp = build_php_response(
                     &MiddlewareChain::new(Vec::new()),
+                    WireProtocol::Http1,
                     false,
                     false,
                     &Extensions::new(),
@@ -138,6 +141,7 @@ async fn timed_io_keepalive_and_write_timeouts() {
                         body: Bytes::from_static(b"hello"),
                         truncated: false,
                         needs_hop_strip: false,
+                        trailers: None,
                     },
                 )
                 .await
@@ -394,7 +398,7 @@ async fn track_body_and_request_scope_lifecycle() {
             let mut head = ResponseHead::new(200);
             head.known_len = Some(4);
             assert!(
-                tx.write_complete(head, b"late", false).is_err(),
+                tx.write_complete(head, b"late", false, None).is_err(),
                 "{}: receiver must be closed on mid-wait drop",
                 case.name
             );
@@ -405,6 +409,7 @@ async fn track_body_and_request_scope_lifecycle() {
             Kind::Empty => {
                 let res = build_php_response(
                     &chain,
+                    WireProtocol::Http1,
                     false,
                     false,
                     &ext,
@@ -413,6 +418,7 @@ async fn track_body_and_request_scope_lifecycle() {
                         body: Bytes::new(),
                         truncated: false,
                         needs_hop_strip: false,
+                        trailers: None,
                     },
                 )
                 .await
@@ -424,6 +430,7 @@ async fn track_body_and_request_scope_lifecycle() {
                 head.known_len = Some(5);
                 let res = build_php_response(
                     &chain,
+                    WireProtocol::Http1,
                     false,
                     false,
                     &ext,
@@ -432,6 +439,7 @@ async fn track_body_and_request_scope_lifecycle() {
                         body: Bytes::from_static(b"hello"),
                         truncated: false,
                         needs_hop_strip: false,
+                        trailers: None,
                     },
                 )
                 .await
@@ -445,11 +453,11 @@ async fn track_body_and_request_scope_lifecycle() {
                     .unwrap();
                 let cl = match case.kind {
                     Kind::StreamExactLen => {
-                        chunk_tx.try_send(Chunk::End).unwrap();
+                        chunk_tx.try_send(Chunk::End(None)).unwrap();
                         Some(5)
                     }
                     Kind::StreamEndClean => {
-                        chunk_tx.try_send(Chunk::End).unwrap();
+                        chunk_tx.try_send(Chunk::End(None)).unwrap();
                         None
                     }
                     Kind::StreamAbort => None,
@@ -460,6 +468,7 @@ async fn track_body_and_request_scope_lifecycle() {
                 head.known_len = cl;
                 let res = build_php_response(
                     &chain,
+                    WireProtocol::Http1,
                     false,
                     false,
                     &ext,
@@ -732,6 +741,7 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
                 head.known_len = Some(5);
                 let resp = build_php_response(
                     &chain,
+                    WireProtocol::Http1,
                     false,
                     false,
                     &ext,
@@ -740,6 +750,7 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
                         body: Bytes::from_static(b"hello"),
                         truncated: false,
                         needs_hop_strip: false,
+                        trailers: None,
                     },
                 )
                 .await
@@ -766,6 +777,7 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
                 let (chunk_tx, chunk_rx) = mpsc::channel(4);
                 let resp = build_php_response(
                     &chain,
+                    WireProtocol::Http1,
                     false,
                     false,
                     &ext,
@@ -824,6 +836,7 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
                 drop(chunk_tx);
                 let resp = build_php_response(
                     &chain,
+                    WireProtocol::Http1,
                     false,
                     false,
                     &ext,
