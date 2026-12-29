@@ -36,7 +36,7 @@ fn fuzz_tls() -> &'static Arc<TlsInfo> {
     FUZZ_TLS.get_or_init(|| {
         Arc::new(TlsInfo {
             version: "TLSv1.3",
-            cipher: "TLS_AES_128_GCM_SHA256",
+            cipher: Some("TLS_AES_128_GCM_SHA256"),
             negotiated_protocol: None,
             requested_server_name: None,
             cert_serial: None,

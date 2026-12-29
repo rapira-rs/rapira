@@ -856,8 +856,8 @@ async fn handshakes_and_mtls_populate_tls_info() {
                 let info = accept_res.expect(case.name);
                 assert_eq!(info.version, case.want_version, "{}", case.name);
                 assert!(
-                    info.cipher.starts_with("TLS_"),
-                    "{}: cipher={}",
+                    info.cipher.is_some_and(|c| c.starts_with("TLS_")),
+                    "{}: cipher={:?}",
                     case.name,
                     info.cipher
                 );

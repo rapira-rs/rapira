@@ -26,7 +26,7 @@ pub use config::{ClientAuth, MinVersion, Section, Settings, parse};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsInfo {
     pub version: &'static str,
-    pub cipher: &'static str,
+    pub cipher: Option<&'static str>,
     pub negotiated_protocol: Option<String>,
     pub requested_server_name: Option<String>,
     pub cert_serial: Option<String>,
@@ -242,7 +242,7 @@ fn extract_tls_info(conn: &ServerConnection) -> TlsInfo {
     let version = conn.protocol_version().map_or("unknown", map_version);
     let cipher = conn
         .negotiated_cipher_suite()
-        .map_or("unknown", |s| map_cipher(s.suite()));
+        .map(|s| map_cipher(s.suite()));
     let negotiated_protocol = conn
         .alpn_protocol()
         .and_then(|p| std::str::from_utf8(p).ok())

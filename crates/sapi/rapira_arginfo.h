@@ -1,5 +1,5 @@
 /* This is a generated file, edit rapira.stub.php instead.
- * Stub hash: 706ecb61092f0ebbead936efa84455fec302332a */
+ * Stub hash: f19b291916b9d1a7bbf857edb5be5d2e7d03c077 */
 
 #include "zend_enum.h"
 
@@ -74,7 +74,7 @@ ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Rapira_Tls___construct, 0, 0, 7)
 	ZEND_ARG_TYPE_INFO(0, version, IS_STRING, 0)
-	ZEND_ARG_TYPE_INFO(0, cipher, IS_STRING, 0)
+	ZEND_ARG_TYPE_INFO(0, cipher, IS_STRING, 1)
 	ZEND_ARG_TYPE_INFO(0, negotiatedProtocol, IS_STRING, 1)
 	ZEND_ARG_TYPE_INFO(0, requestedServerName, IS_STRING, 1)
 	ZEND_ARG_TYPE_INFO(0, certSerial, IS_STRING, 1)
@@ -286,7 +286,7 @@ static zend_class_entry *register_class_Rapira_Tls(void)
 	zval property_cipher_default_value;
 	ZVAL_UNDEF(&property_cipher_default_value);
 	zend_string *property_cipher_name = zend_string_init("cipher", sizeof("cipher") - 1, true);
-	zend_declare_typed_property(class_entry, property_cipher_name, &property_cipher_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING));
+	zend_declare_typed_property(class_entry, property_cipher_name, &property_cipher_default_value, ZEND_ACC_PUBLIC|ZEND_ACC_READONLY, NULL, (zend_type) ZEND_TYPE_INIT_MASK(MAY_BE_STRING|MAY_BE_NULL));
 	zend_string_release_ex(property_cipher_name, true);
 
 	zval property_negotiatedProtocol_default_value;

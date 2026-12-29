@@ -11,7 +11,9 @@ use Rapira\UnixAddress;
 $remote = new InetAddress('203.0.113.7', 44123);
 $server = new UnixAddress(null);
 $tls = new Tls('TLSv1.3', 'TLS_AES_128_GCM_SHA256', 'h2', 'example.test', null, null, null);
+$tlsNullCipher = new Tls('TLSv1.3', null, 'h3', 'example.test', null, null, null);
 echo 'tls-class: ', $tls::class, "\n";
+echo 'tls-null-cipher: ', var_export($tlsNullCipher->cipher, true), ' ', $tlsNullCipher->negotiatedProtocol, "\n";
 $field = new FormField('note', 'hello', ['content-type' => ['text/plain']]);
 $file = new UploadedFile('avatar', 'me.png', 'image/png', [], '/tmp/spool-1', 512);
 $untyped = new UploadedFile('blob', 'a.bin', null, [], '/tmp/spool-2', 0);
@@ -92,6 +94,17 @@ foreach ([
 }
 if ($doubleOk) {
     echo "double-construct: enforced\n";
+}
+
+try {
+    $tlsNullCipher->cipher = 'TLS_AES_128_GCM_SHA256';
+    echo "tls-null-cipher-readonly: allowed\n";
+} catch (\Error $e) {
+    if (str_contains($e->getMessage(), '$cipher')) {
+        echo "tls-null-cipher-readonly: enforced\n";
+    } else {
+        echo 'tls-null-cipher-readonly: wrong prop: ', $e->getMessage(), "\n";
+    }
 }
 
 echo 'done';

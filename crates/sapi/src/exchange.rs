@@ -145,7 +145,7 @@ pub unsafe fn build_tls(dst: *mut zval, tls: &TlsInfo) {
         let _ = object_init_ex(dst, ce);
         let o = (*dst).value.obj;
         zend::slot_stringl(o, version_slot, tls.version.as_bytes());
-        zend::slot_stringl(o, cipher_slot, tls.cipher.as_bytes());
+        zend::slot_str_or_null(o, cipher_slot, tls.cipher.map(str::as_bytes));
         zend::slot_str_or_null(
             o,
             negotiated_protocol_slot,
