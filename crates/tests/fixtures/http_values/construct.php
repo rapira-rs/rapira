@@ -76,7 +76,6 @@ foreach ([
     ['UnixAddress', '$path', static fn () => $unix->__construct('/run/other.sock')],
     ['UnixAddress(null)', '$path', static fn () => $server->__construct('/run/other.sock')],
     ['Tls', '$version', static fn () => $tls->__construct('TLSv1.2', 'X', null, null, null, null, null)],
-    ['Tls(null cipher)', '$version', static fn () => $tlsNullCipher->__construct('TLSv1.2', null, null, null, null, null, null)],
 ] as [$label, $prop, $call]) {
     try {
         $call();
@@ -95,6 +94,17 @@ foreach ([
 }
 if ($doubleOk) {
     echo "double-construct: enforced\n";
+}
+
+try {
+    $tlsNullCipher->cipher = 'TLS_AES_128_GCM_SHA256';
+    echo "tls-null-cipher-readonly: allowed\n";
+} catch (\Error $e) {
+    if (str_contains($e->getMessage(), '$cipher')) {
+        echo "tls-null-cipher-readonly: enforced\n";
+    } else {
+        echo 'tls-null-cipher-readonly: wrong prop: ', $e->getMessage(), "\n";
+    }
 }
 
 echo 'done';
