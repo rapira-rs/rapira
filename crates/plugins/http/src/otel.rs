@@ -135,6 +135,7 @@ fn collect_request_attributes(
     out: &mut Vec<KeyValue>,
     parts: &Parts,
     canonical_method: Option<&'static str>,
+    https: bool,
     remote: &PeerAddr,
     conn_cache: &ConnCache,
     info: &ServerInfo,
@@ -149,7 +150,10 @@ fn collect_request_attributes(
             parts.method.as_str().to_owned(),
         ));
     }
-    out.push(KeyValue::new(URL_SCHEME, "http"));
+    out.push(KeyValue::new(
+        URL_SCHEME,
+        if https { "https" } else { "http" },
+    ));
     let path = parts.uri.path();
     let path_val = if path == "/" {
         StringValue::from("/")
@@ -187,6 +191,7 @@ fn collect_request_attributes(
 pub(crate) fn start_request(
     tracer: &SdkTracer,
     parts: &mut Parts,
+    https: bool,
     remote: &PeerAddr,
     conn_cache: &ConnCache,
     info: &ServerInfo,
@@ -203,6 +208,7 @@ pub(crate) fn start_request(
             &mut attrs,
             parts,
             canonical_method,
+            https,
             remote,
             conn_cache,
             info,
@@ -222,6 +228,7 @@ pub(crate) fn start_request(
             &mut attrs,
             parts,
             canonical_method,
+            https,
             remote,
             conn_cache,
             info,
@@ -676,7 +683,7 @@ mod tests {
                     .body(())
                     .unwrap()
                     .into_parts();
-                let mut span = start_request(&tracer_on, &mut parts, &remote, &cache, info)
+                let mut span = start_request(&tracer_on, &mut parts, false, &remote, &cache, info)
                     .expect("AlwaysOn span must record");
                 span.record_status(StatusCode::OK);
                 span.finish();
@@ -735,7 +742,14 @@ mod tests {
                 .body(())
                 .unwrap()
                 .into_parts();
-            let span = start_request(&tracer_parent, &mut parts, &remote, &cache, &parent_info);
+            let span = start_request(
+                &tracer_parent,
+                &mut parts,
+                false,
+                &remote,
+                &cache,
+                &parent_info,
+            );
             assert_eq!(span.is_some(), want_recorded, "traceparent={tp}");
             if let Some(span) = span {
                 span.finish();
@@ -752,8 +766,45 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        assert!(start_request(&tracer_off, &mut off_parts, &remote, &cache, &off_info).is_none());
-        assert_eq!(exported.lock().unwrap().len(), count_before_off);
+        assert!(
+            start_request(
+                &tracer_off,
+                &mut off_parts,
+                false,
+                &remote,
+                &cache,
+                &off_info
+            )
+            .is_none()
+        );
+        let (mut tls_parts, ()) = http::Request::builder()
+            .method("GET")
+            .uri("/")
+            .header(header::HOST, "api.example.com:8443")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let tls_span = start_request(
+            &tracer_on,
+            &mut tls_parts,
+            true,
+            &remote,
+            &cache,
+            &ServerInfo::new("configured.local", 8443, SamplerHint::AlwaysRecord),
+        )
+        .expect("https span must record");
+        tls_span.finish();
+        let spans = exported.lock().unwrap();
+        let tls_exported = spans.last().expect("https span exported");
+        assert!(
+            tls_exported
+                .attributes
+                .contains(&KeyValue::new(URL_SCHEME, "https")),
+            "expected url.scheme=https in {:?}",
+            tls_exported.attributes
+        );
+        drop(spans);
+        assert_eq!(exported.lock().unwrap().len(), count_before_off + 1);
 
         let _ = provider_on.shutdown();
         let _ = provider_off.shutdown();

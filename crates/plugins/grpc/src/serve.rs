@@ -160,11 +160,23 @@ struct Serving {
     inflight: Arc<AtomicUsize>,
     has_tracer: bool,
     has_default_timeout: bool,
+    tls: Option<Arc<rapira_net::tls::TlsAcceptor>>,
 }
 
 impl Serving {
     fn spawn<I>(&self, io: I, info: ConnectionInfo)
     where
+        I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.spawn_conn(io, info, None);
+    }
+
+    fn spawn_conn<I>(
+        &self,
+        io: I,
+        mut info: ConnectionInfo,
+        tls: Option<Arc<rapira_net::tls::TlsAcceptor>>,
+    ) where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut stop = self.health.subscribe();
@@ -225,11 +237,35 @@ impl Serving {
                 }))
             }
         });
-        let connection = serve_connection(io, info, service, self.connection.clone(), async move {
-            let _ = stop.changed().await;
-        });
+        let connection_cfg = self.connection.clone();
         self.connections.spawn(async move {
-            let closed = connection.await;
+            let closed = match tls {
+                Some(acceptor) => {
+                    let peer = info.peer_addr();
+                    let (tls_stream, tls_info) = tokio::select! {
+                        biased;
+                        _ = stop.changed() => return,
+                        res = acceptor.accept(io) => match res {
+                            Ok(pair) => pair,
+                            Err(e) => {
+                                tracing::debug!(target: "grpc", "TLS handshake from {peer:?} failed: {e}");
+                                return;
+                            }
+                        },
+                    };
+                    info.extensions_mut().insert(tls_info);
+                    serve_connection(tls_stream, info, service, connection_cfg, async move {
+                        let _ = stop.changed().await;
+                    })
+                    .await
+                }
+                None => {
+                    serve_connection(io, info, service, connection_cfg, async move {
+                        let _ = stop.changed().await;
+                    })
+                    .await
+                }
+            };
             tracing::debug!(target: "grpc", "connection closed: {:?}", closed.reason());
         });
     }
@@ -267,7 +303,7 @@ impl Serve for Serving {
                 if self.has_tracer {
                     info.extensions_mut().insert(Endpoint::from_addr(peer));
                 }
-                self.spawn(stream, info);
+                self.spawn_conn(stream, info, self.tls.clone());
             }
             Err(e) => {
                 tracing::debug!(target: "grpc", "registering tcp connection from {peer}: {e}");
@@ -341,6 +377,7 @@ pub(crate) async fn serve(
         inflight,
         has_tracer,
         has_default_timeout,
+        tls: server.tls,
     };
     let run = server.listener.run(stop, &serving).await;
     serving.drain(run, drain_grace).await
@@ -385,6 +422,7 @@ mod tests {
             inflight: Arc::clone(&inflight),
             has_tracer: false,
             has_default_timeout: true,
+            tls: None,
         };
         (serving, health_rx, inflight)
     }

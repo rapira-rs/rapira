@@ -26,6 +26,7 @@ pub struct Section {
     pub max_body_size_mb: Option<NonZero<usize>>,
     pub write_timeout_secs: Option<u64>,
     pub keepalive_timeout_secs: Option<u64>,
+    pub tls: Option<rapira_net::tls::Section>,
     pub uploads: Option<UploadsSection>,
     pub sendfile: Option<SendfileSection>,
     #[serde(default)]
@@ -64,6 +65,7 @@ pub struct Settings {
     pub max_body_size: usize,
     pub write_timeout: Duration,
     pub keepalive_timeout: Duration,
+    pub tls: Option<rapira_net::tls::Settings>,
     /// The multipart limits of a dispatcher pool. It is None in the other modes.
     pub uploads: Option<Limits>,
     /// The containment root of sendFile() in dispatcher mode. It is None in the other modes.
@@ -78,10 +80,13 @@ enum Middleware {
     Compress(compress::Settings),
 }
 
-/// Check the entrypoint, sendfile root, and static root before the server starts.
+/// Check the entrypoint, TLS files, sendfile root, and static root before the server starts.
 pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
     let settings = settings(section, dir)?;
     check_entrypoint("http.pool", &settings.pool.entrypoint)?;
+    if let Some(tls) = &settings.tls {
+        rapira_net::tls::validate_files(tls, "http")?;
+    }
     if let Some(root) = &settings.sendfile_root {
         check_dir_root("http.sendfile.root", root)?;
     }
@@ -117,6 +122,10 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
         "keepalive_timeout_secs",
         section.keepalive_timeout_secs.unwrap_or(60),
     )?;
+    let tls = section
+        .tls
+        .map(|tls| rapira_net::tls::parse(tls, dir, "http", &listen))
+        .transpose()?;
 
     let pool = resolve_pool(section.pool, "http.pool", dir)?;
     let uploads = if pool.mode == Mode::Dispatcher {
@@ -195,6 +204,7 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
         max_body_size,
         write_timeout,
         keepalive_timeout,
+        tls,
         uploads,
         sendfile_root,
         middleware,
@@ -277,6 +287,15 @@ impl Server {
         }
 
         // The spool sweep ends before the listener opens.
+        let tls = settings
+            .tls
+            .as_ref()
+            .map(|t| {
+                rapira_net::tls::TlsAcceptor::from_settings(t, &[b"http/1.1"])
+                    .map(std::sync::Arc::new)
+            })
+            .transpose()
+            .context("plugin http: prepare failed")?;
         let uploads = settings
             .uploads
             .map(Uploads::prepare)
@@ -295,6 +314,7 @@ impl Server {
             write_timeout: settings.write_timeout,
             superglobals: settings.pool.mode != Mode::Dispatcher,
             keepalive_timeout: settings.keepalive_timeout,
+            tls,
             middleware: MiddlewareChain::new(middleware),
             uploads,
             sendfile_root: settings.sendfile_root,
@@ -702,6 +722,39 @@ mod tests {
                 });
             assert_eq!(got, case.want, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn tls_section_validates_with_http_listen() {
+        let cases = [
+            Case {
+                name: "unix listener rejects http.tls",
+                toml: "listen = \"unix:/run/http.sock\"\n[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.tls is not supported on unix listeners",
+            },
+            Case {
+                name: "required client_auth requires client_ca",
+                toml: "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\nclient_auth = \"required\"\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.tls.client_ca is required when http.tls.client_auth is \"required\"",
+            },
+            Case {
+                name: "client_ca requires non-none client_auth",
+                toml: "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\nclient_ca = \"ca.pem\"\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.tls.client_ca is configured but http.tls.client_auth is \"none\"",
+            },
+        ];
+        for case in cases {
+            let err = settings_of(case.toml).expect_err(case.name).to_string();
+            assert!(err.contains(case.error), "{}: {err}", case.name);
+        }
+
+        let got = settings_of(
+            "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[pool]\nentrypoint = \"a.php\"\n",
+        )
+        .expect("valid http.tls");
+        let tls = got.tls.expect("tls settings present");
+        assert_eq!(tls.cert, PathBuf::from("/w/s.pem"));
+        assert_eq!(tls.key, PathBuf::from("/w/s.key"));
     }
 
     /// The shipped example is the file users copy, so its `[http]` table must resolve and keep its documented values.

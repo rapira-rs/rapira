@@ -9,6 +9,7 @@ fn base_call() -> Call {
         metadata: HeaderMap::new(),
         deadline: None,
         remote: Addr::Inet(([127, 0, 0, 1], 50051).into()),
+        tls: None,
         message: Bytes::new(),
         received_at: 0.0,
     }

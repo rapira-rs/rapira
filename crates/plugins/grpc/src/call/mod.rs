@@ -38,6 +38,7 @@ pub(crate) struct Call {
     pub metadata: HeaderMap,
     pub deadline: Option<Deadline>,
     pub remote: Addr,
+    pub tls: Option<Arc<rapira_net::TlsInfo>>,
     pub message: Bytes,
     pub received_at: f64,
 }

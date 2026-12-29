@@ -30,6 +30,7 @@ pub struct Section {
     pub max_timeout_secs: Option<u64>,
     pub keepalive_interval_secs: Option<u64>,
     pub keepalive_timeout_secs: Option<u64>,
+    pub tls: Option<rapira_net::tls::Section>,
     #[serde(default)]
     pub interceptors: Vec<String>,
     auth: Option<auth::Section>,
@@ -58,15 +59,19 @@ pub struct Settings {
     pub keepalive_interval: Duration,
     /// The wait for the PING ACK before the listener closes the connection.
     pub keepalive_timeout: Duration,
+    pub tls: Option<rapira_net::tls::Settings>,
     /// The configured order. The first interceptor runs first.
     interceptors: Vec<InterceptorSettings>,
     pub pool: PoolSettings,
 }
 
-/// Resolves `section` and runs the boot check of the entrypoint file.
+/// Resolves `section` and runs the boot check of the entrypoint file and TLS files.
 pub fn resolve(section: Section, dir: &Path) -> Result<Settings> {
     let settings = settings(section, dir)?;
     check_entrypoint("grpc.pool", &settings.pool.entrypoint)?;
+    if let Some(tls) = &settings.tls {
+        rapira_net::tls::validate_files(tls, "grpc")?;
+    }
     Ok(settings)
 }
 
@@ -145,6 +150,10 @@ pub(crate) fn settings(section: Section, dir: &Path) -> Result<Settings> {
             pool.mode
         );
     }
+    let tls = section
+        .tls
+        .map(|tls| rapira_net::tls::parse(tls, dir, "grpc", &listen))
+        .transpose()?;
 
     Ok(Settings {
         listen,
@@ -155,6 +164,7 @@ pub(crate) fn settings(section: Section, dir: &Path) -> Result<Settings> {
         max_timeout,
         keepalive_interval,
         keepalive_timeout,
+        tls,
         interceptors,
         pool,
     })
@@ -189,6 +199,14 @@ impl Server {
             deadlines = deadlines.with_max(max);
         }
 
+        let tls = settings
+            .tls
+            .as_ref()
+            .map(|t| {
+                rapira_net::tls::TlsAcceptor::from_settings(t, &[b"h2", b"http/1.1"]).map(Arc::new)
+            })
+            .transpose()
+            .context("plugin grpc: prepare failed")?;
         let listener = rapira_net::bind(&settings.listen).context("plugin grpc: prepare failed")?;
         let (mut router, health) =
             crate::health::install(schema.services().map(|s| s.full_name().to_owned()));
@@ -210,6 +228,7 @@ impl Server {
                 .with_http2_keepalive_interval(settings.keepalive_interval)
                 .with_http2_keepalive_timeout(settings.keepalive_timeout),
             interceptors,
+            tls,
         })
     }
 }
@@ -516,6 +535,55 @@ mod tests {
                     assert!(format!("{e:#}").contains(want), "{}: {e:#}", case.name)
                 }
                 (got, want) => panic!("{}: got {got:?}, want {want:?}", case.name),
+            }
+        }
+    }
+
+    #[test]
+    fn tls_section_validates_with_grpc_listen() {
+        struct TlsCase {
+            name: &'static str,
+            toml: String,
+            want_err: Option<&'static str>,
+        }
+        let cases = [
+            TlsCase {
+                name: "valid grpc.tls resolves cert and key",
+                toml: toml("[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n"),
+                want_err: None,
+            },
+            TlsCase {
+                name: "unix listener rejects grpc.tls",
+                toml: toml(
+                    "listen = \"unix:/run/grpc.sock\"\n[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n",
+                ),
+                want_err: Some("grpc.tls is not supported on unix listeners"),
+            },
+            TlsCase {
+                name: "optional client_auth requires client_ca",
+                toml: toml(
+                    "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\nclient_auth = \"optional\"\n",
+                ),
+                want_err: Some(
+                    "grpc.tls.client_ca is required when grpc.tls.client_auth is \"optional\"",
+                ),
+            },
+        ];
+        for case in cases {
+            let got = toml::from_str::<Section>(&case.toml)
+                .map_err(anyhow::Error::from)
+                .and_then(|section| settings(section, Path::new("/w")));
+            match case.want_err {
+                None => {
+                    let s = got.expect(case.name);
+                    let tls = s.tls.expect("grpc tls settings present");
+                    assert_eq!(tls.cert, PathBuf::from("/w/s.pem"), "{}", case.name);
+                    assert_eq!(tls.key, PathBuf::from("/w/s.key"), "{}", case.name);
+                }
+                Some(needle) => {
+                    let err = format!("{:#}", got.expect_err(case.name));
+                    assert!(err.contains(needle), "{}: err={err}", case.name);
+                }
             }
         }
     }

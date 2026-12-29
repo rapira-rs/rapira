@@ -560,6 +560,7 @@ fn test_http_span(tracer: &SdkTracer) -> crate::otel::HttpSpan {
     crate::otel::start_request(
         tracer,
         &mut parts,
+        false,
         &PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
         &conn_cache,
         &info,

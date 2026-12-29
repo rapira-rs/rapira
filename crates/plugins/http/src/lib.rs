@@ -32,6 +32,7 @@ pub struct Config {
     pub superglobals: bool,
     pub write_timeout: Duration,
     pub keepalive_timeout: Duration,
+    pub tls: Option<Arc<rapira_net::tls::TlsAcceptor>>,
     /// `[http].middleware` in config order. The first entry is outermost.
     pub middleware: MiddlewareChain,
     /// The multipart limits and the process spool directory for dispatcher mode.

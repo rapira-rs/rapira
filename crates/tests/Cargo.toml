@@ -26,7 +26,7 @@ cc = { workspace = true }
 rapira_php_build = { workspace = true }
 
 [dev-dependencies]
-# The E2E tests (tests/e2e) use these for process control, config types, and the mock OTLP collector.
+# The E2E tests (tests/e2e) use these for process control, config types, TLS clients, and the mock OTLP collector.
 rapira_config = { workspace = true }
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["server"] }
@@ -34,6 +34,11 @@ libc = { workspace = true }
 flate2 = { workspace = true }
 http-body = { workspace = true }
 zstd = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio-rustls = { workspace = true }
+rcgen = { workspace = true }
+sha2 = { workspace = true }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["trace", "gen-tonic-messages", "with-serde"] }
 prost = "0.14"
 

@@ -38,6 +38,7 @@ pub struct Server {
     connection: ConnectionConfig,
     /// The configured order. The first interceptor runs first.
     interceptors: Vec<Arc<dyn connectrpc::Interceptor>>,
+    tls: Option<Arc<rapira_net::tls::TlsAcceptor>>,
 }
 
 impl Plugin for Server {

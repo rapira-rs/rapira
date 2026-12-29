@@ -393,6 +393,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         remote: PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
         server: PeerAddr::Inet(local.parse().unwrap()),
         https,
+        tls: None,
         received_at: 0.0,
     };
     let bytes = &wire[end..wire.len().min(end + MAX_BODY)];
