@@ -69,6 +69,20 @@ fn config_parsing_and_validation() {
             want_err: Some("http.tls is not supported on unix listeners"),
         },
         Case {
+            name: "missing cert rejected with qualified key",
+            toml: "key = \"s.key\"\n",
+            unix: false,
+            want: None,
+            want_err: Some("http.tls.cert is required"),
+        },
+        Case {
+            name: "missing key rejected with qualified key",
+            toml: "cert = \"s.pem\"\n",
+            unix: false,
+            want: None,
+            want_err: Some("http.tls.key is required"),
+        },
+        Case {
             name: "empty cert rejected",
             toml: "cert = \"  \"\nkey = \"s.key\"\n",
             unix: false,
@@ -155,15 +169,21 @@ fn config_parsing_and_validation() {
     }
 }
 
+struct PemIdentity<'a> {
+    cert: &'a [u8],
+    key: &'a [u8],
+}
+
 struct TestPki {
-    ca_pem: Vec<u8>,
-    server_cert_pem: Vec<u8>,
+    ca_bundle_pem: Vec<u8>,
+    server_chain_pem: Vec<u8>,
     server_key_pem: Vec<u8>,
-    client_cert_pem: Vec<u8>,
+    client_chain_pem: Vec<u8>,
     client_key_pem: Vec<u8>,
     client_fingerprint: String,
     client_no_org_cert_pem: Vec<u8>,
     client_no_org_key_pem: Vec<u8>,
+    client_empty_org_der: Vec<u8>,
     wrong_client_cert_pem: Vec<u8>,
     wrong_client_key_pem: Vec<u8>,
     wrong_key_pem: Vec<u8>,
@@ -178,18 +198,34 @@ fn make_ca(name: &str) -> (rcgen::Certificate, CertificateParams, KeyPair) {
     (cert, params, key)
 }
 
+fn make_intermediate(
+    name: &str,
+    org: &str,
+    issuer: &Issuer<'_, KeyPair>,
+) -> (rcgen::Certificate, CertificateParams, KeyPair) {
+    let mut params = CertificateParams::new(Vec::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.distinguished_name.push(DnType::CommonName, name);
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, org);
+    let key = KeyPair::generate().unwrap();
+    let cert = params.signed_by(&key, issuer).unwrap();
+    (cert, params, key)
+}
+
 fn make_leaf(
     issuer: &Issuer<'_, KeyPair>,
     sans: Vec<String>,
     serial: Vec<u8>,
-    org: Option<&str>,
+    orgs: &[&str],
 ) -> (rcgen::Certificate, KeyPair) {
     let mut params = CertificateParams::new(sans).unwrap();
     params.serial_number = Some(SerialNumber::from_slice(&serial));
-    if let Some(org) = org {
+    for org in orgs {
         params
             .distinguished_name
-            .push(DnType::OrganizationName, org);
+            .push(DnType::OrganizationName, *org);
     }
     let key = KeyPair::generate().unwrap();
     let cert = params.signed_by(&key, issuer).unwrap();
@@ -197,25 +233,36 @@ fn make_leaf(
 }
 
 fn test_pki() -> TestPki {
+    let (extra_ca, _, _) = make_ca("Extra Unused CA");
     let (ca, ca_params, ca_key) = make_ca("Rapira Test CA");
     let ca_issuer = Issuer::new(ca_params, ca_key);
+    let (inter, inter_params, inter_key) =
+        make_intermediate("Rapira Inter CA", "Intermediate Org", &ca_issuer);
+    let inter_issuer = Issuer::new(inter_params, inter_key);
+
     let (server, server_key) = make_leaf(
-        &ca_issuer,
+        &inter_issuer,
         vec!["localhost".to_owned()],
         vec![0x01, 0x02],
-        Some("Server Org"),
+        &["Server Org"],
     );
     let (client, client_key) = make_leaf(
-        &ca_issuer,
+        &inter_issuer,
         vec!["client.local".to_owned()],
         vec![0x00, 0x8a, 0x12],
-        Some("Rapira Test Org"),
+        &["Rapira Test Org"],
     );
     let (client_no_org, client_no_org_key) = make_leaf(
         &ca_issuer,
         vec!["no-org.local".to_owned()],
         vec![0x0a, 0x0b],
-        None,
+        &[],
+    );
+    let (client_empty_org, _) = make_leaf(
+        &ca_issuer,
+        vec!["empty-org.local".to_owned()],
+        vec![0x0c],
+        &["", "Second Org"],
     );
     let (_wrong_ca, wrong_ca_params, wrong_ca_key) = make_ca("Untrusted CA");
     let wrong_issuer = Issuer::new(wrong_ca_params, wrong_ca_key);
@@ -223,18 +270,29 @@ fn test_pki() -> TestPki {
         &wrong_issuer,
         vec!["evil.local".to_owned()],
         vec![0x09],
-        Some("Evil Org"),
+        &["Evil Org"],
     );
     let wrong_key = KeyPair::generate().unwrap();
+
+    let mut ca_bundle_pem = extra_ca.pem().into_bytes();
+    ca_bundle_pem.extend_from_slice(ca.pem().as_bytes());
+
+    let mut server_chain_pem = server.pem().into_bytes();
+    server_chain_pem.extend_from_slice(inter.pem().as_bytes());
+
+    let mut client_chain_pem = client.pem().into_bytes();
+    client_chain_pem.extend_from_slice(inter.pem().as_bytes());
+
     TestPki {
-        ca_pem: ca.pem().into_bytes(),
-        server_cert_pem: server.pem().into_bytes(),
+        ca_bundle_pem,
+        server_chain_pem,
         server_key_pem: server_key.serialize_pem().into_bytes(),
-        client_cert_pem: client.pem().into_bytes(),
+        client_chain_pem,
         client_key_pem: client_key.serialize_pem().into_bytes(),
         client_fingerprint: hex_lower(&Sha256::digest(client.der().as_ref())),
         client_no_org_cert_pem: client_no_org.pem().into_bytes(),
         client_no_org_key_pem: client_no_org_key.serialize_pem().into_bytes(),
+        client_empty_org_der: client_empty_org.der().to_vec(),
         wrong_client_cert_pem: wrong_client.pem().into_bytes(),
         wrong_client_key_pem: wrong_client_key.serialize_pem().into_bytes(),
         wrong_key_pem: wrong_key.serialize_pem().into_bytes(),
@@ -245,7 +303,7 @@ fn client_connector(
     ca_pem: &[u8],
     versions: &[&'static rustls::SupportedProtocolVersion],
     alpn: &[&[u8]],
-    client_auth: Option<(&[u8], &[u8])>,
+    client_auth: Option<PemIdentity<'_>>,
 ) -> TlsConnector {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
@@ -258,11 +316,11 @@ fn client_connector(
         .with_root_certificates(roots);
     let mut config = match client_auth {
         None => builder.with_no_client_auth(),
-        Some((cert_pem, key_pem)) => {
-            let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem)
+        Some(identity) => {
+            let certs: Vec<_> = CertificateDer::pem_slice_iter(identity.cert)
                 .map(|r| r.unwrap())
                 .collect();
-            let key = PrivateKeyDer::from_pem_slice(key_pem).unwrap();
+            let key = PrivateKeyDer::from_pem_slice(identity.key).unwrap();
             builder.with_client_auth_cert(certs, key).unwrap()
         }
     };
@@ -271,8 +329,11 @@ fn client_connector(
 }
 
 #[test]
-fn invalid_pem_inputs_are_rejected() {
+fn invalid_pem_inputs_are_rejected_without_leaking_key_bytes() {
     let pki = test_pki();
+    let single_line_secret = b"-----BEGIN PRIVATE KEY-----SECRET_KEY_MATERIAL_DO_NOT_LEAK";
+    let unclosed_secret = b"-----BEGIN PRIVATE KEY-----\nSECRET_BODY_DO_NOT_LEAK";
+
     struct Case<'a> {
         name: &'static str,
         cert: &'a [u8],
@@ -280,6 +341,7 @@ fn invalid_pem_inputs_are_rejected() {
         ca: Option<&'a [u8]>,
         auth: ClientAuth,
         want_err: &'static str,
+        forbid_substr: Option<&'static str>,
     }
     let cases = [
         Case {
@@ -289,30 +351,70 @@ fn invalid_pem_inputs_are_rejected() {
             ca: None,
             auth: ClientAuth::None,
             want_err: "contains no certificates",
+            forbid_substr: None,
+        },
+        Case {
+            name: "corrupt cert PEM",
+            cert: b"-----BEGIN CERTIFICATE-----\n!!!bad!!!\n-----END CERTIFICATE-----\n",
+            key: &pki.server_key_pem,
+            ca: None,
+            auth: ClientAuth::None,
+            want_err: "parsing TLS certificate PEM: invalid base64 payload",
+            forbid_substr: Some("!!!bad!!!"),
         },
         Case {
             name: "invalid key PEM",
-            cert: &pki.server_cert_pem,
+            cert: &pki.server_chain_pem,
             key: b"not a key",
             ca: None,
             auth: ClientAuth::None,
-            want_err: "parsing TLS private key PEM",
+            want_err: "parsing TLS private key PEM: no PEM items found",
+            forbid_substr: Some("not a key"),
+        },
+        Case {
+            name: "single-line key does not leak secret in illegal section start error",
+            cert: &pki.server_chain_pem,
+            key: single_line_secret,
+            ca: None,
+            auth: ClientAuth::None,
+            want_err: "parsing TLS private key PEM: illegal PEM section start",
+            forbid_substr: Some("SECRET_KEY_MATERIAL_DO_NOT_LEAK"),
+        },
+        Case {
+            name: "unclosed key section does not leak body or marker",
+            cert: &pki.server_chain_pem,
+            key: unclosed_secret,
+            ca: None,
+            auth: ClientAuth::None,
+            want_err: "parsing TLS private key PEM: missing PEM section end marker",
+            forbid_substr: Some("SECRET_BODY_DO_NOT_LEAK"),
         },
         Case {
             name: "mismatched cert and key",
-            cert: &pki.server_cert_pem,
+            cert: &pki.server_chain_pem,
             key: &pki.wrong_key_pem,
             ca: None,
             auth: ClientAuth::None,
             want_err: "configuring TLS certificate and private key",
+            forbid_substr: None,
         },
         Case {
             name: "empty client CA bundle",
-            cert: &pki.server_cert_pem,
+            cert: &pki.server_chain_pem,
             key: &pki.server_key_pem,
             ca: Some(b""),
             auth: ClientAuth::Required,
             want_err: "client CA bundle contains no certificates",
+            forbid_substr: None,
+        },
+        Case {
+            name: "corrupt client CA PEM",
+            cert: &pki.server_chain_pem,
+            key: &pki.server_key_pem,
+            ca: Some(b"-----BEGIN CERTIFICATE-----\n!!!bad!!!\n-----END CERTIFICATE-----\n"),
+            auth: ClientAuth::Required,
+            want_err: "parsing client CA PEM: invalid base64 payload",
+            forbid_substr: Some("!!!bad!!!"),
         },
     ];
     for case in cases {
@@ -329,14 +431,48 @@ fn invalid_pem_inputs_are_rejected() {
             .expect_err(case.name)
         );
         assert!(err.contains(case.want_err), "{}: err={err}", case.name);
+        if let Some(secret) = case.forbid_substr {
+            assert!(
+                !err.contains(secret),
+                "{}: leaked secret in {err}",
+                case.name
+            );
+        }
     }
 }
 
 #[test]
-fn serial_padding_strips_only_leading_sign_zero() {
-    assert_eq!(hex_lower(strip_serial_padding(&[0x00, 0x8a, 0x12])), "8a12");
-    assert_eq!(hex_lower(strip_serial_padding(&[0x01, 0x02])), "0102");
-    assert_eq!(hex_lower(strip_serial_padding(&[0x00])), "00");
+fn serial_padding_and_client_cert_metadata_edge_cases() {
+    let serial_cases: &[(&[u8], &str)] = &[
+        (&[0x00, 0x8a, 0x12], "8a12"),
+        (&[0x00, 0x00, 0x8a, 0x12], "8a12"),
+        (&[0x00, 0x00, 0x00], "00"),
+        (&[0x00, 0x01], "01"),
+        (&[0x01, 0x02], "0102"),
+        (&[0x00], "00"),
+        (&[], ""),
+    ];
+    for &(raw, want) in serial_cases {
+        assert_eq!(hex_lower(strip_serial_padding(raw)), want, "raw={raw:?}");
+    }
+
+    let bad_der = b"not a valid der certificate";
+    let bad = extract_client_cert_info(bad_der);
+    assert_eq!(bad.serial, None);
+    assert_eq!(bad.organization, None);
+    assert_eq!(
+        bad.fingerprint.as_deref(),
+        Some(hex_lower(&Sha256::digest(bad_der)).as_str())
+    );
+
+    let pki = test_pki();
+    let empty_first = extract_client_cert_info(&pki.client_empty_org_der);
+    assert_eq!(empty_first.serial.as_deref(), Some("0c"));
+    assert_eq!(empty_first.organization.as_deref(), Some("Second Org"));
+    assert_eq!(
+        empty_first.fingerprint.as_deref(),
+        Some(hex_lower(&Sha256::digest(&pki.client_empty_org_der)).as_str())
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -346,9 +482,16 @@ async fn handshakes_and_mtls_populate_tls_info() {
     #[derive(Clone, Copy)]
     enum ClientCert {
         None,
-        Valid,
+        ValidChain,
         NoOrg,
         WrongCa,
+    }
+
+    #[derive(Clone, Copy)]
+    enum RejectCause {
+        Version,
+        MissingCert,
+        InvalidCert,
     }
 
     struct Case {
@@ -359,7 +502,7 @@ async fn handshakes_and_mtls_populate_tls_info() {
         client_tls12_only: bool,
         client_alpn: &'static [&'static [u8]],
         client_cert: ClientCert,
-        want_ok: bool,
+        reject: Option<RejectCause>,
         want_version: &'static str,
         want_alpn: Option<&'static str>,
         want_serial: Option<&'static str>,
@@ -369,14 +512,14 @@ async fn handshakes_and_mtls_populate_tls_info() {
 
     let cases = [
         Case {
-            name: "TLS 1.3 with ALPN h2",
+            name: "TLS 1.3 with ALPN h2 over intermediate server chain",
             server_min: MinVersion::Tls12,
             server_auth: ClientAuth::None,
             server_alpn: &[b"h2", b"http/1.1"],
             client_tls12_only: false,
             client_alpn: &[b"h2", b"http/1.1"],
             client_cert: ClientCert::None,
-            want_ok: true,
+            reject: None,
             want_version: "TLSv1.3",
             want_alpn: Some("h2"),
             want_serial: None,
@@ -391,7 +534,7 @@ async fn handshakes_and_mtls_populate_tls_info() {
             client_tls12_only: false,
             client_alpn: &[b"http/1.1"],
             client_cert: ClientCert::None,
-            want_ok: true,
+            reject: None,
             want_version: "TLSv1.3",
             want_alpn: Some("http/1.1"),
             want_serial: None,
@@ -406,7 +549,22 @@ async fn handshakes_and_mtls_populate_tls_info() {
             client_tls12_only: false,
             client_alpn: &[],
             client_cert: ClientCert::None,
-            want_ok: true,
+            reject: None,
+            want_version: "TLSv1.3",
+            want_alpn: None,
+            want_serial: None,
+            want_org: None,
+            want_has_fingerprint: false,
+        },
+        Case {
+            name: "non-UTF-8 ALPN maps to None",
+            server_min: MinVersion::Tls12,
+            server_auth: ClientAuth::None,
+            server_alpn: &[&[0xff, 0xfe]],
+            client_tls12_only: false,
+            client_alpn: &[&[0xff, 0xfe]],
+            client_cert: ClientCert::None,
+            reject: None,
             want_version: "TLSv1.3",
             want_alpn: None,
             want_serial: None,
@@ -421,7 +579,7 @@ async fn handshakes_and_mtls_populate_tls_info() {
             client_tls12_only: true,
             client_alpn: &[b"http/1.1"],
             client_cert: ClientCert::None,
-            want_ok: true,
+            reject: None,
             want_version: "TLSv1.2",
             want_alpn: Some("http/1.1"),
             want_serial: None,
@@ -436,7 +594,7 @@ async fn handshakes_and_mtls_populate_tls_info() {
             client_tls12_only: true,
             client_alpn: &[b"http/1.1"],
             client_cert: ClientCert::None,
-            want_ok: false,
+            reject: Some(RejectCause::Version),
             want_version: "",
             want_alpn: None,
             want_serial: None,
@@ -444,14 +602,14 @@ async fn handshakes_and_mtls_populate_tls_info() {
             want_has_fingerprint: false,
         },
         Case {
-            name: "required mTLS accepts valid client cert",
+            name: "required mTLS reads leaf metadata from intermediate chain",
             server_min: MinVersion::Tls12,
             server_auth: ClientAuth::Required,
             server_alpn: &[b"http/1.1"],
             client_tls12_only: false,
             client_alpn: &[b"http/1.1"],
-            client_cert: ClientCert::Valid,
-            want_ok: true,
+            client_cert: ClientCert::ValidChain,
+            reject: None,
             want_version: "TLSv1.3",
             want_alpn: Some("http/1.1"),
             want_serial: Some("8a12"),
@@ -466,7 +624,7 @@ async fn handshakes_and_mtls_populate_tls_info() {
             client_tls12_only: false,
             client_alpn: &[b"http/1.1"],
             client_cert: ClientCert::NoOrg,
-            want_ok: true,
+            reject: None,
             want_version: "TLSv1.3",
             want_alpn: Some("http/1.1"),
             want_serial: Some("0a0b"),
@@ -481,7 +639,7 @@ async fn handshakes_and_mtls_populate_tls_info() {
             client_tls12_only: false,
             client_alpn: &[b"http/1.1"],
             client_cert: ClientCert::None,
-            want_ok: false,
+            reject: Some(RejectCause::MissingCert),
             want_version: "",
             want_alpn: None,
             want_serial: None,
@@ -496,7 +654,7 @@ async fn handshakes_and_mtls_populate_tls_info() {
             client_tls12_only: false,
             client_alpn: &[b"http/1.1"],
             client_cert: ClientCert::WrongCa,
-            want_ok: false,
+            reject: Some(RejectCause::InvalidCert),
             want_version: "",
             want_alpn: None,
             want_serial: None,
@@ -511,7 +669,7 @@ async fn handshakes_and_mtls_populate_tls_info() {
             client_tls12_only: false,
             client_alpn: &[b"http/1.1"],
             client_cert: ClientCert::None,
-            want_ok: true,
+            reject: None,
             want_version: "TLSv1.3",
             want_alpn: Some("http/1.1"),
             want_serial: None,
@@ -519,14 +677,14 @@ async fn handshakes_and_mtls_populate_tls_info() {
             want_has_fingerprint: false,
         },
         Case {
-            name: "optional mTLS accepts valid client cert",
+            name: "optional mTLS accepts valid client chain",
             server_min: MinVersion::Tls12,
             server_auth: ClientAuth::Optional,
             server_alpn: &[b"http/1.1"],
             client_tls12_only: false,
             client_alpn: &[b"http/1.1"],
-            client_cert: ClientCert::Valid,
-            want_ok: true,
+            client_cert: ClientCert::ValidChain,
+            reject: None,
             want_version: "TLSv1.3",
             want_alpn: Some("http/1.1"),
             want_serial: Some("8a12"),
@@ -541,7 +699,7 @@ async fn handshakes_and_mtls_populate_tls_info() {
             client_tls12_only: false,
             client_alpn: &[b"http/1.1"],
             client_cert: ClientCert::WrongCa,
-            want_ok: false,
+            reject: Some(RejectCause::InvalidCert),
             want_version: "",
             want_alpn: None,
             want_serial: None,
@@ -554,10 +712,10 @@ async fn handshakes_and_mtls_populate_tls_info() {
         let ca_bytes = if case.server_auth == ClientAuth::None {
             None
         } else {
-            Some(pki.ca_pem.as_slice())
+            Some(pki.ca_bundle_pem.as_slice())
         };
         let server_cfg = build_server_config_from_pem(
-            &pki.server_cert_pem,
+            &pki.server_chain_pem,
             &pki.server_key_pem,
             ca_bytes,
             case.server_auth,
@@ -565,6 +723,11 @@ async fn handshakes_and_mtls_populate_tls_info() {
             case.server_alpn,
         )
         .expect(case.name);
+        assert!(
+            server_cfg.ticketer.enabled(),
+            "{}: stateless session ticketer must be enabled",
+            case.name
+        );
         let acceptor = TlsAcceptor {
             inner: tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg)),
             handshake_timeout: Duration::from_secs(5),
@@ -576,28 +739,36 @@ async fn handshakes_and_mtls_populate_tls_info() {
         };
         let client_auth = match case.client_cert {
             ClientCert::None => None,
-            ClientCert::Valid => Some((
-                pki.client_cert_pem.as_slice(),
-                pki.client_key_pem.as_slice(),
-            )),
-            ClientCert::NoOrg => Some((
-                pki.client_no_org_cert_pem.as_slice(),
-                pki.client_no_org_key_pem.as_slice(),
-            )),
-            ClientCert::WrongCa => Some((
-                pki.wrong_client_cert_pem.as_slice(),
-                pki.wrong_client_key_pem.as_slice(),
-            )),
+            ClientCert::ValidChain => Some(PemIdentity {
+                cert: &pki.client_chain_pem,
+                key: &pki.client_key_pem,
+            }),
+            ClientCert::NoOrg => Some(PemIdentity {
+                cert: &pki.client_no_org_cert_pem,
+                key: &pki.client_no_org_key_pem,
+            }),
+            ClientCert::WrongCa => Some(PemIdentity {
+                cert: &pki.wrong_client_cert_pem,
+                key: &pki.wrong_client_key_pem,
+            }),
         };
-        let connector = client_connector(&pki.ca_pem, versions, case.client_alpn, client_auth);
+        let connector =
+            client_connector(&pki.ca_bundle_pem, versions, case.client_alpn, client_auth);
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
-            let (mut tls, info) = acceptor.accept(server_io).await?;
-            let mut buf = [0u8; 4];
-            tls.read_exact(&mut buf).await?;
-            tls.write_all(b"pong").await?;
-            tls.flush().await?;
-            Ok::<_, io::Error>(info)
+            let (mut tls, info) = match acceptor.accept(server_io).await {
+                Ok(pair) => pair,
+                Err(err) => return (Err(err), Ok(())),
+            };
+            let io_res = async {
+                let mut buf = [0u8; 4];
+                tls.read_exact(&mut buf).await?;
+                tls.write_all(b"pong").await?;
+                tls.flush().await?;
+                Ok::<_, io::Error>(())
+            }
+            .await;
+            (Ok(info), io_res)
         });
         let sni = ServerName::try_from("localhost").unwrap();
         let client_res = async {
@@ -610,67 +781,103 @@ async fn handshakes_and_mtls_populate_tls_info() {
             Ok::<_, io::Error>(())
         }
         .await;
-        let server_res = server_task.await.unwrap();
-        if case.want_ok {
-            client_res.expect(case.name);
-            let info = server_res.expect(case.name);
-            assert_eq!(info.version, case.want_version, "{}", case.name);
-            assert!(
-                info.cipher.starts_with("TLS_"),
-                "{}: cipher={}",
-                case.name,
-                info.cipher
-            );
-            assert_eq!(
-                info.negotiated_protocol.as_deref(),
-                case.want_alpn,
-                "{}",
-                case.name
-            );
-            assert_eq!(
-                info.requested_server_name.as_deref(),
-                Some("localhost"),
-                "{}",
-                case.name
-            );
-            assert_eq!(
-                info.cert_serial.as_deref(),
-                case.want_serial,
-                "{}",
-                case.name
-            );
-            assert_eq!(
-                info.cert_organization.as_deref(),
-                case.want_org,
-                "{}",
-                case.name
-            );
-            if case.want_has_fingerprint {
+        let (accept_res, server_io_res) = server_task.await.unwrap();
+        match case.reject {
+            None => {
+                client_res.expect(case.name);
+                server_io_res.expect(case.name);
+                let info = accept_res.expect(case.name);
+                assert_eq!(info.version, case.want_version, "{}", case.name);
                 assert!(
-                    info.cert_fingerprint
-                        .as_ref()
-                        .is_some_and(|fp| fp.len() == 64),
-                    "{}: fp={:?}",
+                    info.cipher.starts_with("TLS_"),
+                    "{}: cipher={}",
                     case.name,
-                    info.cert_fingerprint
+                    info.cipher
                 );
-                if matches!(case.client_cert, ClientCert::Valid) {
-                    assert_eq!(
-                        info.cert_fingerprint.as_deref(),
-                        Some(pki.client_fingerprint.as_str()),
-                        "{}",
-                        case.name
+                assert_eq!(
+                    info.negotiated_protocol.as_deref(),
+                    case.want_alpn,
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    info.requested_server_name.as_deref(),
+                    Some("localhost"),
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    info.cert_serial.as_deref(),
+                    case.want_serial,
+                    "{}",
+                    case.name
+                );
+                assert_eq!(
+                    info.cert_organization.as_deref(),
+                    case.want_org,
+                    "{}",
+                    case.name
+                );
+                if case.want_has_fingerprint {
+                    assert!(
+                        info.cert_fingerprint
+                            .as_ref()
+                            .is_some_and(|fp| fp.len() == 64),
+                        "{}: fp={:?}",
+                        case.name,
+                        info.cert_fingerprint
                     );
+                    if matches!(case.client_cert, ClientCert::ValidChain) {
+                        assert_eq!(
+                            info.cert_fingerprint.as_deref(),
+                            Some(pki.client_fingerprint.as_str()),
+                            "{}",
+                            case.name
+                        );
+                    }
+                } else {
+                    assert_eq!(info.cert_fingerprint, None, "{}", case.name);
                 }
-            } else {
-                assert_eq!(info.cert_fingerprint, None, "{}", case.name);
             }
-        } else {
-            assert!(
-                client_res.is_err() || server_res.is_err(),
-                "{}: expected failure",
-                case.name
-            );
+            Some(cause) => {
+                assert!(client_res.is_err(), "{}: client must fail", case.name);
+                let err = match accept_res {
+                    Ok(_) => panic!("{}: server unexpectedly accepted handshake", case.name),
+                    Err(err) => err,
+                };
+                assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData,
+                    "{}: {err}",
+                    case.name
+                );
+                let rustls_err = err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<rustls::Error>())
+                    .unwrap_or_else(|| {
+                        panic!("{}: expected rustls::Error, got {err:?}", case.name)
+                    });
+                match cause {
+                    RejectCause::Version => assert!(
+                        matches!(
+                            rustls_err,
+                            rustls::Error::PeerIncompatible(_) | rustls::Error::InvalidMessage(_)
+                        ),
+                        "{}: unexpected error {rustls_err:?}",
+                        case.name
+                    ),
+                    RejectCause::MissingCert => assert!(
+                        matches!(rustls_err, rustls::Error::NoCertificatesPresented),
+                        "{}: unexpected error {rustls_err:?}",
+                        case.name
+                    ),
+                    RejectCause::InvalidCert => assert!(
+                        matches!(rustls_err, rustls::Error::InvalidCertificate(_)),
+                        "{}: unexpected error {rustls_err:?}",
+                        case.name
+                    ),
+                }
+            }
         }
     }
 }
@@ -679,7 +886,7 @@ async fn handshakes_and_mtls_populate_tls_info() {
 async fn handshake_timeout_aborts_stalled_peer() {
     let pki = test_pki();
     let server_cfg = build_server_config_from_pem(
-        &pki.server_cert_pem,
+        &pki.server_chain_pem,
         &pki.server_key_pem,
         None,
         ClientAuth::None,

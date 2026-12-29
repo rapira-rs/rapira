@@ -1,10 +1,10 @@
-//! Shared TLS configuration parsing and startup file validation for HTTP and gRPC listeners.
+//! Shared TLS configuration parsing for HTTP and gRPC listeners.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use rapira_config::{ListenAddr, nonzero_timeout, opt_path};
 use serde::Deserialize;
 
@@ -15,8 +15,8 @@ const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Section {
-    pub cert: String,
-    pub key: String,
+    pub cert: Option<String>,
+    pub key: Option<String>,
     pub client_ca: Option<String>,
     #[serde(default)]
     pub client_auth: ClientAuth,
@@ -73,17 +73,13 @@ pub fn parse(section: Section, dir: &Path, plugin: &str, listen: &ListenAddr) ->
         bail!("{plugin}.tls is not supported on unix listeners");
     }
 
-    if section.cert.trim().is_empty() {
-        bail!("{plugin}.tls.cert is required");
-    }
-    if section.key.trim().is_empty() {
-        bail!("{plugin}.tls.key is required");
-    }
-
-    let cert = opt_path(dir, Some(&section.cert))?
-        .expect("non-empty cert path resolves against config dir");
-    let key =
-        opt_path(dir, Some(&section.key))?.expect("non-empty key path resolves against config dir");
+    let cert = opt_path(
+        dir,
+        section.cert.as_deref().filter(|v| !v.trim().is_empty()),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("{plugin}.tls.cert is required"))?;
+    let key = opt_path(dir, section.key.as_deref().filter(|v| !v.trim().is_empty()))?
+        .ok_or_else(|| anyhow::anyhow!("{plugin}.tls.key is required"))?;
 
     let client_ca = match section.client_ca.as_deref() {
         None => None,
@@ -120,11 +116,4 @@ pub fn parse(section: Section, dir: &Path, plugin: &str, listen: &ListenAddr) ->
         min_version: section.min_version,
         handshake_timeout,
     })
-}
-
-/// Validates TLS PEM files, key-to-certificate match, and CA bundle before workers start.
-pub fn validate_files(settings: &Settings, plugin: &str) -> Result<()> {
-    let _ = super::build_server_config(settings, &[])
-        .with_context(|| format!("validating {plugin}.tls files"))?;
-    Ok(())
 }

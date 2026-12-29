@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{CipherSuite, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection};
@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::server::TlsStream;
 use x509_parser::parse_x509_certificate;
 
-pub use config::{ClientAuth, MinVersion, Section, Settings, parse, validate_files};
+pub use config::{ClientAuth, MinVersion, Section, Settings, parse};
 
 /// TLS handshake and client certificate metadata settled for one connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +61,19 @@ impl TlsAcceptor {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
         let info = Arc::new(extract_tls_info(tls_stream.get_ref().1));
         Ok((tls_stream, info))
+    }
+}
+
+/// Formats `PemError` without interpolating raw input bytes (`line` or `end_marker`).
+fn describe_pem_error(err: PemError) -> String {
+    match err {
+        PemError::NoItemsFound => "no PEM items found".to_owned(),
+        PemError::MissingSectionEnd { .. } => "missing PEM section end marker".to_owned(),
+        PemError::IllegalSectionStart { .. } => "illegal PEM section start".to_owned(),
+        PemError::Base64Decode(_) => "invalid base64 payload".to_owned(),
+        PemError::Io(io_err) => format!("I/O error ({})", io_err.kind()),
+        PemError::SectionTooLarge => "PEM section exceeds maximum allowed size".to_owned(),
+        _ => "invalid PEM format".to_owned(),
     }
 }
 
@@ -113,7 +126,10 @@ pub(crate) fn build_server_config_from_pem(
             let mut roots = RootCertStore::empty();
             let mut count = 0usize;
             for item in CertificateDer::pem_slice_iter(ca_bytes) {
-                let cert = item.context("parsing client CA PEM")?;
+                let cert = match item {
+                    Ok(cert) => cert,
+                    Err(err) => bail!("parsing client CA PEM: {}", describe_pem_error(err)),
+                };
                 roots.add(cert).context("adding client CA cert")?;
                 count += 1;
             }
@@ -132,7 +148,10 @@ pub(crate) fn build_server_config_from_pem(
 
     let mut certs = Vec::new();
     for item in CertificateDer::pem_slice_iter(cert_bytes) {
-        certs.push(item.context("parsing TLS certificate PEM")?);
+        match item {
+            Ok(cert) => certs.push(cert),
+            Err(err) => bail!("parsing TLS certificate PEM: {}", describe_pem_error(err)),
+        }
     }
     ensure!(
         !certs.is_empty(),
@@ -141,12 +160,14 @@ pub(crate) fn build_server_config_from_pem(
 
     let key = match PrivateKeyDer::from_pem_slice(key_bytes) {
         Ok(key) => key,
-        Err(err) => bail!("parsing TLS private key PEM: {err}"),
+        Err(err) => bail!("parsing TLS private key PEM: {}", describe_pem_error(err)),
     };
 
     let mut config = builder
         .with_single_cert(certs, key)
         .context("configuring TLS certificate and private key")?;
+    config.ticketer =
+        rustls::crypto::aws_lc_rs::Ticketer::new().context("creating TLS session ticketer")?;
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     Ok(config)
 }
@@ -180,22 +201,22 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn strip_serial_padding(raw: &[u8]) -> &[u8] {
-    if raw.len() > 1 && raw[0] == 0x00 {
-        &raw[1..]
-    } else {
-        raw
+fn strip_serial_padding(mut raw: &[u8]) -> &[u8] {
+    while raw.len() > 1 && raw[0] == 0x00 {
+        raw = &raw[1..];
     }
+    raw
 }
 
+#[derive(Default)]
 struct ClientCertMeta {
     serial: Option<String>,
     organization: Option<String>,
-    fingerprint: String,
+    fingerprint: Option<String>,
 }
 
 fn extract_client_cert_info(der: &[u8]) -> ClientCertMeta {
-    let fingerprint = hex_lower(&Sha256::digest(der));
+    let fingerprint = Some(hex_lower(&Sha256::digest(der)));
     let Ok((_, cert)) = parse_x509_certificate(der) else {
         return ClientCertMeta {
             serial: None,
@@ -207,8 +228,7 @@ fn extract_client_cert_info(der: &[u8]) -> ClientCertMeta {
     let organization = cert
         .subject()
         .iter_organization()
-        .find_map(|attr| attr.as_str().ok())
-        .filter(|s| !s.is_empty())
+        .find_map(|attr| attr.as_str().ok().filter(|s| !s.is_empty()))
         .map(ToOwned::to_owned);
     ClientCertMeta {
         serial,
@@ -227,22 +247,18 @@ fn extract_tls_info(conn: &ServerConnection) -> TlsInfo {
         .and_then(|p| std::str::from_utf8(p).ok())
         .map(ToOwned::to_owned);
     let requested_server_name = conn.server_name().map(ToOwned::to_owned);
-
-    let (cert_serial, cert_organization, cert_fingerprint) = conn
+    let cert = conn
         .peer_certificates()
         .and_then(|certs| certs.first())
-        .map_or((None, None, None), |leaf| {
-            let meta = extract_client_cert_info(leaf.as_ref());
-            (meta.serial, meta.organization, Some(meta.fingerprint))
-        });
+        .map_or_default(|leaf| extract_client_cert_info(leaf.as_ref()));
 
     TlsInfo {
         version,
         cipher,
         negotiated_protocol,
         requested_server_name,
-        cert_serial,
-        cert_organization,
-        cert_fingerprint,
+        cert_serial: cert.serial,
+        cert_organization: cert.organization,
+        cert_fingerprint: cert.fingerprint,
     }
 }
