@@ -26,4 +26,4 @@ tracing = { workspace = true }
 rapira_php_build = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "test-util"] }
+tokio = { workspace = true, features = ["test-util"] }

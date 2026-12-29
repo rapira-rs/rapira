@@ -105,52 +105,81 @@ mod tests {
             name: &'static str,
             toml: &'static str,
             want_names: Option<&'static [&'static str]>,
+            want_needs_io_runtime: bool,
             want_err: Option<&'static str>,
         }
         let cases = [
             Case {
-                name: "preserves non-alphabetical TOML order",
+                name: "preserves non-alphabetical TOML order for memory storages",
                 toml: "[zebra]\ndriver = \"memory\"\n[alpha]\ndriver = \"memory\"\nmemory_limit_mb = 8\n[middle]\ndriver = \"memory\"\n",
                 want_names: Some(&["zebra", "alpha", "middle"]),
+                want_needs_io_runtime: false,
+                want_err: None,
+            },
+            Case {
+                name: "redis storage sets needs_io_runtime",
+                toml: "[sessions]\ndriver = \"redis\"\nurl = \"redis://127.0.0.1:6379\"\n",
+                want_names: Some(&["sessions"]),
+                want_needs_io_runtime: true,
+                want_err: None,
+            },
+            Case {
+                name: "mixed memory and redis storages preserve order and set needs_io_runtime",
+                toml: "[cache]\ndriver = \"memory\"\n[sessions]\ndriver = \"redis\"\nurl = \"redis://127.0.0.1:6379\"\n",
+                want_names: Some(&["cache", "sessions"]),
+                want_needs_io_runtime: true,
                 want_err: None,
             },
             Case {
                 name: "empty kv table rejected",
                 toml: "",
                 want_names: None,
+                want_needs_io_runtime: false,
                 want_err: Some("kv configures no storages"),
             },
             Case {
                 name: "non-table top-level key rejected",
                 toml: "default_timeout_ms = 1000\n",
                 want_names: None,
+                want_needs_io_runtime: false,
                 want_err: Some("kv.default_timeout_ms must be a table"),
             },
             Case {
                 name: "missing driver rejected",
                 toml: "[cache]\nmemory_limit_mb = 16\n",
                 want_names: None,
+                want_needs_io_runtime: false,
                 want_err: Some("kv.cache.driver is required"),
             },
             Case {
                 name: "empty driver rejected",
                 toml: "[cache]\ndriver = \"\"\n",
                 want_names: None,
+                want_needs_io_runtime: false,
                 want_err: Some("kv.cache.driver is required"),
             },
             Case {
                 name: "unknown driver lists known drivers",
                 toml: "[cache]\ndriver = \"bogus\"\n",
                 want_names: None,
+                want_needs_io_runtime: false,
                 want_err: Some(
                     "kv.cache.driver \"bogus\" is unknown; known drivers: \"memory\", \"redis\"",
                 ),
             },
             Case {
-                name: "unknown driver-specific key forwarded and rejected",
+                name: "unknown memory driver-specific key forwarded and rejected",
                 toml: "[cache]\ndriver = \"memory\"\nnope = 1\n",
                 want_names: None,
+                want_needs_io_runtime: false,
                 want_err: Some("kv.cache: unknown field `nope`"),
+            },
+            Case {
+                name: "unknown redis driver-specific key forwarded and rejected",
+                toml: "[sessions]\ndriver = \"redis\"\nurl = \"redis://127.0.0.1:6379\"\nnope = 1\n",
+                want_names: None,
+                want_needs_io_runtime: false,
+                want_err: Some("kv.sessions: unknown field `nope`"),
             },
         ];
 
@@ -161,7 +190,12 @@ mod tests {
                 (Ok(got), Some(want), None) => {
                     let names: Vec<&str> = got.storages.iter().map(|s| s.name.as_str()).collect();
                     assert_eq!(names, want, "{}", case.name);
-                    assert!(!got.needs_io_runtime(), "{}", case.name);
+                    assert_eq!(
+                        got.needs_io_runtime(),
+                        case.want_needs_io_runtime,
+                        "{}",
+                        case.name
+                    );
                 }
                 (Err(err), None, Some(want)) => {
                     let text = err.to_string();

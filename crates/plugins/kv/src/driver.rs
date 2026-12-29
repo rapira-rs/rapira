@@ -1,6 +1,6 @@
 //! Key-value storage driver contract for Rapira.
 //!
-//! Driver crates depend only on this crate, with no PHP or SAPI dependency. Each operation
+//! Driver modules under `drivers/` depend only on this module and do not touch PHP or SAPI. Each operation
 //! returns `KvStep<T>` so instant local drivers (`memory`) complete inline without touching Tokio
 //! while async network (`redis`) and blocking disk drivers run on the host runtime.
 
