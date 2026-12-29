@@ -26,7 +26,7 @@ The HTTP pool shares 1,024 intake slots and a 64 MiB budget for pending request 
 
 ## Crate layout
 
-- `Cargo.toml`: depends on `rapira_bundle`, `rapira_sapi`, `rapira_net`, `rapira_config`, `rapira_otel`, `rapira_http_middleware`, `rapira_static_files`, and `rapira_compress`. `rapira_php_build` is a build dependency.
+- `Cargo.toml`: depends on `rapira_bundle`, `rapira_sapi`, `rapira_net`, `rapira_config`, and `rapira_otel`. `rapira_php_build` is a build dependency.
 - `build.rs`: compiles the C files with `rapira_php_build::compile` against the PHP headers. `rapira_http.h` includes `rapira_sapi.h` by its path in `crates/sapi`.
 - `rapira_http.stub.php`: the PHP stub of the `Rapira\Http` and `Rapira\Internal\Http` classes.
 - `rapira_http_arginfo.h`: generated from the stub by `make stubs`. Do not edit it.
@@ -42,11 +42,12 @@ The HTTP pool shares 1,024 intake slots and a 64 MiB budget for pending request 
 - `src/responder/`: the response normalizer (`mod.rs`), lock-free `ResponseSlot` and `HttpResponder` (`slot.rs`), unified `ResponseBody`/`StreamBody`, `sendFile` reads, and `BodyEncoder` framing (`body.rs`), plus unit tests (`tests.rs`).
 - `src/multipart/`: the streaming multipart parser (`mod.rs`), MIME parameter parsing (`params.rs`), spool directories of dispatcher mode (`spool.rs`), and unit tests (`tests.rs`).
 - `src/php/`: the Rust behind the PHP methods: the class entries, the declarations of `rapira_http_plugin` and `rapira_http_register_classes` and the write of the server identity (`mod.rs`), `getRequest()` (`request.rs`), the head, body and trailer writes (`respond.rs`, `headers.rs`), `sendFile()` (`sendfile.rs`), and the unit tests of these parts that need no PHP (`tests.rs`).
+- `src/middleware/`: the push-based middleware contract (`mod.rs`, `coding.rs`) and built-in middlewares (`static_files/`, `compress/`).
 - `src/otel.rs`: host HTTP server span lifecycle and W3C `traceparent` replacement.
 
 ## Middleware
 
-`[http].middleware` lists the middleware names in chain order, the first listed outermost. `Config.middleware` holds `MiddlewareChain` from `rapira_http_middleware`.
+`[http].middleware` lists the middleware names in chain order, the first listed outermost. `Config.middleware` holds `MiddlewareChain` from `crate::middleware`.
 
 Each middleware implements `Middleware` and declares its active lifecycle stages via `phases()` (`Phases::REQUEST`, `Phases::RESPONSE_HEAD`, or both). `on_request(&self, req: &mut RequestCtx)` runs outer to inner and returns `RequestStep::Next`, `RequestStep::Respond(...)`, or `RequestStep::Async(...)`. `on_response_head(&self, is_head, extensions, head: &mut ResponseHead)` runs inner to outer before wire framing (only for middlewares strictly outside a short-circuiting stage) and can return a `Box<dyn BodyEncoder>` to transform response body bytes. `RequestCtx` provides `method`, `uri`, `version`, `headers`, `peer`, and per-request `extensions`.
 
@@ -54,9 +55,8 @@ The admission checks run before the chain. A request that fails them does not re
 
 To add a built-in middleware:
 
-- Put its `Middleware` implementation in a new crate under `crates/middleware`, depending on `rapira_http_middleware`.
-- In the root `Cargo.toml`, add the crate to the workspace `members` and to `[workspace.dependencies]`.
-- Add the crate to the dependencies in `crates/plugins/http/Cargo.toml`.
+- Put its `Middleware` implementation in a new submodule under `src/middleware/`, using `crate::middleware`.
+- Export the submodule from `src/middleware/mod.rs`.
 - In `src/config.rs`, add its table to `Section`, as `r#static` is for `[http.static]` and `compress` is for `[http.compress]`.
 - Resolve the table in `settings` and store the result in `Settings`.
 - In `settings` in `src/config.rs`, register its name in `rapira_config::check_stages` and enforce whether its config table is required or optional. Reject a configured table that the list does not name.
@@ -67,13 +67,13 @@ To add a built-in middleware:
 - Add a commented example of the table to `examples/rapira.toml`, next to `[http.static]`.
 - Add its boot errors to the error list in the Config section.
 
-`rapira_static_files::StaticFiles` is the `static` middleware. It serves files from `[http.static].root`. A miss goes to the next middleware, and to PHP when `static` is the last middleware. A permission error or a bad file name is also a miss. Any other read failure answers 500. That request does not reach PHP.
+`middleware::static_files::StaticFiles` is the `static` middleware. It serves files from `[http.static].root`. A miss goes to the next middleware, and to PHP when `static` is the last middleware. A permission error or a bad file name is also a miss. Any other read failure answers 500. That request does not reach PHP.
 
 `StaticFiles` holds served files in memory. All HTTP connections share one cache of up to 16 MiB with bounded CLOCK eviction. It stores files of at most 256 KiB. An entry stays fresh for one second. The next request checks the device, inode, length, modification time and status change time before opening the file. A permission change does not stop the cache from serving a file. To stop it, delete the file or replace it. A server restart empties the cache.
 
 The cache computes a strong `ETag` from the SHA-256 digest of the bytes. A bundle file uses the bundle digest and inode. The server omits the tag for disk streams and files without a valid HTTP modification date. A `GET` with `If-Range` needs the current strong tag to receive a partial response. A `HEAD` request ignores `Range`, and an unknown `Range` unit returns the full file.
 
-`rapira_compress::Compress` is the `compress` middleware. It negotiates `zstd` or `gzip` from `Accept-Encoding`. It encodes small complete bodies and small interactive chunks inline, and offloads file streams and large bodies to the blocking pool. Place `"compress"` before `"static"` in `http.middleware` (for example `middleware = ["compress", "static"]`) to compress static file responses as well as PHP responses. `[http.compress]` is optional when `"compress"` is listed and uses default settings when omitted.
+`middleware::compress::Compress` is the `compress` middleware. It negotiates `zstd` or `gzip` from `Accept-Encoding`. It encodes small complete bodies and small interactive chunks inline, and offloads file streams and large bodies to the blocking pool. Place `"compress"` before `"static"` in `http.middleware` (for example `middleware = ["compress", "static"]`) to compress static file responses as well as PHP responses. `[http.compress]` is optional when `"compress"` is listed and uses default settings when omitted.
 
 Static `If-Match` and `If-Range` checks use the tag of the selected full response. A compressed response has only a weak tag. A static `206` sends uncompressed bytes. It includes `Vary: Accept-Encoding` if the full response can vary. `Compress` skips responses with `Content-Range`, `Content-Digest` or `Repr-Digest` and responses that start with a `sendFile()` slice. It compresses open Dispatcher streams incrementally. For `HEAD`, the size of the omitted body determines whether compression applies. If PHP discards the body with no known length, `Compress` omits `Content-Encoding`.
 

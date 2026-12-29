@@ -9,13 +9,13 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+use crate::middleware::{MiddlewareChain, Peer, RequestCtx, ShortCircuit};
 use bytes::{Bytes, BytesMut};
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use http::{Extensions, HeaderMap, Request as HttpRequest, StatusCode, Version};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use rapira_http_middleware::{MiddlewareChain, Peer, RequestCtx, ShortCircuit};
 use rapira_sapi::Request;
 use rapira_sapi::types::{Authority, Chunks, RequestUri};
 

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rapira_http_middleware::MiddlewareChain;
+use crate::middleware::MiddlewareChain;
 use rapira_net::{ListenAddr, PreparedListener};
 use rapira_sapi::plugin::{Plugin, ServeFuture};
 use rapira_sapi::rapira_plugin;
@@ -14,6 +14,7 @@ use tokio::sync::watch;
 pub mod config;
 pub mod intake;
 mod io;
+pub mod middleware;
 pub mod multipart;
 pub mod otel;
 pub mod php;

@@ -5,15 +5,15 @@ mod slot;
 #[cfg(test)]
 mod tests;
 
+use crate::middleware::{
+    BodyEncoder, BodyStream, FlushMode, MiddlewareChain, ResponseHead, ShortCircuit,
+};
 use bytes::Bytes;
 use http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, HeaderName, HeaderValue, TE, TRAILER,
     TRANSFER_ENCODING, UPGRADE,
 };
 use http::{Extensions, HeaderMap, Response, StatusCode};
-use rapira_http_middleware::{
-    BodyEncoder, BodyStream, FlushMode, MiddlewareChain, ResponseHead, ShortCircuit,
-};
 use tokio::sync::mpsc;
 
 use body::{StreamBody, encode};

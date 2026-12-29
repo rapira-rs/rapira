@@ -13,7 +13,7 @@ use rapira_fuzz::{safe_name, split};
 use rapira_http::intake::{ReadBody, build_request, check_request};
 use rapira_http::otel::{ConnCache, ServerInfo};
 use rapira_http::php::uri_abs;
-use rapira_http_middleware::{Peer, PeerAddr, RequestCtx};
+use rapira_http::middleware::{Peer, PeerAddr, RequestCtx};
 use rapira_otel::opentelemetry::InstrumentationScope;
 use rapira_otel::opentelemetry::trace::{
     SpanBuilder, SpanKind, TraceContextExt as _, TraceState, Tracer as _, TracerProvider as _,

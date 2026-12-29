@@ -5,6 +5,8 @@
 //! and apply only to outer middlewares `0..idx` when middleware `idx` short-circuits.
 
 pub mod coding;
+pub mod compress;
+pub mod static_files;
 
 use std::future::Future;
 use std::io;

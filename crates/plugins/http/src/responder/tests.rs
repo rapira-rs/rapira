@@ -4,14 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
+use crate::middleware::{
+    BodyEncoder, BodyStream, FlushMode, Middleware, MiddlewareChain, Peer, PeerAddr, Phases,
+    RequestCtx, ResponseHead, ShortResponse,
+};
 use bytes::Bytes;
 use http::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
 use http::{Extensions, HeaderMap, Method, StatusCode, Uri, Version};
 use http_body::Body as _;
-use rapira_http_middleware::{
-    BodyEncoder, BodyStream, FlushMode, Middleware, MiddlewareChain, Peer, PeerAddr, Phases,
-    RequestCtx, ResponseHead, ShortResponse,
-};
 use tokio::sync::mpsc;
 
 use super::slot::Chunk;
@@ -310,8 +310,8 @@ async fn compressed_declared_under_run_aborts() {
         },
     ];
 
-    let compress = Arc::new(rapira_compress::Compress::new(
-        rapira_compress::resolve(rapira_compress::Section {
+    let compress = Arc::new(crate::middleware::compress::Compress::new(
+        crate::middleware::compress::resolve(crate::middleware::compress::Section {
             min_size: Some(16),
             ..Default::default()
         })
@@ -747,9 +747,9 @@ async fn complete_response_encoding_offloads_large_bodies() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn hop_by_hop_connection_nominations_do_not_strip_middleware_headers() {
+    use crate::middleware::{Peer, PeerAddr, RequestCtx};
     use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, VARY};
     use http::{HeaderMap, HeaderValue, Method, Uri, Version};
-    use rapira_http_middleware::{Peer, PeerAddr, RequestCtx};
 
     struct Case {
         name: &'static str,
@@ -772,8 +772,8 @@ async fn hop_by_hop_connection_nominations_do_not_strip_middleware_headers() {
         },
     ];
 
-    let compress = Arc::new(rapira_compress::Compress::new(
-        rapira_compress::resolve(rapira_compress::Section {
+    let compress = Arc::new(crate::middleware::compress::Compress::new(
+        crate::middleware::compress::resolve(crate::middleware::compress::Section {
             min_size: Some(16),
             ..Default::default()
         })

@@ -6,9 +6,9 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 
+use crate::middleware::ResponseHead;
 use http::HeaderMap;
 use http::header::{HeaderName, HeaderValue};
-use rapira_http_middleware::ResponseHead;
 use rapira_sapi::callbacks::guard;
 use rapira_sapi::exchange::{build_address, ip_text};
 use rapira_sapi::types::{Addr, Request};

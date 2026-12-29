@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use crate::middleware::MiddlewareChain;
 use bytes::Bytes;
 use http::{Extensions, Method, StatusCode, header};
 use http_body::Body as _;
 use http_body_util::BodyExt;
-use rapira_http_middleware::MiddlewareChain;
 use rapira_sapi::types::{Authority, Chunks, Request, RequestUri};
 
 use super::headers::*;
