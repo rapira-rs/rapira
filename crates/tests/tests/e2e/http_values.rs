@@ -11,6 +11,7 @@ fn value_objects_construct_and_refuse() -> anyhow::Result<()> {
     let StatusBody { status, body } = drain(submit(srv.addr, req("/"))?);
 
     assert_eq!(status, 200, "construction must succeed (body: {body:?})");
+    let lines: Vec<&str> = body.lines().collect();
     for line in [
         "tls-class: Rapira\\Tls",
         "tls-null-cipher: NULL h3",
@@ -31,7 +32,7 @@ fn value_objects_construct_and_refuse() -> anyhow::Result<()> {
         "tls-null-cipher-readonly: enforced",
         "done",
     ] {
-        assert!(body.contains(line), "missing {line:?} in {body:?}");
+        assert!(lines.contains(&line), "missing {line:?} in {body:?}");
     }
     Ok(())
 }
