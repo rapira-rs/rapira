@@ -96,7 +96,7 @@ C sources (`*.c`, `*.h` under `crates/`) follow `.clang-format`.
 | `rapira_net`             | `crates/net`                     | listener binding and the async accept loop |
 | `rapira_sapi`            | `crates/sapi`                    | the embed SAPI, PHP engine, worker pools and their counters, intake, watchdog, dispatcher interfaces, client plugin hooks and `Rapira\Future` |
 | `rapira_config`          | `crates/config`                  | `[server]`, `[log]`, pool settings, listener addresses and config paths |
-| `rapira_observability`   | `crates/observability`           | Prometheus metrics and the `/livez` and `/readyz` probes on a separate thread |
+| `rapira_observability`   | `crates/plugins/observability`   | Prometheus metrics and the `/livez` and `/readyz` probes on a separate thread |
 | `rapira_otel`            | `crates/otel`                    | OpenTelemetry tracing runtime, configuration, and PHP span normalization |
 | `rapira_http`            | `crates/plugins/http`            | the http plugin: HTTP/1.1, middleware contract and built-in `static` and `compress` middlewares (`src/middleware/`), the `Rapira\Http` classes, the `[http]` table ([README](crates/plugins/http/README.md))                                    |
 | `rapira_grpc`            | `crates/plugins/grpc`            | the grpc plugin: gRPC, gRPC-Web and Connect, built-in interceptors (`src/interceptors/`), the `Rapira\Grpc` classes, the `[grpc]` table ([README](crates/plugins/grpc/README.md))                  |
@@ -111,7 +111,7 @@ C sources (`*.c`, `*.h` under `crates/`) follow `.clang-format`.
 - An interceptor is a connect-rust `Interceptor` under `crates/plugins/grpc/src/interceptors/` that the grpc plugin registers on its service in config order. It never touches PHP.
 - A KV driver implements `driver::KvDriver` and `driver::KvDriverFactory` under `crates/plugins/kv/src/drivers/`. It never touches PHP. Register built-in drivers in `DRIVERS` in `crates/plugins/kv/src/drivers/mod.rs`.
 
-Each plugin is one crate under `crates/plugins`. A dispatcher plugin implements `rapira_sapi::plugin::Plugin` and owns its config table, its PHP stub, its C method shells, the Rust behind those methods, its work unit and its transport. A client plugin owns its config table, its PHP stub, its C method shells, the Rust host registry, optional `rshutdown` and `forget` request-cleanup hooks, and its startup and shutdown methods. The HTTP and gRPC plugin READMEs describe the dispatcher crate layout.
+Each plugin is one crate under `crates/plugins`. A dispatcher plugin implements `rapira_sapi::plugin::Plugin` and owns its config table, its PHP stub, its C method shells, the Rust behind those methods, its work unit and its transport. A client plugin owns its config table, its PHP stub, its C method shells, the Rust host registry, optional `rshutdown` and `forget` request-cleanup hooks, and its startup and shutdown methods. `rapira_observability` is a leaf host-listener plugin that exposes metrics and probes on a dedicated thread without PHP bindings. The HTTP and gRPC plugin READMEs describe the dispatcher crate layout.
 
 To add a plugin:
 
@@ -119,8 +119,8 @@ To add a plugin:
 - In the root `Cargo.toml`, add the crate to the workspace `members`, to `[workspace.dependencies]` and to the `[dependencies]` of `rapira_core`.
 - In `src/settings.rs`, add its table to `FileConfig` and its settings to `Settings`.
 - In `settings` in `src/settings.rs`, call its `resolve`. For a dispatcher plugin, add its table to the check that refuses a file with no dispatcher plugin table.
-- In `src/main.rs`, add a `PluginHooks` entry to `PLUGIN_HOOKS`. Use `PluginHooks::classes(...)` when the plugin registers classes only, or set `rshutdown` and `forget` when the plugin holds per-request PHP state or bailout scratch storage.
-- In `serve` in `src/server.rs`, start a dispatcher plugin with its pool, or start a client plugin on the shared IO runtime before pools spawn and shut it down after PHP workers stop and `RuntimeContext::drain_futures` finishes.
+- In `src/main.rs`, for a plugin with a PHP surface, add a `PluginHooks` entry to `PLUGIN_HOOKS`. Use `PluginHooks::classes(...)` when the plugin registers classes only, or set `rshutdown` and `forget` when the plugin holds per-request PHP state or bailout scratch storage. Host-listener plugins without PHP bindings skip `PLUGIN_HOOKS`.
+- In `serve` in `src/server.rs`, start a dispatcher plugin with its pool, start a client plugin on the shared IO runtime before pools spawn and shut it down after PHP workers stop and `RuntimeContext::drain_futures` finishes, or for a host-listener plugin bind the listener before `start_engine`, spawn its dedicated thread after pools start, and join it before `drop(engine)`.
 
 ## Pull requests
 
