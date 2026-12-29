@@ -786,7 +786,7 @@ async fn h2_recv_body_releases_spooled_bytes_and_transfers_lease() {
             assert_eq!(c.budget.buffered_rx_bytes.get(), 320 << 10);
             let leased = c.budget.leased_pool_bytes.get();
             assert!(
-                leased >= (320 << 10) && leased <= (512 << 10),
+                ((320 << 10)..=(512 << 10)).contains(&leased),
                 "leased={leased}"
             );
             assert_eq!(
