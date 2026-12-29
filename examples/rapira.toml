@@ -40,6 +40,15 @@ listen = "127.0.0.1:8000"    # IP:port, ":port" for 0.0.0.0:port, or "unix:/path
 # gzip_level = 4             # 1..=9
 # zstd_level = 3             # 1..=19
 
+# Optional TLS and mTLS termination for TCP listeners (ALPN "http/1.1"). Rejected on unix: listeners.
+# [http.tls]
+# cert = "server.pem"        # required; PEM leaf certificate and optional intermediate chain
+# key = "server.key"         # required; PEM private key
+# client_ca = "ca.pem"       # required when client_auth is "optional" or "required"; rejected for "none"
+# client_auth = "none"       # "none" (the default) | "optional" | "required"
+# min_version = "1.2"        # "1.2" (the default) | "1.3"
+# handshake_timeout_secs = 10 # 1..=86400
+
 # The worker pool behind the http listener. Each plugin owns its pool under [<plugin>.pool].
 [http.pool]
 entrypoint = "dispatcher-sync.php" # relative paths resolve against this file's directory
@@ -77,6 +86,15 @@ workers = 16                  # PHP interpreter threads; defaults to the CPU cou
 # The bearer-token check. Requires "auth" in grpc.interceptors. grpc.health.v1.Health Check and Watch need no token.
 # [grpc.auth]
 # tokens_file = "grpc-tokens"  # relative to this file's directory; one token per line
+
+# Optional TLS and mTLS termination for TCP listeners (ALPN "h2", "http/1.1"). Rejected on unix: listeners.
+# [grpc.tls]
+# cert = "server.pem"          # required; PEM leaf certificate and optional intermediate chain
+# key = "server.key"           # required; PEM private key
+# client_ca = "ca.pem"         # required when client_auth is "optional" or "required"; rejected for "none"
+# client_auth = "none"         # "none" (the default) | "optional" | "required"
+# min_version = "1.2"          # "1.2" (the default) | "1.3"
+# handshake_timeout_secs = 10  # 1..=86400
 
 # Named key-value storages for \Rapira\Kv\get_client(). At least one [kv.<name>] table is required when [kv] is present.
 # Each storage requires driver = "memory" or "redis".

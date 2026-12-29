@@ -1,6 +1,6 @@
 # rapira_http
 
-The http plugin of the `rapira` binary. It terminates HTTP/1.1 on the configured listener and answers every request from PHP. It has no upstream and proxies nothing.
+The http plugin of the `rapira` binary. It serves HTTP/1.1 on the configured listener and answers every request from PHP. TCP listeners optionally terminate TLS and mTLS with `[http.tls]`. It has no upstream and proxies nothing.
 
 ## How it works
 
@@ -114,6 +114,7 @@ The `[http]` table. Unknown keys fail the boot.
 - `write_timeout_secs`: the limit for one stalled write to the client, not for the whole response. Default 30.
 - `keepalive_timeout_secs`: closes an idle keepalive connection, and limits each head read and body-frame read. Default 60.
 - `middleware`: the middleware names in chain order, the first listed outermost. Default: none.
+- `[http.tls]`: optional TLS and mTLS termination for TCP listeners (ALPN `http/1.1`; rejected on `unix:` listeners): `cert` (required PEM certificate chain), `key` (required PEM private key), `client_ca` (PEM CA bundle for mTLS), `client_auth` (`"none"`, `"optional"`, or `"required"`, default `"none"`), `min_version` (`"1.2"` or `"1.3"`, default `"1.2"`), and `handshake_timeout_secs` (default `10`). On TLS connections, Rapira populates `Request::$tls`, sets `$_SERVER['HTTPS'] = "on"` and `$_SERVER['REQUEST_SCHEME'] = "https"`, and records OpenTelemetry `url.scheme = "https"`.
 - `[http.uploads]`: the multipart limits of dispatcher mode: `dir` (default: the system temp dir), `max_file_size_mb` (2), `max_field_size_kb` (256), `max_files` (20), `max_parts` (1024), `max_part_headers` (32). This table under another mode fails the boot.
 - `[http.sendfile]`: `root`, the directory that must contain each `sendFile()` path (must exist and be searchable at boot). Default: the entrypoint directory. This table under another mode fails the boot.
 - `[http.static]`: the settings of the `static` middleware: `root` (required, an existing directory) and `forbid` (the file-name suffixes it never serves, default `[".php"]`).

@@ -3,7 +3,7 @@
 use std::os::unix::ffi::OsStrExt;
 use std::sync::OnceLock;
 
-use rapira_sapi::exchange::{Permanent, add_list_with};
+use rapira_sapi::exchange::{Permanent, add_list_with, build_tls};
 
 use super::*;
 
@@ -257,6 +257,13 @@ unsafe fn build_request_impl(held: *const HeldPtr, memo: *mut zval) -> bool {
         build_address(&mut remote, &req.remote);
         let mut server: zval = std::mem::zeroed();
         build_address(&mut server, &req.server);
+        let mut tls_z: zval = std::mem::zeroed();
+        let has_tls = if let Some(tls) = &req.tls {
+            build_tls(&mut tls_z, tls);
+            true
+        } else {
+            false
+        };
         let mut mp: zval = std::mem::zeroed();
         let has_multipart = if let Multipart::Parsed(body) = &st.multipart {
             build_multipart(keys, &mut mp, body);
@@ -310,7 +317,11 @@ unsafe fn build_request_impl(held: *const HeldPtr, memo: *mut zval) -> bool {
         }
         zend::slot_init(o, remote_slot, &remote);
         zend::slot_init(o, server_slot, &server);
-        zend::slot_null(o, tls_slot);
+        if has_tls {
+            zend::slot_init(o, tls_slot, &tls_z);
+        } else {
+            zend::slot_null(o, tls_slot);
+        }
         zend::slot_double(o, received_at_slot, req.received_at);
 
         *memo = reqz;

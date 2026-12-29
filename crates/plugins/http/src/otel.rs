@@ -135,6 +135,7 @@ fn collect_request_attributes(
     out: &mut Vec<KeyValue>,
     parts: &Parts,
     canonical_method: Option<&'static str>,
+    https: bool,
     remote: &PeerAddr,
     conn_cache: &ConnCache,
     info: &ServerInfo,
@@ -149,7 +150,10 @@ fn collect_request_attributes(
             parts.method.as_str().to_owned(),
         ));
     }
-    out.push(KeyValue::new(URL_SCHEME, "http"));
+    out.push(KeyValue::new(
+        URL_SCHEME,
+        if https { "https" } else { "http" },
+    ));
     let path = parts.uri.path();
     let path_val = if path == "/" {
         StringValue::from("/")
@@ -187,6 +191,7 @@ fn collect_request_attributes(
 pub(crate) fn start_request(
     tracer: &SdkTracer,
     parts: &mut Parts,
+    https: bool,
     remote: &PeerAddr,
     conn_cache: &ConnCache,
     info: &ServerInfo,
@@ -203,6 +208,7 @@ pub(crate) fn start_request(
             &mut attrs,
             parts,
             canonical_method,
+            https,
             remote,
             conn_cache,
             info,
@@ -222,6 +228,7 @@ pub(crate) fn start_request(
             &mut attrs,
             parts,
             canonical_method,
+            https,
             remote,
             conn_cache,
             info,
@@ -643,6 +650,7 @@ mod tests {
         struct Case {
             name: &'static str,
             uri: &'static str,
+            https: bool,
             want_path: &'static str,
             want_query: Option<&'static str>,
         }
@@ -650,14 +658,23 @@ mod tests {
             Case {
                 name: "root path uses static slash",
                 uri: "/",
+                https: false,
                 want_path: "/",
                 want_query: None,
             },
             Case {
                 name: "non-root path with query",
                 uri: "/items?page=2",
+                https: false,
                 want_path: "/items",
                 want_query: Some("page=2"),
+            },
+            Case {
+                name: "https request records https scheme",
+                uri: "/secure",
+                https: true,
+                want_path: "/secure",
+                want_query: None,
             },
         ];
 
@@ -676,15 +693,16 @@ mod tests {
                     .body(())
                     .unwrap()
                     .into_parts();
-                let mut span = start_request(&tracer_on, &mut parts, &remote, &cache, info)
-                    .expect("AlwaysOn span must record");
+                let mut span =
+                    start_request(&tracer_on, &mut parts, case.https, &remote, &cache, info)
+                        .expect("AlwaysOn span must record");
                 span.record_status(StatusCode::OK);
                 span.finish();
             }
 
             let mut want = vec![
                 KeyValue::new(HTTP_REQUEST_METHOD, "GET"),
-                KeyValue::new(URL_SCHEME, "http"),
+                KeyValue::new(URL_SCHEME, if case.https { "https" } else { "http" }),
                 KeyValue::new(URL_PATH, case.want_path),
             ];
             if let Some(q) = case.want_query {
@@ -735,7 +753,14 @@ mod tests {
                 .body(())
                 .unwrap()
                 .into_parts();
-            let span = start_request(&tracer_parent, &mut parts, &remote, &cache, &parent_info);
+            let span = start_request(
+                &tracer_parent,
+                &mut parts,
+                false,
+                &remote,
+                &cache,
+                &parent_info,
+            );
             assert_eq!(span.is_some(), want_recorded, "traceparent={tp}");
             if let Some(span) = span {
                 span.finish();
@@ -752,7 +777,17 @@ mod tests {
             .body(())
             .unwrap()
             .into_parts();
-        assert!(start_request(&tracer_off, &mut off_parts, &remote, &cache, &off_info).is_none());
+        assert!(
+            start_request(
+                &tracer_off,
+                &mut off_parts,
+                false,
+                &remote,
+                &cache,
+                &off_info
+            )
+            .is_none()
+        );
         assert_eq!(exported.lock().unwrap().len(), count_before_off);
 
         let _ = provider_on.shutdown();

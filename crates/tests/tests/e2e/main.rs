@@ -50,5 +50,6 @@ mod streaming;
 #[cfg(feature = "temporal")]
 mod temporal;
 mod timeout_tests;
+mod tls;
 mod watchdog;
 mod worker_mode;

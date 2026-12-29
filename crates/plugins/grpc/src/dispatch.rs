@@ -430,6 +430,7 @@ fn call(
             .extensions_mut()
             .remove::<Addr>()
             .expect("serve puts an Addr on every connection"),
+        tls: ctx.extensions_mut().remove::<Arc<rapira_net::TlsInfo>>(),
         message,
         received_at,
     })
@@ -763,6 +764,7 @@ mod tests {
                 metadata: http::HeaderMap::new(),
                 deadline: case.until.map(|at| Deadline { at, unix: 0.0 }),
                 remote: Addr::Unix(None),
+                tls: None,
                 message: Bytes::new(),
                 received_at: 0.0,
             };

@@ -3555,8 +3555,12 @@ dependencies = [
  "rapira_config",
  "rapira_net",
  "rapira_php_build",
+ "rcgen",
+ "rustls",
  "serde_json",
+ "sha2",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "zstd 0.14.5",
 ]

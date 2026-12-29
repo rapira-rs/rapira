@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use buffa_descriptor::{DescriptorPool, MethodDescriptor};
 use connectrpc::{ConnectError, ErrorCode, ErrorDetail, Protocol};
 use rapira_sapi::callbacks::guard;
-use rapira_sapi::exchange::{add_list, build_address};
+use rapira_sapi::exchange::{add_list, build_address, build_tls};
 use rapira_sapi::work::{BudgetLease, Held, HeldPtr};
 use rapira_sapi::{
     HashTable, IS_OBJECT, IS_STRING, add_next_index_object, object_init_ex, rapira_array_init,
@@ -200,7 +200,7 @@ fn protocol_case(protocol: Protocol) -> &'static CStr {
     }
 }
 
-/// The listener does not terminate TLS, so `$tls` is null.
+/// Builds `Rapira\Grpc\Call\Context` into `dst`.
 /// # Safety
 /// `dst` is writable. The engine is active on this thread.
 unsafe fn build_context(dst: *mut zval, st: &mut CallState) {
@@ -210,6 +210,13 @@ unsafe fn build_context(dst: *mut zval, st: &mut CallState) {
         let req = st.request();
         let mut remote: zval = std::mem::zeroed();
         build_address(&mut remote, &req.remote);
+        let mut tls_z: zval = std::mem::zeroed();
+        let has_tls = if let Some(tls) = &req.tls {
+            build_tls(&mut tls_z, tls);
+            true
+        } else {
+            false
+        };
         let mut protocol: zval = std::mem::zeroed();
         rapira_zval_enum_case(
             &mut protocol,
@@ -247,7 +254,11 @@ unsafe fn build_context(dst: *mut zval, st: &mut CallState) {
             None => zend::slot_null(o, deadline_slot),
         }
         zend::slot_init(o, remote_slot, &remote);
-        zend::slot_null(o, tls_slot);
+        if has_tls {
+            zend::slot_init(o, tls_slot, &tls_z);
+        } else {
+            zend::slot_null(o, tls_slot);
+        }
         zend::slot_init(o, protocol_slot, &protocol);
         zend::slot_double(o, received_at_slot, req.received_at);
 

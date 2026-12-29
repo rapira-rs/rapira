@@ -160,17 +160,18 @@ pub fn build_request(ctx: RequestCtx, authority: Authority, body: ReadBody) -> D
             _ => RequestUri::Owned(pq.to_string()),
         },
     };
+    let https = ctx.peer.tls.is_some();
     let request = Request {
         method: ctx.method,
         uri: req_uri,
         // For the origin and asterisk forms the target equals uri, which PHP uses when this is None.
         target,
         authority,
-        https: ctx.peer.https,
+        https,
         protocol,
         remote: ctx.peer.remote,
         server: ctx.peer.server,
-        tls: None,
+        tls: ctx.peer.tls,
         received_at: ctx.peer.received_at,
         body: body.chunks,
         headers: ctx.headers,

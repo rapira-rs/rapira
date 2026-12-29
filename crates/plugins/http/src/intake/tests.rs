@@ -8,7 +8,7 @@ fn peer() -> Peer {
     Peer {
         remote: PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
         server: PeerAddr::Inet(([127, 0, 0, 1], 8000).into()),
-        https: false,
+        tls: None,
         received_at: 1.5,
     }
 }

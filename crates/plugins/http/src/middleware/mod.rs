@@ -24,7 +24,7 @@ pub use rapira_net::PeerAddr;
 pub struct Peer {
     pub remote: PeerAddr,
     pub server: PeerAddr,
-    pub https: bool,
+    pub tls: Option<Arc<rapira_net::TlsInfo>>,
     pub received_at: f64,
 }
 
@@ -269,7 +269,7 @@ mod tests {
             peer: Peer {
                 remote: PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
                 server: PeerAddr::Inet(([127, 0, 0, 1], 8000).into()),
-                https: false,
+                tls: None,
                 received_at: 0.0,
             },
             extensions: Extensions::new(),
