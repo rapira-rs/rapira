@@ -280,44 +280,41 @@ impl Connection {
     fn spawn(shard: &Rc<Shard>, accepted: Accepted) {
         // Register the socket on this thread. Hyper uses the concrete stream for all IO.
         match accepted.socket {
-            Socket::Tcp(s) => match shard.shared.cfg.tls.clone() {
-                Some(acceptor) => {
-                    let shard = Rc::clone(shard);
-                    tokio::task::spawn_local(async move {
-                        let Some(stream) =
-                            register_stream(TcpStream::from_std(s), &accepted.remote)
-                        else {
-                            return;
-                        };
-                        let (tls_stream, tls_info) = tokio::select! {
-                            biased;
-                            () = shard.drain.wait() => return,
-                            res = acceptor.accept(stream) => match res {
-                                Ok(pair) => pair,
-                                Err(e) => {
-                                    tracing::debug!(
-                                        target: "http",
-                                        "TLS handshake from {:?} failed: {e}",
-                                        accepted.remote
-                                    );
-                                    return;
-                                }
-                            },
-                        };
+            Socket::Tcp(s) => {
+                let Some(stream) = register_stream(TcpStream::from_std(s), &accepted.remote) else {
+                    return;
+                };
+                match shard.shared.cfg.tls.clone() {
+                    Some(acceptor) => {
+                        let shard = Rc::clone(shard);
+                        tokio::task::spawn_local(async move {
+                            let (tls_stream, tls_info) = tokio::select! {
+                                biased;
+                                () = shard.drain.wait() => return,
+                                res = acceptor.accept(stream) => match res {
+                                    Ok(pair) => pair,
+                                    Err(e) => {
+                                        tracing::debug!(
+                                            target: "http",
+                                            "TLS handshake from {:?} failed: {e}",
+                                            accepted.remote
+                                        );
+                                        return;
+                                    }
+                                },
+                            };
+                            let conn =
+                                Self::new(shard, accepted.remote, accepted.server, Some(tls_info));
+                            conn.serve(tls_stream, accepted.open).await;
+                        });
+                    }
+                    None => {
                         let conn =
-                            Self::new(shard, accepted.remote, accepted.server, Some(tls_info));
-                        conn.serve(tls_stream, accepted.open).await;
-                    });
+                            Self::new(Rc::clone(shard), accepted.remote, accepted.server, None);
+                        tokio::task::spawn_local(conn.serve(stream, accepted.open));
+                    }
                 }
-                None => {
-                    let Some(stream) = register_stream(TcpStream::from_std(s), &accepted.remote)
-                    else {
-                        return;
-                    };
-                    let conn = Self::new(Rc::clone(shard), accepted.remote, accepted.server, None);
-                    tokio::task::spawn_local(conn.serve(stream, accepted.open));
-                }
-            },
+            }
             Socket::Unix(s) => {
                 let Some(stream) = register_stream(UnixStream::from_std(s), &accepted.remote)
                 else {

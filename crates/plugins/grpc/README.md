@@ -47,7 +47,7 @@ The grpc plugin of the `rapira` binary. It serves unary and server-streaming RPC
 
 ## Protocols
 
-Each connection goes to `serve_connection` of [connect-rust](https://github.com/connectrpc/connect-rust). A connection can use HTTP/1.1 or h2c (HTTP/2 without TLS), over TCP or a unix socket. One listener serves these protocols:
+Each connection goes to `serve_connection` of [connect-rust](https://github.com/connectrpc/connect-rust). A connection can use HTTP/1.1 or HTTP/2 over TCP or a unix socket. TCP listeners can terminate TLS and mTLS with `[grpc.tls]` (ALPN `h2` and `http/1.1`). One listener serves these protocols:
 
 - gRPC over HTTP/2. https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md
 - Binary gRPC-Web (`application/grpc-web+proto`). https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-WEB.md
@@ -72,7 +72,7 @@ The remote address is in the request extensions as `rapira_sapi::Addr`. PHP gets
 
 The interceptor chain covers PHP methods, health, reflection and unknown RPC paths. ConnectRPC checks the HTTP method and protocol first. It can reject a POST with an unsupported content type before any interceptor runs. For an RPC, ConnectRPC calls `intercept_head` before it reads the request body. If the interceptor rejects the call, the client gets an error in its protocol and PHP does not see the call. To change the metadata that PHP sees, use `intercept_unary`. The headers in `intercept_head` are read-only.
 
-`interceptors::auth::Auth` is the `auth` interceptor. It reads the bearer tokens from `[grpc.auth].tokens_file` at server boot. Each call needs exactly one `authorization: Bearer <token>` value with a configured token. https://www.rfc-editor.org/rfc/rfc6750#section-2.1 `grpc.health.v1.Health` `Check` and `Watch` need no token, because Kubernetes gRPC probes cannot send metadata. A call without a valid token gets UNAUTHENTICATED with `www-authenticate: Bearer`: the gRPC status 16, or the HTTP status 401 for a Connect unary request. PHP still sees the `authorization` metadata of a call that passes. A token crosses the network in clear text, so put a TLS proxy in front of the listener when clients connect over a network that you do not trust. https://www.rfc-editor.org/rfc/rfc6750#section-5.3 A changed tokens file needs a stop and a start of rapira.
+`interceptors::auth::Auth` is the `auth` interceptor. It reads the bearer tokens from `[grpc.auth].tokens_file` at server boot. Each call needs exactly one `authorization: Bearer <token>` value with a configured token. https://www.rfc-editor.org/rfc/rfc6750#section-2.1 `grpc.health.v1.Health` `Check` and `Watch` need no token, because Kubernetes gRPC probes cannot send metadata. A call without a valid token gets UNAUTHENTICATED with `www-authenticate: Bearer`: the gRPC status 16, or the HTTP status 401 for a Connect unary request. PHP still sees the `authorization` metadata of a call that passes. On a plaintext listener, a token crosses the network in clear text, so enable `[grpc.tls]` or put a TLS proxy in front of the listener on untrusted networks. https://www.rfc-editor.org/rfc/rfc6750#section-5.3 A changed tokens file needs a stop and a start of rapira.
 
 To add a built-in interceptor:
 
@@ -128,7 +128,7 @@ The pool runs in dispatcher mode only. `\Rapira\get_dispatcher()` returns a `Rap
 - `getMessage()` returns the request message. On a `UnaryCall`, `respond($bytes)` sends the response message. On a `ServerStreamingCall`, `respond()` takes a generator (see Streaming responses). `fail(new Status(StatusCode::NotFound, 'no invoice', $details))` sends an error status.
 - `getServices()` lists each configured service with all its methods, streaming methods included.
 - A worker can hold up to 128 calls that still need a result. At this limit, `tryReceive()` returns null, `receive(0)` throws `Rapira\Exception\TimeoutException` and a blocking `receive()` throws `\Error`. Finalize a call to make room for another one.
-- `getContext()` returns a `Rapira\Grpc\Call\Context`. `$method` is `package.Service/Method`. `$protocol` is `Grpc`, `GrpcWeb` or `Connect`. `$remote` is an `InetAddress`, or a `UnixAddress` on a unix socket. `$receivedAt` is the time when the plugin has read the whole request message, before it queues the call.
+- `getContext()` returns a `Rapira\Grpc\Call\Context`. `$method` is `package.Service/Method`. `$protocol` is `Grpc`, `GrpcWeb` or `Connect`. `$remote` is an `InetAddress`, or a `UnixAddress` on a unix socket. `$receivedAt` is the time when the plugin has read the whole request message, before it queues the call. `$tls` is a `Rapira\Tls` instance on TLS connections and `null` on plaintext connections.
 
 ### Metadata
 
@@ -188,7 +188,7 @@ The listener sends an HTTP/2 keepalive PING to a connection that sends no reques
 
 - Concurrent calls on one HTTP/2 connection can use different workers in the same pool. A worker runs PHP on one thread. PHP fibers can interleave calls on that thread. Calls wait in the pool intake until a worker receives them.
 - The message size limit is 4 MiB, and no key changes it. A larger request answers RESOURCE_EXHAUSTED.
-- The listener does not terminate TLS. `Context::$tls` is always null. Put a TLS proxy between the clients and the listener when clients need TLS.
+- `[grpc.tls]` terminates TLS 1.2 or later and optional or required mTLS on TCP listeners (rejected on `unix:` listeners) and populates `Context::$tls`. Plaintext listeners leave `Context::$tls` null.
 - The JSON decoder (`decode_json_bounded`) bounds decoded `DynamicMessage` memory to `buffa::DEFAULT_ELEMENT_MEMORY_LIMIT` (32 MiB) and protobuf nesting depth to `buffa::RECURSION_LIMIT` (100). A Connect JSON request that exceeds either limit fails decoding and answers INVALID_ARGUMENT before PHP sees the call. The 4 MiB limit applies after decompression, so a proxy between untrusted clients and the listener must limit the decompressed request size.
 - A JSON reply decodes the payload of each `google.protobuf.Any` again, under the default element memory limit of buffa (32 MiB). This limit holds about 524,000 repeated elements or 381,000 map entries in one payload. A larger payload answers INTERNAL to a JSON client, and the log names the limit. A proto client is not affected.
 
@@ -205,6 +205,7 @@ The `[grpc]` table. Unknown keys fail the boot.
 - `keepalive_interval_secs`: the time without a new request, request data or a PING answer after which the listener sends an HTTP/2 keepalive PING. Default `10`. It must be at least 1.
 - `keepalive_timeout_secs`: the time the listener waits for the PING answer before it closes the connection. Default `10`. It must be at least 1.
 - `interceptors`: the interceptor names, in chain order. Default: empty. The only name is `"auth"`.
+- `[grpc.tls]`: optional TLS and mTLS termination for TCP listeners (ALPN `h2`, `http/1.1`; rejected on `unix:` listeners): `cert` (required PEM certificate chain), `key` (required PEM private key), `client_ca` (PEM CA bundle for mTLS), `client_auth` (`"none"`, `"optional"`, or `"required"`, default `"none"`), `min_version` (`"1.2"` or `"1.3"`, default `"1.2"`), and `handshake_timeout_secs` (default `10`).
 - `[grpc.auth]`: the `auth` interceptor. `tokens_file`: the file of bearer tokens, relative to the directory of `rapira.toml`. Required. One token per line. Blank lines and lines that start with `#` are skipped. Rapira removes the whitespace at the start and end of each line.
 - `[grpc.pool]`: the worker pool. It takes the keys of `[http.pool]`, and its `mode` must be `"dispatcher"`.
 

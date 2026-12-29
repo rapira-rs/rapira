@@ -650,6 +650,7 @@ mod tests {
         struct Case {
             name: &'static str,
             uri: &'static str,
+            https: bool,
             want_path: &'static str,
             want_query: Option<&'static str>,
         }
@@ -657,14 +658,23 @@ mod tests {
             Case {
                 name: "root path uses static slash",
                 uri: "/",
+                https: false,
                 want_path: "/",
                 want_query: None,
             },
             Case {
                 name: "non-root path with query",
                 uri: "/items?page=2",
+                https: false,
                 want_path: "/items",
                 want_query: Some("page=2"),
+            },
+            Case {
+                name: "https request records https scheme",
+                uri: "/secure",
+                https: true,
+                want_path: "/secure",
+                want_query: None,
             },
         ];
 
@@ -683,15 +693,16 @@ mod tests {
                     .body(())
                     .unwrap()
                     .into_parts();
-                let mut span = start_request(&tracer_on, &mut parts, false, &remote, &cache, info)
-                    .expect("AlwaysOn span must record");
+                let mut span =
+                    start_request(&tracer_on, &mut parts, case.https, &remote, &cache, info)
+                        .expect("AlwaysOn span must record");
                 span.record_status(StatusCode::OK);
                 span.finish();
             }
 
             let mut want = vec![
                 KeyValue::new(HTTP_REQUEST_METHOD, "GET"),
-                KeyValue::new(URL_SCHEME, "http"),
+                KeyValue::new(URL_SCHEME, if case.https { "https" } else { "http" }),
                 KeyValue::new(URL_PATH, case.want_path),
             ];
             if let Some(q) = case.want_query {
@@ -777,34 +788,7 @@ mod tests {
             )
             .is_none()
         );
-        let (mut tls_parts, ()) = http::Request::builder()
-            .method("GET")
-            .uri("/")
-            .header(header::HOST, "api.example.com:8443")
-            .body(())
-            .unwrap()
-            .into_parts();
-        let tls_span = start_request(
-            &tracer_on,
-            &mut tls_parts,
-            true,
-            &remote,
-            &cache,
-            &ServerInfo::new("configured.local", 8443, SamplerHint::AlwaysRecord),
-        )
-        .expect("https span must record");
-        tls_span.finish();
-        let spans = exported.lock().unwrap();
-        let tls_exported = spans.last().expect("https span exported");
-        assert!(
-            tls_exported
-                .attributes
-                .contains(&KeyValue::new(URL_SCHEME, "https")),
-            "expected url.scheme=https in {:?}",
-            tls_exported.attributes
-        );
-        drop(spans);
-        assert_eq!(exported.lock().unwrap().len(), count_before_off + 1);
+        assert_eq!(exported.lock().unwrap().len(), count_before_off);
 
         let _ = provider_on.shutdown();
         let _ = provider_off.shutdown();

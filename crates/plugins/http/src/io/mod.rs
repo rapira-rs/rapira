@@ -442,7 +442,18 @@ impl<S: AsyncWrite + Unpin> Write for TimedIo<S> {
 
     #[inline]
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+        let this = self.get_mut();
+        match Pin::new(&mut this.io).poll_shutdown(cx) {
+            Poll::Ready(res) => {
+                this.write_armed = false;
+                if res.is_err() {
+                    this.phase
+                        .cancel_pending("response_write_error", "response write error");
+                }
+                Poll::Ready(res)
+            }
+            Poll::Pending => this.poll_write_stall(cx),
+        }
     }
 
     #[inline]

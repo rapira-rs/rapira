@@ -199,9 +199,7 @@ impl Server {
         let tls = settings
             .tls
             .as_ref()
-            .map(|t| {
-                rapira_net::tls::TlsAcceptor::from_settings(t, &[b"h2", b"http/1.1"]).map(Arc::new)
-            })
+            .map(|t| rapira_net::tls::TlsAcceptor::from_settings(t, &[b"h2", b"http/1.1"]))
             .transpose()
             .context("plugin grpc: prepare failed")?;
         let listener = rapira_net::bind(&settings.listen).context("plugin grpc: prepare failed")?;

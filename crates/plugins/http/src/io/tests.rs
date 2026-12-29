@@ -881,3 +881,138 @@ async fn http_span_lifecycle_records_flush_abort_and_write_failures() {
         }
     }
 }
+
+struct ControlledShutdown {
+    steps: std::collections::VecDeque<Poll<io::Result<()>>>,
+}
+
+impl AsyncRead for ControlledShutdown {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for ControlledShutdown {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.get_mut()
+            .steps
+            .pop_front()
+            .unwrap_or(Poll::Ready(Ok(())))
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn timed_io_shutdown_enforces_write_timeout_and_resets_timer() {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    // Scenario 1: stalled poll_shutdown returns TimedOut and cancels pending flush.
+    let (_provider, tracer, exported) = recording_tracer();
+    let inflight = Rc::new(Cell::new(0));
+    let phase = ConnPhase::new(Rc::clone(&inflight));
+    phase.enter_request();
+    phase.arm_flush(PendingFlush {
+        slot: None,
+        span: Some(Box::new(test_http_span(&tracer))),
+    });
+    let mut io = TimedIo::new(
+        ControlledShutdown {
+            steps: [Poll::Pending, Poll::Pending, Poll::Pending].into(),
+        },
+        Rc::clone(&phase),
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+    );
+    assert!(Pin::new(&mut io).poll_shutdown(&mut cx).is_pending());
+    tokio::time::advance(Duration::from_millis(99)).await;
+    assert!(Pin::new(&mut io).poll_shutdown(&mut cx).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    match Pin::new(&mut io).poll_shutdown(&mut cx) {
+        Poll::Ready(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::TimedOut),
+        other => panic!("expected TimedOut from stalled poll_shutdown, got {other:?}"),
+    }
+    assert_eq!(inflight.get(), 0);
+    assert_eq!(
+        span_str_attr(&exported.lock().unwrap()[0], "error.type").as_deref(),
+        Some("write_timeout")
+    );
+
+    // Scenario 2: Ready(Ok(())) clears write_armed so a later stall gets a full window.
+    let phase_ok = ConnPhase::new(Rc::new(Cell::new(0)));
+    let mut io_ok = TimedIo::new(
+        ControlledShutdown {
+            steps: [
+                Poll::Pending,
+                Poll::Ready(Ok(())),
+                Poll::Pending,
+                Poll::Pending,
+                Poll::Pending,
+            ]
+            .into(),
+        },
+        phase_ok,
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+    );
+    assert!(Pin::new(&mut io_ok).poll_shutdown(&mut cx).is_pending());
+    tokio::time::advance(Duration::from_millis(80)).await;
+    assert!(matches!(
+        Pin::new(&mut io_ok).poll_shutdown(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(Pin::new(&mut io_ok).poll_shutdown(&mut cx).is_pending());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(
+        Pin::new(&mut io_ok).poll_shutdown(&mut cx).is_pending(),
+        "timer must reset after Ready(Ok(()))"
+    );
+    tokio::time::advance(Duration::from_millis(50)).await;
+    match Pin::new(&mut io_ok).poll_shutdown(&mut cx) {
+        Poll::Ready(Err(err)) => assert_eq!(err.kind(), io::ErrorKind::TimedOut),
+        other => panic!("expected TimedOut after full reset window, got {other:?}"),
+    }
+
+    // Scenario 3: Ready(Err(_)) cancels pending flush with response_write_error.
+    let (_provider_err, tracer_err, exported_err) = recording_tracer();
+    let inflight_err = Rc::new(Cell::new(0));
+    let phase_err = ConnPhase::new(Rc::clone(&inflight_err));
+    phase_err.enter_request();
+    phase_err.arm_flush(PendingFlush {
+        slot: None,
+        span: Some(Box::new(test_http_span(&tracer_err))),
+    });
+    let mut io_err = TimedIo::new(
+        ControlledShutdown {
+            steps: [Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))].into(),
+        },
+        phase_err,
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+    );
+    assert!(matches!(
+        Pin::new(&mut io_err).poll_shutdown(&mut cx),
+        Poll::Ready(Err(_))
+    ));
+    assert_eq!(inflight_err.get(), 0);
+    let spans_err = exported_err.lock().unwrap();
+    assert_eq!(
+        span_str_attr(&spans_err[0], "error.type").as_deref(),
+        Some("response_write_error")
+    );
+}

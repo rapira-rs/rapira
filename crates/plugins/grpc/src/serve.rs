@@ -152,6 +152,83 @@ fn has_timeout(has_default_timeout: bool, headers: &http::HeaderMap) -> bool {
 }
 
 /// Everything the accept loop hands to a connection, and the drain that follows it.
+struct ConnContext {
+    service: ConnectRpcService<Chain<Router, PhpDispatcher>>,
+    connection: ConnectionConfig,
+    inflight: Arc<AtomicUsize>,
+    has_tracer: bool,
+    has_default_timeout: bool,
+}
+
+async fn run_connection<I>(
+    io: I,
+    info: ConnectionInfo,
+    ctx: ConnContext,
+    mut stop: watch::Receiver<Status>,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let draining = stop.clone();
+    let mut service = ctx.service;
+    let service = tower::service_fn(move |mut req: http::Request<_>| {
+        let http1 = req.version() < http::Version::HTTP_2;
+        let draining = draining.clone();
+        let counted = InFlight::start(&ctx.inflight);
+        let timed = has_timeout(ctx.has_default_timeout, req.headers());
+        let (slot, req_content_type) = if ctx.has_tracer || timed {
+            let slot = CallSlot::new();
+            let content_type = timed
+                .then(|| req.headers().get(http::header::CONTENT_TYPE).cloned())
+                .flatten();
+            req.extensions_mut().insert(slot.clone());
+            (Some(slot), content_type)
+        } else {
+            (None, None)
+        };
+        let call = service.call(req);
+        async move {
+            let mut response = call.await?;
+            let mut stream_slot = None;
+            if let Some(slot) = slot {
+                match slot.on_response() {
+                    ResponseAction::Done => {}
+                    ResponseAction::ReplaceDeadlineExceeded => {
+                        response = deadline_exceeded_response(req_content_type.as_ref());
+                    }
+                    ResponseAction::Stream { has_deadline: true } => {
+                        stream_slot = Some(StreamSlot::Timed {
+                            slot,
+                            req_content_type,
+                        });
+                    }
+                    ResponseAction::Stream {
+                        has_deadline: false,
+                    } => {
+                        stream_slot = Some(StreamSlot::SpanOnly(slot));
+                    }
+                }
+            }
+            status_in_trailers(response.headers_mut());
+            if http1 && *draining.borrow() == Status::NotServing {
+                response.headers_mut().insert(
+                    http::header::CONNECTION,
+                    http::HeaderValue::from_static("close"),
+                );
+            }
+            Ok::<_, Infallible>(response.map(|inner| ResponseBody {
+                inner,
+                slot: stream_slot,
+                _call: counted,
+            }))
+        }
+    });
+    let closed = serve_connection(io, info, service, ctx.connection, async move {
+        let _ = stop.changed().await;
+    })
+    .await;
+    tracing::debug!(target: "grpc", "connection closed: {:?}", closed.reason());
+}
+
 struct Serving {
     service: ConnectRpcService<Chain<Router, PhpDispatcher>>,
     connection: ConnectionConfig,
@@ -160,106 +237,52 @@ struct Serving {
     inflight: Arc<AtomicUsize>,
     has_tracer: bool,
     has_default_timeout: bool,
-    tls: Option<Arc<rapira_net::tls::TlsAcceptor>>,
+    tls: Option<rapira_net::tls::TlsAcceptor>,
 }
 
 impl Serving {
-    fn spawn_conn<I>(
-        &self,
-        io: I,
-        mut info: ConnectionInfo,
-        tls: Option<Arc<rapira_net::tls::TlsAcceptor>>,
-    ) where
+    fn conn_context(&self) -> ConnContext {
+        ConnContext {
+            service: self.service.clone(),
+            connection: self.connection.clone(),
+            inflight: Arc::clone(&self.inflight),
+            has_tracer: self.has_tracer,
+            has_default_timeout: self.has_default_timeout,
+        }
+    }
+
+    fn spawn<I>(&self, io: I, info: ConnectionInfo)
+    where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let stop = self.health.subscribe();
+        let ctx = self.conn_context();
+        self.connections.spawn(run_connection(io, info, ctx, stop));
+    }
+
+    fn spawn_tls(
+        &self,
+        io: tokio::net::TcpStream,
+        mut info: ConnectionInfo,
+        acceptor: rapira_net::tls::TlsAcceptor,
+    ) {
         let mut stop = self.health.subscribe();
-        let draining = stop.clone();
-        let inflight = Arc::clone(&self.inflight);
-        let has_tracer = self.has_tracer;
-        let has_default_timeout = self.has_default_timeout;
-        let mut service = self.service.clone();
-        let service = tower::service_fn(move |mut req: http::Request<_>| {
-            let http1 = req.version() < http::Version::HTTP_2;
-            let draining = draining.clone();
-            let counted = InFlight::start(&inflight);
-            let timed = has_timeout(has_default_timeout, req.headers());
-            let (slot, req_content_type) = if has_tracer || timed {
-                let slot = CallSlot::new();
-                let content_type = timed
-                    .then(|| req.headers().get(http::header::CONTENT_TYPE).cloned())
-                    .flatten();
-                req.extensions_mut().insert(slot.clone());
-                (Some(slot), content_type)
-            } else {
-                (None, None)
-            };
-            let call = service.call(req);
-            async move {
-                let mut response = call.await?;
-                let mut stream_slot = None;
-                if let Some(slot) = slot {
-                    match slot.on_response() {
-                        ResponseAction::Done => {}
-                        ResponseAction::ReplaceDeadlineExceeded => {
-                            response = deadline_exceeded_response(req_content_type.as_ref());
-                        }
-                        ResponseAction::Stream { has_deadline: true } => {
-                            stream_slot = Some(StreamSlot::Timed {
-                                slot,
-                                req_content_type,
-                            });
-                        }
-                        ResponseAction::Stream {
-                            has_deadline: false,
-                        } => {
-                            stream_slot = Some(StreamSlot::SpanOnly(slot));
-                        }
-                    }
-                }
-                status_in_trailers(response.headers_mut());
-                if http1 && *draining.borrow() == Status::NotServing {
-                    response.headers_mut().insert(
-                        http::header::CONNECTION,
-                        http::HeaderValue::from_static("close"),
-                    );
-                }
-                Ok::<_, Infallible>(response.map(|inner| ResponseBody {
-                    inner,
-                    slot: stream_slot,
-                    _call: counted,
-                }))
-            }
-        });
-        let connection_cfg = self.connection.clone();
+        let ctx = self.conn_context();
+        let peer = info.peer_addr();
         self.connections.spawn(async move {
-            let closed = match tls {
-                Some(acceptor) => {
-                    let peer = info.peer_addr();
-                    let (tls_stream, tls_info) = tokio::select! {
-                        biased;
-                        _ = stop.changed() => return,
-                        res = acceptor.accept(io) => match res {
-                            Ok(pair) => pair,
-                            Err(e) => {
-                                tracing::debug!(target: "grpc", "TLS handshake from {peer:?} failed: {e}");
-                                return;
-                            }
-                        },
-                    };
-                    info.extensions_mut().insert(tls_info);
-                    serve_connection(tls_stream, info, service, connection_cfg, async move {
-                        let _ = stop.changed().await;
-                    })
-                    .await
-                }
-                None => {
-                    serve_connection(io, info, service, connection_cfg, async move {
-                        let _ = stop.changed().await;
-                    })
-                    .await
-                }
+            let (tls_stream, tls_info) = tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                res = acceptor.accept(io) => match res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::debug!(target: "grpc", "TLS handshake from {peer:?} failed: {e}");
+                        return;
+                    }
+                },
             };
-            tracing::debug!(target: "grpc", "connection closed: {:?}", closed.reason());
+            info.extensions_mut().insert(tls_info);
+            run_connection(tls_stream, info, ctx, stop).await;
         });
     }
 
@@ -296,7 +319,10 @@ impl Serve for Serving {
                 if self.has_tracer {
                     info.extensions_mut().insert(Endpoint::from_addr(peer));
                 }
-                self.spawn_conn(stream, info, self.tls.clone());
+                match self.tls.clone() {
+                    Some(acceptor) => self.spawn_tls(stream, info, acceptor),
+                    None => self.spawn(stream, info),
+                }
             }
             Err(e) => {
                 tracing::debug!(target: "grpc", "registering tcp connection from {peer}: {e}");
@@ -309,7 +335,7 @@ impl Serve for Serving {
             Ok(stream) => {
                 let mut info = ConnectionInfo::new();
                 info.extensions_mut().insert(Addr::Unix(peer));
-                self.spawn_conn(stream, info, None);
+                self.spawn(stream, info);
             }
             Err(e) => tracing::debug!(target: "grpc", "registering unix connection: {e}"),
         }
@@ -673,7 +699,7 @@ mod tests {
         for case in cases {
             let (serving, _health, _inflight) = test_serving(make_router());
             let (server_io, mut client_io) = MemStream::pair();
-            serving.spawn_conn(server_io, ConnectionInfo::new(), None);
+            serving.spawn(server_io, ConnectionInfo::new());
 
             let mut req = format!(
                 "POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

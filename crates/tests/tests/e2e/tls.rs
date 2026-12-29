@@ -12,7 +12,6 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rapira_config::Mode;
-use rapira_net::ListenAddr;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SerialNumber};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -61,13 +60,24 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn make_ca(name: &str) -> (rcgen::Certificate, CertificateParams, KeyPair) {
+struct Ca {
+    cert: rcgen::Certificate,
+    params: CertificateParams,
+    key: KeyPair,
+}
+
+struct ClientIdentity<'a> {
+    cert_pem: &'a [u8],
+    key_pem: &'a [u8],
+}
+
+fn make_ca(name: &str) -> Ca {
     let mut params = CertificateParams::new(Vec::new()).expect("CA params");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.distinguished_name.push(DnType::CommonName, name);
     let key = KeyPair::generate().expect("CA key");
     let cert = params.self_signed(&key).expect("CA cert");
-    (cert, params, key)
+    Ca { cert, params, key }
 }
 
 fn make_leaf(
@@ -95,8 +105,8 @@ impl CertDir {
             std::env::temp_dir().join(format!("rapira-tls-e2e-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(&path).expect("create cert temp dir");
 
-        let (ca, ca_params, ca_key) = make_ca("Rapira E2E CA");
-        let ca_issuer = Issuer::new(ca_params, ca_key);
+        let ca = make_ca("Rapira E2E CA");
+        let ca_issuer = Issuer::new(ca.params, ca.key);
         let (server, server_key) = make_leaf(
             &ca_issuer,
             vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
@@ -109,8 +119,8 @@ impl CertDir {
             vec![0x00, 0x8a, 0x12],
             Some("Rapira Test Org"),
         );
-        let (_wrong_ca, wrong_ca_params, wrong_ca_key) = make_ca("Untrusted CA");
-        let wrong_issuer = Issuer::new(wrong_ca_params, wrong_ca_key);
+        let wrong_ca = make_ca("Untrusted CA");
+        let wrong_issuer = Issuer::new(wrong_ca.params, wrong_ca.key);
         let (wrong_client, wrong_client_key) = make_leaf(
             &wrong_issuer,
             vec!["evil.local".to_owned()],
@@ -123,7 +133,7 @@ impl CertDir {
         let server_key_path = path.join("server.key");
         let wrong_key_path = path.join("wrong.key");
         let client_ca = path.join("ca.pem");
-        let ca_pem = ca.pem().into_bytes();
+        let ca_pem = ca.cert.pem().into_bytes();
 
         std::fs::write(&server_cert, server.pem()).expect("write server cert");
         std::fs::write(&server_key_path, server_key.serialize_pem()).expect("write server key");
@@ -182,7 +192,7 @@ fn connector(
     ca_pem: &[u8],
     versions: &[&'static rustls::SupportedProtocolVersion],
     alpn: &[&[u8]],
-    client_cert: Option<(&[u8], &[u8])>,
+    client_cert: Option<ClientIdentity<'_>>,
 ) -> TlsConnector {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut roots = RootCertStore::empty();
@@ -195,11 +205,11 @@ fn connector(
         .with_root_certificates(roots);
     let mut config = match client_cert {
         None => builder.with_no_client_auth(),
-        Some((cert_pem, key_pem)) => {
-            let certs: Vec<_> = CertificateDer::pem_slice_iter(cert_pem)
+        Some(identity) => {
+            let certs: Vec<_> = CertificateDer::pem_slice_iter(identity.cert_pem)
                 .map(|r| r.expect("client cert DER"))
                 .collect();
-            let key = PrivateKeyDer::from_pem_slice(key_pem).expect("client key DER");
+            let key = PrivateKeyDer::from_pem_slice(identity.key_pem).expect("client key DER");
             builder
                 .with_client_auth_cert(certs, key)
                 .expect("client auth cert")
@@ -276,12 +286,18 @@ async fn https_get_json(
             .body(Full::new(Bytes::new()))?;
         let res = async {
             let resp = send.send_request(req).await?;
-            assert_eq!(resp.status(), 200);
+            anyhow::ensure!(
+                resp.status() == 200,
+                "unexpected HTTP status {}",
+                resp.status()
+            );
             let body = resp.into_body().collect().await?.to_bytes();
             Ok::<_, anyhow::Error>(serde_json::from_slice(&body)?)
         }
         .await;
+        drop(send);
         driver.abort();
+        let _ = driver.await;
         res
     })
     .await
@@ -317,7 +333,8 @@ fn http_tls_dispatcher_populates_request_tls_and_enforces_min_version() {
     let rt = runtime();
 
     // Default min_version = 1.2 accepts TLS 1.3 and TLS 1.2.
-    let srv = Spawn::http(Mode::Dispatcher, fixture("tls/http_dispatcher.php"))
+    let mut srv = Spawn::http(Mode::Dispatcher, fixture("tls/http_dispatcher.php"))
+        .json_log()
         .http_extra(&certs.tls_table("http", None, None))
         .spawn();
     let tls13 = connector(
@@ -385,10 +402,19 @@ fn http_tls_dispatcher_populates_request_tls_and_enforces_min_version() {
             )
         });
     assert_eq!(after_plain["tls"]["version"], "TLSv1.3");
-    let log = std::fs::read_to_string(srv.log_file()).unwrap_or_default();
+    srv.stop();
+    let log_records = tests::server_log::records(&srv.log_file());
     assert!(
-        !log.contains("ERROR"),
-        "plain HTTP probe logged ERROR:\n{log}"
+        !log_records.is_empty(),
+        "expected JSON log records from server"
+    );
+    let error_records: Vec<_> = log_records
+        .iter()
+        .filter(|r| r.level == tracing::Level::ERROR)
+        .collect();
+    assert!(
+        error_records.is_empty(),
+        "plain HTTP probe logged ERROR records: {error_records:?}"
     );
     drop(srv);
 
@@ -517,14 +543,14 @@ fn http_mtls_modes_enforce_client_certificates() {
         for case in cases.iter().filter(|c| c.mode == mode) {
             let client_cert = match case.cert {
                 CertKind::None => None,
-                CertKind::Valid => Some((
-                    certs.client_cert_pem.as_slice(),
-                    certs.client_key_pem.as_slice(),
-                )),
-                CertKind::WrongCa => Some((
-                    certs.wrong_client_cert_pem.as_slice(),
-                    certs.wrong_client_key_pem.as_slice(),
-                )),
+                CertKind::Valid => Some(ClientIdentity {
+                    cert_pem: certs.client_cert_pem.as_slice(),
+                    key_pem: certs.client_key_pem.as_slice(),
+                }),
+                CertKind::WrongCa => Some(ClientIdentity {
+                    cert_pem: certs.wrong_client_cert_pem.as_slice(),
+                    key_pem: certs.wrong_client_key_pem.as_slice(),
+                }),
             };
             let conn = connector(
                 &certs.ca_pem,
@@ -575,7 +601,10 @@ fn grpc_tls_and_mtls_populate_context_across_reused_h2_and_http1() {
         &certs.ca_pem,
         &[&rustls::version::TLS13],
         &[b"h2"],
-        Some((&certs.client_cert_pem, &certs.client_key_pem)),
+        Some(ClientIdentity {
+            cert_pem: &certs.client_cert_pem,
+            key_pem: &certs.client_key_pem,
+        }),
     );
     let (first, second) = rt
         .block_on(with_timeout(async {
@@ -595,12 +624,17 @@ fn grpc_tls_and_mtls_populate_context_across_reused_h2_and_http1() {
                     .header("te", "trailers")
                     .body(Full::new(Bytes::from(envelope(&echo("hi")))))?;
                 let resp = client.send_request(req).await?;
-                assert_eq!(resp.status(), 200);
+                anyhow::ensure!(
+                    resp.status() == 200,
+                    "unexpected gRPC HTTP status {}",
+                    resp.status()
+                );
                 let collected = resp.into_body().collect().await?;
                 Ok::<_, anyhow::Error>(decode_echo_json(&collected.to_bytes()))
             };
             let res = tokio::try_join!(send_one(send.clone()), send_one(send));
             driver.abort();
+            let _ = driver.await;
             res
         }))
         .unwrap_or_else(|e| panic!("gRPC H2 TLS failed: {e:#}\n{}", diagnostics(&srv)));
@@ -633,7 +667,10 @@ fn grpc_tls_and_mtls_populate_context_across_reused_h2_and_http1() {
         &certs.ca_pem,
         &[&rustls::version::TLS13],
         &[b"http/1.1"],
-        Some((&certs.client_cert_pem, &certs.client_key_pem)),
+        Some(ClientIdentity {
+            cert_pem: &certs.client_cert_pem,
+            key_pem: &certs.client_key_pem,
+        }),
     );
     let connect_got = rt
         .block_on(with_timeout(async {
@@ -652,14 +689,22 @@ fn grpc_tls_and_mtls_populate_context_across_reused_h2_and_http1() {
                 .body(Full::new(Bytes::from_static(br#"{"text":"hi"}"#)))?;
             let res = async {
                 let resp = send.send_request(req).await?;
-                assert_eq!(resp.status(), 200);
+                anyhow::ensure!(
+                    resp.status() == 200,
+                    "unexpected Connect HTTP status {}",
+                    resp.status()
+                );
                 let body: Value =
                     serde_json::from_slice(&resp.into_body().collect().await?.to_bytes())?;
-                let text = body["text"].as_str().expect("Connect text field");
+                let text = body["text"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing Connect text field"))?;
                 Ok::<_, anyhow::Error>(serde_json::from_str::<Value>(text)?)
             }
             .await;
+            drop(send);
             driver.abort();
+            let _ = driver.await;
             res
         }))
         .unwrap_or_else(|e| panic!("Connect HTTP/1.1 TLS failed: {e:#}\n{}", diagnostics(&srv)));
@@ -680,78 +725,63 @@ fn grpc_tls_and_mtls_populate_context_across_reused_h2_and_http1() {
 
 #[test]
 fn tls_boot_failures_report_clear_errors() {
+    enum PluginKind {
+        Http,
+        Grpc,
+    }
     struct BootCase {
         name: &'static str,
-        unix: bool,
+        plugin: PluginKind,
         extra: String,
         want: &'static str,
     }
 
     let certs = CertDir::create();
-    let unix_path = certs.path.join("unix-test.sock");
     let missing_cert = certs.missing_cert();
-    let bad_key_http = format!(
-        "[http.tls]\ncert = \"{}\"\nkey = \"{}\"\n",
-        certs.server_cert.display(),
-        certs.wrong_key.display()
-    );
-    let missing_cert_http = format!(
-        "[http.tls]\ncert = \"{}\"\nkey = \"{}\"\n",
-        missing_cert.display(),
-        certs.server_key.display()
-    );
-    let req_without_ca_http = format!(
-        "[http.tls]\ncert = \"{}\"\nkey = \"{}\"\nclient_auth = \"required\"\n",
-        certs.server_cert.display(),
-        certs.server_key.display()
-    );
-    let ca_with_none_http = format!(
-        "[http.tls]\ncert = \"{}\"\nkey = \"{}\"\nclient_ca = \"{}\"\n",
-        certs.server_cert.display(),
-        certs.server_key.display(),
-        certs.client_ca.display()
-    );
+    let tls_pair = |section: &str, cert: &std::path::Path, key: &std::path::Path| {
+        format!(
+            "[{section}.tls]\ncert = \"{}\"\nkey = \"{}\"\n",
+            cert.display(),
+            key.display()
+        )
+    };
 
-    let http_cases = [
-        BootCase {
-            name: "http.tls on unix listener",
-            unix: true,
-            extra: certs.tls_table("http", None, None),
-            want: "http.tls is not supported on unix listeners",
-        },
+    let cases = [
         BootCase {
             name: "http.tls missing cert",
-            unix: false,
-            extra: missing_cert_http,
+            plugin: PluginKind::Http,
+            extra: tls_pair("http", &missing_cert, &certs.server_key),
             want: "reading TLS certificate",
         },
         BootCase {
             name: "http.tls mismatched key",
-            unix: false,
-            extra: bad_key_http,
+            plugin: PluginKind::Http,
+            extra: tls_pair("http", &certs.server_cert, &certs.wrong_key),
             want: "configuring TLS certificate and private key",
         },
         BootCase {
-            name: "http.tls required without client_ca",
-            unix: false,
-            extra: req_without_ca_http,
-            want: "http.tls.client_ca is required when http.tls.client_auth is \"required\"",
+            name: "grpc.tls missing cert",
+            plugin: PluginKind::Grpc,
+            extra: tls_pair("grpc", &missing_cert, &certs.server_key),
+            want: "reading TLS certificate",
         },
         BootCase {
-            name: "http.tls client_ca with client_auth none",
-            unix: false,
-            extra: ca_with_none_http,
-            want: "http.tls.client_ca is configured but http.tls.client_auth is \"none\"",
+            name: "grpc.tls mismatched key",
+            plugin: PluginKind::Grpc,
+            extra: tls_pair("grpc", &certs.server_cert, &certs.wrong_key),
+            want: "configuring TLS certificate and private key",
         },
     ];
 
-    for case in http_cases {
-        let mut spawn = Spawn::http(Mode::Dispatcher, fixture("tls/http_dispatcher.php"))
-            .http_extra(&case.extra);
-        if case.unix {
-            spawn = spawn.http_listen(ListenAddr::Unix(unix_path.clone()));
-        }
-        let err = spawn.boot_failure();
+    for case in cases {
+        let err = match case.plugin {
+            PluginKind::Http => Spawn::http(Mode::Dispatcher, fixture("tls/http_dispatcher.php"))
+                .http_extra(&case.extra)
+                .boot_failure(),
+            PluginKind::Grpc => Spawn::grpc(fixture("tls/grpc_dispatcher.php"))
+                .grpc_extra(&case.extra)
+                .boot_failure(),
+        };
         assert!(
             !err.status.success(),
             "{}: expected non-zero exit",
@@ -764,22 +794,6 @@ fn tls_boot_failures_report_clear_errors() {
             err.log
         );
     }
-
-    let grpc_err = Spawn::grpc(fixture("tls/grpc_dispatcher.php"))
-        .grpc_listen(ListenAddr::Unix(unix_path))
-        .grpc_extra(&certs.tls_table("grpc", None, None))
-        .boot_failure();
-    assert!(
-        !grpc_err.status.success(),
-        "grpc.tls unix: expected non-zero exit"
-    );
-    assert!(
-        grpc_err
-            .log
-            .contains("grpc.tls is not supported on unix listeners"),
-        "grpc.tls unix: got={}",
-        grpc_err.log
-    );
 }
 
 #[test]

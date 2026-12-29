@@ -286,10 +286,7 @@ impl Server {
         let tls = settings
             .tls
             .as_ref()
-            .map(|t| {
-                rapira_net::tls::TlsAcceptor::from_settings(t, &[b"http/1.1"])
-                    .map(std::sync::Arc::new)
-            })
+            .map(|t| rapira_net::tls::TlsAcceptor::from_settings(t, &[b"http/1.1"]))
             .transpose()
             .context("plugin http: prepare failed")?;
         // The spool sweep ends before the listener opens.
