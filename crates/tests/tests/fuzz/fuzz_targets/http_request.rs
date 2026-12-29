@@ -470,7 +470,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 assert!(
                     uri_auth.host().eq_ignore_ascii_case(host_auth.host())
                         && uri_auth.port_u16() == host_auth.port_u16(),
-                    "HTTP/2 admitted mismatched :authority and Host"
+                    "HTTP/2 or HTTP/3 admitted mismatched :authority and Host"
                 );
             }
             assert_eq!(

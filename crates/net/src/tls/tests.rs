@@ -973,8 +973,8 @@ async fn handshake_timeout_aborts_stalled_peer() {
     assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 }
 
-#[test]
-fn build_quic_server_config_forces_tls13_and_disables_zero_rtt() {
+#[tokio::test(flavor = "current_thread")]
+async fn build_quic_server_config_forces_tls13_and_disables_zero_rtt() {
     let pki = test_pki();
     let config = build_quic_server_config_from_pem(
         &pki.server_chain_pem,
@@ -988,6 +988,68 @@ fn build_quic_server_config_forces_tls13_and_disables_zero_rtt() {
     assert_eq!(config.alpn_protocols, vec![b"h3".to_vec()]);
     assert!(config.ticketer.enabled());
     assert!(!config.session_storage.can_cache());
+
+    let acceptor = TlsAcceptor {
+        inner: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+        handshake_timeout: Duration::from_secs(5),
+    };
+
+    // TLS 1.2 client must be rejected.
+    let (server_12, client_12) = tokio::io::duplex(64 * 1024);
+    let conn_12 = client_connector(
+        &pki.ca_bundle_pem,
+        &[&rustls::version::TLS12],
+        &[b"h3"],
+        None,
+    );
+    let accept_12 = acceptor.clone();
+    let server_task_12 = tokio::spawn(async move { accept_12.accept(server_12).await });
+    let sni_12 = ServerName::try_from("localhost").unwrap();
+    let client_res_12 = conn_12.connect(sni_12, client_12).await;
+    assert!(client_res_12.is_err(), "TLS 1.2 client must be rejected");
+    let server_err = match server_task_12.await.unwrap() {
+        Ok(_) => panic!("QUIC config unexpectedly accepted TLS 1.2"),
+        Err(err) => err,
+    };
+    assert_eq!(server_err.kind(), io::ErrorKind::InvalidData);
+    let rustls_err = server_err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+        .unwrap_or_else(|| panic!("expected rustls::Error, got {server_err:?}"));
+    assert!(
+        matches!(
+            rustls_err,
+            rustls::Error::PeerIncompatible(_) | rustls::Error::InvalidMessage(_)
+        ),
+        "unexpected TLS 1.2 rejection error: {rustls_err:?}"
+    );
+
+    // TLS 1.3 client with h3 ALPN must be accepted.
+    let (server_13, client_13) = tokio::io::duplex(64 * 1024);
+    let conn_13 = client_connector(
+        &pki.ca_bundle_pem,
+        &[&rustls::version::TLS13],
+        &[b"h3"],
+        None,
+    );
+    let server_task_13 = tokio::spawn(async move {
+        let (mut tls, info) = acceptor.accept(server_13).await?;
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await?;
+        tls.write_all(b"pong").await?;
+        tls.flush().await?;
+        Ok::<_, io::Error>(info)
+    });
+    let sni_13 = ServerName::try_from("localhost").unwrap();
+    let mut tls_13 = conn_13.connect(sni_13, client_13).await.unwrap();
+    tls_13.write_all(b"ping").await.unwrap();
+    tls_13.flush().await.unwrap();
+    let mut reply = [0u8; 4];
+    tls_13.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"pong");
+    let info = server_task_13.await.unwrap().unwrap();
+    assert_eq!(info.version, "TLSv1.3");
+    assert_eq!(info.negotiated_protocol.as_deref(), Some("h3"));
 }
 
 #[test]

@@ -20,23 +20,12 @@ pub(super) type StoppedFut =
 
 pub(super) type StoppedMap = Rc<RefCell<HashMap<u64, StoppedFut>>>;
 
-type AcceptBiResult = (
-    quinn::Connection,
-    Result<(quinn::SendStream, quinn::RecvStream), ConnectionError>,
-);
-type AcceptUniResult = (
-    quinn::Connection,
-    Result<quinn::RecvStream, ConnectionError>,
-);
-type OpenBiResult = (
-    quinn::Connection,
-    Result<(quinn::SendStream, quinn::RecvStream), ConnectionError>,
-);
-type OpenUniResult = (
-    quinn::Connection,
-    Result<quinn::SendStream, ConnectionError>,
-);
-type ReadChunkResult = (quinn::RecvStream, Result<Option<quinn::Chunk>, ReadError>);
+/// Upper cap for a single `quinn::RecvStream::read_chunk` call so body budgets apply incrementally.
+const H3_READ_CHUNK_LIMIT: usize = 64 << 10;
+
+type BidiStreamResult = Result<(quinn::SendStream, quinn::RecvStream), ConnectionError>;
+type RecvStreamResult = Result<quinn::RecvStream, ConnectionError>;
+type SendStreamResult = Result<quinn::SendStream, ConnectionError>;
 
 struct PendingOp<T> {
     fut: Option<ReusableBoxFuture<'static, T>>,
@@ -76,10 +65,9 @@ impl<T: 'static> PendingOp<T> {
 
 pub(super) struct QuicConnection {
     conn: quinn::Connection,
-    accept_bi: PendingOp<AcceptBiResult>,
-    accept_uni: PendingOp<AcceptUniResult>,
-    open_bi: PendingOp<OpenBiResult>,
-    open_uni: PendingOp<OpenUniResult>,
+    accept_bi: PendingOp<BidiStreamResult>,
+    accept_uni: PendingOp<RecvStreamResult>,
+    opener: QuicOpenStreams,
     stopped_map: StoppedMap,
     draining: Rc<Cell<bool>>,
 }
@@ -90,12 +78,16 @@ impl QuicConnection {
         stopped_map: StoppedMap,
         draining: Rc<Cell<bool>>,
     ) -> Self {
+        let opener = QuicOpenStreams {
+            conn: conn.clone(),
+            open_bi: PendingOp::new(),
+            open_uni: PendingOp::new(),
+        };
         Self {
             conn,
             accept_bi: PendingOp::new(),
             accept_uni: PendingOp::new(),
-            open_bi: PendingOp::new(),
-            open_uni: PendingOp::new(),
+            opener,
             stopped_map,
             draining,
         }
@@ -104,8 +96,8 @@ impl QuicConnection {
 
 pub(super) struct QuicOpenStreams {
     conn: quinn::Connection,
-    open_bi: PendingOp<OpenBiResult>,
-    open_uni: PendingOp<OpenUniResult>,
+    open_bi: PendingOp<BidiStreamResult>,
+    open_uni: PendingOp<SendStreamResult>,
 }
 
 impl Clone for QuicOpenStreams {
@@ -126,41 +118,18 @@ impl quic::OpenStreams<Bytes> for QuicConnection {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
-        let conn = self.conn.clone();
-        let (_, res) = ready!(self.open_bi.poll(cx, move || async move {
-            let res = conn.open_bi().await;
-            (conn, res)
-        }));
-        Poll::Ready(
-            res.map(|(send, recv)| QuicBidiStream::new(send, recv, None))
-                .map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
-                    connection_error: convert_connection_error(e),
-                }),
-        )
+        self.opener.poll_open_bidi(cx)
     }
 
     fn poll_open_send(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
-        let conn = self.conn.clone();
-        let (_, res) = ready!(self.open_uni.poll(cx, move || async move {
-            let res = conn.open_uni().await;
-            (conn, res)
-        }));
-        Poll::Ready(
-            res.map(|send| QuicSendStream::new(send, None))
-                .map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
-                    connection_error: convert_connection_error(e),
-                }),
-        )
+        self.opener.poll_open_send(cx)
     }
 
     fn close(&mut self, code: Code, reason: &[u8]) {
-        self.conn.close(
-            VarInt::from_u64(code.value()).expect("H3 error code fits in QUIC VarInt"),
-            reason,
-        );
+        self.opener.close(code, reason);
     }
 }
 
@@ -173,10 +142,10 @@ impl quic::Connection<Bytes> for QuicConnection {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
         let conn = self.conn.clone();
-        let (_, res) = ready!(self.accept_uni.poll(cx, move || async move {
-            let res = conn.accept_uni().await;
-            (conn, res)
-        }));
+        let res = ready!(
+            self.accept_uni
+                .poll(cx, move || async move { conn.accept_uni().await })
+        );
         Poll::Ready(
             res.map(QuicRecvStream::new)
                 .map_err(convert_connection_error),
@@ -188,10 +157,10 @@ impl quic::Connection<Bytes> for QuicConnection {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::BidiStream, ConnectionErrorIncoming>> {
         let conn = self.conn.clone();
-        let (_, res) = ready!(self.accept_bi.poll(cx, move || async move {
-            let res = conn.accept_bi().await;
-            (conn, res)
-        }));
+        let res = ready!(
+            self.accept_bi
+                .poll(cx, move || async move { conn.accept_bi().await })
+        );
         Poll::Ready(
             res.map(|(send, recv)| {
                 let sid: u64 = send.id().into();
@@ -209,11 +178,7 @@ impl quic::Connection<Bytes> for QuicConnection {
     }
 
     fn opener(&self) -> Self::OpenStreams {
-        QuicOpenStreams {
-            conn: self.conn.clone(),
-            open_bi: PendingOp::new(),
-            open_uni: PendingOp::new(),
-        }
+        self.opener.clone()
     }
 }
 
@@ -226,10 +191,10 @@ impl quic::OpenStreams<Bytes> for QuicOpenStreams {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
         let conn = self.conn.clone();
-        let (_, res) = ready!(self.open_bi.poll(cx, move || async move {
-            let res = conn.open_bi().await;
-            (conn, res)
-        }));
+        let res = ready!(
+            self.open_bi
+                .poll(cx, move || async move { conn.open_bi().await })
+        );
         Poll::Ready(
             res.map(|(send, recv)| QuicBidiStream::new(send, recv, None))
                 .map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
@@ -243,10 +208,10 @@ impl quic::OpenStreams<Bytes> for QuicOpenStreams {
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
         let conn = self.conn.clone();
-        let (_, res) = ready!(self.open_uni.poll(cx, move || async move {
-            let res = conn.open_uni().await;
-            (conn, res)
-        }));
+        let res = ready!(
+            self.open_uni
+                .poll(cx, move || async move { conn.open_uni().await })
+        );
         Poll::Ready(
             res.map(|send| QuicSendStream::new(send, None))
                 .map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
@@ -350,24 +315,15 @@ impl quic::SendStream<Bytes> for QuicBidiStream {
 }
 
 pub(super) struct QuicRecvStream {
-    stream: Option<quinn::RecvStream>,
-    reading: Option<ReusableBoxFuture<'static, ReadChunkResult>>,
-    in_flight: bool,
+    stream: quinn::RecvStream,
     stream_id: StreamId,
-    stop_code: Option<VarInt>,
 }
 
 impl QuicRecvStream {
     fn new(stream: quinn::RecvStream) -> Self {
         let num: u64 = stream.id().into();
         let stream_id = num.try_into().expect("QUIC stream id fits in H3 StreamId");
-        Self {
-            stream: Some(stream),
-            reading: None,
-            in_flight: false,
-            stream_id,
-            stop_code: None,
-        }
+        Self { stream, stream_id }
     }
 }
 
@@ -378,35 +334,9 @@ impl quic::RecvStream for QuicRecvStream {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
-        if !self.in_flight {
-            let Some(mut stream) = self.stream.take() else {
-                return Poll::Ready(Ok(None));
-            };
-            if let Some(code) = self.stop_code.take() {
-                let _ = stream.stop(code);
-            }
-            let future = async move {
-                let res = stream.read_chunk(usize::MAX, true).await;
-                (stream, res)
-            };
-            match &mut self.reading {
-                Some(slot) => slot.set(future),
-                None => self.reading = Some(ReusableBoxFuture::new(future)),
-            }
-            self.in_flight = true;
-        }
-        let (mut stream, res) = ready!(
-            self.reading
-                .as_mut()
-                .expect("in-flight read future present")
-                .poll(cx)
-        );
-        self.in_flight = false;
-        if let Some(code) = self.stop_code.take() {
-            let _ = stream.stop(code);
-        }
-        self.stream = Some(stream);
-        match res {
+        // quinn::RecvStream::read_chunk is cancel-safe with no Drop impl, keeping `self.stream` available to stop_sending().
+        let fut = std::pin::pin!(self.stream.read_chunk(H3_READ_CHUNK_LIMIT, true));
+        match ready!(fut.poll(cx)) {
             Ok(Some(chunk)) => Poll::Ready(Ok(Some(chunk.bytes))),
             Ok(None) => Poll::Ready(Ok(None)),
             Err(err) => Poll::Ready(Err(convert_read_error(err))),
@@ -415,14 +345,7 @@ impl quic::RecvStream for QuicRecvStream {
 
     fn stop_sending(&mut self, error_code: u64) {
         let code = VarInt::from_u64(error_code).unwrap_or(VarInt::MAX);
-        match self.stream.as_mut() {
-            Some(stream) => {
-                let _ = stream.stop(code);
-            }
-            None => {
-                self.stop_code = Some(code);
-            }
-        }
+        let _ = self.stream.stop(code);
     }
 
     fn recv_id(&self) -> StreamId {
@@ -453,12 +376,17 @@ impl QuicSendStream {
 
 impl Drop for QuicSendStream {
     fn drop(&mut self) {
-        // h3-0.0.9 sends 431 on HeaderTooBig and relies on Drop to FIN; reset only streams with no bytes sent.
+        // h3-0.0.9 sends 431 on HeaderTooBig and relies on Drop to FIN; preserve FIN only for that path.
         if !self.closed
-            && !self.sent_bytes
             && let Some(guard) = &self.stopped_guard
         {
-            let code = if guard.draining.get() && guard.map.borrow().contains_key(&guard.sid) {
+            let pre_dispatch = guard.map.borrow().contains_key(&guard.sid);
+            if self.sent_bytes && self.writing.is_none() && pre_dispatch {
+                return;
+            }
+            let code = if self.sent_bytes {
+                Code::H3_INTERNAL_ERROR
+            } else if guard.draining.get() && pre_dispatch {
                 Code::H3_REQUEST_REJECTED
             } else {
                 Code::H3_REQUEST_CANCELLED

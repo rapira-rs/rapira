@@ -4,17 +4,18 @@ pub(crate) mod h1;
 pub(crate) mod h2;
 pub(crate) mod h3;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http::header::{ALT_SVC, EXPECT};
+use http::header::{ALT_SVC, CONTENT_LENGTH, DATE, EXPECT};
 use http::{HeaderMap, HeaderValue, Request as HttpRequest, StatusCode};
 use http_body::Body;
 use rapira_sapi::CgiExchange;
 use rapira_sapi::types::Request;
-use rapira_sapi::work::{Refused, Unit, now_unix_f64};
+use rapira_sapi::work::{BudgetLease, Intake, Refused, Unit, now_unix_f64};
 
 use crate::Config;
 use crate::intake::{self, Admit, BodyBudget, BodyReadError, IntakeLimits, Prepared};
@@ -22,8 +23,272 @@ use crate::middleware::{Peer, PeerAddr};
 use crate::multipart::MultipartBody;
 use crate::otel::{self, ConnCache, HttpSpan, ServerInfo};
 use crate::php::ExchangeState;
-use crate::responder::HttpResponder;
+use crate::responder::{HttpResponder, ResponseBody, ResponseSlot, SlotEvent, is_bodiless_status};
 use crate::serve::Shared;
+
+/// Upper cap for unread inbound request body bytes buffered or leased across streams on one multiplexed connection.
+pub(crate) const CONN_BODY_BUDGET_CAP: usize = 16 << 20;
+/// Maximum speculative pool `BODY_BUDGET` slack per multiplexed stream after ramp-up.
+pub(crate) const POOL_BUDGET_QUANTUM: usize = 256 << 10;
+/// Cap for recycled `ResponseSlot` instances per multiplexed connection.
+pub(crate) const SPARE_SLOT_LIMIT: usize = 16;
+
+/// Returns the per-connection inbound request body budget limit for `max_body`.
+pub(crate) fn conn_body_budget_limit(max_body: usize) -> usize {
+    max_body
+        .saturating_mul(2)
+        .min(CONN_BODY_BUDGET_CAP)
+        .max(max_body)
+}
+
+/// Parses an inbound `Content-Length` header value when present and valid.
+pub(crate) fn parsed_content_length(headers: &HeaderMap) -> Option<usize> {
+    headers
+        .get(CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()
+}
+
+/// Shared per-connection inbound byte and pool-lease counters for multiplexed streams.
+pub(crate) struct ConnBodyBudget {
+    pub(crate) buffered_rx_bytes: Cell<usize>,
+    pub(crate) leased_pool_bytes: Cell<usize>,
+    pub(crate) limit: usize,
+}
+
+impl ConnBodyBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            buffered_rx_bytes: Cell::new(0),
+            leased_pool_bytes: Cell::new(0),
+            limit,
+        }
+    }
+}
+
+/// Per-stream inbound body budget accounting shared by HTTP/2 and HTTP/3.
+pub(crate) struct StreamBodyBudget {
+    conn_reserved: usize,
+    pool_used: usize,
+    total_received: usize,
+    content_length: Option<usize>,
+    pool_lease: Option<BudgetLease>,
+}
+
+impl StreamBodyBudget {
+    pub(crate) fn new(content_length: Option<usize>) -> Self {
+        Self {
+            conn_reserved: 0,
+            pool_used: 0,
+            total_received: 0,
+            content_length,
+            pool_lease: None,
+        }
+    }
+
+    /// Charges `len` inbound bytes against the connection cap and global pool budget.
+    pub(crate) fn charge(
+        &mut self,
+        conn: &ConnBodyBudget,
+        intake: &Intake,
+        len: usize,
+        is_end_stream: bool,
+    ) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let next_conn = conn.buffered_rx_bytes.get().saturating_add(len);
+        if next_conn > conn.limit {
+            return false;
+        }
+        let next_pool = self.pool_used.saturating_add(len);
+        let held = self.pool_lease.as_ref().map_or(0, BudgetLease::len);
+        if next_pool > held {
+            let min_add = next_pool - held;
+            let pref_add = if is_end_stream {
+                min_add
+            } else {
+                // Ramp speculative reservation proportionally to received bytes so tiny streams do not drain global budget.
+                let ramp = self.total_received.min(POOL_BUDGET_QUANTUM);
+                let mut desired = min_add.saturating_add(ramp);
+                if let Some(cl) = self.content_length {
+                    let after = self.total_received.saturating_add(len);
+                    let remaining = cl.saturating_sub(after);
+                    desired = desired.min(min_add.saturating_add(remaining));
+                }
+                let conn_room = conn.limit.saturating_sub(conn.leased_pool_bytes.get());
+                desired.min(conn_room).max(min_add)
+            };
+            if !intake.try_grow_budget(&mut self.pool_lease, min_add, pref_add) {
+                return false;
+            }
+            let new_held = self.pool_lease.as_ref().map_or(0, BudgetLease::len);
+            conn.leased_pool_bytes
+                .set(conn.leased_pool_bytes.get().saturating_add(new_held - held));
+        }
+        conn.buffered_rx_bytes.set(next_conn);
+        self.conn_reserved += len;
+        self.pool_used = next_pool;
+        self.total_received = self.total_received.saturating_add(len);
+        true
+    }
+
+    /// Releases spooled bytes back to the connection cap and shrinks excess speculative pool lease.
+    pub(crate) fn release_spooled(&mut self, conn: &ConnBodyBudget, bytes: usize) {
+        let release_conn = bytes.min(self.conn_reserved);
+        if release_conn > 0 {
+            self.conn_reserved -= release_conn;
+            conn.buffered_rx_bytes
+                .set(conn.buffered_rx_bytes.get() - release_conn);
+        }
+        self.pool_used = self.pool_used.saturating_sub(bytes);
+        if let Some(lease) = &mut self.pool_lease {
+            let keep = self
+                .pool_used
+                .saturating_add(self.total_received.min(POOL_BUDGET_QUANTUM));
+            if lease.len() > keep {
+                let release = lease.len() - keep;
+                lease.release(release);
+                conn.leased_pool_bytes
+                    .set(conn.leased_pool_bytes.get().saturating_sub(release));
+            }
+        }
+    }
+
+    /// Transfers the held pool lease to the dispatched work unit and clears it from the connection lease count.
+    pub(crate) fn take_budget_lease(&mut self, conn: &ConnBodyBudget) -> Option<BudgetLease> {
+        let lease = self.pool_lease.take()?;
+        conn.leased_pool_bytes
+            .set(conn.leased_pool_bytes.get().saturating_sub(lease.len()));
+        Some(lease)
+    }
+
+    /// Releases remaining connection reservations and pool leases when the stream body drops.
+    pub(crate) fn release_on_drop(&mut self, conn: &ConnBodyBudget) {
+        if self.conn_reserved > 0 {
+            conn.buffered_rx_bytes
+                .set(conn.buffered_rx_bytes.get() - self.conn_reserved);
+            self.conn_reserved = 0;
+        }
+        if let Some(lease) = self.pool_lease.take() {
+            conn.leased_pool_bytes
+                .set(conn.leased_pool_bytes.get().saturating_sub(lease.len()));
+        }
+    }
+}
+
+/// Shared response-slot pooling and OpenTelemetry span lifecycle for multiplexed streams.
+pub(crate) struct StreamLifecycle {
+    slot: Option<Arc<ResponseSlot>>,
+    span: Option<Box<HttpSpan>>,
+    finished: bool,
+}
+
+impl StreamLifecycle {
+    pub(crate) fn new() -> Self {
+        Self {
+            slot: None,
+            span: None,
+            finished: false,
+        }
+    }
+
+    pub(crate) fn attach_span(&mut self, span: HttpSpan) {
+        self.span = Some(Box::new(span));
+    }
+
+    pub(crate) fn record_status(&mut self, status: StatusCode) {
+        if let Some(span) = &mut self.span {
+            span.record_status(status);
+        }
+    }
+
+    pub(crate) fn response_slot(
+        &mut self,
+        spare_slots: &RefCell<Vec<Arc<ResponseSlot>>>,
+    ) -> Arc<ResponseSlot> {
+        Arc::clone(self.slot.get_or_insert_with(|| {
+            spare_slots
+                .borrow_mut()
+                .pop()
+                .unwrap_or_else(ResponseSlot::new)
+        }))
+    }
+
+    pub(crate) fn poll_event(&self, cx: &mut Context<'_>) -> Poll<SlotEvent> {
+        self.slot
+            .as_ref()
+            .expect("slot attached before poll_event")
+            .poll_event(cx)
+    }
+
+    fn cancel_slot(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            slot.close_receiver();
+            slot.cancel();
+        }
+    }
+
+    pub(crate) fn finish(&mut self, spare_slots: &RefCell<Vec<Arc<ResponseSlot>>>) {
+        self.finished = true;
+        if let Some(mut slot) = self.slot.take()
+            && ResponseSlot::try_reset(&mut slot)
+        {
+            let mut spares = spare_slots.borrow_mut();
+            if spares.len() < SPARE_SLOT_LIMIT {
+                spares.push(slot);
+            }
+        }
+        if let Some(span) = self.span.take() {
+            span.finish();
+        }
+    }
+
+    pub(crate) fn abort(&mut self, error_type: &'static str, message: &'static str) {
+        self.finished = true;
+        self.cancel_slot();
+        if let Some(span) = self.span.take() {
+            span.abort(error_type, message);
+        }
+    }
+
+    pub(crate) fn finish_on_drop(&mut self) {
+        if !self.finished {
+            self.cancel_slot();
+            if let Some(span) = self.span.take() {
+                span.abort("client_disconnected", "client disconnected");
+            }
+        }
+    }
+}
+
+/// Terminal outcome from pumping a multiplexed HTTP/2 or HTTP/3 response body.
+pub(crate) enum StreamEnd {
+    Done,
+    ClientReset,
+    WriteTimeout,
+    Aborted,
+}
+
+/// Inserts derived `Content-Length` and fallback `Date` headers before sending a response head.
+pub(crate) fn finalize_response_head(
+    parts: &mut http::response::Parts,
+    body: &ResponseBody,
+    is_head: bool,
+    date: HeaderValue,
+) {
+    if !is_head
+        && !is_bodiless_status(parts.status.as_u16())
+        && !parts.headers.contains_key(CONTENT_LENGTH)
+        && let Some(len) = body.size_hint().exact()
+    {
+        parts.headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+    }
+    parts.headers.entry(DATE).or_insert(date);
+}
 
 /// Connection peer metadata passed from the accept/handshake stage into a protocol driver.
 pub(crate) struct ConnPeer {

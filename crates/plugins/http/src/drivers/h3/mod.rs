@@ -11,18 +11,19 @@ use std::net::{SocketAddr, UdpSocket};
 use std::num::NonZero;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use http::HeaderValue;
 use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
 use quinn::{
-    Connecting, Endpoint, EndpointConfig, IdleTimeout, ServerConfig, TransportConfig, VarInt,
+    Endpoint, EndpointConfig, IdleTimeout, Incoming, ServerConfig, TransportConfig, VarInt,
 };
 use tokio::sync::{Notify, watch};
 
 use crate::config::Http3Settings;
-use crate::drivers::ConnPeer;
+use crate::drivers::{ConnBodyBudget, ConnPeer, conn_body_budget_limit};
 use crate::middleware::PeerAddr;
 use crate::serve::Shard;
 
@@ -33,22 +34,18 @@ use stream::{H3Conn, H3StreamScope};
 const H3_MAX_UNI_STREAMS: u32 = 16;
 /// Limits buffered HTTP/3 extension streams waiting to be claimed.
 const H3_MAX_BUFFERED_EXTENSION_STREAMS: usize = 16;
-/// Connection-level QUIC flow-control receive window.
-const H3_CONN_RECEIVE_WINDOW: u32 = 16 << 20;
-/// Per-stream QUIC flow-control receive window.
-const H3_STREAM_RECEIVE_WINDOW: u32 = 1 << 20;
-/// Upper cap for unread inbound request body bytes buffered across streams on one HTTP/3 connection.
-const H3_CONN_BODY_BUDGET_CAP: usize = 16 << 20;
-/// Brief delay after sending `GOAWAY` on an idle draining connection so the frame flushes before `CONNECTION_CLOSE`.
-const H3_IDLE_GOAWAY_FLUSH_WAIT: Duration = Duration::from_millis(50);
+/// Upper cap for the QUIC connection-level flow-control receive window.
+const H3_CONN_RECEIVE_WINDOW_CAP: usize = 1 << 20;
+/// Upper cap for the QUIC per-stream flow-control receive window.
+const H3_STREAM_RECEIVE_WINDOW_CAP: usize = 256 << 10;
+/// Brief delay after sending `GOAWAY` or `RESET_STREAM` during drain so frames flush before `CONNECTION_CLOSE`.
+const H3_DRAIN_FLUSH_WAIT: Duration = Duration::from_millis(50);
 
 /// Eagerly bound UDP socket and validated QUIC configuration prepared before the IO runtime starts.
 pub(crate) struct PreparedH3 {
     socket: UdpSocket,
     addr: SocketAddr,
     server_config: ServerConfig,
-    handshake_timeout: Duration,
-    header_list_limit_bytes: u32,
 }
 
 impl PreparedH3 {
@@ -61,14 +58,18 @@ impl PreparedH3 {
 pub(crate) struct StartedH3 {
     pub(crate) endpoint: Endpoint,
     pub(crate) addr: SocketAddr,
-    pub(crate) handshake_timeout: Duration,
-    pub(crate) header_list_limit_bytes: u32,
 }
 
-fn build_quic_config(tls: &rapira_net::tls::Settings, h3: &Http3Settings) -> Result<ServerConfig> {
+fn build_quic_config(
+    tls: &rapira_net::tls::Settings,
+    h3: &Http3Settings,
+    max_body_size: usize,
+) -> Result<ServerConfig> {
     let rustls_cfg = rapira_net::tls::build_quic_server_config(tls, &[b"h3"])?;
     let crypto = QuicServerConfig::try_from(rustls_cfg)
         .context("building QUIC TLS 1.3 server configuration")?;
+    let stream_rwnd = max_body_size.clamp(64 << 10, H3_STREAM_RECEIVE_WINDOW_CAP) as u32;
+    let conn_rwnd = max_body_size.clamp(stream_rwnd as usize, H3_CONN_RECEIVE_WINDOW_CAP) as u32;
     let mut transport = TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(VarInt::from_u32(h3.concurrent_streams_limit))
@@ -76,8 +77,9 @@ fn build_quic_config(tls: &rapira_net::tls::Settings, h3: &Http3Settings) -> Res
         .max_idle_timeout(Some(
             IdleTimeout::try_from(h3.idle_timeout).context("configuring QUIC idle timeout")?,
         ))
-        .receive_window(VarInt::from_u32(H3_CONN_RECEIVE_WINDOW))
-        .stream_receive_window(VarInt::from_u32(H3_STREAM_RECEIVE_WINDOW))
+        .receive_window(VarInt::from_u32(conn_rwnd))
+        .stream_receive_window(VarInt::from_u32(stream_rwnd))
+        .datagram_receive_buffer_size(None)
         .keep_alive_interval(None);
     let mut server_config = ServerConfig::with_crypto(Arc::new(crypto));
     server_config.transport_config(Arc::new(transport));
@@ -89,8 +91,9 @@ pub(crate) fn prepare(
     tls: &rapira_net::tls::Settings,
     h3: &Http3Settings,
     udp_target: SocketAddr,
+    max_body_size: usize,
 ) -> Result<(PreparedH3, Option<HeaderValue>)> {
-    let server_config = build_quic_config(tls, h3)?;
+    let server_config = build_quic_config(tls, h3, max_body_size)?;
     let socket =
         UdpSocket::bind(udp_target).with_context(|| format!("binding HTTP/3 UDP {udp_target}"))?;
     let addr = socket
@@ -106,8 +109,6 @@ pub(crate) fn prepare(
             socket,
             addr,
             server_config,
-            handshake_timeout: tls.handshake_timeout,
-            header_list_limit_bytes: h3.header_list_limit_bytes,
         },
         alt_svc,
     ))
@@ -126,19 +127,15 @@ pub(crate) fn start_endpoint(prepared: PreparedH3) -> Result<StartedH3> {
     Ok(StartedH3 {
         endpoint,
         addr: prepared.addr,
-        handshake_timeout: prepared.handshake_timeout,
-        header_list_limit_bytes: prepared.header_list_limit_bytes,
     })
 }
 
-/// Accepts incoming QUIC handshakes on the control runtime and dispatches them to IO shards.
+/// Accepts incoming QUIC packets on the control runtime and dispatches handshakes to IO shards.
 pub(crate) async fn run_accept(
     endpoint: &Endpoint,
     mut stop: watch::Receiver<bool>,
     local_addr: SocketAddr,
-    handshake_timeout: Duration,
-    header_list_limit_bytes: u32,
-    dispatch: impl Fn(Connecting, SocketAddr, SocketAddr, Duration, u32),
+    dispatch: impl Fn(Incoming, SocketAddr, SocketAddr),
 ) -> Result<()> {
     loop {
         let incoming = tokio::select! {
@@ -160,23 +157,7 @@ pub(crate) async fn run_accept(
         } else {
             local_addr
         };
-        let connecting = match incoming.accept() {
-            Ok(connecting) => connecting,
-            Err(err) => {
-                tracing::debug!(
-                    target: "http",
-                    "HTTP/3 incoming handshake from {remote} rejected: {err}"
-                );
-                continue;
-            }
-        };
-        dispatch(
-            connecting,
-            remote,
-            local,
-            handshake_timeout,
-            header_list_limit_bytes,
-        );
+        dispatch(incoming, remote, local);
     }
 }
 
@@ -201,13 +182,39 @@ fn extract_quic_tls(conn: &quinn::Connection) -> Arc<rapira_net::TlsInfo> {
 /// Drives one QUIC/HTTP/3 connection on an IO shard `LocalSet` until close or graceful drain.
 pub(crate) async fn serve(
     shard: Rc<Shard>,
-    connecting: Connecting,
+    incoming: Incoming,
     remote: PeerAddr,
     server: PeerAddr,
-    handshake_timeout: Duration,
-    header_list_limit_bytes: u32,
     open: watch::Receiver<()>,
 ) {
+    if shard.shared.closing.load(Ordering::Acquire) {
+        return;
+    }
+    // Accept on the shard runtime so TLS 1.3 handshake crypto and ConnectionDriver run on `rapira-io-{i}`.
+    let connecting = match incoming.accept() {
+        Ok(connecting) => connecting,
+        Err(err) => {
+            tracing::debug!(
+                target: "http",
+                "HTTP/3 incoming handshake from {remote:?} rejected: {err}"
+            );
+            return;
+        }
+    };
+    let handshake_timeout = shard
+        .shared
+        .cfg
+        .tls
+        .as_ref()
+        .expect("HTTP/3 requires [http.tls]")
+        .handshake_timeout();
+    let header_list_limit_bytes = shard
+        .shared
+        .cfg
+        .http3
+        .as_ref()
+        .expect("HTTP/3 requires [http.http3]")
+        .header_list_limit_bytes;
     let handshake = tokio::select! {
         biased;
         () = shard.drain.wait() => return,
@@ -274,11 +281,7 @@ pub(crate) async fn serve(
         }
     };
 
-    let max_body = shard.shared.cfg.max_body_size;
-    let body_budget_limit = max_body
-        .saturating_mul(2)
-        .min(H3_CONN_BODY_BUDGET_CAP)
-        .max(max_body);
+    let body_budget_limit = conn_body_budget_limit(shard.shared.cfg.max_body_size);
     let conn = Rc::new(H3Conn {
         shard: Rc::clone(&shard),
         otel: crate::otel::ConnCache::default(),
@@ -291,8 +294,7 @@ pub(crate) async fn serve(
         draining: draining_flag,
         waiting_drain: Cell::new(false),
         drain_notify: Notify::new(),
-        buffered_rx_bytes: Cell::new(0),
-        body_budget_limit,
+        budget: ConnBodyBudget::new(body_budget_limit),
         spare_slots: RefCell::new(Vec::new()),
         stopped_map,
         _open: open,
@@ -300,20 +302,21 @@ pub(crate) async fn serve(
 
     let mut drain_fut = std::pin::pin!(shard.drain.wait());
     let mut draining = false;
-    let mut had_active_at_drain = false;
+    let mut accept_done = false;
 
     enum LoopStep<T> {
         Drain,
         DrainIdle,
+        ConnClosed,
         Accepted(T),
     }
 
     loop {
-        if draining && conn.active_streams.get() == 0 {
-            if !had_active_at_drain {
+        if (draining || accept_done) && conn.active_streams.get() == 0 {
+            if draining {
                 tokio::select! {
                     _ = quic_conn.closed() => {}
-                    _ = tokio::time::sleep(H3_IDLE_GOAWAY_FLUSH_WAIT) => {}
+                    _ = tokio::time::sleep(H3_DRAIN_FLUSH_WAIT) => {}
                 }
             }
             break;
@@ -322,17 +325,20 @@ pub(crate) async fn serve(
         let step = tokio::select! {
             biased;
             () = &mut drain_fut, if !draining => LoopStep::Drain,
-            () = conn.wait_no_active_streams(), if draining => LoopStep::DrainIdle,
-            accepted = h3_conn.accept() => LoopStep::Accepted(accepted),
+            () = conn.wait_no_active_streams(), if draining || accept_done => LoopStep::DrainIdle,
+            _ = quic_conn.closed(), if accept_done => LoopStep::ConnClosed,
+            accepted = h3_conn.accept(), if !accept_done => LoopStep::Accepted(accepted),
         };
         match step {
             LoopStep::Drain => {
                 draining = true;
                 conn.draining.set(true);
-                had_active_at_drain = conn.active_streams.get() > 0;
-                let _ = h3_conn.shutdown(0).await;
+                if !accept_done {
+                    let _ = h3_conn.shutdown(0).await;
+                }
             }
-            LoopStep::DrainIdle => break,
+            LoopStep::DrainIdle => continue,
+            LoopStep::ConnClosed => break,
             LoopStep::Accepted(Ok(Some(resolver))) => {
                 if draining {
                     drop(resolver);
@@ -341,7 +347,9 @@ pub(crate) async fn serve(
                 let scope = H3StreamScope::new(Rc::clone(&conn));
                 tokio::task::spawn_local(stream::handle_stream(scope, resolver));
             }
-            LoopStep::Accepted(Ok(None)) => break,
+            LoopStep::Accepted(Ok(None)) => {
+                accept_done = true;
+            }
             LoopStep::Accepted(Err(err)) => {
                 if !err.is_h3_no_error() {
                     tracing::debug!(

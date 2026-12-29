@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use h2::server::SendResponse;
 use h2::{Reason, RecvStream, SendStream};
-use http::header::{CONTENT_LENGTH, DATE};
+use http::header::DATE;
 use http::{HeaderMap, Method, Request as HttpRequest, Response, StatusCode};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt as _;
@@ -20,20 +20,17 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, Sleep};
 
 use crate::drivers::{
-    ConnPeer, apply_alt_svc, build_unit, expects_continue, prepare_request, refused_status,
-    start_request_span,
+    ConnBodyBudget, ConnPeer, StreamBodyBudget, StreamEnd, StreamLifecycle, apply_alt_svc,
+    build_unit, expects_continue, finalize_response_head, parsed_content_length, prepare_request,
+    refused_status, start_request_span,
 };
 use crate::intake::{BodyBudget, BodyReadError, Dispatch, Prepared};
 use crate::otel::HttpSpan;
 use crate::responder::{
     HttpResponder, ResponseBody, ResponseSlot, SlotEvent, WireProtocol, build_php_response,
-    build_short_response, is_bodiless_status, refusal,
+    build_short_response, refusal,
 };
 use crate::serve::Shard;
-
-const SPARE_SLOT_LIMIT: usize = 16;
-/// Pool `BODY_BUDGET` reservation step for HTTP/2 inbound data frames.
-const H2_POOL_BUDGET_QUANTUM: usize = 256 << 10;
 
 /// Shared per-connection state that every active stream task on the shard reads.
 pub(super) struct H2Conn {
@@ -44,8 +41,7 @@ pub(super) struct H2Conn {
     pub(super) last_idle: Cell<Instant>,
     pub(super) waiting_idle: Cell<bool>,
     pub(super) idle_notify: Notify,
-    pub(super) buffered_rx_bytes: Cell<usize>,
-    pub(super) body_budget_limit: usize,
+    pub(super) budget: ConnBodyBudget,
     pub(super) spare_slots: RefCell<Vec<Arc<ResponseSlot>>>,
     pub(super) _open: watch::Receiver<()>,
 }
@@ -70,53 +66,32 @@ impl BodyReadError for H2BodyError {
 pub(super) struct H2RecvBody {
     pub(super) recv: RecvStream,
     conn: Rc<H2Conn>,
-    conn_reserved: usize,
-    pool_used: usize,
-    pool_lease: Option<BudgetLease>,
+    budget: StreamBodyBudget,
 }
 
 impl H2RecvBody {
-    pub(super) fn new(recv: RecvStream, conn: Rc<H2Conn>) -> Self {
+    pub(super) fn new(recv: RecvStream, conn: Rc<H2Conn>, content_length: Option<usize>) -> Self {
         Self {
             recv,
             conn,
-            conn_reserved: 0,
-            pool_used: 0,
-            pool_lease: None,
+            budget: StreamBodyBudget::new(content_length),
         }
     }
 }
 
 impl BodyBudget for H2RecvBody {
     fn release_spooled(&mut self, bytes: usize) {
-        let release_conn = bytes.min(self.conn_reserved);
-        if release_conn > 0 {
-            self.conn_reserved -= release_conn;
-            self.conn
-                .buffered_rx_bytes
-                .set(self.conn.buffered_rx_bytes.get() - release_conn);
-        }
-        self.pool_used = self.pool_used.saturating_sub(bytes);
-        if let Some(lease) = &mut self.pool_lease {
-            let keep = self.pool_used.saturating_add(H2_POOL_BUDGET_QUANTUM);
-            if lease.len() > keep {
-                lease.release(lease.len() - keep);
-            }
-        }
+        self.budget.release_spooled(&self.conn.budget, bytes);
     }
 
     fn take_budget_lease(&mut self) -> Option<BudgetLease> {
-        self.pool_lease.take()
+        self.budget.take_budget_lease(&self.conn.budget)
     }
 }
 
 impl Drop for H2RecvBody {
     fn drop(&mut self) {
-        if self.conn_reserved > 0 {
-            self.conn
-                .buffered_rx_bytes
-                .set(self.conn.buffered_rx_bytes.get() - self.conn_reserved);
-        }
+        self.budget.release_on_drop(&self.conn.budget);
     }
 }
 
@@ -137,38 +112,14 @@ impl Body for H2RecvBody {
             Poll::Ready(Some(Ok(chunk))) => {
                 if !chunk.is_empty() {
                     let len = chunk.len();
-                    let next_conn = this.conn.buffered_rx_bytes.get().saturating_add(len);
-                    if next_conn > this.conn.body_budget_limit {
+                    if !this.budget.charge(
+                        &this.conn.budget,
+                        &this.conn.shard.shared.intake,
+                        len,
+                        this.recv.is_end_stream(),
+                    ) {
                         return Poll::Ready(Some(Err(H2BodyError::OverBudget)));
                     }
-                    let next_pool = this.pool_used.saturating_add(len);
-                    let held = this.pool_lease.as_ref().map_or(0, BudgetLease::len);
-                    if next_pool > held {
-                        let min_add = next_pool - held;
-                        let pref_add = if this.recv.is_end_stream() {
-                            min_add
-                        } else {
-                            let conn_room = this
-                                .conn
-                                .body_budget_limit
-                                .saturating_sub(this.conn.buffered_rx_bytes.get());
-                            min_add
-                                .div_ceil(H2_POOL_BUDGET_QUANTUM)
-                                .saturating_mul(H2_POOL_BUDGET_QUANTUM)
-                                .min(conn_room)
-                                .max(min_add)
-                        };
-                        if !this.conn.shard.shared.intake.try_grow_budget(
-                            &mut this.pool_lease,
-                            min_add,
-                            pref_add,
-                        ) {
-                            return Poll::Ready(Some(Err(H2BodyError::OverBudget)));
-                        }
-                    }
-                    this.conn.buffered_rx_bytes.set(next_conn);
-                    this.conn_reserved += len;
-                    this.pool_used = next_pool;
                     let _ = this.recv.flow_control().release_capacity(len);
                 }
                 Poll::Ready(Some(Ok(Frame::data(chunk))))
@@ -183,9 +134,7 @@ impl Body for H2RecvBody {
 /// Tracks one HTTP/2 stream from accept until `END_STREAM`, `RST_STREAM`, or task drop.
 pub(super) struct H2StreamScope {
     conn: Rc<H2Conn>,
-    slot: Option<Arc<ResponseSlot>>,
-    span: Option<Box<HttpSpan>>,
-    finished: bool,
+    lifecycle: StreamLifecycle,
 }
 
 impl H2StreamScope {
@@ -194,67 +143,32 @@ impl H2StreamScope {
         conn.active_streams.set(conn.active_streams.get() + 1);
         Self {
             conn,
-            slot: None,
-            span: None,
-            finished: false,
+            lifecycle: StreamLifecycle::new(),
         }
     }
 
     fn attach_span(&mut self, span: HttpSpan) {
-        self.span = Some(Box::new(span));
+        self.lifecycle.attach_span(span);
     }
 
     fn record_status(&mut self, status: StatusCode) {
-        if let Some(span) = &mut self.span {
-            span.record_status(status);
-        }
+        self.lifecycle.record_status(status);
     }
 
     fn response_slot(&mut self) -> Arc<ResponseSlot> {
-        Arc::clone(self.slot.get_or_insert_with(|| {
-            self.conn
-                .spare_slots
-                .borrow_mut()
-                .pop()
-                .unwrap_or_else(ResponseSlot::new)
-        }))
+        self.lifecycle.response_slot(&self.conn.spare_slots)
     }
 
     fn poll_event(&self, cx: &mut Context<'_>) -> Poll<SlotEvent> {
-        self.slot
-            .as_ref()
-            .expect("slot attached before poll_event")
-            .poll_event(cx)
-    }
-
-    fn cancel_slot(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            slot.close_receiver();
-            slot.cancel();
-        }
+        self.lifecycle.poll_event(cx)
     }
 
     fn finish(mut self) {
-        self.finished = true;
-        if let Some(mut slot) = self.slot.take()
-            && ResponseSlot::try_reset(&mut slot)
-        {
-            let mut spares = self.conn.spare_slots.borrow_mut();
-            if spares.len() < SPARE_SLOT_LIMIT {
-                spares.push(slot);
-            }
-        }
-        if let Some(span) = self.span.take() {
-            span.finish();
-        }
+        self.lifecycle.finish(&self.conn.spare_slots);
     }
 
     fn abort(mut self, error_type: &'static str, message: &'static str) {
-        self.finished = true;
-        self.cancel_slot();
-        if let Some(span) = self.span.take() {
-            span.abort(error_type, message);
-        }
+        self.lifecycle.abort(error_type, message);
     }
 }
 
@@ -270,12 +184,7 @@ impl Drop for H2StreamScope {
                 self.conn.idle_notify.notify_one();
             }
         }
-        if !self.finished {
-            self.cancel_slot();
-            if let Some(span) = self.span.take() {
-                span.abort("client_disconnected", "client disconnected");
-            }
-        }
+        self.lifecycle.finish_on_drop();
     }
 }
 
@@ -312,13 +221,6 @@ fn send_refusal(
     } else {
         scope.abort("client_disconnected", "client disconnected");
     }
-}
-
-pub(super) enum StreamEnd {
-    Done,
-    ClientReset,
-    WriteTimeout,
-    Aborted,
 }
 
 async fn send_data_chunk(
@@ -459,7 +361,8 @@ pub(super) async fn handle_stream(
 
     let is_head = req.method() == Method::HEAD;
     let expect_continue = expects_continue(req.headers());
-    let req = req.map(|recv| H2RecvBody::new(recv, Rc::clone(&conn)));
+    let content_length = parsed_content_length(req.headers());
+    let req = req.map(|recv| H2RecvBody::new(recv, Rc::clone(&conn), content_length));
 
     let Dispatch {
         request,
@@ -596,16 +499,7 @@ async fn finish_response(
     let date = scope.conn.shard.date_cache.now();
     scope.record_status(resp.status());
     let (mut parts, body) = resp.into_parts();
-    if !is_head
-        && !is_bodiless_status(parts.status.as_u16())
-        && !parts.headers.contains_key(CONTENT_LENGTH)
-        && let Some(len) = body.size_hint().exact()
-    {
-        parts
-            .headers
-            .insert(CONTENT_LENGTH, http::HeaderValue::from(len));
-    }
-    parts.headers.entry(DATE).or_insert(date);
+    finalize_response_head(&mut parts, &body, is_head, date);
 
     let end_of_stream = body.is_end_stream();
     let Ok(send_stream) = send_resp.send_response(Response::from_parts(parts, ()), end_of_stream)

@@ -680,7 +680,7 @@ async fn http3_multiplexing_hints_trailers_continue_and_limits() -> Result<()> {
 async fn http3_abort_isolation_and_stop_sending_cancellation() -> Result<()> {
     let certs = CertDir::create();
     let srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
-        .workers(2)
+        .workers(1)
         .http_extra(&certs.tls_extra("[http.http3]\n"))
         .spawn();
     let udp_addr = logged_h3_udp_addr(&srv);
@@ -764,6 +764,50 @@ async fn http3_graceful_drain_finishes_in_flight_stream() -> Result<()> {
         .any(|r| r.level == tracing::Level::ERROR);
     let log = std::fs::read_to_string(srv.log_file()).unwrap_or_default();
     ensure!(!has_error, "unexpected ERROR log during h3 drain: {log}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http3_graceful_drain_rejects_unresolved_stream_without_stalling() -> Result<()> {
+    let certs = CertDir::create();
+    let srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
+        .json_log()
+        .http_extra(&certs.tls_extra("[http.http3]\n"))
+        .spawn();
+    let udp_addr = logged_h3_udp_addr(&srv);
+    let mut client = H3Client::connect(udp_addr, &certs, false).await?;
+
+    // Open a raw QUIC bidi stream with an incomplete HEADERS frame type byte (0x01).
+    let (mut raw_send, mut raw_recv) = client.conn.open_bi().await?;
+    raw_send.write_all(&[0x01]).await?;
+    // Ensure server accepts the unresolved stream before initiating drain.
+    let ok = h3_get(&mut client, "https://localhost/fast").await?;
+    assert_eq!(ok.status, StatusCode::OK);
+
+    let stop_task = tokio::spawn(stop(srv));
+    let mut buf = [0u8; 16];
+    let read_res = tokio::time::timeout(Duration::from_secs(5), raw_recv.read(&mut buf)).await?;
+    let reset_err = match read_res {
+        Ok(other) => anyhow::bail!("expected H3_REQUEST_REJECTED reset, got Ok({other:?})"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            reset_err,
+            quinn::ReadError::Reset(code) if code.into_inner() == Code::H3_REQUEST_REJECTED.value()
+        ),
+        "unexpected error on unresolved stream during drain: {reset_err:?}"
+    );
+    client.close().await;
+    let srv = stop_task.await?;
+    let has_error = tests::server_log::records(&srv.log_file())
+        .iter()
+        .any(|r| r.level == tracing::Level::ERROR);
+    let log = std::fs::read_to_string(srv.log_file()).unwrap_or_default();
+    ensure!(
+        !has_error,
+        "unexpected ERROR log during unresolved stream drain: {log}"
+    );
     Ok(())
 }
 

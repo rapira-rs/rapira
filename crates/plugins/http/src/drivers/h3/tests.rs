@@ -1,6 +1,5 @@
 //! Unit tests for HTTP/3 request body budgeting, response pumping, trailers, timeouts, and `Alt-Svc`.
 
-use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -18,9 +17,9 @@ use rapira_sapi::work::{BudgetLease, Held, Unit};
 use tokio::sync::{mpsc, watch};
 
 use super::quic::StoppedFut;
-use super::stream::{H3Conn, H3RecvBody, StreamEnd, pump_response_body};
+use super::stream::{H3Conn, H3RecvBody, pump_response_body};
 use crate::Config;
-use crate::drivers::{ConnPeer, DateCache, apply_alt_svc};
+use crate::drivers::{ConnBodyBudget, ConnPeer, DateCache, StreamEnd, apply_alt_svc};
 use crate::intake::BodyBudget;
 use crate::middleware::{MiddlewareChain, ResponseHead};
 use crate::responder::{Chunk, Start, WireProtocol, build_php_response};
@@ -62,6 +61,7 @@ fn test_conn(body_budget_limit: usize) -> (Rc<H3Conn>, Arc<PoolQueue>, watch::Se
         keepalive_timeout: Duration::from_secs(5),
         tls: None,
         http2: None,
+        http3: None,
         alt_svc: None,
         middleware: MiddlewareChain::new(Vec::new()),
         uploads: None,
@@ -88,8 +88,7 @@ fn test_conn(body_budget_limit: usize) -> (Rc<H3Conn>, Arc<PoolQueue>, watch::Se
         draining: Rc::new(std::cell::Cell::new(false)),
         waiting_drain: std::cell::Cell::new(false),
         drain_notify: tokio::sync::Notify::new(),
-        buffered_rx_bytes: std::cell::Cell::new(0),
-        body_budget_limit,
+        budget: ConnBodyBudget::new(body_budget_limit),
         spare_slots: std::cell::RefCell::new(Vec::new()),
         stopped_map: Rc::new(std::cell::RefCell::new(std::collections::HashMap::new())),
         _open: open_rx,
@@ -484,7 +483,7 @@ async fn h3_recv_body_enforces_caps_releases_spooled_and_stops_on_early_drop() {
             let resolver = server.accept().await.unwrap().unwrap();
             let (_req, stream) = resolver.resolve_request().await.unwrap();
             let (_send, recv) = stream.split();
-            let mut body = H3RecvBody::new(recv, Rc::clone(&conn));
+            let mut body = H3RecvBody::new(recv, Rc::clone(&conn), None);
 
             let mut read = 0usize;
             while read < (320 << 10) {
@@ -492,14 +491,20 @@ async fn h3_recv_body_enforces_caps_releases_spooled_and_stops_on_early_drop() {
                 read += data.len();
             }
             assert_eq!(read, 320 << 10);
-            assert_eq!(conn.buffered_rx_bytes.get(), 320 << 10);
+            assert_eq!(conn.budget.buffered_rx_bytes.get(), 320 << 10);
+            assert_eq!(conn.budget.leased_pool_bytes.get(), 320 << 10);
             assert_eq!(
-                conn.shard.shared.intake.submit(dummy_unit(), 1).await,
+                conn.shard
+                    .shared
+                    .intake
+                    .submit(dummy_unit(), (192 << 10) + 1)
+                    .await,
                 Err(rapira_sapi::work::Refused::OverBudget)
             );
 
             body.release_spooled(320 << 10);
-            assert_eq!(conn.buffered_rx_bytes.get(), 0);
+            assert_eq!(conn.budget.buffered_rx_bytes.get(), 0);
+            assert_eq!(conn.budget.leased_pool_bytes.get(), 256 << 10);
             assert!(
                 conn.shard
                     .shared
@@ -515,8 +520,9 @@ async fn h3_recv_body_enforces_caps_releases_spooled_and_stops_on_early_drop() {
 
             let lease = body.take_budget_lease().expect("expected held lease");
             assert_eq!(lease.len(), 256 << 10);
+            assert_eq!(conn.budget.leased_pool_bytes.get(), 0);
             drop(body);
-            assert_eq!(conn.buffered_rx_bytes.get(), 0);
+            assert_eq!(conn.budget.buffered_rx_bytes.get(), 0);
             assert_eq!(
                 client_send_states.lock().unwrap()[0]
                     .lock()
@@ -542,7 +548,7 @@ async fn h3_recv_body_enforces_caps_releases_spooled_and_stops_on_early_drop() {
             let resolver2 = server.accept().await.unwrap().unwrap();
             let (_req2, stream2) = resolver2.resolve_request().await.unwrap();
             let (_send2, recv2) = stream2.split();
-            let mut tight_body = H3RecvBody::new(recv2, Rc::clone(&tight_conn));
+            let mut tight_body = H3RecvBody::new(recv2, Rc::clone(&tight_conn), None);
             let err = tight_body
                 .frame()
                 .await
@@ -552,7 +558,8 @@ async fn h3_recv_body_enforces_caps_releases_spooled_and_stops_on_early_drop() {
                 crate::intake::BodyReadError::status(&err),
                 StatusCode::SERVICE_UNAVAILABLE
             );
-            assert_eq!(tight_conn.buffered_rx_bytes.get(), 0);
+            assert_eq!(tight_conn.budget.buffered_rx_bytes.get(), 0);
+            assert_eq!(tight_conn.budget.leased_pool_bytes.get(), 0);
         })
         .await;
 }
@@ -747,8 +754,83 @@ async fn h3_pump_response_body_finishes_after_trailers_resets_and_cancels() {
                 server_send_states.lock().unwrap()[3].lock().unwrap().reset,
                 Some(Code::H3_REQUEST_CANCELLED.value())
             );
-            let _ = Pin::new(&mut send3);
-            let _ = Pin::new(&mut send4);
         })
         .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stream_body_budget_prevents_tiny_streams_exhausting_global_budget_and_caps_cl() {
+    use crate::drivers::StreamBodyBudget;
+
+    // 1. 256 concurrent streams sending 1 byte each lease 256 bytes total, not 64 MiB.
+    let (conn, _queue, _open_tx) = test_conn(16 << 20);
+    let mut budgets: Vec<StreamBodyBudget> =
+        (0..256).map(|_| StreamBodyBudget::new(None)).collect();
+    for b in &mut budgets {
+        assert!(b.charge(&conn.budget, &conn.shard.shared.intake, 1, false));
+    }
+    assert_eq!(conn.budget.buffered_rx_bytes.get(), 256);
+    assert_eq!(conn.budget.leased_pool_bytes.get(), 256);
+    for b in &mut budgets {
+        b.release_on_drop(&conn.budget);
+    }
+    assert_eq!(conn.budget.buffered_rx_bytes.get(), 0);
+    assert_eq!(conn.budget.leased_pool_bytes.get(), 0);
+
+    // 2. Content-Length caps speculative reservation even after large received history.
+    let (conn_cl, _queue_cl, _open_tx_cl) = test_conn(16 << 20);
+    let mut cl_budget = StreamBodyBudget::new(Some((300 << 10) + 10));
+    assert!(cl_budget.charge(
+        &conn_cl.budget,
+        &conn_cl.shard.shared.intake,
+        300 << 10,
+        false
+    ));
+    cl_budget.release_spooled(&conn_cl.budget, 300 << 10);
+    // Drop lease and re-charge the final 10 bytes to confirm remaining Content-Length caps speculative slack.
+    let _ = cl_budget.take_budget_lease(&conn_cl.budget);
+    assert!(cl_budget.charge(&conn_cl.budget, &conn_cl.shard.shared.intake, 1, false));
+    assert_eq!(conn_cl.budget.leased_pool_bytes.get(), 10);
+    cl_budget.release_on_drop(&conn_cl.budget);
+    assert_eq!(conn_cl.budget.leased_pool_bytes.get(), 0);
+
+    // 3. Connection leased_pool_bytes caps speculative slack at conn.budget.limit.
+    let (conn_cap, _queue_cap, _open_tx_cap) = test_conn(128 << 10);
+    let mut s1 = StreamBodyBudget::new(None);
+    let mut s2 = StreamBodyBudget::new(None);
+    assert!(s1.charge(
+        &conn_cap.budget,
+        &conn_cap.shard.shared.intake,
+        48 << 10,
+        false
+    ));
+    assert!(s1.charge(
+        &conn_cap.budget,
+        &conn_cap.shard.shared.intake,
+        48 << 10,
+        false
+    ));
+    assert!(conn_cap.budget.leased_pool_bytes.get() <= conn_cap.budget.limit);
+    s1.release_spooled(&conn_cap.budget, 96 << 10);
+    assert!(s2.charge(
+        &conn_cap.budget,
+        &conn_cap.shard.shared.intake,
+        16 << 10,
+        false
+    ));
+    assert!(s2.charge(
+        &conn_cap.budget,
+        &conn_cap.shard.shared.intake,
+        16 << 10,
+        false
+    ));
+    assert!(
+        conn_cap.budget.leased_pool_bytes.get() <= conn_cap.budget.limit,
+        "leased={} > limit={}",
+        conn_cap.budget.leased_pool_bytes.get(),
+        conn_cap.budget.limit
+    );
+    s1.release_on_drop(&conn_cap.budget);
+    s2.release_on_drop(&conn_cap.budget);
+    assert_eq!(conn_cap.budget.leased_pool_bytes.get(), 0);
 }

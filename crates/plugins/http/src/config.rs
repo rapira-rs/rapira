@@ -469,7 +469,7 @@ impl Server {
             .transpose()
             .context("plugin http: prepare failed")?;
         let prepared = rapira_net::bind(&settings.listen).context("plugin http: prepare failed")?;
-        let (prepared_h3, alt_svc) = match settings.http3 {
+        let (prepared_h3, alt_svc) = match &settings.http3 {
             Some(h3_settings) => {
                 let tls_settings = settings
                     .tls
@@ -480,9 +480,13 @@ impl Server {
                     ListenAddr::Unix(_) => unreachable!("http.tls rejects unix listeners"),
                 };
                 let udp_target = h3_settings.listen.unwrap_or(tcp_addr);
-                let (prepared_h3, alt_svc) =
-                    crate::drivers::h3::prepare(tls_settings, &h3_settings, udp_target)
-                        .context("plugin http: prepare failed")?;
+                let (prepared_h3, alt_svc) = crate::drivers::h3::prepare(
+                    tls_settings,
+                    h3_settings,
+                    udp_target,
+                    settings.max_body_size,
+                )
+                .context("plugin http: prepare failed")?;
                 tracing::info!(
                     target: "http",
                     "listening on {} (HTTP/3 UDP)",
@@ -506,6 +510,7 @@ impl Server {
             keepalive_timeout: settings.keepalive_timeout,
             tls,
             http2: settings.http2,
+            http3: settings.http3,
             alt_svc,
             middleware: MiddlewareChain::new(middleware),
             uploads,

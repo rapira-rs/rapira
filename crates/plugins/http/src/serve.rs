@@ -133,11 +133,7 @@ pub(crate) struct Shard {
 enum Socket {
     Tcp(std::net::TcpStream),
     Unix(std::os::unix::net::UnixStream),
-    Quic {
-        connecting: quinn::Connecting,
-        handshake_timeout: Duration,
-        header_list_limit_bytes: u32,
-    },
+    Quic(Box<quinn::Incoming>),
 }
 
 struct Accepted {
@@ -246,18 +242,12 @@ fn spawn_connection(shard: &Rc<Shard>, accepted: Accepted) {
             };
             spawn_plaintext(Rc::clone(shard), peer, stream, accepted.open);
         }
-        Socket::Quic {
-            connecting,
-            handshake_timeout,
-            header_list_limit_bytes,
-        } => {
+        Socket::Quic(incoming) => {
             tokio::task::spawn_local(h3::serve(
                 Rc::clone(shard),
-                connecting,
+                *incoming,
                 accepted.remote,
                 accepted.server,
-                handshake_timeout,
-                header_list_limit_bytes,
                 accepted.open,
             ));
         }
@@ -520,15 +510,9 @@ pub(crate) async fn serve(
                     &started.endpoint,
                     h3_stop,
                     started.addr,
-                    started.handshake_timeout,
-                    started.header_list_limit_bytes,
-                    |connecting, remote, local, handshake_timeout, header_list_limit_bytes| {
+                    |incoming, remote, local| {
                         serving.dispatch(
-                            Socket::Quic {
-                                connecting,
-                                handshake_timeout,
-                                header_list_limit_bytes,
-                            },
+                            Socket::Quic(Box::new(incoming)),
                             PeerAddr::Inet(remote),
                             PeerAddr::Inet(local),
                         );
@@ -702,6 +686,7 @@ pub(crate) mod tests {
                 keepalive_timeout: Duration::from_secs(5),
                 tls: None,
                 http2: None,
+                http3: None,
                 alt_svc: None,
                 middleware: MiddlewareChain::new(middleware),
                 uploads: None,
@@ -790,6 +775,7 @@ pub(crate) mod tests {
             keepalive_timeout: Duration::from_secs(5),
             tls: None,
             http2: None,
+            http3: None,
             alt_svc: None,
             middleware: MiddlewareChain::new(middleware),
             uploads: None,

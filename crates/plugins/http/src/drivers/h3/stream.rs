@@ -11,7 +11,7 @@ use bytes::{Buf, Bytes};
 use h3::error::Code;
 use h3::quic as h3_quic;
 use h3::server::{RequestResolver, RequestStream};
-use http::header::{CONTENT_LENGTH, DATE};
+use http::header::DATE;
 use http::{HeaderMap, Method, Response, StatusCode};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt as _;
@@ -20,19 +20,18 @@ use tokio::sync::{Notify, watch};
 
 use crate::drivers::h3::quic::{QuicConnection, StoppedFut, StoppedMap};
 use crate::drivers::{
-    ConnPeer, build_unit, expects_continue, prepare_request, refused_status, start_request_span,
+    ConnBodyBudget, ConnPeer, StreamBodyBudget, StreamEnd, StreamLifecycle, build_unit,
+    expects_continue, finalize_response_head, parsed_content_length, prepare_request,
+    refused_status, start_request_span,
 };
 use crate::intake::{BodyBudget, BodyReadError, Dispatch, Prepared};
 use crate::otel::HttpSpan;
 use crate::responder::{
     HttpResponder, ResponseBody, ResponseSlot, SlotEvent, WireProtocol, build_php_response,
-    build_short_response, is_bodiless_status, refusal,
+    build_short_response, refusal,
 };
 use crate::serve::Shard;
 
-const SPARE_SLOT_LIMIT: usize = 16;
-/// Pool `BODY_BUDGET` reservation step for HTTP/3 inbound data frames.
-const H3_POOL_BUDGET_QUANTUM: usize = 256 << 10;
 /// Bounds how long a draining stream waits for the peer QUIC stack to ACK final bytes and FIN.
 const H3_DRAIN_ACK_CAP: Duration = Duration::from_secs(5);
 
@@ -45,8 +44,7 @@ pub(super) struct H3Conn {
     pub(super) draining: Rc<Cell<bool>>,
     pub(super) waiting_drain: Cell<bool>,
     pub(super) drain_notify: Notify,
-    pub(super) buffered_rx_bytes: Cell<usize>,
-    pub(super) body_budget_limit: usize,
+    pub(super) budget: ConnBodyBudget,
     pub(super) spare_slots: RefCell<Vec<Arc<ResponseSlot>>>,
     pub(super) stopped_map: StoppedMap,
     pub(super) _open: watch::Receiver<()>,
@@ -89,9 +87,7 @@ where
 {
     recv: RequestStream<S, Bytes>,
     conn: Rc<H3Conn>,
-    conn_reserved: usize,
-    pool_used: usize,
-    pool_lease: Option<BudgetLease>,
+    budget: StreamBodyBudget,
     eof: bool,
 }
 
@@ -99,13 +95,15 @@ impl<S> H3RecvBody<S>
 where
     S: h3_quic::RecvStream,
 {
-    pub(super) fn new(recv: RequestStream<S, Bytes>, conn: Rc<H3Conn>) -> Self {
+    pub(super) fn new(
+        recv: RequestStream<S, Bytes>,
+        conn: Rc<H3Conn>,
+        content_length: Option<usize>,
+    ) -> Self {
         Self {
             recv,
             conn,
-            conn_reserved: 0,
-            pool_used: 0,
-            pool_lease: None,
+            budget: StreamBodyBudget::new(content_length),
             eof: false,
         }
     }
@@ -116,24 +114,11 @@ where
     S: h3_quic::RecvStream,
 {
     fn release_spooled(&mut self, bytes: usize) {
-        let release_conn = bytes.min(self.conn_reserved);
-        if release_conn > 0 {
-            self.conn_reserved -= release_conn;
-            self.conn
-                .buffered_rx_bytes
-                .set(self.conn.buffered_rx_bytes.get() - release_conn);
-        }
-        self.pool_used = self.pool_used.saturating_sub(bytes);
-        if let Some(lease) = &mut self.pool_lease {
-            let keep = self.pool_used.saturating_add(H3_POOL_BUDGET_QUANTUM);
-            if lease.len() > keep {
-                lease.release(lease.len() - keep);
-            }
-        }
+        self.budget.release_spooled(&self.conn.budget, bytes);
     }
 
     fn take_budget_lease(&mut self) -> Option<BudgetLease> {
-        self.pool_lease.take()
+        self.budget.take_budget_lease(&self.conn.budget)
     }
 }
 
@@ -142,11 +127,7 @@ where
     S: h3_quic::RecvStream,
 {
     fn drop(&mut self) {
-        if self.conn_reserved > 0 {
-            self.conn
-                .buffered_rx_bytes
-                .set(self.conn.buffered_rx_bytes.get() - self.conn_reserved);
-        }
+        self.budget.release_on_drop(&self.conn.budget);
         if !self.eof {
             self.recv.stop_sending(Code::H3_NO_ERROR);
         }
@@ -178,34 +159,14 @@ where
                 if len == 0 {
                     return Poll::Ready(Some(Ok(Frame::data(Bytes::new()))));
                 }
-                let next_conn = this.conn.buffered_rx_bytes.get().saturating_add(len);
-                if next_conn > this.conn.body_budget_limit {
+                if !this.budget.charge(
+                    &this.conn.budget,
+                    &this.conn.shard.shared.intake,
+                    len,
+                    false,
+                ) {
                     return Poll::Ready(Some(Err(H3BodyError::OverBudget)));
                 }
-                let next_pool = this.pool_used.saturating_add(len);
-                let held = this.pool_lease.as_ref().map_or(0, BudgetLease::len);
-                if next_pool > held {
-                    let min_add = next_pool - held;
-                    let conn_room = this
-                        .conn
-                        .body_budget_limit
-                        .saturating_sub(this.conn.buffered_rx_bytes.get());
-                    let pref_add = min_add
-                        .div_ceil(H3_POOL_BUDGET_QUANTUM)
-                        .saturating_mul(H3_POOL_BUDGET_QUANTUM)
-                        .min(conn_room)
-                        .max(min_add);
-                    if !this.conn.shard.shared.intake.try_grow_budget(
-                        &mut this.pool_lease,
-                        min_add,
-                        pref_add,
-                    ) {
-                        return Poll::Ready(Some(Err(H3BodyError::OverBudget)));
-                    }
-                }
-                this.conn.buffered_rx_bytes.set(next_conn);
-                this.conn_reserved += len;
-                this.pool_used = next_pool;
                 let chunk = buf.copy_to_bytes(len);
                 Poll::Ready(Some(Ok(Frame::data(chunk))))
             }
@@ -225,9 +186,7 @@ where
 /// Tracks one HTTP/3 stream from accept until FIN, reset, or task drop.
 pub(super) struct H3StreamScope {
     conn: Rc<H3Conn>,
-    slot: Option<Arc<ResponseSlot>>,
-    span: Option<Box<HttpSpan>>,
-    finished: bool,
+    lifecycle: StreamLifecycle,
 }
 
 impl H3StreamScope {
@@ -236,67 +195,32 @@ impl H3StreamScope {
         conn.active_streams.set(conn.active_streams.get() + 1);
         Self {
             conn,
-            slot: None,
-            span: None,
-            finished: false,
+            lifecycle: StreamLifecycle::new(),
         }
     }
 
     fn attach_span(&mut self, span: HttpSpan) {
-        self.span = Some(Box::new(span));
+        self.lifecycle.attach_span(span);
     }
 
     fn record_status(&mut self, status: StatusCode) {
-        if let Some(span) = &mut self.span {
-            span.record_status(status);
-        }
+        self.lifecycle.record_status(status);
     }
 
     fn response_slot(&mut self) -> Arc<ResponseSlot> {
-        Arc::clone(self.slot.get_or_insert_with(|| {
-            self.conn
-                .spare_slots
-                .borrow_mut()
-                .pop()
-                .unwrap_or_else(ResponseSlot::new)
-        }))
+        self.lifecycle.response_slot(&self.conn.spare_slots)
     }
 
     fn poll_event(&self, cx: &mut Context<'_>) -> Poll<SlotEvent> {
-        self.slot
-            .as_ref()
-            .expect("slot attached before poll_event")
-            .poll_event(cx)
-    }
-
-    fn cancel_slot(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            slot.close_receiver();
-            slot.cancel();
-        }
+        self.lifecycle.poll_event(cx)
     }
 
     fn finish(mut self) {
-        self.finished = true;
-        if let Some(mut slot) = self.slot.take()
-            && ResponseSlot::try_reset(&mut slot)
-        {
-            let mut spares = self.conn.spare_slots.borrow_mut();
-            if spares.len() < SPARE_SLOT_LIMIT {
-                spares.push(slot);
-            }
-        }
-        if let Some(span) = self.span.take() {
-            span.finish();
-        }
+        self.lifecycle.finish(&self.conn.spare_slots);
     }
 
     fn abort(mut self, error_type: &'static str, message: &'static str) {
-        self.finished = true;
-        self.cancel_slot();
-        if let Some(span) = self.span.take() {
-            span.abort(error_type, message);
-        }
+        self.lifecycle.abort(error_type, message);
     }
 }
 
@@ -309,12 +233,7 @@ impl Drop for H3StreamScope {
         if active == 0 && self.conn.waiting_drain.replace(false) {
             self.conn.drain_notify.notify_one();
         }
-        if !self.finished {
-            self.cancel_slot();
-            if let Some(span) = self.span.take() {
-                span.abort("client_disconnected", "client disconnected");
-            }
-        }
+        self.lifecycle.finish_on_drop();
     }
 }
 
@@ -350,10 +269,14 @@ async fn send_refusal<S>(
     let (parts, _) = resp.into_parts();
     let head = Response::from_parts(parts, ());
     let ok = match tokio::time::timeout(write_timeout, send_stream.send_response(head)).await {
-        Ok(Ok(())) => matches!(
-            tokio::time::timeout(write_timeout, send_stream.finish()).await,
-            Ok(Ok(()))
-        ),
+        Ok(Ok(())) => match tokio::time::timeout(write_timeout, send_stream.finish()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                send_stream.stop_stream(Code::H3_REQUEST_CANCELLED);
+                false
+            }
+        },
         Ok(Err(_)) => false,
         Err(_) => {
             send_stream.stop_stream(Code::H3_REQUEST_CANCELLED);
@@ -374,13 +297,6 @@ async fn wait_stopped(stopped: &mut Option<StoppedFut>) {
         }
         None => std::future::pending::<()>().await,
     }
-}
-
-pub(super) enum StreamEnd {
-    Done,
-    ClientReset,
-    WriteTimeout,
-    Aborted,
 }
 
 pub(super) async fn pump_response_body<S>(
@@ -466,8 +382,18 @@ pub(super) async fn handle_stream(
 ) {
     let conn = Rc::clone(&scope.conn);
     let shared = &conn.shard.shared;
-    let resolved =
-        tokio::time::timeout(shared.cfg.keepalive_timeout, resolver.resolve_request()).await;
+    let resolved = tokio::select! {
+        biased;
+        () = async {
+            conn.shard.drain.wait().await;
+            // Set draining before select! drops the resolve_request future and its RequestResolver.
+            conn.draining.set(true);
+        } => {
+            scope.finish();
+            return;
+        }
+        res = tokio::time::timeout(shared.cfg.keepalive_timeout, resolver.resolve_request()) => res,
+    };
     let (req, stream) = match resolved {
         Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
@@ -491,8 +417,9 @@ pub(super) async fn handle_stream(
 
     let is_head = req.method() == Method::HEAD;
     let expect_continue = expects_continue(req.headers());
+    let content_length = parsed_content_length(req.headers());
     let write_timeout = shared.cfg.write_timeout;
-    let req = req.map(|()| H3RecvBody::new(recv_stream, Rc::clone(&conn)));
+    let req = req.map(|()| H3RecvBody::new(recv_stream, Rc::clone(&conn), content_length));
 
     let Dispatch {
         request,
@@ -641,16 +568,7 @@ async fn finish_response<S>(
     let date = scope.conn.shard.date_cache.now();
     scope.record_status(resp.status());
     let (mut parts, body) = resp.into_parts();
-    if !is_head
-        && !is_bodiless_status(parts.status.as_u16())
-        && !parts.headers.contains_key(CONTENT_LENGTH)
-        && let Some(len) = body.size_hint().exact()
-    {
-        parts
-            .headers
-            .insert(CONTENT_LENGTH, http::HeaderValue::from(len));
-    }
-    parts.headers.entry(DATE).or_insert(date);
+    finalize_response_head(&mut parts, &body, is_head, date);
 
     let end_of_stream = body.is_end_stream();
     let head = Response::from_parts(parts, ());

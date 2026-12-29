@@ -51,6 +51,11 @@ impl TlsAcceptor {
         })
     }
 
+    /// Returns the configured TLS handshake timeout.
+    pub fn handshake_timeout(&self) -> Duration {
+        self.handshake_timeout
+    }
+
     /// Accepts one TLS connection within the configured handshake timeout.
     pub async fn accept<S>(&self, stream: S) -> io::Result<(TlsStream<S>, Arc<TlsInfo>)>
     where
