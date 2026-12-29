@@ -28,7 +28,7 @@ pub(crate) struct Shared {
     pub(crate) intake: Intake,
     pub(crate) h1: h1::Builder,
     pub(crate) tracer: Option<SdkTracer>,
-    pub(crate) sampler_hint: SamplerHint,
+    sampler_hint: SamplerHint,
     pub(crate) closing: AtomicBool,
 }
 
