@@ -17,6 +17,7 @@ use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use rapira_sapi::Request;
 use rapira_sapi::types::{Authority, Chunks, RequestUri};
+use rapira_sapi::work::BudgetLease;
 
 use crate::multipart::{self, MultipartBody};
 
@@ -64,6 +65,7 @@ pub struct Dispatch {
     pub(crate) multipart: Option<Box<MultipartBody>>,
     /// The pool counts only bytes that stay in memory.
     pub(crate) budget_bytes: usize,
+    pub(crate) budget_lease: Option<BudgetLease>,
     pub(crate) extensions: Extensions,
 }
 
@@ -99,6 +101,14 @@ pub fn drop_unsafe_field_names(headers: &mut HeaderMap) {
 /// Maps a transport body-read error to the HTTP status sent to the client.
 pub(crate) trait BodyReadError {
     fn status(&self) -> StatusCode;
+}
+
+/// Optional transport-level body budget accounting for protocol request bodies.
+pub(crate) trait BodyBudget {
+    fn release_spooled(&mut self, _bytes: usize) {}
+    fn take_budget_lease(&mut self) -> Option<BudgetLease> {
+        None
+    }
 }
 
 fn is_reg_name_byte(b: u8) -> bool {
@@ -287,6 +297,7 @@ pub fn build_request(ctx: RequestCtx, authority: Authority, body: ReadBody) -> D
         request,
         multipart: body.multipart,
         budget_bytes: body.budget_bytes,
+        budget_lease: body.budget_lease,
         extensions: ctx.extensions,
     }
 }
@@ -437,6 +448,7 @@ pub struct ReadBody {
     chunks: Chunks,
     multipart: Option<Box<MultipartBody>>,
     budget_bytes: usize,
+    budget_lease: Option<BudgetLease>,
 }
 
 impl ReadBody {
@@ -445,21 +457,22 @@ impl ReadBody {
             budget_bytes: chunks.len(),
             chunks,
             multipart: None,
+            budget_lease: None,
         }
     }
 }
 
-fn finish_multipart(mp: Box<MultipartBody>, total: usize) -> ReadBody {
-    let spooled: usize = mp
-        .files
-        .iter()
-        .map(|f| usize::try_from(f.size).unwrap_or(usize::MAX))
-        .fold(0usize, usize::saturating_add);
-    let budget_bytes = total.saturating_sub(spooled);
+fn finish_multipart(
+    mp: Box<MultipartBody>,
+    total: usize,
+    budget_lease: Option<BudgetLease>,
+) -> ReadBody {
+    let budget_bytes = total.saturating_sub(mp.spooled_bytes());
     ReadBody {
         chunks: Chunks::default(),
         multipart: Some(mp),
         budget_bytes,
+        budget_lease,
     }
 }
 
@@ -480,7 +493,7 @@ fn frame_data<E: BodyReadError>(
     Ok(data)
 }
 
-async fn read_request_body<B: Body<Data = Bytes> + Unpin>(
+async fn read_request_body<B: Body<Data = Bytes> + BodyBudget + Unpin>(
     mut body: B,
     mut mode: BodyMode<'_>,
     max_body_size: usize,
@@ -490,6 +503,7 @@ where
     B::Error: BodyReadError,
 {
     let mut total: usize = 0;
+    let mut released_spooled: usize = 0;
     let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     while let Some(frame_res) = match timeout_lazy(timeout, &mut sleep, body.frame()).await {
@@ -548,15 +562,37 @@ where
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
                 match step {
-                    MultipartStep::Done(body) => return Ok(finish_multipart(body, total)),
-                    MultipartStep::More(current) => parser.0 = Some(current),
+                    MultipartStep::Done(mp) => {
+                        let delta = mp.spooled_bytes().saturating_sub(released_spooled);
+                        if delta > 0 {
+                            body.release_spooled(delta);
+                        }
+                        return Ok(finish_multipart(mp, total, body.take_budget_lease()));
+                    }
+                    MultipartStep::More(current) => {
+                        let spooled = current.spooled_bytes();
+                        let delta = spooled.saturating_sub(released_spooled);
+                        if delta > 0 {
+                            body.release_spooled(delta);
+                            released_spooled = spooled;
+                        }
+                        parser.0 = Some(current);
+                    }
                 }
             }
         }
     }
 
     match mode {
-        BodyMode::Raw(raw) => Ok(ReadBody::raw(raw.into_chunks())),
+        BodyMode::Raw(raw) => {
+            let chunks = raw.into_chunks();
+            Ok(ReadBody {
+                budget_bytes: chunks.len(),
+                chunks,
+                multipart: None,
+                budget_lease: body.take_budget_lease(),
+            })
+        }
         BodyMode::Multipart { mut parser, .. } => {
             let Some(parser) = parser.0.take() else {
                 return Ok(ReadBody::default());
@@ -564,7 +600,11 @@ where
             let mp = tokio::task::spawn_blocking(move || parser.finish().map(Box::new))
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-            Ok(finish_multipart(mp, total))
+            let delta = mp.spooled_bytes().saturating_sub(released_spooled);
+            if delta > 0 {
+                body.release_spooled(delta);
+            }
+            Ok(finish_multipart(mp, total, body.take_budget_lease()))
         }
     }
 }
@@ -596,7 +636,7 @@ pub(crate) fn admit<B: Body<Data = Bytes> + Unpin>(
     }))
 }
 
-impl<B: Body<Data = Bytes> + Unpin> PendingIntake<B>
+impl<B: Body<Data = Bytes> + BodyBudget + Unpin> PendingIntake<B>
 where
     B::Error: BodyReadError,
 {

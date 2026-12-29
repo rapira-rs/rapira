@@ -132,6 +132,14 @@ impl MultipartBody {
             .map(move |group| HeaderRef { body: self, group })
     }
 
+    /// Returns total uploaded bytes written to disk spool files so far.
+    pub(crate) fn spooled_bytes(&self) -> usize {
+        self.files
+            .iter()
+            .map(|f| usize::try_from(f.size).unwrap_or(usize::MAX))
+            .fold(0usize, usize::saturating_add)
+    }
+
     /// Drops parsed field bytes and metadata, returning only the spooled upload files to keep alive until finalize or drop.
     pub(crate) fn into_spools(self) -> Vec<SpooledFile> {
         self.files.into_iter().map(|f| f.file).collect()
@@ -367,6 +375,11 @@ impl Parser {
             _ => return Err(StatusCode::BAD_REQUEST),
         }
         Ok(self.body)
+    }
+
+    /// Returns total uploaded bytes written to disk spool files so far.
+    pub(crate) fn spooled_bytes(&self) -> usize {
+        self.body.spooled_bytes()
     }
 
     /// Takes header lines up to the empty line, CRLF or bare LF. A line starts at the part start or after a LF, as in httparse. A delimiter line before the empty line ends a part that has no header/body separator.

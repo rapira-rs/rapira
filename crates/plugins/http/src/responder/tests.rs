@@ -1261,8 +1261,8 @@ async fn http2_responder_preserves_trailer_header_omits_connection_and_emits_tra
 fn response_slot_interim_and_start_cross_thread_stress() {
     const ITERS: u16 = if cfg!(miri) { 32 } else { 200 };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut slot = ResponseSlot::new();
     for i in 0..ITERS {
-        let mut slot = ResponseSlot::new();
         let mut tx = HttpResponder::with_h2(Arc::clone(&slot), false);
         let status = 200 + (i % 100);
         let handle = std::thread::spawn(move || {
@@ -1301,4 +1301,64 @@ fn response_slot_interim_and_start_cross_thread_stress() {
         assert!(matches!(got, Ok(Start::Error(code)) if code == status));
         assert!(ResponseSlot::try_reset(&mut slot));
     }
+}
+
+#[test]
+fn response_slot_try_reset_clears_cancelled_interim_and_waker_for_reuse() {
+    let mut slot = ResponseSlot::new();
+
+    // Phase A: unread interim head + registered waker + cancelled + pending Start payload.
+    let mut tx = HttpResponder::with_h2(Arc::clone(&slot), false);
+    let mut stale_hint = HeaderMap::new();
+    stale_hint.insert(
+        http::header::LINK,
+        HeaderValue::from_static("</stale.css>; rel=preload"),
+    );
+    tx.send_interim(stale_hint).unwrap();
+    let (stale_count, stale_waker) = count_waker();
+    let mut stale_cx = Context::from_waker(&stale_waker);
+    assert!(slot.poll_recv(&mut stale_cx).is_pending());
+    slot.cancel();
+    tx.send_error(500);
+    assert!(!ResponseSlot::try_reset(&mut slot));
+    drop(tx);
+    assert!(ResponseSlot::try_reset(&mut slot));
+
+    // Phase B: reset while a stale waker is registered with sole Arc ownership.
+    let (stale_event_count, stale_event_waker) = count_waker();
+    let mut stale_event_cx = Context::from_waker(&stale_event_waker);
+    assert!(slot.poll_event(&mut stale_event_cx).is_pending());
+    assert!(ResponseSlot::try_reset(&mut slot));
+
+    // Phase C: reused slot behaves cleanly with fresh interim hints, waker, and Start.
+    assert!(!slot.is_cancelled());
+    let mut tx = HttpResponder::with_h2(Arc::clone(&slot), false);
+    let (new_count, new_waker) = count_waker();
+    let mut new_cx = Context::from_waker(&new_waker);
+    assert!(slot.poll_event(&mut new_cx).is_pending());
+    let mut fresh_hint = HeaderMap::new();
+    fresh_hint.insert(
+        http::header::LINK,
+        HeaderValue::from_static("</fresh.css>; rel=preload"),
+    );
+    tx.send_interim(fresh_hint).unwrap();
+    tx.send_error(201);
+    assert_eq!(stale_count.0.load(Ordering::Relaxed), 1);
+    assert_eq!(stale_event_count.0.load(Ordering::Relaxed), 0);
+    assert_eq!(new_count.0.load(Ordering::Relaxed), 1);
+    match slot.poll_event(&mut new_cx) {
+        Poll::Ready(SlotEvent::Interim(h)) => {
+            assert_eq!(
+                h.get(http::header::LINK).and_then(|v| v.to_str().ok()),
+                Some("</fresh.css>; rel=preload")
+            );
+        }
+        _ => panic!("expected fresh interim hint"),
+    }
+    match slot.poll_event(&mut new_cx) {
+        Poll::Ready(SlotEvent::Start(Ok(Start::Error(code)))) => assert_eq!(code, 201),
+        _ => panic!("expected fresh Start::Error(201)"),
+    }
+    drop(tx);
+    assert!(ResponseSlot::try_reset(&mut slot));
 }

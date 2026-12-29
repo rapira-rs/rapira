@@ -13,7 +13,7 @@ use rapira_sapi::types::Request;
 use rapira_sapi::work::{Refused, Unit, now_unix_f64};
 
 use crate::Config;
-use crate::intake::{self, Admit, BodyReadError, IntakeLimits, Prepared};
+use crate::intake::{self, Admit, BodyBudget, BodyReadError, IntakeLimits, Prepared};
 use crate::middleware::{Peer, PeerAddr};
 use crate::multipart::MultipartBody;
 use crate::otel::{self, ConnCache, HttpSpan, ServerInfo};
@@ -53,7 +53,7 @@ pub(crate) fn start_request_span<B>(
 }
 
 /// Runs request admission, middleware, and body reading with the driver's `on_read_body` hook.
-pub(crate) async fn prepare_request<B: Body<Data = Bytes> + Unpin>(
+pub(crate) async fn prepare_request<B: Body<Data = Bytes> + BodyBudget + Unpin>(
     req: HttpRequest<B>,
     conn_peer: &ConnPeer,
     cfg: &Config,

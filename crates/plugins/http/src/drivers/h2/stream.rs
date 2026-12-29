@@ -21,7 +21,7 @@ use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, Sleep};
 
 use crate::drivers::{ConnPeer, build_unit, prepare_request, refused_status, start_request_span};
-use crate::intake::{BodyReadError, Dispatch, Prepared};
+use crate::intake::{BodyBudget, BodyReadError, Dispatch, Prepared};
 use crate::otel::HttpSpan;
 use crate::responder::{
     HttpResponder, ResponseBody, ResponseSlot, SlotEvent, WireProtocol, build_php_response,
@@ -30,6 +30,8 @@ use crate::responder::{
 use crate::serve::Shard;
 
 const SPARE_SLOT_LIMIT: usize = 16;
+/// Pool `BODY_BUDGET` reservation step for HTTP/2 inbound data frames.
+const H2_POOL_BUDGET_QUANTUM: usize = 256 << 10;
 
 /// Shared per-connection state that every active stream task on the shard reads.
 pub(super) struct H2Conn {
@@ -64,9 +66,10 @@ impl BodyReadError for H2BodyError {
 
 /// Adapts `h2::RecvStream` to `http_body::Body` and releases flow-control capacity only within budget.
 pub(super) struct H2RecvBody {
-    recv: RecvStream,
+    pub(super) recv: RecvStream,
     conn: Rc<H2Conn>,
     conn_reserved: usize,
+    pool_used: usize,
     pool_lease: Option<BudgetLease>,
 }
 
@@ -76,8 +79,32 @@ impl H2RecvBody {
             recv,
             conn,
             conn_reserved: 0,
+            pool_used: 0,
             pool_lease: None,
         }
+    }
+}
+
+impl BodyBudget for H2RecvBody {
+    fn release_spooled(&mut self, bytes: usize) {
+        let release_conn = bytes.min(self.conn_reserved);
+        if release_conn > 0 {
+            self.conn_reserved -= release_conn;
+            self.conn
+                .buffered_rx_bytes
+                .set(self.conn.buffered_rx_bytes.get() - release_conn);
+        }
+        self.pool_used = self.pool_used.saturating_sub(bytes);
+        if let Some(lease) = &mut self.pool_lease {
+            let keep = self.pool_used.saturating_add(H2_POOL_BUDGET_QUANTUM);
+            if lease.len() > keep {
+                lease.release(lease.len() - keep);
+            }
+        }
+    }
+
+    fn take_budget_lease(&mut self) -> Option<BudgetLease> {
+        self.pool_lease.take()
     }
 }
 
@@ -109,18 +136,37 @@ impl Body for H2RecvBody {
                 if !chunk.is_empty() {
                     let len = chunk.len();
                     let next_conn = this.conn.buffered_rx_bytes.get().saturating_add(len);
-                    if next_conn > this.conn.body_budget_limit
-                        || !this
-                            .conn
-                            .shard
-                            .shared
-                            .intake
-                            .try_grow_budget(&mut this.pool_lease, len)
-                    {
+                    if next_conn > this.conn.body_budget_limit {
                         return Poll::Ready(Some(Err(H2BodyError::OverBudget)));
+                    }
+                    let next_pool = this.pool_used.saturating_add(len);
+                    let held = this.pool_lease.as_ref().map_or(0, BudgetLease::len);
+                    if next_pool > held {
+                        let min_add = next_pool - held;
+                        let pref_add = if this.recv.is_end_stream() {
+                            min_add
+                        } else {
+                            let conn_room = this
+                                .conn
+                                .body_budget_limit
+                                .saturating_sub(this.conn.buffered_rx_bytes.get());
+                            min_add
+                                .div_ceil(H2_POOL_BUDGET_QUANTUM)
+                                .saturating_mul(H2_POOL_BUDGET_QUANTUM)
+                                .min(conn_room)
+                                .max(min_add)
+                        };
+                        if !this.conn.shard.shared.intake.try_grow_budget(
+                            &mut this.pool_lease,
+                            min_add,
+                            pref_add,
+                        ) {
+                            return Poll::Ready(Some(Err(H2BodyError::OverBudget)));
+                        }
                     }
                     this.conn.buffered_rx_bytes.set(next_conn);
                     this.conn_reserved += len;
+                    this.pool_used = next_pool;
                     let _ = this.recv.flow_control().release_capacity(len);
                 }
                 Poll::Ready(Some(Ok(Frame::data(chunk))))
@@ -170,6 +216,13 @@ impl H2StreamScope {
                 .pop()
                 .unwrap_or_else(ResponseSlot::new)
         }))
+    }
+
+    fn poll_event(&self, cx: &mut Context<'_>) -> Poll<SlotEvent> {
+        self.slot
+            .as_ref()
+            .expect("slot attached before poll_event")
+            .poll_event(cx)
     }
 
     fn cancel_slot(&mut self) {
@@ -418,6 +471,7 @@ pub(super) async fn handle_stream(
         request,
         multipart,
         budget_bytes,
+        budget_lease,
         extensions,
     } = match prepare_request(req, &conn.peer, &shared.cfg, || {
         if expect_continue {
@@ -458,11 +512,10 @@ pub(super) async fn handle_stream(
         }
     };
 
-    let slot = scope.response_slot();
     let responder = if shared.cfg.superglobals {
-        HttpResponder::with_slot(Arc::clone(&slot), is_head)
+        HttpResponder::with_slot(scope.response_slot(), is_head)
     } else {
-        HttpResponder::with_h2(Arc::clone(&slot), is_head)
+        HttpResponder::with_h2(scope.response_slot(), is_head)
     };
     let unit = build_unit(shared.cfg.superglobals, request, multipart, responder);
 
@@ -472,7 +525,7 @@ pub(super) async fn handle_stream(
             scope.abort("client_disconnected", "client disconnected");
             return;
         }
-        res = shared.intake.submit(unit, budget_bytes) => res,
+        res = shared.intake.submit_with_lease(unit, budget_bytes, budget_lease) => res,
     };
     if let Err(refused) = submitted {
         let date = conn.shard.date_cache.now();
@@ -481,23 +534,25 @@ pub(super) async fn handle_stream(
     }
 
     let start = loop {
-        tokio::select! {
+        let event = tokio::select! {
             biased;
-            _ = std::future::poll_fn(|cx| send_resp.poll_reset(cx)) => {
+            _ = std::future::poll_fn(|cx| send_resp.poll_reset(cx)) => None,
+            event = std::future::poll_fn(|cx| scope.poll_event(cx)) => Some(event),
+        };
+        match event {
+            None => {
                 scope.abort("client_disconnected", "client disconnected");
                 return;
             }
-            event = std::future::poll_fn(|cx| slot.poll_event(cx)) => match event {
-                SlotEvent::Interim(early) => {
-                    send_informational_headers(&mut send_resp, StatusCode::EARLY_HINTS, Some(early));
-                }
-                SlotEvent::Start(Ok(start)) => break start,
-                SlotEvent::Start(Err(())) => {
-                    let date = conn.shard.date_cache.now();
-                    send_refusal(scope, &mut send_resp, StatusCode::BAD_GATEWAY, date);
-                    return;
-                }
-            },
+            Some(SlotEvent::Interim(early)) => {
+                send_informational_headers(&mut send_resp, StatusCode::EARLY_HINTS, Some(early));
+            }
+            Some(SlotEvent::Start(Ok(start))) => break start,
+            Some(SlotEvent::Start(Err(()))) => {
+                let date = conn.shard.date_cache.now();
+                send_refusal(scope, &mut send_resp, StatusCode::BAD_GATEWAY, date);
+                return;
+            }
         }
     };
 

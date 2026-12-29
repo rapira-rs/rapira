@@ -23,11 +23,43 @@ use super::stream::{H2BodyError, H2RecvBody, pump_response_body};
 use super::*;
 use crate::Config;
 use crate::drivers::ConnPeer;
-use crate::middleware::{MiddlewareChain, ResponseHead};
+use crate::intake::BodyBudget;
+use crate::middleware::{
+    Middleware, MiddlewareChain, Phases, RequestCtx, RequestStep, ResponseHead,
+};
 use crate::responder::{Chunk, Start, WireProtocol, build_php_response};
 use crate::serve::{Shard, ShardDrain};
+use rapira_sapi::work::{BudgetLease, Held, Unit};
 
-fn test_shard(keepalive_timeout: Duration, write_timeout: Duration) -> (Rc<Shard>, Arc<PoolQueue>) {
+struct DummyHeld(Option<BudgetLease>);
+
+impl Held for DummyHeld {
+    fn settled(&self) -> bool {
+        false
+    }
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn discard(&mut self) {}
+    fn lost(&mut self) {}
+    fn shed(self: Box<Self>) {}
+    fn class(&self) -> *mut rapira_sapi::zend_class_entry {
+        std::ptr::null_mut()
+    }
+    fn attach_budget(&mut self, lease: BudgetLease) {
+        self.0 = Some(lease);
+    }
+}
+
+fn dummy_unit() -> Unit {
+    Unit::Dispatcher(Box::new(DummyHeld(None)))
+}
+
+fn test_shard_with_middleware(
+    keepalive_timeout: Duration,
+    write_timeout: Duration,
+    middleware: MiddlewareChain,
+) -> (Rc<Shard>, Arc<PoolQueue>) {
     let (queue, intake) = PoolQueue::new();
     let cfg = Config {
         listen: ListenAddr::Tcp(([127, 0, 0, 1], 8443).into()),
@@ -45,7 +77,7 @@ fn test_shard(keepalive_timeout: Duration, write_timeout: Duration) -> (Rc<Shard
             keepalive_interval: Duration::from_secs(2),
             keepalive_timeout: Duration::from_secs(2),
         }),
-        middleware: MiddlewareChain::new(Vec::new()),
+        middleware,
         uploads: None,
         sendfile_root: None,
     };
@@ -58,6 +90,14 @@ fn test_shard(keepalive_timeout: Duration, write_timeout: Duration) -> (Rc<Shard
         date_cache: DateCache::new(),
     });
     (shard, queue)
+}
+
+fn test_shard(keepalive_timeout: Duration, write_timeout: Duration) -> (Rc<Shard>, Arc<PoolQueue>) {
+    test_shard_with_middleware(
+        keepalive_timeout,
+        write_timeout,
+        MiddlewareChain::new(Vec::new()),
+    )
 }
 
 fn test_peer() -> ConnPeer {
@@ -482,10 +522,127 @@ async fn h2_pump_resets_only_aborted_stream_while_sibling_sends_trailers() {
 async fn h2_recv_body_rejects_over_budget_without_releasing_capacity_and_frees_on_drop() {
     use crate::intake::BodyReadError;
 
+    async fn run_case(body_budget_limit: usize, pre_reserve_pool: usize) {
+        let local = LocalSet::new();
+        local
+            .run_until(async {
+                let (shard, _queue) = test_shard(Duration::from_secs(10), Duration::from_secs(5));
+                if pre_reserve_pool > 0 {
+                    shard
+                        .shared
+                        .intake
+                        .submit(dummy_unit(), pre_reserve_pool)
+                        .await
+                        .unwrap();
+                }
+                let (_open_tx, open_rx) = watch::channel(());
+                let test_conn = Rc::new(H2Conn {
+                    shard,
+                    otel: crate::otel::ConnCache::default(),
+                    peer: test_peer(),
+                    active_streams: Cell::new(0),
+                    last_idle: Cell::new(Instant::now()),
+                    waiting_idle: Cell::new(false),
+                    idle_notify: Notify::new(),
+                    buffered_rx_bytes: Cell::new(0),
+                    body_budget_limit,
+                    spare_slots: RefCell::new(Vec::new()),
+                    _open: open_rx,
+                });
+                let (server_io, client_io) = tokio::io::duplex(4096);
+                let (frame1_ok_tx, frame1_ok_rx) = tokio::sync::oneshot::channel();
+                let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+                let server_conn = Rc::clone(&test_conn);
+                let server_task = tokio::task::spawn_local(async move {
+                    let mut conn = h2::server::handshake(server_io).await.unwrap();
+                    let (req, _) = conn.accept().await.unwrap().unwrap();
+                    let reader_conn = Rc::clone(&server_conn);
+                    let reader = tokio::task::spawn_local(async move {
+                        let mut body = H2RecvBody::new(req.into_body(), reader_conn);
+                        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                        assert_eq!(first.len(), 12);
+                        assert_eq!(server_conn.buffered_rx_bytes.get(), 12);
+                        assert_eq!(body.recv.flow_control().used_capacity(), 0);
+                        let _ = frame1_ok_tx.send(());
+
+                        let err = match body.frame().await.unwrap() {
+                            Err(e) => e,
+                            Ok(_) => panic!("expected OverBudget error"),
+                        };
+                        assert!(matches!(err, H2BodyError::OverBudget));
+                        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+                        assert_eq!(server_conn.buffered_rx_bytes.get(), 12);
+                        assert_eq!(body.recv.flow_control().used_capacity(), 8);
+                        drop(body);
+                        assert_eq!(server_conn.buffered_rx_bytes.get(), 0);
+                        let _ = done_tx.send(());
+                    });
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut done_rx => break,
+                            ev = conn.accept() => {
+                                if ev.is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    reader.await.unwrap();
+                });
+
+                let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
+                let driver = tokio::task::spawn_local(async move {
+                    let _ = conn.await;
+                });
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("https://example.test/big")
+                    .body(())
+                    .unwrap();
+                let (_resp_fut, mut send) = client.send_request(req, false).unwrap();
+                send.send_data(Bytes::from(vec![b'a'; 12]), false).unwrap();
+                frame1_ok_rx.await.unwrap();
+                send.send_data(Bytes::from(vec![b'b'; 8]), true).unwrap();
+                server_task.await.unwrap();
+                assert_eq!(test_conn.buffered_rx_bytes.get(), 0);
+                if pre_reserve_pool > 0 {
+                    assert!(
+                        test_conn
+                            .shard
+                            .shared
+                            .intake
+                            .submit(dummy_unit(), 12)
+                            .await
+                            .is_ok()
+                    );
+                }
+                drop(client);
+                driver.abort();
+                let _ = driver.await;
+            })
+            .await;
+    }
+
+    // Subcase 1: connection body_budget_limit exhausted on frame 2.
+    run_case(16, 0).await;
+    // Subcase 2: pool BODY_BUDGET exhausted on frame 2 (only 12 bytes free).
+    run_case(1024 * 1024, (64 << 20) - 12).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn h2_recv_body_releases_spooled_bytes_and_transfers_lease() {
     let local = LocalSet::new();
     local
         .run_until(async {
             let (shard, _queue) = test_shard(Duration::from_secs(10), Duration::from_secs(5));
+            // Leave exactly 64 KiB free in pool BODY_BUDGET.
+            shard
+                .shared
+                .intake
+                .submit(dummy_unit(), (64 << 20) - (64 << 10))
+                .await
+                .unwrap();
             let (_open_tx, open_rx) = watch::channel(());
             let test_conn = Rc::new(H2Conn {
                 shard,
@@ -496,27 +653,44 @@ async fn h2_recv_body_rejects_over_budget_without_releasing_capacity_and_frees_o
                 waiting_idle: Cell::new(false),
                 idle_notify: Notify::new(),
                 buffered_rx_bytes: Cell::new(0),
-                body_budget_limit: 16,
+                body_budget_limit: 64 << 10,
                 spare_slots: RefCell::new(Vec::new()),
                 _open: open_rx,
             });
-            let (server_io, client_io) = tokio::io::duplex(4096);
+            let (server_io, client_io) = tokio::io::duplex(256 << 10);
             let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
             let server_conn = Rc::clone(&test_conn);
             let server_task = tokio::task::spawn_local(async move {
                 let mut conn = h2::server::handshake(server_io).await.unwrap();
-                let (req, _) = conn.accept().await.unwrap().unwrap();
-                let reader_conn = Rc::clone(&server_conn);
-                let reader = tokio::task::spawn_local(async move {
-                    let mut body = H2RecvBody::new(req.into_body(), reader_conn);
-                    let err = match body.frame().await.unwrap() {
-                        Err(e) => e,
-                        Ok(_) => panic!("expected OverBudget error"),
-                    };
-                    assert!(matches!(err, H2BodyError::OverBudget));
-                    assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+                // Stream 1: 192 KiB across 64 KiB connection cap and 64 KiB pool budget.
+                let (req1, _) = conn.accept().await.unwrap().unwrap();
+                let c1 = Rc::clone(&server_conn);
+                let r1 = tokio::task::spawn_local(async move {
+                    let mut body = H2RecvBody::new(req1.into_body(), Rc::clone(&c1));
+                    let mut read = 0usize;
+                    while let Some(frame) = body.frame().await {
+                        let data = frame.unwrap().into_data().unwrap();
+                        read += data.len();
+                        body.release_spooled(data.len());
+                        assert_eq!(c1.buffered_rx_bytes.get(), 0);
+                    }
+                    assert_eq!(read, 192 << 10);
+                    let lease = body.take_budget_lease().expect("expected held lease");
+                    assert_eq!(lease.len(), 64 << 10);
                     drop(body);
-                    assert_eq!(server_conn.buffered_rx_bytes.get(), 0);
+                    // Pool has 0 free bytes, so submit_with_lease must reuse the held lease and release 32 KiB.
+                    c1.shard
+                        .shared
+                        .intake
+                        .submit_with_lease(dummy_unit(), 32 << 10, Some(lease))
+                        .await
+                        .unwrap();
+                    c1.shard
+                        .shared
+                        .intake
+                        .submit(dummy_unit(), 32 << 10)
+                        .await
+                        .unwrap();
                     let _ = done_tx.send(());
                 });
                 loop {
@@ -530,7 +704,7 @@ async fn h2_recv_body_rejects_over_budget_without_releasing_capacity_and_frees_o
                         }
                     }
                 }
-                reader.await.unwrap();
+                r1.await.unwrap();
             });
 
             let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
@@ -539,14 +713,92 @@ async fn h2_recv_body_rejects_over_budget_without_releasing_capacity_and_frees_o
             });
             let req = Request::builder()
                 .method(Method::POST)
-                .uri("https://example.test/big")
+                .uri("https://example.test/spool")
                 .body(())
                 .unwrap();
             let (_resp_fut, mut send) = client.send_request(req, false).unwrap();
-            send.send_data(Bytes::from(vec![b'a'; 32]), true).unwrap();
+            let mut rem = Bytes::from(vec![b's'; 192 << 10]);
+            while !rem.is_empty() {
+                send.reserve_capacity(rem.len());
+                let avail = std::future::poll_fn(|cx| send.poll_capacity(cx))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let part = rem.split_to(avail.min(rem.len()));
+                send.send_data(part, rem.is_empty()).unwrap();
+            }
             server_task.await.unwrap();
-            assert_eq!(test_conn.buffered_rx_bytes.get(), 0);
             drop(client);
+            driver.abort();
+            let _ = driver.await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn h2_handle_stream_recycles_response_slot_into_spare_slots() {
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let (shard, _queue) = test_shard(Duration::from_secs(10), Duration::from_secs(5));
+            for _ in 0..1024 {
+                shard.shared.intake.submit(dummy_unit(), 0).await.unwrap();
+            }
+            let (_open_tx, open_rx) = watch::channel(());
+            let test_conn = Rc::new(H2Conn {
+                shard,
+                otel: crate::otel::ConnCache::default(),
+                peer: test_peer(),
+                active_streams: Cell::new(0),
+                last_idle: Cell::new(Instant::now()),
+                waiting_idle: Cell::new(false),
+                idle_notify: Notify::new(),
+                buffered_rx_bytes: Cell::new(0),
+                body_budget_limit: 64 << 10,
+                spare_slots: RefCell::new(Vec::new()),
+                _open: open_rx,
+            });
+            let (server_io, client_io) = tokio::io::duplex(16 << 10);
+            let server_conn = Rc::clone(&test_conn);
+            let server_task = tokio::task::spawn_local(async move {
+                let mut conn = h2::server::handshake(server_io).await.unwrap();
+                let (req1, send1) = conn.accept().await.unwrap().unwrap();
+                stream::handle_stream(H2StreamScope::new(Rc::clone(&server_conn)), req1, send1)
+                    .await;
+                let first_ptr = {
+                    let spares = server_conn.spare_slots.borrow();
+                    assert_eq!(spares.len(), 1);
+                    Arc::as_ptr(&spares[0])
+                };
+                let (req2, send2) = conn.accept().await.unwrap().unwrap();
+                stream::handle_stream(H2StreamScope::new(Rc::clone(&server_conn)), req2, send2)
+                    .await;
+                let second_ptr = {
+                    let spares = server_conn.spare_slots.borrow();
+                    assert_eq!(spares.len(), 1);
+                    Arc::as_ptr(&spares[0])
+                };
+                assert_eq!(first_ptr, second_ptr);
+                conn.graceful_shutdown();
+                let _ = std::future::poll_fn(|cx| conn.poll_closed(cx)).await;
+            });
+
+            let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
+            let driver = tokio::task::spawn_local(async move {
+                let _ = conn.await;
+            });
+            for _ in 0..2 {
+                let (fut, _) = client
+                    .send_request(
+                        Request::get("https://example.test/full").body(()).unwrap(),
+                        true,
+                    )
+                    .unwrap();
+                let resp = fut.await.unwrap();
+                assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+            drop(client);
+            server_task.await.unwrap();
             driver.abort();
             let _ = driver.await;
         })
@@ -605,36 +857,90 @@ async fn h2_idle_graceful_shutdown_escalates_when_peer_ignores_shutdown_ping() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn h2_open_receiver_stays_held_until_active_stream_scope_drops() {
+    struct HoldMiddleware {
+        entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl Middleware for HoldMiddleware {
+        fn phases(&self) -> Phases {
+            Phases::REQUEST
+        }
+
+        fn on_request<'a>(&'a self, _req: &'a mut RequestCtx) -> RequestStep<'a> {
+            RequestStep::Async(Box::pin(async move {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.release.lock().await.take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                None
+            }))
+        }
+    }
+
     let local = LocalSet::new();
     local
         .run_until(async {
-            let (shard, _queue) = test_shard(Duration::from_secs(10), Duration::from_secs(5));
-            let (open_tx, open_rx) = watch::channel(());
-            let conn = Rc::new(H2Conn {
-                shard,
-                otel: crate::otel::ConnCache::default(),
-                peer: test_peer(),
-                active_streams: Cell::new(0),
-                last_idle: Cell::new(Instant::now()),
-                waiting_idle: Cell::new(false),
-                idle_notify: Notify::new(),
-                buffered_rx_bytes: Cell::new(0),
-                body_budget_limit: 1024,
-                spare_slots: RefCell::new(Vec::new()),
-                _open: open_rx,
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            let mw = Arc::new(HoldMiddleware {
+                entered: std::sync::Mutex::new(Some(entered_tx)),
+                release: tokio::sync::Mutex::new(Some(release_rx)),
             });
-            let scope = H2StreamScope::new(Rc::clone(&conn));
-            drop(conn);
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), open_tx.closed())
-                    .await
-                    .is_err(),
-                "open must remain held while H2StreamScope is alive"
+            let (shard, _queue) = test_shard_with_middleware(
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+                MiddlewareChain::new(vec![mw]),
             );
-            drop(scope);
-            tokio::time::timeout(Duration::from_millis(100), open_tx.closed())
+            let h2_cfg = shard.shared.cfg.http2.clone().unwrap();
+            let (open_tx, open_rx) = watch::channel(());
+            let (server_io, client_io) = tokio::io::duplex(4096);
+            let serve_shard = Rc::clone(&shard);
+            let serve_task = tokio::task::spawn_local(async move {
+                serve(serve_shard, test_peer(), server_io, open_rx, h2_cfg).await;
+            });
+
+            let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
+            let driver = tokio::task::spawn_local(async move {
+                let _ = conn.await;
+            });
+            let (_resp_fut, _) = client
+                .send_request(
+                    Request::get("https://example.test/hold").body(()).unwrap(),
+                    true,
+                )
+                .unwrap();
+
+            entered_rx.await.unwrap();
+            assert_eq!(shard.inflight.get(), 1);
+
+            drop(client);
+            driver.abort();
+            let _ = driver.await;
+            tokio::time::timeout(Duration::from_secs(2), serve_task)
                 .await
-                .expect("open must close once last H2StreamScope drops");
+                .expect("serve must exit once client disconnects")
+                .unwrap();
+
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(shard.inflight.get(), 1);
+            let mut closed = std::pin::pin!(open_tx.closed());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                closed.as_mut().poll(&mut cx).is_pending(),
+                "open must remain held while detached handle_stream holds H2StreamScope"
+            );
+
+            let _ = release_tx.send(());
+            tokio::time::timeout(Duration::from_secs(2), closed)
+                .await
+                .expect("open must close once detached handle_stream drops H2StreamScope");
+            assert_eq!(shard.inflight.get(), 0);
         })
         .await;
 }

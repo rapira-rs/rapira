@@ -561,3 +561,48 @@ async fn concurrent_full_queue_submitters_and_drainer_never_miss_a_wakeup() {
     }
     assert_eq!(queue.pending(), 0);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn budget_lease_grows_in_quanta_shrinks_and_transfers_without_gap() {
+    let (queue, intake) = PoolQueue::new();
+    let mut lease = None;
+
+    // 1. Quantum acquisition grants pref_add when budget has room.
+    assert!(intake.try_grow_budget(&mut lease, 100, 65_536));
+    assert_eq!(lease.as_ref().unwrap().len(), 65_536);
+    assert!(!lease.as_ref().unwrap().is_empty());
+
+    // 2. Tight budget grants only min_add without draining remaining bytes.
+    intake
+        .submit(probe(), BODY_BUDGET - 65_536 - 1000)
+        .await
+        .unwrap();
+    assert!(intake.try_grow_budget(&mut lease, 500, 65_536));
+    assert_eq!(lease.as_ref().unwrap().len(), 65_536 + 500);
+
+    // 3. Over-budget attempt leaves existing lease intact.
+    assert!(!intake.try_grow_budget(&mut lease, 501, 65_536));
+    assert_eq!(lease.as_ref().unwrap().len(), 65_536 + 500);
+
+    // 4. release() returns bytes immediately.
+    lease.as_mut().unwrap().release(65_536);
+    assert_eq!(lease.as_ref().unwrap().len(), 500);
+    assert_eq!(
+        queue.limits.budget_avail.0.load(Ordering::Relaxed) as usize,
+        500 + 65_536
+    );
+
+    // Exhaust the remaining pool bytes so 0 bytes are free.
+    intake.submit(probe(), 500 + 65_536).await.unwrap();
+    assert_eq!(queue.limits.budget_avail.0.load(Ordering::Relaxed), 0);
+
+    // 5. submit_with_lease succeeds with 0 free bytes and releases excess immediately.
+    intake
+        .submit_with_lease(probe(), 200, lease.take())
+        .await
+        .unwrap();
+    assert_eq!(
+        queue.limits.budget_avail.0.load(Ordering::Relaxed) as usize,
+        300
+    );
+}

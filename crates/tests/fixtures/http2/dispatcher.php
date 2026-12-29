@@ -53,6 +53,10 @@ while (true) {
     if ($path === '/fast') {
         $ex->writeHead(200, ['content-type' => ['text/plain']]);
         $ex->writeBody('fast', true);
+        continue;
+    }
+
+    if ($path === '/release-slow') {
         foreach ($heldSlow as $slow) {
             if (!$slow->isCancelled()) {
                 $slow->writeHead(200, ['content-type' => ['text/plain']]);
@@ -60,6 +64,20 @@ while (true) {
             }
         }
         $heldSlow = [];
+        $ex->writeHead(200, ['content-type' => ['text/plain']]);
+        $ex->writeBody('released', true);
+        continue;
+    }
+
+    if ($path === '/upload-size') {
+        $size = 0;
+        if ($req->body instanceof Rapira\Http\Multipart) {
+            foreach ($req->body->files as $file) {
+                $size += $file->size;
+            }
+        }
+        $ex->writeHead(200, ['content-type' => ['text/plain']]);
+        $ex->writeBody((string) $size, true);
         continue;
     }
 

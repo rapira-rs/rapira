@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use h2::Reason;
-use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, EXPECT, HOST, LINK};
+use http::header::{
+    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST, LINK,
+};
 use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -431,19 +433,23 @@ async fn http2_multiplexing_hints_trailers_and_validation() -> Result<()> {
         .spawn();
     let (mut client, driver) = connect_h2c_tcp(srv.addr).await?;
 
-    // Multiplexing: /fast finishes before /delay-slow, then /delay-slow completes 200 on the same connection.
+    // Multiplexing: /delay-slow stays held while /fast completes, then /release-slow unblocks it.
     let (slow_fut, _) =
         client.send_request(Request::get("http://localhost/delay-slow").body(())?, true)?;
     let (fast_fut, _) =
         client.send_request(Request::get("http://localhost/fast").body(())?, true)?;
     let mut slow_task = std::pin::pin!(read_h2_response(slow_fut));
     let mut fast_task = std::pin::pin!(read_h2_response(fast_fut));
-    let (fast_resp, slow_resp) = tokio::select! {
+    let fast_resp = tokio::select! {
         r = &mut slow_task => anyhow::bail!("slow completed before fast: {:?}", r?.status),
-        r = &mut fast_task => (r?, slow_task.await?),
+        r = &mut fast_task => r?,
     };
     assert_eq!(fast_resp.status, StatusCode::OK);
     assert_eq!(fast_resp.body, b"fast");
+    let release_resp = h2_get(&mut client, "http://localhost/release-slow").await?;
+    assert_eq!(release_resp.status, StatusCode::OK);
+    assert_eq!(release_resp.body, b"released");
+    let slow_resp = slow_task.await?;
     assert_eq!(slow_resp.status, StatusCode::OK);
     assert_eq!(slow_resp.body, b"slow");
 
@@ -580,6 +586,51 @@ async fn http2_multiplexing_hints_trailers_and_validation() -> Result<()> {
     assert_eq!(up.status, StatusCode::OK);
     let up_json: Value = serde_json::from_slice(&up.body)?;
     assert_eq!(up_json["body_len"], big.len());
+
+    // Concurrent multipart uploads exceeding the 2 MiB per-connection cap (max_body_size_mb = 1)
+    // must succeed once spooled file bytes release back to the connection and pool budgets.
+    async fn send_h2_bytes(
+        send: &mut h2::SendStream<Bytes>,
+        mut rem: Bytes,
+        eos: bool,
+    ) -> Result<()> {
+        while !rem.is_empty() {
+            send.reserve_capacity(rem.len());
+            let avail = std::future::poll_fn(|cx| send.poll_capacity(cx))
+                .await
+                .context("capacity closed")??;
+            let part = rem.split_to(avail.min(rem.len()));
+            send.send_data(part, eos && rem.is_empty())?;
+        }
+        Ok(())
+    }
+    let mp_head = b"--b123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+    let mut first_part = Vec::with_capacity(mp_head.len() + (700 << 10));
+    first_part.extend_from_slice(mp_head);
+    first_part.extend(std::iter::repeat_n(b'u', 700 << 10));
+    let first_part = Bytes::from(first_part);
+    let mp_tail = b"\r\n--b123--\r\n";
+    let mut last_part = Vec::with_capacity((150 << 10) + mp_tail.len());
+    last_part.extend(std::iter::repeat_n(b'v', 150 << 10));
+    last_part.extend_from_slice(mp_tail);
+    let last_part = Bytes::from(last_part);
+    let mut uploads = Vec::with_capacity(3);
+    for _ in 0..3 {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/upload-size")
+            .header(CONTENT_TYPE, "multipart/form-data; boundary=b123")
+            .body(())?;
+        let (fut, mut send) = client.send_request(req, false)?;
+        send_h2_bytes(&mut send, first_part.clone(), false).await?;
+        uploads.push((fut, send));
+    }
+    for (fut, mut send) in uploads {
+        send_h2_bytes(&mut send, last_part.clone(), true).await?;
+        let resp = read_h2_response(fut).await?;
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(resp.body, b"870400");
+    }
 
     // Expect: 100-continue sends 100 Continue on a valid POST and skips it on 413.
     let exp_ok = Request::builder()
