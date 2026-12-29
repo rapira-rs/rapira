@@ -1,6 +1,6 @@
 # rapira_http
 
-The http plugin of the `rapira` binary. It serves HTTP/1.1 on the configured listener and answers every request from PHP. TCP listeners optionally terminate TLS and mTLS with `[http.tls]`. It has no upstream and proxies nothing.
+The http plugin of the `rapira` binary. It serves HTTP/1.1 (and optionally HTTP/2 via `[http.http2]`) on the configured listener and answers every request from PHP. TCP listeners optionally terminate TLS and mTLS with `[http.tls]`. It has no upstream and proxies nothing.
 
 ## How it works
 
@@ -38,6 +38,7 @@ The HTTP pool shares 1,024 intake slots and a 64 MiB budget for pending request 
 - `src/config.rs`: `Section` (the `[http]` table), `Settings`, `resolve` with the boot checks, and `Server::from_settings`.
 - `src/serve.rs`: the accept loop, dedicated single-threaded `LocalSet` IO threads, optional TLS handshakes, and the drain.
 - `src/drivers/h1/`: the HTTP/1.x driver running `hyper` 1.x (`mod.rs`), plus per-connection `TimedIo`, `ConnPhase`, `RequestScope`, `TrackBody`, keepalive/write timeouts, and flush completion (`io.rs`, `io_tests.rs`).
+- `src/drivers/h2/`: the direct `h2::server` HTTP/2 driver (`mod.rs`). `io.rs` detects prior-knowledge `h2c` connections and enforces write timeouts. `stream.rs` handles flow control, `103` Early Hints, trailers, and `RST_STREAM` isolation. `tests.rs` holds unit tests.
 - `src/intake/`: head admission checks (`Host`, field names, declared length), Phase-1 middleware execution, request body reading, SAPI `Request` construction, and multipart offload (`mod.rs`, `tests.rs`).
 - `src/responder/`: the response normalizer (`mod.rs`), lock-free `ResponseSlot` and `HttpResponder` (`slot.rs`), unified `ResponseBody`/`StreamBody`, `sendFile` reads, and `BodyEncoder` framing (`body.rs`), plus unit tests (`tests.rs`).
 - `src/multipart/`: the streaming multipart parser (`mod.rs`), MIME parameter parsing (`params.rs`), spool directories of dispatcher mode (`spool.rs`), and unit tests (`tests.rs`).
@@ -82,7 +83,7 @@ Static `If-Match` and `If-Range` checks use the tag of the selected full respons
 - The request body is buffered before dispatch and capped by `max_body_size_mb`: a declared `Content-Length` over the cap answers 413 before the body is read, an over-long streamed body answers 413 when the cap is crossed.
 - In Dispatcher mode, the plugin parses `multipart/form-data` as it arrives. It holds fields in memory and writes files to `rapira-spool-<pid>`. It adds a numeric suffix if the name is in use. The server holds an exclusive lock on its directory. Each file stays available until its exchange ends. At startup, the server removes a directory only if its PID is absent or matches its own and the server can lock the directory.
 - The plugin reads a connection in pieces of at most 64 KiB. A request head that does not fit into this read buffer answers 431.
-- `Expect: 100-continue` is honored by hyper: the interim 100 goes out when the body is first read and is skipped entirely when the request is refused first.
+- `Expect: 100-continue` is honored on HTTP/1.x (by hyper) and on HTTP/2 (by the `h2` driver). The server sends `100 Continue` when it first reads the body and skips it when it refuses the request first.
 - A missing or empty `Host` on HTTP/1.1, and more than one `Host` line in any version, answer 400 (RFC 9112 §3.2); the `Host` value is the authority. https://www.rfc-editor.org/rfc/rfc9112#section-3.2
 - In dispatcher mode, a multipart request with more than one `Content-Type` line answers 400: the plugin and a PHP consumer could split the body on different boundaries (RFC 9110 §8.3). When the body is non-empty, repeated or malformed parameters in request `Content-Type` or in part `Content-Disposition` and `Content-Type` also answer 400 before dispatch (RFC 9110 §5.6.6). https://www.rfc-editor.org/rfc/rfc9110#section-5.6.6
 - An absolute-form request-target is accepted as it is: the authority comes from `Host`, PHP sees the origin-form path and query in `uri` and the full form in `target`.
@@ -93,15 +94,16 @@ Static `If-Match` and `If-Range` checks use the tag of the selected full respons
 ## Response handling
 
 - Responses stream; nothing is buffered beyond one frame per request plus the PHP-side frame channel.
-- The plugin owns the framing: PHP-supplied `Content-Length`/`Transfer-Encoding` and hop-by-hop fields are stripped (RFC 9110 §7.6.1, including fields named by a `Connection` value), a PHP-declared length becomes the `Content-Length`, and hyper authors chunked framing when there is none. https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1
-- A truncated reply (worker death, or a body shorter than the declared length) drops the connection without a clean terminator, so the client can tell the response was cut short.
+- The plugin owns the framing. It strips PHP-supplied `Content-Length`, `Transfer-Encoding`, and hop-by-hop fields (RFC 9110 §7.6.1, including fields named by `Connection`). A PHP-declared length becomes `Content-Length`. Without a declared length, hyper writes chunked framing on HTTP/1.x and the `h2` driver writes `DATA` frames on HTTP/2. https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1
+- On a truncated reply (worker death or a body shorter than the declared length), HTTP/1.x drops the connection without a clean terminator. HTTP/2 resets the stream with `INTERNAL_ERROR`. The client can detect the incomplete response.
 - `sendFile` events stream the validated file slice in 256 KiB reads off the blocking pool.
-- Interim (1xx) heads and trailers are dropped.
-- `write_timeout_secs` bounds a single stalled write toward the client; a connection that makes no write progress for that long is closed and the PHP unit discarded.
+- `writeHead(103, ...)` sends advisory `103 Early Hints` over HTTP/2. HTTP/1.x drops `103` heads. Both protocols drop other interim `1xx` heads. `101` returns `502` on both protocols. HTTP/2 omits `Connection: close` on that response.
+- `Exchange::writeTrailers()` sends trailing `HEADERS` frames over HTTP/2 and preserves the `Trailer` response header. HTTP/1.x drops trailers. Both protocols drop trailers on bodiless `204`, `304`, and `HEAD` responses.
+- `write_timeout_secs` bounds one stalled write to the client. HTTP/1.x closes the connection. On HTTP/2, stalled data capacity resets that stream with `CANCEL`, and stalled socket writes close the connection.
 
 ## Shutdown
 
-On stop, the listener closes and every open connection enters `hyper` graceful shutdown. Idle HTTP/1.1 keep-alive connections close immediately. In-flight requests finish during the drain and carry `Connection: close`. At the deadline the plugin closes remaining connections and reports any incomplete requests.
+On stop, the listener closes and every open connection enters graceful shutdown. Idle HTTP/1.1 keep-alive connections close immediately. In-flight HTTP/1.x requests finish during the drain and carry `Connection: close`. HTTP/2 connections send `GOAWAY` and finish in-flight streams without `Connection: close`. At the deadline the plugin closes remaining connections and reports any incomplete requests.
 
 ## Config
 
@@ -114,7 +116,8 @@ The `[http]` table. Unknown keys fail the boot.
 - `write_timeout_secs`: the limit for one stalled write to the client, not for the whole response. Default 30.
 - `keepalive_timeout_secs`: closes an idle keepalive connection, and limits each head read and body-frame read. Default 60.
 - `middleware`: the middleware names in chain order, the first listed outermost. Default: none.
-- `[http.tls]`: optional TLS and mTLS termination for TCP listeners (ALPN `http/1.1`; rejected on `unix:` listeners): `cert` (required PEM certificate chain), `key` (required PEM private key), `client_ca` (PEM CA bundle for mTLS), `client_auth` (`"none"`, `"optional"`, or `"required"`, default `"none"`), `min_version` (`"1.2"` or `"1.3"`, default `"1.2"`), and `handshake_timeout_secs` (default `10`). On TLS connections, Rapira populates `Request::$tls`, sets `$_SERVER['HTTPS'] = "on"` and `$_SERVER['REQUEST_SCHEME'] = "https"`, and records OpenTelemetry `url.scheme = "https"`.
+- `[http.tls]`: optional TLS and mTLS termination for TCP listeners (ALPN `http/1.1`, or `h2` and `http/1.1` when `[http.http2]` is configured; rejected on `unix:` listeners): `cert` (required PEM certificate chain), `key` (required PEM private key), `client_ca` (PEM CA bundle for mTLS), `client_auth` (`"none"`, `"optional"`, or `"required"`, default `"none"`), `min_version` (`"1.2"` or `"1.3"`, default `"1.2"`), and `handshake_timeout_secs` (default `10`). On TLS connections, Rapira populates `Request::$tls`, sets `$_SERVER['HTTPS'] = "on"` and `$_SERVER['REQUEST_SCHEME'] = "https"`, and records OpenTelemetry `url.scheme = "https"`.
+- `[http.http2]`: optional HTTP/2 support. Rapira disables HTTP/2 by default, even when `[http.tls]` is set. This table requires `[http.tls]` or `h2c = true`. It rejects `h2c = true` together with `[http.tls]`. `h2c` (default `false`) enables the plaintext prior-knowledge preface on TCP or `unix:` listeners. `concurrent_streams_limit` defaults to `100` (max `1024`). `header_list_limit_bytes` defaults to `65536` (max `16777216`). `keepalive_interval_secs` defaults to `10`. `keepalive_timeout_secs` defaults to `10`.
 - `[http.uploads]`: the multipart limits of dispatcher mode: `dir` (default: the system temp dir), `max_file_size_mb` (2), `max_field_size_kb` (256), `max_files` (20), `max_parts` (1024), `max_part_headers` (32). This table under another mode fails the boot.
 - `[http.sendfile]`: `root`, the directory that must contain each `sendFile()` path (must exist and be searchable at boot). Default: the entrypoint directory. This table under another mode fails the boot.
 - `[http.static]`: the settings of the `static` middleware: `root` (required, an existing directory) and `forbid` (the file-name suffixes it never serves, default `[".php"]`).

@@ -77,6 +77,7 @@ server_strings! {
     on: b"on",
     http_1_0: b"HTTP/1.0",
     http_1_1: b"HTTP/1.1",
+    http_2_0: b"HTTP/2.0",
     empty: b"",
     slash: b"/",
     zero: b"0",

@@ -28,6 +28,7 @@ rapira_php_build = { workspace = true }
 [dev-dependencies]
 # The E2E tests (tests/e2e) use these for process control, config types, TLS clients, and the mock OTLP collector.
 rapira_config = { workspace = true }
+h2 = { workspace = true }
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["server"] }
 libc = { workspace = true }

@@ -62,6 +62,7 @@ futures-util = { version = "0.3", default-features = false }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
+h2 = "0.4"
 hyper = "1"
 hyper-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

@@ -5,7 +5,6 @@ pub(crate) mod tests;
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use http::Method;
 use http::header::HOST;
 
@@ -44,7 +43,7 @@ impl RequestUri {
 pub enum Authority {
     None,
     HostHeader,
-    Explicit(Bytes),
+    Explicit(http::uri::Authority),
 }
 
 pub struct Request {
@@ -72,7 +71,7 @@ impl Request {
         match &self.authority {
             Authority::None => None,
             Authority::HostHeader => self.headers.get(HOST).map(|v| v.as_bytes().trim_ascii()),
-            Authority::Explicit(b) => Some(b.as_ref()),
+            Authority::Explicit(a) => Some(a.as_str().as_bytes()),
         }
     }
 }

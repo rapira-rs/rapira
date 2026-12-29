@@ -1,0 +1,3 @@
+GET https://example.test:bogus/ok HTTP/2.0
+Host: example.test
+

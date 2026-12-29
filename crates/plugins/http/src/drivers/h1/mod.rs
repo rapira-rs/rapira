@@ -8,19 +8,25 @@ use http::{Method, Request as HttpRequest, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use rapira_sapi::CgiExchange;
-use rapira_sapi::work::{Refused, Unit, now_unix_f64};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
-use crate::drivers::ConnPeer;
-use crate::intake::{self, Admit, Dispatch, IntakeLimits, Prepared};
-use crate::middleware::Peer;
-use crate::php::ExchangeState;
-use crate::responder::{HttpResponder, ResponseBody, build_php_response, build_short_response};
+use crate::drivers::{ConnPeer, build_unit, prepare_request, refused_status, start_request_span};
+use crate::intake::{BodyBudget, BodyReadError, Dispatch, Prepared};
+use crate::responder::{
+    HttpResponder, ResponseBody, WireProtocol, build_php_response, build_short_response,
+};
 use crate::serve::Shard;
 
 use io::{ConnPhase, RequestScope, TimedIo, TrackBody};
+
+impl BodyReadError for hyper::Error {
+    fn status(&self) -> StatusCode {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+impl BodyBudget for Incoming {}
 
 /// Maximum HTTP/1.x request head size in bytes (`431 Request Header Fields Too Large` above this).
 const MAX_HEADER_BYTES: usize = 64 << 10;
@@ -49,56 +55,36 @@ struct Connection {
 
 async fn handle_request(
     conn: Rc<Connection>,
-    mut req: HttpRequest<Incoming>,
+    req: HttpRequest<Incoming>,
 ) -> Result<Response<TrackBody<ResponseBody>>, std::convert::Infallible> {
     let mut scope = RequestScope::new(Rc::clone(&conn.phase));
     let shared = &conn.shard.shared;
-    if let Some(tracer) = &shared.tracer {
-        let (mut parts, body) = req.into_parts();
-        if let Some(span) = crate::otel::start_request(
-            tracer,
-            &mut parts,
-            conn.peer.tls.is_some(),
-            &conn.peer.remote,
-            &conn.otel,
-            &conn.shard.otel,
-        ) {
-            scope.attach_span(span);
-        }
-        req = HttpRequest::from_parts(parts, body);
+    let (req, span) = start_request_span(shared, &conn.peer, &conn.otel, &conn.shard.otel, req);
+    if let Some(span) = span {
+        scope.attach_span(span);
     }
     let is_head = req.method() == Method::HEAD;
 
-    let peer = Peer {
-        remote: conn.peer.remote.clone(),
-        server: conn.peer.server.clone(),
-        tls: conn.peer.tls.clone(),
-        received_at: now_unix_f64(),
-    };
-
-    let limits = IntakeLimits {
-        superglobals: shared.cfg.superglobals,
-        max_body_size: shared.cfg.max_body_size,
-        body_timeout: shared.cfg.keepalive_timeout,
-        uploads: shared.cfg.uploads.as_ref(),
-    };
-
-    let prepared = match intake::admit(req, peer, &shared.cfg.middleware, &limits) {
-        Ok(Admit::Ready(dispatch)) => Ok(Prepared::Dispatch(dispatch)),
-        Ok(Admit::Pending(pending)) => pending.finish(&shared.cfg.middleware, &limits).await,
-        Err(status) => Err(status),
-    };
     let Dispatch {
         request,
         multipart,
         budget_bytes,
+        budget_lease,
         extensions,
-    } = match prepared {
+    } = match prepare_request(req, &conn.peer, &shared.cfg, || ()).await {
         Ok(Prepared::Dispatch(dispatch)) => dispatch,
         Ok(Prepared::Short(reply)) => {
             let closing = shared.closing.load(std::sync::atomic::Ordering::Acquire);
             return Ok(
-                match build_short_response(&shared.cfg.middleware, is_head, closing, reply).await {
+                match build_short_response(
+                    &shared.cfg.middleware,
+                    WireProtocol::Http1,
+                    is_head,
+                    closing,
+                    reply,
+                )
+                .await
+                {
                     Ok(resp) => scope.track(resp),
                     Err(status) => scope.refuse(status),
                 },
@@ -108,16 +94,13 @@ async fn handle_request(
     };
 
     let responder = HttpResponder::with_slot(scope.response_slot(), is_head);
-    let unit = if shared.cfg.superglobals {
-        Unit::Cgi(Box::new(CgiExchange::new(request, Box::new(responder))))
-    } else {
-        Unit::Dispatcher(Box::new(ExchangeState::new(request, multipart, responder)))
-    };
-    if let Err(refused) = shared.intake.submit(unit, budget_bytes).await {
-        let status = match refused {
-            Refused::OverBudget | Refused::Saturated => StatusCode::SERVICE_UNAVAILABLE,
-        };
-        return Ok(scope.refuse(status));
+    let unit = build_unit(shared.cfg.superglobals, request, multipart, responder);
+    if let Err(refused) = shared
+        .intake
+        .submit_with_lease(unit, budget_bytes, budget_lease)
+        .await
+    {
+        return Ok(scope.refuse(refused_status(refused)));
     }
     let start = match scope.wait_start().await {
         Ok(start) => start,
@@ -126,7 +109,15 @@ async fn handle_request(
 
     let closing = shared.closing.load(std::sync::atomic::Ordering::Acquire);
     Ok(
-        match build_php_response(&shared.cfg.middleware, is_head, closing, &extensions, start).await
+        match build_php_response(
+            &shared.cfg.middleware,
+            WireProtocol::Http1,
+            is_head,
+            closing,
+            &extensions,
+            start,
+        )
+        .await
         {
             Ok(resp) => scope.track(resp),
             Err(status) => scope.refuse(status),

@@ -308,7 +308,11 @@ unsafe fn build_request_impl(held: *const HeldPtr, memo: *mut zval) -> bool {
         let target = req.target.as_deref().unwrap_or(req.uri.as_str().as_bytes());
         zend::slot_stringl(o, target_slot, target);
         zend::slot_str_or_null(o, authority_slot, authority);
-        zend::slot_stringl(o, protocol_slot, req.protocol.as_bytes());
+        let protocol = match req.protocol {
+            "HTTP/2.0" => "HTTP/2",
+            other => other,
+        };
+        zend::slot_stringl(o, protocol_slot, protocol.as_bytes());
         zend::slot_init(o, headers_slot, &headers);
         if has_multipart {
             zend::slot_init(o, body_slot, &mp);

@@ -58,36 +58,54 @@ impl ConnCache {
             .clone()
     }
 
+    fn cached_endpoint(
+        &self,
+        raw: &[u8],
+        parse: impl FnOnce() -> Option<Endpoint>,
+    ) -> Option<Endpoint> {
+        let mut last_host = self.last_host.borrow_mut();
+        if let Some(cached) = last_host.as_ref()
+            && cached.raw.as_ref() == raw
+        {
+            return Some(cached.endpoint.clone());
+        }
+        let endpoint = parse()?;
+        *last_host = Some(CachedHost {
+            raw: Box::from(raw),
+            endpoint: endpoint.clone(),
+        });
+        Some(endpoint)
+    }
+
     pub fn server_endpoint(
         &self,
+        version: Version,
         headers: &HeaderMap,
         uri_authority: Option<&Authority>,
         info: &ServerInfo,
     ) -> Endpoint {
-        let mut hosts = headers.get_all(header::HOST).iter();
-        if let (Some(h), None) = (hosts.next(), hosts.next()) {
-            let raw = h.as_bytes();
-            let mut last_host = self.last_host.borrow_mut();
-            if let Some(cached) = last_host.as_ref()
-                && cached.raw.as_ref() == raw
-            {
-                return cached.endpoint.clone();
-            }
-            if let Some(endpoint) = parse_host_header(h, info.server_port) {
-                *last_host = Some(CachedHost {
-                    raw: Box::from(raw),
-                    endpoint: endpoint.clone(),
-                });
-                return endpoint;
-            }
+        if version == Version::HTTP_2
+            && let Some(auth) = uri_authority
+            && let Some(endpoint) = self.cached_endpoint(auth.as_str().as_bytes(), || {
+                endpoint_from_authority(auth, info.server_port)
+            })
+        {
+            return endpoint;
         }
 
-        if let Some(auth) = uri_authority {
-            let host = auth.host().trim_start_matches('[').trim_end_matches(']');
-            if !host.is_empty() {
-                let port = auth.port_u16().unwrap_or(info.server_port);
-                return Endpoint::from_host_port(host, port);
-            }
+        let mut hosts = headers.get_all(header::HOST).iter();
+        if let (Some(h), None) = (hosts.next(), hosts.next())
+            && let Some(endpoint) =
+                self.cached_endpoint(h.as_bytes(), || parse_host_header(h, info.server_port))
+        {
+            return endpoint;
+        }
+
+        if version != Version::HTTP_2
+            && let Some(auth) = uri_authority
+            && let Some(endpoint) = endpoint_from_authority(auth, info.server_port)
+        {
+            return endpoint;
         }
 
         info.default_server.clone()
@@ -169,7 +187,8 @@ fn collect_request_attributes(
         protocol_version(parts.version),
     ));
 
-    let server = conn_cache.server_endpoint(&parts.headers, parts.uri.authority(), info);
+    let server =
+        conn_cache.server_endpoint(parts.version, &parts.headers, parts.uri.authority(), info);
     out.push(KeyValue::new(SERVER_ADDRESS, server.addr));
     out.push(KeyValue::new(SERVER_PORT, server.port));
 
@@ -261,8 +280,18 @@ fn known_method(method: &Method) -> Option<&'static str> {
 fn protocol_version(version: Version) -> &'static str {
     match version {
         Version::HTTP_10 => "1.0",
+        Version::HTTP_2 => "2",
         _ => "1.1",
     }
+}
+
+fn endpoint_from_authority(auth: &Authority, default_port: u16) -> Option<Endpoint> {
+    let host = auth.host().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    let port = auth.port_u16().unwrap_or(default_port);
+    Some(Endpoint::from_host_port(host, port))
 }
 
 fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<Endpoint> {
@@ -271,12 +300,7 @@ fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<Endpoint> {
         return None;
     }
     let auth = Authority::from_str(s).ok()?;
-    let host = auth.host().trim_start_matches('[').trim_end_matches(']');
-    if host.is_empty() {
-        return None;
-    }
-    let port = auth.port_u16().unwrap_or(cfg_port);
-    Some(Endpoint::from_host_port(host, port))
+    endpoint_from_authority(&auth, cfg_port)
 }
 
 #[cfg(test)]
@@ -507,10 +531,36 @@ mod tests {
             }
             let uri_auth = case.uri_auth.map(|s| Authority::from_str(s).unwrap());
             let info = ServerInfo::new("configured.local", 8000, SamplerHint::AlwaysRecord);
-            let server = ConnCache::default().server_endpoint(&headers, uri_auth.as_ref(), &info);
+            let server = ConnCache::default().server_endpoint(
+                Version::HTTP_11,
+                &headers,
+                uri_auth.as_ref(),
+                &info,
+            );
             assert_eq!(server.addr.as_str(), case.want_addr, "{}", case.name);
             assert_eq!(server.port, case.want_port, "{}", case.name);
         }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "host.example:9000".parse().unwrap());
+        let uri_auth = Authority::from_str("authority.example:8443").unwrap();
+        let info = ServerInfo::new("configured.local", 8000, SamplerHint::AlwaysRecord);
+        let h2_cache = ConnCache::default();
+        let h2_server = h2_cache.server_endpoint(Version::HTTP_2, &headers, Some(&uri_auth), &info);
+        assert_eq!(h2_server.addr.as_str(), "authority.example");
+        assert_eq!(h2_server.port, 8443);
+        assert_eq!(
+            h2_cache.last_host.borrow().as_ref().map(|c| c.raw.as_ref()),
+            Some(b"authority.example:8443".as_slice())
+        );
+        let h2_cached = h2_cache.server_endpoint(Version::HTTP_2, &headers, Some(&uri_auth), &info);
+        assert_eq!(h2_cached.addr.as_str(), "authority.example");
+        assert_eq!(h2_cached.port, 8443);
+        let h2_host_fallback =
+            ConnCache::default().server_endpoint(Version::HTTP_2, &headers, None, &info);
+        assert_eq!(h2_host_fallback.addr.as_str(), "host.example");
+        assert_eq!(h2_host_fallback.port, 9000);
+        assert_eq!(protocol_version(Version::HTTP_2), "2");
     }
 
     #[test]
@@ -575,7 +625,8 @@ mod tests {
                 headers.append(header::HOST, h.parse().unwrap());
             }
             let uri_auth = step.uri_auth.map(|s| Authority::from_str(s).unwrap());
-            let server = cache.server_endpoint(&headers, uri_auth.as_ref(), &info);
+            let server =
+                cache.server_endpoint(Version::HTTP_11, &headers, uri_auth.as_ref(), &info);
             assert_eq!(server.addr.as_str(), step.want_addr, "{}", step.name);
             assert_eq!(server.port, step.want_port, "{}", step.name);
             assert_eq!(

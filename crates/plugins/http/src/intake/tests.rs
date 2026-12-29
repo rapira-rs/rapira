@@ -1,6 +1,7 @@
 use crate::middleware::PeerAddr;
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
+use http::uri::Authority as UriAuthority;
 
 use super::*;
 
@@ -148,7 +149,7 @@ fn check_request_validates_host_and_body_cap() {
                     Authority::HostHeader => {
                         parts.headers.get(HOST).map(|v| v.as_bytes().trim_ascii())
                     }
-                    Authority::Explicit(b) => Some(b.as_ref()),
+                    Authority::Explicit(a) => Some(a.as_str().as_bytes()),
                 };
                 assert_eq!(resolved, case.want_authority, "{}", case.name);
                 assert_eq!(admitted.content_length, case.want_cl, "{}", case.name);
@@ -180,7 +181,7 @@ fn headers_keep_the_per_name_wire_order() {
     *req.headers_mut() = hdrs;
     let built = build_request(
         RequestCtx::new(req.into_parts().0, peer()),
-        Authority::Explicit(Bytes::from_static(b"e2e")),
+        Authority::Explicit(UriAuthority::from_static("e2e")),
         ReadBody::default(),
     )
     .request;
@@ -358,4 +359,248 @@ fn raw_body_buf_coalesces_small_frames_and_preserves_order() {
         "small first frame must move without copy when second frame is large"
     );
     assert_eq!(parts[1].as_ptr(), second_ptr);
+}
+
+#[test]
+fn http2_check_and_build_request_mapping() {
+    struct Case {
+        name: &'static str,
+        method: &'static str,
+        uri: &'static str,
+        hosts: &'static [&'static str],
+        want_status: Option<u16>,
+        want_authority: Option<&'static [u8]>,
+        want_uri: &'static str,
+        want_target: Option<&'static [u8]>,
+    }
+    let cases = [
+        Case {
+            name: "authority only sets Explicit authority and :path target",
+            method: "GET",
+            uri: "https://example.test:8443/items?a=1",
+            hosts: &[],
+            want_status: None,
+            want_authority: Some(b"example.test:8443"),
+            want_uri: "/items?a=1",
+            want_target: None,
+        },
+        Case {
+            name: "matching authority and Host succeeds with authority precedence",
+            method: "GET",
+            uri: "https://EXAMPLE.test:8443/ok",
+            hosts: &["example.test:8443"],
+            want_status: None,
+            want_authority: Some(b"EXAMPLE.test:8443"),
+            want_uri: "/ok",
+            want_target: None,
+        },
+        Case {
+            name: "mismatching host rejected with 400",
+            method: "GET",
+            uri: "https://example.test:8443/ok",
+            hosts: &["other.test:8443"],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "mismatching port rejected with 400",
+            method: "GET",
+            uri: "https://example.test:8443/ok",
+            hosts: &["example.test:443"],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "empty Host rejected with 400",
+            method: "GET",
+            uri: "https://example.test/ok",
+            hosts: &["  "],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "userinfo in authority rejected with 400",
+            method: "GET",
+            uri: "https://user@example.test/ok",
+            hosts: &[],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "userinfo in Host rejected with 400",
+            method: "GET",
+            uri: "/ok",
+            hosts: &["user@example.test"],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "Host without authority uses HostHeader",
+            method: "GET",
+            uri: "/only-host",
+            hosts: &["host.test:8080"],
+            want_status: None,
+            want_authority: Some(b"host.test:8080"),
+            want_uri: "/only-host",
+            want_target: None,
+        },
+        Case {
+            name: "missing authority and Host rejected with 400",
+            method: "OPTIONS",
+            uri: "*",
+            hosts: &[],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "OPTIONS asterisk with Host succeeds",
+            method: "OPTIONS",
+            uri: "*",
+            hosts: &["example.test:8443"],
+            want_status: None,
+            want_authority: Some(b"example.test:8443"),
+            want_uri: "*",
+            want_target: None,
+        },
+        Case {
+            name: "non-numeric port in authority rejected with 400",
+            method: "GET",
+            uri: "https://example.test:bogus/ok",
+            hosts: &[],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "overflowing port in authority rejected with 400",
+            method: "GET",
+            uri: "https://example.test:99999/ok",
+            hosts: &[],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "trailing colon empty port in authority rejected with 400",
+            method: "GET",
+            uri: "https://example.test:/ok",
+            hosts: &[],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "bogus authority port with matching host rejected with 400",
+            method: "GET",
+            uri: "https://example.test:bogus/ok",
+            hosts: &["example.test"],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "empty host with port in Host rejected with 400",
+            method: "GET",
+            uri: "/ok",
+            hosts: &[":80"],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "percent-encoded host rejected with 400",
+            method: "GET",
+            uri: "/ok",
+            hosts: &["example%2ecom"],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "CONNECT uses authority as target",
+            method: "CONNECT",
+            uri: "tunnel.example:443",
+            hosts: &[],
+            want_status: None,
+            want_authority: Some(b"tunnel.example:443"),
+            want_uri: "/",
+            want_target: Some(b"tunnel.example:443"),
+        },
+        Case {
+            name: "CONNECT without authority rejected with 400",
+            method: "CONNECT",
+            uri: "/nope",
+            hosts: &[],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "non-CONNECT without path_and_query rejected with 400",
+            method: "GET",
+            uri: "example.test:443",
+            hosts: &[],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+    ];
+
+    for case in cases {
+        let mut req = HttpRequest::builder()
+            .method(case.method)
+            .version(Version::HTTP_2)
+            .uri(case.uri)
+            .body(())
+            .unwrap();
+        for &h in case.hosts {
+            req.headers_mut()
+                .append(HOST, HeaderValue::from_str(h).unwrap());
+        }
+        let (mut parts, ()) = req.into_parts();
+        let res = check_request(&mut parts, false, 1024);
+        match case.want_status {
+            Some(code) => {
+                assert_eq!(res.expect_err(case.name).as_u16(), code, "{}", case.name);
+            }
+            None => {
+                let admitted = res.expect(case.name);
+                let built = build_request(
+                    RequestCtx::new(parts, peer()),
+                    admitted.authority,
+                    ReadBody::default(),
+                )
+                .request;
+                assert_eq!(built.protocol, "HTTP/2.0", "{}", case.name);
+                assert_eq!(
+                    built.authority_bytes(),
+                    case.want_authority,
+                    "{}",
+                    case.name
+                );
+                assert_eq!(built.uri.as_str(), case.want_uri, "{}", case.name);
+                assert_eq!(built.target.as_deref(), case.want_target, "{}", case.name);
+            }
+        }
+    }
 }

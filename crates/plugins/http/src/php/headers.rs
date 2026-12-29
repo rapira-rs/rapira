@@ -171,3 +171,49 @@ pub(super) unsafe fn walk_response_head(ht: *mut HashTable) -> Result<SplitHead,
     }
     Ok(builder.finish())
 }
+
+/// Validates and optionally collects PHP trailer headers before any Zend throw can bail out.
+/// # Safety
+/// `ht` is a live array. ZPP owns the entries.
+pub(super) unsafe fn walk_trailers(
+    ht: *mut HashTable,
+    collect: bool,
+) -> Result<Option<HeaderMap>, &'static CStr> {
+    let mut map = collect.then(HeaderMap::new);
+    let mut forbidden = false;
+    unsafe {
+        visit_head_table(ht, |name, value| {
+            forbidden |= forbidden_trailer(name.as_str());
+            if let Some(map) = &mut map {
+                map.append(name, value);
+            }
+        })?;
+    }
+    if forbidden {
+        return Err(
+            c"the field may not travel in a trailer section: framing, routing, authentication, request modifiers, response controls and content format stay in the head",
+        );
+    }
+    Ok(map.filter(|m| !m.is_empty()))
+}
+
+/// Validates and optionally collects an interim `103` head before any Zend throw can bail out.
+/// # Safety
+/// `ht` is NULL or a live array. ZPP owns the entries.
+pub(super) unsafe fn walk_interim_head(
+    ht: *mut HashTable,
+    collect: bool,
+) -> Result<Option<HeaderMap>, &'static CStr> {
+    let mut interim = collect.then(HeaderMap::new);
+    unsafe {
+        visit_head_table(ht, |name, value| {
+            if let Some(map) = &mut interim {
+                map.append(name, value);
+            }
+        })?;
+    }
+    if let Some(map) = &mut interim {
+        crate::responder::strip_hop_by_hop(map, crate::responder::WireProtocol::Http1);
+    }
+    Ok(interim)
+}

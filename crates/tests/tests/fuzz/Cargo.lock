@@ -1722,6 +1722,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "flate2",
+ "h2",
  "http",
  "http-body",
  "http-body-util",

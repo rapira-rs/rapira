@@ -7,6 +7,7 @@
 "CONNECT"
 " HTTP/1.1\x0d\x0a"
 " HTTP/1.0\x0d\x0a"
+" HTTP/2.0\x0d\x0a"
 "\x0d\x0a"
 "\x0d\x0a\x0d\x0a"
 "Host: "

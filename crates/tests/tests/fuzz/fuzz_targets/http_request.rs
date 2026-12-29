@@ -123,12 +123,14 @@ fn check_otel_and_server_addr(parts: &http::request::Parts, flags: u8) {
     let cfg_port = if flags & 1 == 0 { 8000 } else { 8123 };
     let info = ServerInfo::new(cfg_name, cfg_port, rapira_otel::SamplerHint::AlwaysRecord);
     let cache = ConnCache::default();
-    let server = cache.server_endpoint(&parts.headers, parts.uri.authority(), &info);
+    let server =
+        cache.server_endpoint(parts.version, &parts.headers, parts.uri.authority(), &info);
     let addr = server.addr.as_str();
     let port = server.port;
-    let repeat = cache.server_endpoint(&parts.headers, parts.uri.authority(), &info);
+    let repeat =
+        cache.server_endpoint(parts.version, &parts.headers, parts.uri.authority(), &info);
     assert_eq!((addr, port), (repeat.addr.as_str(), repeat.port));
-    let fallback = cache.server_endpoint(&HeaderMap::new(), None, &info);
+    let fallback = cache.server_endpoint(parts.version, &HeaderMap::new(), None, &info);
     assert_eq!(
         (fallback.addr.as_str(), fallback.port),
         (cfg_name, i64::from(cfg_port))
@@ -144,7 +146,18 @@ fn check_otel_and_server_addr(parts: &http::request::Parts, flags: u8) {
     );
 
     let host_values: Vec<_> = parts.headers.get_all(http::header::HOST).iter().collect();
-    if host_values.len() != 1 && parts.uri.authority().is_none() {
+    let h2_authority = if parts.version == Version::HTTP_2 {
+        parts.uri.authority().and_then(|auth| {
+            let host = auth.host().trim_start_matches('[').trim_end_matches(']');
+            (!host.is_empty()).then_some((host, auth.port_u16().unwrap_or(cfg_port)))
+        })
+    } else {
+        None
+    };
+    if let Some((want_host, want_port)) = h2_authority {
+        assert_eq!(addr, want_host);
+        assert_eq!(port, i64::from(want_port));
+    } else if host_values.len() != 1 && parts.uri.authority().is_none() {
         assert_eq!(addr, cfg_name);
         assert_eq!(port, i64::from(cfg_port));
     } else if host_values.len() == 1
@@ -334,9 +347,23 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let superglobals = flags & 2 != 0;
     let https = flags & 4 != 0;
 
+    let wire = &wire[..];
+    let mut is_h2 = false;
+    let mut rewritten = Vec::new();
+    let parse_wire = if let Some(eol) = wire.windows(2).position(|w| w == b"\r\n")
+        && wire[..eol].ends_with(b" HTTP/2.0")
+    {
+        is_h2 = true;
+        rewritten.extend_from_slice(&wire[..eol - 3]);
+        rewritten.extend_from_slice(b"1.1");
+        rewritten.extend_from_slice(&wire[eol..]);
+        rewritten.as_slice()
+    } else {
+        wire
+    };
     let mut raw_headers = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Request::new(&mut raw_headers);
-    let Ok(httparse::Status::Complete(end)) = parsed.parse(wire) else {
+    let Ok(httparse::Status::Complete(end)) = parsed.parse(parse_wire) else {
         return;
     };
     let Some(method_str) = parsed.method else {
@@ -351,10 +378,14 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let Ok(uri) = Uri::try_from(path_str) else {
         return;
     };
-    let version = match parsed.version {
-        Some(0) => Version::HTTP_10,
-        Some(1) => Version::HTTP_11,
-        _ => return,
+    let version = if is_h2 {
+        Version::HTTP_2
+    } else {
+        match parsed.version {
+            Some(0) => Version::HTTP_10,
+            Some(1) => Version::HTTP_11,
+            _ => return,
+        }
     };
     let mut headers = HeaderMap::new();
     for h in parsed.headers.iter() {
@@ -390,12 +421,70 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 .headers
                 .get(http::header::HOST)
                 .map(|v| v.as_bytes().trim_ascii()),
-            rapira_sapi::types::Authority::Explicit(b) => Some(b.as_ref()),
+            rapira_sapi::types::Authority::Explicit(a) => Some(a.as_str().as_bytes()),
         };
         assert!(
             resolved.is_some_and(|a| !a.is_empty()),
             "HTTP/1.1 must require non-empty Host"
         );
+    }
+    let assert_valid_h2_auth = |auth: &UriAuthority, label: &str| {
+        let raw = auth.as_str();
+        assert!(!raw.contains('@'), "HTTP/2 must reject userinfo in {label}");
+        let host = auth.host();
+        assert!(
+            !host.is_empty() && !host.trim_start_matches('[').trim_end_matches(']').is_empty(),
+            "HTTP/2 must reject empty host in {label}: {raw:?}"
+        );
+        let rest = raw
+            .strip_prefix(host)
+            .expect("authority starts with its host");
+        if !rest.is_empty() {
+            let port_str = rest
+                .strip_prefix(':')
+                .expect("authority suffix after host starts with colon");
+            assert!(
+                !port_str.is_empty()
+                    && port_str.bytes().all(|b| b.is_ascii_digit())
+                    && port_str.parse::<u16>().is_ok(),
+                "HTTP/2 must reject invalid port in {label}: {raw:?}"
+            );
+        }
+    };
+    if parts.version == Version::HTTP_2 {
+        assert_ne!(
+            authority,
+            rapira_sapi::types::Authority::None,
+            "HTTP/2 must require :authority or Host"
+        );
+        if let Some(uri_auth) = parts.uri.authority() {
+            assert_valid_h2_auth(uri_auth, ":authority");
+            if let Some(host_val) = parts.headers.get(http::header::HOST) {
+                let host_auth = UriAuthority::try_from(host_val.as_bytes().trim_ascii())
+                    .expect("HTTP/2 admitted valid Host");
+                assert_valid_h2_auth(&host_auth, "Host");
+                assert!(
+                    uri_auth.host().eq_ignore_ascii_case(host_auth.host())
+                        && uri_auth.port_u16() == host_auth.port_u16(),
+                    "HTTP/2 admitted mismatched :authority and Host"
+                );
+            }
+            assert_eq!(
+                authority,
+                rapira_sapi::types::Authority::Explicit(uri_auth.clone()),
+                "HTTP/2 :authority takes precedence over Host"
+            );
+        } else if let Some(host_val) = parts.headers.get(http::header::HOST) {
+            let trimmed = host_val.as_bytes().trim_ascii();
+            assert!(!trimmed.is_empty(), "HTTP/2 must reject empty Host");
+            let host_auth = UriAuthority::try_from(trimmed).expect("HTTP/2 admitted valid Host");
+            assert_valid_h2_auth(&host_auth, "Host");
+            assert_eq!(
+                authority,
+                rapira_sapi::types::Authority::HostHeader,
+                "HTTP/2 without :authority uses HostHeader"
+            );
+        }
     }
     if superglobals {
         for name in parts.headers.keys() {
@@ -410,7 +499,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         tls: https.then(|| Arc::clone(fuzz_tls())),
         received_at: 0.0,
     };
-    let bytes = &wire[end..wire.len().min(end + MAX_BODY)];
+    let bytes = &parse_wire[end..parse_wire.len().min(end + MAX_BODY)];
     let expected_headers = parts.headers.clone();
     let built = build_request(
         RequestCtx::new(parts, peer),
@@ -425,6 +514,21 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         method_str.as_bytes(),
         "CGI method"
     );
+    if version == Version::HTTP_2 {
+        assert_eq!(built.protocol, "HTTP/2.0", "HTTP/2 CGI protocol");
+        if built.method == Method::CONNECT {
+            assert_eq!(
+                built.target.as_deref(),
+                built.authority_bytes(),
+                "HTTP/2 CONNECT target must be authority"
+            );
+        } else {
+            assert!(
+                built.target.is_none(),
+                "HTTP/2 non-CONNECT target must come from :path"
+            );
+        }
+    }
 
     let uri_abs_str = uri_abs(&built);
     let a = built.authority_bytes().unwrap_or(local.as_bytes());

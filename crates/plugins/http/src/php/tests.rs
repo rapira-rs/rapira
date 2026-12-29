@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use crate::middleware::MiddlewareChain;
-use bytes::Bytes;
 use http::{Extensions, Method, StatusCode, header};
 use http_body::Body as _;
 use http_body_util::BodyExt;
@@ -11,7 +10,9 @@ use rapira_sapi::types::{Authority, Chunks, Request, RequestUri};
 use super::headers::*;
 use super::respond::*;
 use super::*;
-use crate::responder::{ResponseSlot, Start, build_php_response, refusal};
+use crate::responder::{
+    INTERIM_CHANNEL_CAP, ResponseSlot, SlotEvent, Start, WireProtocol, build_php_response, refusal,
+};
 
 fn base_req() -> Request {
     Request {
@@ -77,12 +78,13 @@ impl Attached {
             .rt
             .block_on(build_php_response(
                 &MiddlewareChain::new(Vec::new()),
+                WireProtocol::Http1,
                 self.is_head,
                 false,
                 &Extensions::new(),
                 start,
             ))
-            .unwrap_or_else(refusal);
+            .unwrap_or_else(|s| refusal(s, WireProtocol::Http1));
         let (parts, mut body) = res.into_parts();
         let exact_len = body.size_hint().exact();
         let is_end_stream = body.is_end_stream();
@@ -258,7 +260,16 @@ fn uri_abs_spells_the_uri() {
         let mut req = base_req();
         req.https = c.https;
         req.authority = match c.authority {
-            Some(a) => Authority::Explicit(Bytes::from_static(a)),
+            Some(a) => match http::uri::Authority::try_from(a) {
+                Ok(auth) => Authority::Explicit(auth),
+                Err(_) => {
+                    req.headers.insert(
+                        header::HOST,
+                        HeaderValue::from_bytes(a).expect("non-utf8 Host header value"),
+                    );
+                    Authority::HostHeader
+                }
+            },
             None => Authority::None,
         };
         req.uri = RequestUri::Static(c.uri);
@@ -325,7 +336,7 @@ fn repeated_content_length_is_a_bad_field() {
     );
     assert!(matches!(v, Verb::BadField(_)));
     assert_eq!(
-        unsafe { write_trailers_core(&mut a.state) },
+        unsafe { write_trailers_core(&mut a.state, None) },
         Verb::HeadNotWritten,
         "a rejected head commits nothing"
     );
@@ -389,7 +400,7 @@ fn invalid_content_length_is_a_bad_field() {
         } else {
             assert!(matches!(v, Verb::BadField(_)), "{}: got {v:?}", case.name);
             assert_eq!(
-                unsafe { write_trailers_core(&mut a.state) },
+                unsafe { write_trailers_core(&mut a.state, None) },
                 Verb::HeadNotWritten,
                 "{}: a rejected head commits nothing",
                 case.name
@@ -402,7 +413,7 @@ fn invalid_content_length_is_a_bad_field() {
 #[test]
 fn interim_head_sends_nothing_and_leaves_the_final_head_open() {
     let mut a = state();
-    assert_eq!(write_interim_head_core(&mut a.state), Verb::Ok);
+    assert_eq!(write_interim_head_core(&mut a.state, None), Verb::Ok);
     assert!(
         a.try_recv_start().is_none(),
         "an interim head sends nothing"
@@ -413,7 +424,7 @@ fn interim_head_sends_nothing_and_leaves_the_final_head_open() {
         "the final-head slot stays open"
     );
     assert_eq!(
-        write_interim_head_core(&mut a.state),
+        write_interim_head_core(&mut a.state, None),
         Verb::HeadWritten,
         "an interim head after a final head fails"
     );
@@ -459,18 +470,18 @@ fn a_101_head_drops_body_chunks() {
 fn trailers_finalize_with_a_committed_head() {
     let mut a = state();
     assert_eq!(
-        unsafe { write_trailers_core(&mut a.state) },
+        unsafe { write_trailers_core(&mut a.state, None) },
         Verb::HeadNotWritten,
         "nothing here commits a head"
     );
     assert_eq!(write_head_core(&mut a.state, 200, empty_hdrs()), Verb::Ok);
-    assert_eq!(unsafe { write_trailers_core(&mut a.state) }, Verb::Ok);
+    assert_eq!(unsafe { write_trailers_core(&mut a.state, None) }, Verb::Ok);
     let cap = a.build_and_collect();
     assert_eq!(cap.status, StatusCode::OK);
     assert_eq!(cap.exact_len, Some(0));
     assert!(cap.body.is_empty());
     assert_eq!(
-        unsafe { write_trailers_core(&mut a.state) },
+        unsafe { write_trailers_core(&mut a.state, None) },
         Verb::Finalized
     );
 }
@@ -835,4 +846,32 @@ fn cgi_responder_start_stream_framing_and_abort() {
         assert_eq!(cap.body, case.want_body, "{}", case.name);
         assert_eq!(cap.aborted, case.want_aborted, "{}", case.name);
     }
+}
+
+#[test]
+fn h2_interim_103_delivers_multiple_and_drops_when_full() {
+    let slot = ResponseSlot::new();
+    let responder = HttpResponder::with_h2(Arc::clone(&slot), false);
+    let mut st = ExchangeState::new(base_req(), None, responder);
+
+    for i in 0..(INTERIM_CHANNEL_CAP + 2) {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::LINK,
+            HeaderValue::from_str(&format!("</a{i}.css>; rel=preload")).unwrap(),
+        );
+        assert_eq!(write_interim_head_core(&mut st, Some(h)), Verb::Ok);
+    }
+    let mut count = 0;
+    let mut cx = Context::from_waker(Waker::noop());
+    while let Poll::Ready(SlotEvent::Interim(_)) = slot.poll_event(&mut cx) {
+        count += 1;
+    }
+    assert_eq!(count, INTERIM_CHANNEL_CAP);
+
+    slot.close_receiver();
+    assert_eq!(
+        write_interim_head_core(&mut st, Some(HeaderMap::new())),
+        Verb::Discarded
+    );
 }

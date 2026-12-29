@@ -21,7 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Instant, Sleep};
 
 use crate::otel::HttpSpan;
-use crate::responder::{ResponseBody, ResponseSlot, Start, refusal};
+use crate::responder::{ResponseBody, ResponseSlot, Start, WireProtocol, refusal};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum IoPhase {
@@ -238,7 +238,7 @@ impl RequestScope {
         if let Some(slot) = self.slot.take() {
             slot.close_receiver();
         }
-        self.track(refusal(status))
+        self.track(refusal(status, WireProtocol::Http1))
     }
 }
 

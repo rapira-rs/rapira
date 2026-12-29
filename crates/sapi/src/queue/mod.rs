@@ -56,6 +56,33 @@ pub struct BudgetLease {
     bytes: u32,
 }
 
+impl BudgetLease {
+    /// Returns the number of reserved `BODY_BUDGET` bytes held by this lease.
+    pub fn len(&self) -> usize {
+        self.bytes as usize
+    }
+
+    /// Returns `true` when this lease reserves zero bytes.
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    /// Returns up to `bytes` of this reservation immediately to the pool budget.
+    pub fn release(&mut self, bytes: usize) {
+        let release = bytes.min(self.bytes as usize) as u32;
+        if release > 0 {
+            self.bytes -= release;
+            self.queue.limits.release_budget(release);
+        }
+    }
+
+    fn into_bytes(mut self) -> u32 {
+        let bytes = self.bytes;
+        self.bytes = 0;
+        bytes
+    }
+}
+
 impl Drop for BudgetLease {
     fn drop(&mut self) {
         self.queue.limits.release_budget(self.bytes);
@@ -113,17 +140,33 @@ impl Limits {
         }
     }
 
-    fn try_acquire_budget(&self, want: u32) -> bool {
-        if want == 0 {
-            return true;
+    fn try_acquire_budget_range(&self, min_want: u32, pref_want: u32) -> Option<u32> {
+        if min_want == 0 {
+            return Some(0);
         }
-        let want = want as isize;
+        let pref_want = pref_want.max(min_want) as isize;
+        let min_want = min_want as isize;
+        let mut granted = 0u32;
         self.budget_avail
             .0
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |avail| {
-                (avail >= want).then_some(avail - want)
+                if avail < min_want {
+                    return None;
+                }
+                let take = if avail >= pref_want {
+                    pref_want
+                } else {
+                    min_want
+                };
+                granted = take as u32;
+                Some(avail - take)
             })
-            .is_ok()
+            .ok()
+            .map(|_| granted)
+    }
+
+    fn try_acquire_budget(&self, want: u32) -> bool {
+        self.try_acquire_budget_range(want, want).is_some()
     }
 
     fn release_budget(&self, bytes: u32) {
@@ -459,16 +502,94 @@ pub struct Intake {
 }
 
 impl Intake {
+    /// Reserves between `min_add` and `pref_add` additional body bytes in `lease`, reusing the existing `Arc<PoolQueue>` handle when present.
+    pub fn try_grow_budget(
+        &self,
+        lease: &mut Option<BudgetLease>,
+        min_add: usize,
+        pref_add: usize,
+    ) -> bool {
+        if min_add == 0 {
+            return true;
+        }
+        let cur = lease.as_ref().map_or(0, BudgetLease::len);
+        let min_target = cur.saturating_add(min_add).min(BODY_BUDGET);
+        let min_delta = (min_target - cur) as u32;
+        if min_delta == 0 {
+            return true;
+        }
+        let pref_target = cur.saturating_add(pref_add.max(min_add)).min(BODY_BUDGET);
+        let pref_delta = (pref_target - cur) as u32;
+        let Some(granted) = self
+            .close
+            .queue
+            .limits
+            .try_acquire_budget_range(min_delta, pref_delta)
+        else {
+            return false;
+        };
+        match lease {
+            Some(existing) => existing.bytes += granted,
+            None => {
+                *lease = Some(BudgetLease {
+                    queue: Arc::clone(&self.close.queue),
+                    bytes: granted,
+                });
+            }
+        }
+        true
+    }
+
     /// Reserves body bytes and submits `unit` into the bounded channel. A body larger than `BODY_BUDGET` reserves the full budget.
     pub async fn submit(&self, unit: Unit, bytes: usize) -> Result<(), Refused> {
+        self.submit_with_lease(unit, bytes, None).await
+    }
+
+    /// Reuses an existing `lease` (releasing excess bytes or acquiring the difference) and submits `unit` into the bounded channel.
+    pub async fn submit_with_lease(
+        &self,
+        unit: Unit,
+        bytes: usize,
+        lease: Option<BudgetLease>,
+    ) -> Result<(), Refused> {
         let queue = &self.close.queue;
         let budget_bytes = bytes.min(BODY_BUDGET) as u32;
-        if !queue.limits.try_acquire_budget(budget_bytes) {
-            queue.overload.refused.fetch_add(1, Ordering::Relaxed);
-            return Err(Refused::OverBudget);
-        }
-        let budget = BudgetGuard::arm(&queue.limits, budget_bytes);
-        let entry = Entry { unit, budget_bytes };
+        let reserved = match lease {
+            Some(mut lease) => {
+                assert!(
+                    Arc::ptr_eq(&lease.queue, queue),
+                    "BudgetLease belongs to a different PoolQueue"
+                );
+                match lease.bytes.cmp(&budget_bytes) {
+                    std::cmp::Ordering::Greater => {
+                        lease.release((lease.bytes - budget_bytes) as usize);
+                    }
+                    std::cmp::Ordering::Less => {
+                        let need = budget_bytes - lease.bytes;
+                        if !queue.limits.try_acquire_budget(need) {
+                            drop(lease);
+                            queue.overload.refused.fetch_add(1, Ordering::Relaxed);
+                            return Err(Refused::OverBudget);
+                        }
+                        lease.bytes += need;
+                    }
+                    std::cmp::Ordering::Equal => {}
+                }
+                lease.into_bytes()
+            }
+            None => {
+                if !queue.limits.try_acquire_budget(budget_bytes) {
+                    queue.overload.refused.fetch_add(1, Ordering::Relaxed);
+                    return Err(Refused::OverBudget);
+                }
+                budget_bytes
+            }
+        };
+        let budget = BudgetGuard::arm(&queue.limits, reserved);
+        let entry = Entry {
+            unit,
+            budget_bytes: reserved,
+        };
         match self.tx.try_send(entry) {
             Ok(()) => budget.disarm(),
             Err(TrySendError::Full(entry)) => {

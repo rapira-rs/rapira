@@ -20,6 +20,7 @@ mod grpc_server;
 mod grpc_stream;
 mod grpc_values;
 mod harness;
+mod http2;
 mod http_values;
 mod imap_tests;
 mod ini;

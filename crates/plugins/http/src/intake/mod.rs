@@ -12,11 +12,12 @@ use std::time::Duration;
 use crate::middleware::{MiddlewareChain, Peer, RequestCtx, ShortCircuit};
 use bytes::{Bytes, BytesMut};
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
-use http::{Extensions, HeaderMap, Request as HttpRequest, StatusCode, Version};
+use http::{Extensions, HeaderMap, Method, Request as HttpRequest, StatusCode, Version};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use rapira_sapi::Request;
 use rapira_sapi::types::{Authority, Chunks, RequestUri};
+use rapira_sapi::work::BudgetLease;
 
 use crate::multipart::{self, MultipartBody};
 
@@ -64,6 +65,7 @@ pub struct Dispatch {
     pub(crate) multipart: Option<Box<MultipartBody>>,
     /// The pool counts only bytes that stay in memory.
     pub(crate) budget_bytes: usize,
+    pub(crate) budget_lease: Option<BudgetLease>,
     pub(crate) extensions: Extensions,
 }
 
@@ -96,7 +98,79 @@ pub fn drop_unsafe_field_names(headers: &mut HeaderMap) {
     }));
 }
 
-/// Validates Host and Content-Length before middleware or body reads, and extracts authority and declared length.
+/// Maps a transport body-read error to the HTTP status sent to the client.
+pub(crate) trait BodyReadError {
+    fn status(&self) -> StatusCode;
+}
+
+/// Optional transport-level body budget accounting for protocol request bodies.
+pub(crate) trait BodyBudget {
+    fn release_spooled(&mut self, _bytes: usize) {}
+    fn take_budget_lease(&mut self) -> Option<BudgetLease> {
+        None
+    }
+}
+
+fn is_reg_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+}
+
+fn is_valid_reg_name(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().copied().all(is_reg_name_byte)
+}
+
+/// Validates an HTTP/2 `:authority` or `Host` value without heap allocation.
+/// Rejects empty values, non-UTF-8, userinfo, empty hosts, invalid IPv6 literals, and invalid or empty ports.
+fn validate_h2_authority_bytes(raw: &[u8]) -> Option<(&str, Option<u16>)> {
+    if raw.is_empty() || raw.contains(&b'@') {
+        return None;
+    }
+    let (host_bytes, rest) = if raw.starts_with(b"[") {
+        let close = raw.iter().position(|&b| b == b']')?;
+        let inner = std::str::from_utf8(&raw[1..close]).ok()?;
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        (&raw[..=close], &raw[close + 1..])
+    } else {
+        let (h, r) = match raw.iter().position(|&b| b == b':') {
+            Some(idx) => (&raw[..idx], &raw[idx..]),
+            None => (raw, &b""[..]),
+        };
+        if !is_valid_reg_name(h) {
+            return None;
+        }
+        (h, r)
+    };
+    let port = if rest.is_empty() {
+        None
+    } else {
+        let port_bytes = rest.strip_prefix(b":")?;
+        if port_bytes.is_empty() || !port_bytes.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        Some(std::str::from_utf8(port_bytes).ok()?.parse::<u16>().ok()?)
+    };
+    let host = std::str::from_utf8(host_bytes).ok()?;
+    Some((host, port))
+}
+
+/// Validates Host, `:authority`, and Content-Length before middleware or body reads.
 pub fn check_request(
     parts: &mut http::request::Parts,
     superglobals: bool,
@@ -108,16 +182,53 @@ pub fn check_request(
         return Err(StatusCode::BAD_REQUEST);
     }
     let host_bytes = first_host.map(|v| v.as_bytes().trim_ascii());
-    let uri_authority = parts.uri.authority().map(|a| a.as_str().as_bytes());
+    let uri_authority = parts.uri.authority();
 
-    let authority = match host_bytes {
-        Some(b"") | None if parts.version == Version::HTTP_11 => {
-            return Err(StatusCode::BAD_REQUEST);
+    let authority = match parts.version {
+        Version::HTTP_2 => {
+            if matches!(host_bytes, Some(b"")) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            if parts.method == Method::CONNECT {
+                if uri_authority.is_none() {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+            } else if parts.uri.path_and_query().is_none() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            match (uri_authority, host_bytes) {
+                (Some(uri_auth), Some(host_raw)) => {
+                    let (u_host, u_port) =
+                        validate_h2_authority_bytes(uri_auth.as_str().as_bytes())
+                            .ok_or(StatusCode::BAD_REQUEST)?;
+                    let (h_host, h_port) =
+                        validate_h2_authority_bytes(host_raw).ok_or(StatusCode::BAD_REQUEST)?;
+                    if !u_host.eq_ignore_ascii_case(h_host) || u_port != h_port {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    Authority::Explicit(uri_auth.clone())
+                }
+                (Some(uri_auth), None) => {
+                    validate_h2_authority_bytes(uri_auth.as_str().as_bytes())
+                        .ok_or(StatusCode::BAD_REQUEST)?;
+                    Authority::Explicit(uri_auth.clone())
+                }
+                (None, Some(host_raw)) => {
+                    validate_h2_authority_bytes(host_raw).ok_or(StatusCode::BAD_REQUEST)?;
+                    Authority::HostHeader
+                }
+                (None, None) => return Err(StatusCode::BAD_REQUEST),
+            }
         }
-        Some(b) if !b.is_empty() => Authority::HostHeader,
-        _ => match uri_authority {
-            Some(a) if !a.is_empty() => Authority::Explicit(Bytes::copy_from_slice(a)),
-            _ => Authority::None,
+        _ => match host_bytes {
+            Some(b"") | None if parts.version == Version::HTTP_11 => {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Some(b) if !b.is_empty() => Authority::HostHeader,
+            _ => match uri_authority {
+                Some(a) if !a.as_str().is_empty() => Authority::Explicit(a.clone()),
+                _ => Authority::None,
+            },
         },
     };
 
@@ -145,10 +256,17 @@ pub fn check_request(
 pub fn build_request(ctx: RequestCtx, authority: Authority, body: ReadBody) -> Dispatch {
     let protocol = match ctx.version {
         Version::HTTP_10 => "HTTP/1.0",
+        Version::HTTP_2 => "HTTP/2.0",
         _ => "HTTP/1.1",
     };
     let uri = ctx.uri;
-    let target = uri.authority().map(|_| uri.to_string().into_bytes());
+    let target = match ctx.version {
+        Version::HTTP_2 if ctx.method == Method::CONNECT => {
+            uri.authority().map(|a| a.as_str().as_bytes().to_vec())
+        }
+        Version::HTTP_2 => None,
+        _ => uri.authority().map(|_| uri.to_string().into_bytes()),
+    };
     let req_uri = match uri.path_and_query() {
         None => RequestUri::Static("/"),
         Some(pq) => match pq.as_str() {
@@ -179,6 +297,7 @@ pub fn build_request(ctx: RequestCtx, authority: Authority, body: ReadBody) -> D
         request,
         multipart: body.multipart,
         budget_bytes: body.budget_bytes,
+        budget_lease: body.budget_lease,
         extensions: ctx.extensions,
     }
 }
@@ -329,6 +448,7 @@ pub struct ReadBody {
     chunks: Chunks,
     multipart: Option<Box<MultipartBody>>,
     budget_bytes: usize,
+    budget_lease: Option<BudgetLease>,
 }
 
 impl ReadBody {
@@ -337,32 +457,33 @@ impl ReadBody {
             budget_bytes: chunks.len(),
             chunks,
             multipart: None,
+            budget_lease: None,
         }
     }
 }
 
-fn finish_multipart(mp: Box<MultipartBody>, total: usize) -> ReadBody {
-    let spooled: usize = mp
-        .files
-        .iter()
-        .map(|f| usize::try_from(f.size).unwrap_or(usize::MAX))
-        .fold(0usize, usize::saturating_add);
-    let budget_bytes = total.saturating_sub(spooled);
+fn finish_multipart(
+    mp: Box<MultipartBody>,
+    total: usize,
+    budget_lease: Option<BudgetLease>,
+) -> ReadBody {
+    let budget_bytes = total.saturating_sub(mp.spooled_bytes());
     ReadBody {
         chunks: Chunks::default(),
         multipart: Some(mp),
         budget_bytes,
+        budget_lease,
     }
 }
 
-fn frame_data<E>(
+fn frame_data<E: BodyReadError>(
     frame: Result<Frame<Bytes>, E>,
     total: &mut usize,
     max_body_size: usize,
 ) -> Result<Bytes, StatusCode> {
     // PHP has no request trailer API.
     let data = frame
-        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .map_err(|err| err.status())?
         .into_data()
         .unwrap_or_default();
     *total = total.saturating_add(data.len());
@@ -372,13 +493,17 @@ fn frame_data<E>(
     Ok(data)
 }
 
-async fn read_request_body<B: Body<Data = Bytes> + Unpin>(
+async fn read_request_body<B: Body<Data = Bytes> + BodyBudget + Unpin>(
     mut body: B,
     mut mode: BodyMode<'_>,
     max_body_size: usize,
     timeout: Duration,
-) -> Result<ReadBody, StatusCode> {
+) -> Result<ReadBody, StatusCode>
+where
+    B::Error: BodyReadError,
+{
     let mut total: usize = 0;
+    let mut released_spooled: usize = 0;
     let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     while let Some(frame_res) = match timeout_lazy(timeout, &mut sleep, body.frame()).await {
@@ -437,15 +562,37 @@ async fn read_request_body<B: Body<Data = Bytes> + Unpin>(
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
                 match step {
-                    MultipartStep::Done(body) => return Ok(finish_multipart(body, total)),
-                    MultipartStep::More(current) => parser.0 = Some(current),
+                    MultipartStep::Done(mp) => {
+                        let delta = mp.spooled_bytes().saturating_sub(released_spooled);
+                        if delta > 0 {
+                            body.release_spooled(delta);
+                        }
+                        return Ok(finish_multipart(mp, total, body.take_budget_lease()));
+                    }
+                    MultipartStep::More(current) => {
+                        let spooled = current.spooled_bytes();
+                        let delta = spooled.saturating_sub(released_spooled);
+                        if delta > 0 {
+                            body.release_spooled(delta);
+                            released_spooled = spooled;
+                        }
+                        parser.0 = Some(current);
+                    }
                 }
             }
         }
     }
 
     match mode {
-        BodyMode::Raw(raw) => Ok(ReadBody::raw(raw.into_chunks())),
+        BodyMode::Raw(raw) => {
+            let chunks = raw.into_chunks();
+            Ok(ReadBody {
+                budget_bytes: chunks.len(),
+                chunks,
+                multipart: None,
+                budget_lease: body.take_budget_lease(),
+            })
+        }
         BodyMode::Multipart { mut parser, .. } => {
             let Some(parser) = parser.0.take() else {
                 return Ok(ReadBody::default());
@@ -453,7 +600,11 @@ async fn read_request_body<B: Body<Data = Bytes> + Unpin>(
             let mp = tokio::task::spawn_blocking(move || parser.finish().map(Box::new))
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
-            Ok(finish_multipart(mp, total))
+            let delta = mp.spooled_bytes().saturating_sub(released_spooled);
+            if delta > 0 {
+                body.release_spooled(delta);
+            }
+            Ok(finish_multipart(mp, total, body.take_budget_lease()))
         }
     }
 }
@@ -485,12 +636,16 @@ pub(crate) fn admit<B: Body<Data = Bytes> + Unpin>(
     }))
 }
 
-impl<B: Body<Data = Bytes> + Unpin> PendingIntake<B> {
+impl<B: Body<Data = Bytes> + BodyBudget + Unpin> PendingIntake<B>
+where
+    B::Error: BodyReadError,
+{
     /// Completes Phase-1 middleware, body/multipart reading, and SAPI `Request` construction.
     pub(crate) async fn finish(
         self,
         chain: &MiddlewareChain,
         limits: &IntakeLimits<'_>,
+        on_read_body: impl FnOnce(),
     ) -> Result<Prepared, StatusCode> {
         let Self {
             mut ctx,
@@ -508,6 +663,7 @@ impl<B: Body<Data = Bytes> + Unpin> PendingIntake<B> {
         let read = if body.is_end_stream() {
             ReadBody::default()
         } else {
+            on_read_body();
             let mode = match (content_type, limits.uploads) {
                 (Some(content_type), Some(uploads)) => BodyMode::Multipart {
                     content_type,
