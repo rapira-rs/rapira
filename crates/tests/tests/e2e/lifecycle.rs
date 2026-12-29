@@ -113,7 +113,7 @@ fn an_idle_server_stops_on_quit_term_or_int() {
     }
 }
 
-/// The held request keeps the stop open until release, deadline expiry, or a second TERM.
+/// The held multipart upload keeps the spool directory live until release, deadline expiry, or a second TERM.
 #[test]
 fn a_held_request_drains_until_release_deadline_or_second_term() {
     enum Stop {
@@ -148,24 +148,35 @@ fn a_held_request_drains_until_release_deadline_or_second_term() {
         },
     ];
     for case in cases {
-        let mut srv = Spawn::http(Mode::Worker, tests::fixture("worker/held-worker.php"))
-            .toml(&format!(
-                "[server]\nstop_timeout_secs = {}",
-                case.timeout_secs
-            ))
-            .json_log()
-            .spawn();
+        let dir = scratch_dir();
+        let uploads = dir.join("uploads");
+        let mut srv = Spawn::http(
+            Mode::Dispatcher,
+            tests::fixture("dispatcher/held-worker.php"),
+        )
+        .toml(&format!(
+            "[server]\nstop_timeout_secs = {}",
+            case.timeout_secs
+        ))
+        .http_extra(&format!("[http.uploads]\ndir = \"{}\"", uploads.display()))
+        .json_log()
+        .spawn();
         let release = srv.dir.join("release");
         wait_serving(&srv, "http", 1);
+        let spool = uploads.join(format!("rapira-spool-{}", srv.pid()));
+        let multipart_body = b"--B\r\ncontent-disposition: form-data; name=\"f\"; filename=\"held.txt\"\r\ncontent-type: text/plain\r\n\r\nheld-upload\r\n--B--\r\n";
         let mut held = Conn::open(srv.addr, Duration::from_secs(10)).expect("connect");
         held.send(
             format!(
-                "GET /?release={} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
-                release.display()
+                "POST /?release={} HTTP/1.1\r\nHost: e2e\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                release.display(),
+                multipart_body.len()
             )
             .as_bytes(),
         )
-        .expect("send the held request");
+        .expect("send the held request head");
+        held.send(multipart_body)
+            .expect("send the held request body");
         tests::server_log::wait_app_record(&srv.log_file(), "held");
 
         let start = Instant::now();
@@ -176,6 +187,12 @@ fn a_held_request_drains_until_release_deadline_or_second_term() {
             "{}: no drain\n{}",
             case.name,
             diagnostics(&srv)
+        );
+        assert!(
+            spool.is_dir(),
+            "{}: spool dir missing during drain ({})",
+            case.name,
+            spool.display()
         );
         match case.stop {
             Stop::Release => {
@@ -196,6 +213,12 @@ fn a_held_request_drains_until_release_deadline_or_second_term() {
                 "the server stopped before its deadline"
             );
         }
+        assert!(
+            !spool.exists(),
+            "{}: spool dir stays after exit ({})",
+            case.name,
+            spool.display()
+        );
     }
 }
 
