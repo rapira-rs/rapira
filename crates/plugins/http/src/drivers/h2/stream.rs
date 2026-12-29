@@ -5,7 +5,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -482,12 +481,11 @@ pub(super) async fn handle_stream(
     {
         Ok(Prepared::Dispatch(dispatch)) => dispatch,
         Ok(Prepared::Short(reply)) => {
-            let closing = shared.closing.load(Ordering::Acquire);
             let resp = match build_short_response(
                 &shared.cfg.middleware,
                 WireProtocol::Http2,
                 is_head,
-                closing,
+                false,
                 reply,
             )
             .await
@@ -556,12 +554,11 @@ pub(super) async fn handle_stream(
         }
     };
 
-    let closing = shared.closing.load(Ordering::Acquire);
     let resp = match build_php_response(
         &shared.cfg.middleware,
         WireProtocol::Http2,
         is_head,
-        closing,
+        false,
         &extensions,
         start,
     )
