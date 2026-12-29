@@ -11,7 +11,9 @@ use Rapira\UnixAddress;
 $remote = new InetAddress('203.0.113.7', 44123);
 $server = new UnixAddress(null);
 $tls = new Tls('TLSv1.3', 'TLS_AES_128_GCM_SHA256', 'h2', 'example.test', null, null, null);
+$tlsNullCipher = new Tls('TLSv1.3', null, 'h3', 'example.test', null, null, null);
 echo 'tls-class: ', $tls::class, "\n";
+echo 'tls-null-cipher: ', var_export($tlsNullCipher->cipher, true), ' ', $tlsNullCipher->negotiatedProtocol, "\n";
 $field = new FormField('note', 'hello', ['content-type' => ['text/plain']]);
 $file = new UploadedFile('avatar', 'me.png', 'image/png', [], '/tmp/spool-1', 512);
 $untyped = new UploadedFile('blob', 'a.bin', null, [], '/tmp/spool-2', 0);
@@ -74,6 +76,7 @@ foreach ([
     ['UnixAddress', '$path', static fn () => $unix->__construct('/run/other.sock')],
     ['UnixAddress(null)', '$path', static fn () => $server->__construct('/run/other.sock')],
     ['Tls', '$version', static fn () => $tls->__construct('TLSv1.2', 'X', null, null, null, null, null)],
+    ['Tls(null cipher)', '$version', static fn () => $tlsNullCipher->__construct('TLSv1.2', null, null, null, null, null, null)],
 ] as [$label, $prop, $call]) {
     try {
         $call();

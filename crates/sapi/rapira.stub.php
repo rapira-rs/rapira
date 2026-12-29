@@ -128,7 +128,7 @@ namespace Rapira {
     final readonly class Tls
     {
         public string $version;
-        public string $cipher;
+        public ?string $cipher;
         public ?string $negotiatedProtocol;
         public ?string $requestedServerName;
         public ?string $certSerial;
@@ -137,7 +137,7 @@ namespace Rapira {
 
         public function __construct(
             string $version,
-            string $cipher,
+            ?string $cipher,
             ?string $negotiatedProtocol,
             ?string $requestedServerName,
             ?string $certSerial,

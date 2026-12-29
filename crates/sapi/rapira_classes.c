@@ -115,7 +115,7 @@ ZEND_METHOD(Rapira_Tls, __construct) {
         *fingerprint;
     ZEND_PARSE_PARAMETERS_START(7, 7)
     Z_PARAM_STR(version)
-    Z_PARAM_STR(cipher)
+    Z_PARAM_STR_OR_NULL(cipher)
     Z_PARAM_STR_OR_NULL(negotiated)
     Z_PARAM_STR_OR_NULL(server_name)
     Z_PARAM_STR_OR_NULL(serial)
@@ -125,7 +125,7 @@ ZEND_METHOD(Rapira_Tls, __construct) {
 
     zend_object *obj = Z_OBJ_P(ZEND_THIS);
     if (!rapira_readonly_str(obj, rapira_tls_props.version, version) ||
-        !rapira_readonly_str(obj, rapira_tls_props.cipher, cipher) ||
+        !rapira_readonly_str_or_null(obj, rapira_tls_props.cipher, cipher) ||
         !rapira_readonly_str_or_null(obj, rapira_tls_props.negotiated_protocol,
                                      negotiated) ||
         !rapira_readonly_str_or_null(
