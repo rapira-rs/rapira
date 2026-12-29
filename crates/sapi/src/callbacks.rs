@@ -618,7 +618,7 @@ pub(crate) unsafe extern "C" fn register_server_variables(track_vars_array: *mut
             }
         });
         if let Some(host) = &reqc.http_host {
-            put(s.http_host, host);
+            put(s.http_host, host.as_str().as_bytes());
         }
     })
 }

@@ -22,7 +22,9 @@ use body::{StreamBody, encode};
 const INLINE_ENCODE_MAX: usize = 128 << 10;
 
 pub(crate) use body::ResponseBody;
-pub(crate) use slot::{Chunk, HttpResponder, INTERIM_CHANNEL_CAP, ResponseSlot, Start};
+#[cfg(test)]
+pub(crate) use slot::INTERIM_CHANNEL_CAP;
+pub(crate) use slot::{Chunk, HttpResponder, ResponseSlot, SlotEvent, Start};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireProtocol {

@@ -1,9 +1,10 @@
 //! The response slot and `HttpResponder` connect PHP to the connection task.
 
 use std::cell::{RefCell, UnsafeCell};
+use std::collections::VecDeque;
 use std::fs::File;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use crate::middleware::ResponseHead;
@@ -48,11 +49,20 @@ const SLOT_REGISTERING: u8 = 1;
 const SLOT_WAKER_SET: u8 = 2;
 const SLOT_READY: u8 = 3;
 const SLOT_CLOSED: u8 = 4;
+const SLOT_WAKING: u8 = 5;
 
-/// Single-allocation lock-free oneshot + cancellation state shared between one HTTP request and one PHP worker.
+/// Event delivered to the connection task from `ResponseSlot::poll_event`.
+pub(crate) enum SlotEvent {
+    Interim(HeaderMap),
+    Start(Result<Start, ()>),
+}
+
+/// Single-allocation lock-free oneshot, lazy interim `103` queue, and cancellation state shared between one HTTP request and one PHP worker.
 pub(crate) struct ResponseSlot {
     slot_state: AtomicU8,
     cancelled: AtomicBool,
+    has_interim: AtomicBool,
+    interim: Mutex<VecDeque<HeaderMap>>,
     waker: UnsafeCell<Option<Waker>>,
     payload: UnsafeCell<Option<Start>>,
 }
@@ -60,7 +70,8 @@ pub(crate) struct ResponseSlot {
 // SAFETY: `payload` is written exclusively by the single sender before `SLOT_READY` (and cleared by the sender
 // only if it observes `SLOT_CLOSED`), and read exclusively by the single receiver after `SLOT_READY`.
 // `waker` is written exclusively by the single receiver while holding `SLOT_REGISTERING`, and taken exclusively
-// by the single sender on `SLOT_WAKER_SET -> SLOT_READY | SLOT_CLOSED` or by the receiver on `SLOT_WAKER_SET -> SLOT_CLOSED`.
+// by the single sender on `SLOT_WAKER_SET -> SLOT_READY | SLOT_CLOSED | SLOT_WAKING` or by the receiver on `SLOT_WAKER_SET -> SLOT_CLOSED`.
+// `interim` is synchronized by `Mutex` and never allocates until PHP sends a `103` head.
 unsafe impl Send for ResponseSlot {}
 unsafe impl Sync for ResponseSlot {}
 
@@ -69,6 +80,8 @@ impl ResponseSlot {
         Arc::new(Self {
             slot_state: AtomicU8::new(SLOT_EMPTY),
             cancelled: AtomicBool::new(false),
+            has_interim: AtomicBool::new(false),
+            interim: Mutex::new(VecDeque::new()),
             waker: UnsafeCell::new(None),
             payload: UnsafeCell::new(None),
         })
@@ -81,9 +94,81 @@ impl ResponseSlot {
         };
         *inner.slot_state.get_mut() = SLOT_EMPTY;
         *inner.cancelled.get_mut() = false;
+        *inner.has_interim.get_mut() = false;
+        inner.interim.get_mut().unwrap().clear();
         *inner.waker.get_mut() = None;
         *inner.payload.get_mut() = None;
         true
+    }
+
+    /// Queues an advisory interim `103` head and wakes any parked receiver without allocating unless called.
+    pub(crate) fn send_interim(&self, headers: HeaderMap) -> Result<(), ()> {
+        if self.is_cancelled() || self.slot_state.load(Ordering::Acquire) == SLOT_CLOSED {
+            return Err(());
+        }
+        {
+            let mut queue = self.interim.lock().unwrap();
+            if queue.len() >= INTERIM_CHANNEL_CAP {
+                return Ok(());
+            }
+            queue.push_back(headers);
+            self.has_interim.store(true, Ordering::SeqCst);
+        }
+        let mut state = self.slot_state.load(Ordering::SeqCst);
+        loop {
+            match state {
+                SLOT_EMPTY | SLOT_READY => return Ok(()),
+                SLOT_CLOSED => {
+                    self.clear_interim();
+                    return Err(());
+                }
+                SLOT_REGISTERING | SLOT_WAKING => {
+                    std::hint::spin_loop();
+                    state = self.slot_state.load(Ordering::SeqCst);
+                }
+                SLOT_WAKER_SET => {
+                    match self.slot_state.compare_exchange_weak(
+                        SLOT_WAKER_SET,
+                        SLOT_WAKING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            // SAFETY: we exclusively transitioned out of `SLOT_WAKER_SET` into `SLOT_WAKING`.
+                            let waker = unsafe { (*self.waker.get()).take() };
+                            self.slot_state.store(SLOT_EMPTY, Ordering::Release);
+                            if let Some(w) = waker {
+                                w.wake();
+                            }
+                            return Ok(());
+                        }
+                        Err(next) => state = next,
+                    }
+                }
+                _ => unreachable!("invalid ResponseSlot state"),
+            }
+        }
+    }
+
+    fn pop_interim(&self) -> Option<HeaderMap> {
+        if !self.has_interim.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut queue = self.interim.lock().unwrap();
+        let item = queue.pop_front();
+        if queue.is_empty() {
+            self.has_interim.store(false, Ordering::SeqCst);
+        }
+        item
+    }
+
+    fn clear_interim(&self) {
+        if !self.has_interim.load(Ordering::Acquire) {
+            return;
+        }
+        let mut queue = self.interim.lock().unwrap();
+        queue.clear();
+        self.has_interim.store(false, Ordering::SeqCst);
     }
 
     /// Transitions the sender side out of `SLOT_EMPTY` or `SLOT_WAKER_SET` into `target` (`SLOT_READY` or `SLOT_CLOSED`),
@@ -103,7 +188,7 @@ impl ResponseSlot {
                         Err(next) => state = next,
                     }
                 }
-                SLOT_REGISTERING => {
+                SLOT_REGISTERING | SLOT_WAKING => {
                     std::hint::spin_loop();
                     state = self.slot_state.load(Ordering::Acquire);
                 }
@@ -147,18 +232,28 @@ impl ResponseSlot {
         let _ = self.transition_sender(SLOT_CLOSED);
     }
 
-    /// Polls for the initial `Start` message on the connection task.
-    pub(crate) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<Start, ()>> {
+    fn poll_start(
+        &self,
+        cx: &mut Context<'_>,
+        check_interim: bool,
+    ) -> Poll<Option<Result<Start, ()>>> {
         let mut state = self.slot_state.load(Ordering::Acquire);
         loop {
             match state {
                 SLOT_READY => {
+                    if check_interim && self.has_interim.load(Ordering::SeqCst) {
+                        return Poll::Ready(None);
+                    }
                     // SAFETY: sender finished writing `payload` before releasing `SLOT_READY`.
                     let start = unsafe { (*self.payload.get()).take() };
                     self.slot_state.store(SLOT_CLOSED, Ordering::Relaxed);
-                    return Poll::Ready(start.ok_or(()));
+                    return Poll::Ready(Some(start.ok_or(())));
                 }
-                SLOT_CLOSED => return Poll::Ready(Err(())),
+                SLOT_CLOSED => return Poll::Ready(Some(Err(()))),
+                SLOT_WAKING => {
+                    std::hint::spin_loop();
+                    state = self.slot_state.load(Ordering::Acquire);
+                }
                 SLOT_EMPTY | SLOT_WAKER_SET => {
                     match self.slot_state.compare_exchange_weak(
                         state,
@@ -175,8 +270,11 @@ impl ResponseSlot {
                                     _ => slot.replace(cx.waker().clone()),
                                 }
                             };
-                            self.slot_state.store(SLOT_WAKER_SET, Ordering::Release);
+                            self.slot_state.store(SLOT_WAKER_SET, Ordering::SeqCst);
                             drop(old_waker);
+                            if check_interim && self.has_interim.load(Ordering::SeqCst) {
+                                return Poll::Ready(None);
+                            }
                             return Poll::Pending;
                         }
                         Err(next) => state = next,
@@ -187,8 +285,32 @@ impl ResponseSlot {
         }
     }
 
+    /// Polls for the initial `Start` message on the connection task.
+    pub(crate) fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<Result<Start, ()>> {
+        match self.poll_start(cx, false) {
+            Poll::Ready(Some(res)) => Poll::Ready(res),
+            Poll::Ready(None) => unreachable!("poll_start skips interim checks when false"),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// Polls for interim `103` hints strictly before the final `Start` message.
+    pub(crate) fn poll_event(&self, cx: &mut Context<'_>) -> Poll<SlotEvent> {
+        loop {
+            if let Some(headers) = self.pop_interim() {
+                return Poll::Ready(SlotEvent::Interim(headers));
+            }
+            match self.poll_start(cx, true) {
+                Poll::Ready(Some(res)) => return Poll::Ready(SlotEvent::Start(res)),
+                Poll::Ready(None) => continue,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
     /// Closes the receiver half if `handle_request` drops before observing `SLOT_READY`.
     pub(crate) fn close_receiver(&self) {
+        self.clear_interim();
         let mut state = self.slot_state.load(Ordering::Acquire);
         loop {
             match state {
@@ -202,6 +324,10 @@ impl ResponseSlot {
                         Ok(_) => return,
                         Err(next) => state = next,
                     }
+                }
+                SLOT_WAKING => {
+                    std::hint::spin_loop();
+                    state = self.slot_state.load(Ordering::Acquire);
                 }
                 SLOT_WAKER_SET => {
                     match self.slot_state.compare_exchange_weak(
@@ -277,7 +403,7 @@ pub(crate) enum Chunk {
 /// PHP-side response sink for both dispatcher mode (`ExchangeState`) and classic/worker mode (`CgiResponder`).
 pub(crate) struct HttpResponder {
     slot: Arc<ResponseSlot>,
-    interim: Option<mpsc::Sender<HeaderMap>>,
+    allow_interim: bool,
     allow_trailers: bool,
     sent_start: bool,
     stream: Option<mpsc::Sender<Chunk>>,
@@ -288,7 +414,7 @@ impl HttpResponder {
     pub(crate) fn with_slot(slot: Arc<ResponseSlot>, bodiless: bool) -> Self {
         Self {
             slot,
-            interim: None,
+            allow_interim: false,
             allow_trailers: false,
             sent_start: false,
             stream: None,
@@ -296,14 +422,10 @@ impl HttpResponder {
         }
     }
 
-    pub(crate) fn with_h2(
-        slot: Arc<ResponseSlot>,
-        bodiless: bool,
-        interim: mpsc::Sender<HeaderMap>,
-    ) -> Self {
+    pub(crate) fn with_h2(slot: Arc<ResponseSlot>, bodiless: bool) -> Self {
         Self {
             slot,
-            interim: Some(interim),
+            allow_interim: true,
             allow_trailers: true,
             sent_start: false,
             stream: None,
@@ -313,7 +435,7 @@ impl HttpResponder {
 
     #[inline]
     pub(crate) fn accepts_interim(&self) -> bool {
-        self.interim.is_some()
+        self.allow_interim
     }
 
     #[inline]
@@ -323,13 +445,10 @@ impl HttpResponder {
 
     /// Sends an advisory interim `103` head. Returns `Err(())` only when the receiver closed.
     pub(crate) fn send_interim(&mut self, headers: HeaderMap) -> Result<(), ()> {
-        let Some(tx) = self.interim.as_ref() else {
+        if !self.allow_interim {
             return Ok(());
-        };
-        match tx.try_send(headers) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
         }
+        self.slot.send_interim(headers)
     }
 
     pub(super) fn send_start(&mut self, start: Start) -> Result<(), ()> {
@@ -337,7 +456,7 @@ impl HttpResponder {
             return Err(());
         }
         self.sent_start = true;
-        self.interim = None;
+        self.allow_interim = false;
         self.slot.send(start)
     }
 
@@ -498,7 +617,7 @@ impl HttpResponder {
     pub(crate) fn discard(&mut self) {
         if !self.sent_start {
             self.sent_start = true;
-            self.interim = None;
+            self.allow_interim = false;
             self.slot.close_sender();
         }
         self.stream = None;

@@ -58,6 +58,25 @@ impl ConnCache {
             .clone()
     }
 
+    fn cached_endpoint(
+        &self,
+        raw: &[u8],
+        parse: impl FnOnce() -> Option<Endpoint>,
+    ) -> Option<Endpoint> {
+        let mut last_host = self.last_host.borrow_mut();
+        if let Some(cached) = last_host.as_ref()
+            && cached.raw.as_ref() == raw
+        {
+            return Some(cached.endpoint.clone());
+        }
+        let endpoint = parse()?;
+        *last_host = Some(CachedHost {
+            raw: Box::from(raw),
+            endpoint: endpoint.clone(),
+        });
+        Some(endpoint)
+    }
+
     pub fn server_endpoint(
         &self,
         version: Version,
@@ -67,38 +86,26 @@ impl ConnCache {
     ) -> Endpoint {
         if version == Version::HTTP_2
             && let Some(auth) = uri_authority
+            && let Some(endpoint) = self.cached_endpoint(auth.as_str().as_bytes(), || {
+                endpoint_from_authority(auth, info.server_port)
+            })
         {
-            let host = auth.host().trim_start_matches('[').trim_end_matches(']');
-            if !host.is_empty() {
-                let port = auth.port_u16().unwrap_or(info.server_port);
-                return Endpoint::from_host_port(host, port);
-            }
+            return endpoint;
         }
 
         let mut hosts = headers.get_all(header::HOST).iter();
-        if let (Some(h), None) = (hosts.next(), hosts.next()) {
-            let raw = h.as_bytes();
-            let mut last_host = self.last_host.borrow_mut();
-            if let Some(cached) = last_host.as_ref()
-                && cached.raw.as_ref() == raw
-            {
-                return cached.endpoint.clone();
-            }
-            if let Some(endpoint) = parse_host_header(h, info.server_port) {
-                *last_host = Some(CachedHost {
-                    raw: Box::from(raw),
-                    endpoint: endpoint.clone(),
-                });
-                return endpoint;
-            }
+        if let (Some(h), None) = (hosts.next(), hosts.next())
+            && let Some(endpoint) =
+                self.cached_endpoint(h.as_bytes(), || parse_host_header(h, info.server_port))
+        {
+            return endpoint;
         }
 
-        if let Some(auth) = uri_authority {
-            let host = auth.host().trim_start_matches('[').trim_end_matches(']');
-            if !host.is_empty() {
-                let port = auth.port_u16().unwrap_or(info.server_port);
-                return Endpoint::from_host_port(host, port);
-            }
+        if version != Version::HTTP_2
+            && let Some(auth) = uri_authority
+            && let Some(endpoint) = endpoint_from_authority(auth, info.server_port)
+        {
+            return endpoint;
         }
 
         info.default_server.clone()
@@ -278,18 +285,22 @@ fn protocol_version(version: Version) -> &'static str {
     }
 }
 
+fn endpoint_from_authority(auth: &Authority, default_port: u16) -> Option<Endpoint> {
+    let host = auth.host().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    let port = auth.port_u16().unwrap_or(default_port);
+    Some(Endpoint::from_host_port(host, port))
+}
+
 fn parse_host_header(h: &HeaderValue, cfg_port: u16) -> Option<Endpoint> {
     let s = h.to_str().ok()?.trim();
     if s.is_empty() {
         return None;
     }
     let auth = Authority::from_str(s).ok()?;
-    let host = auth.host().trim_start_matches('[').trim_end_matches(']');
-    if host.is_empty() {
-        return None;
-    }
-    let port = auth.port_u16().unwrap_or(cfg_port);
-    Some(Endpoint::from_host_port(host, port))
+    endpoint_from_authority(&auth, cfg_port)
 }
 
 #[cfg(test)]
@@ -534,10 +545,17 @@ mod tests {
         headers.insert(header::HOST, "host.example:9000".parse().unwrap());
         let uri_auth = Authority::from_str("authority.example:8443").unwrap();
         let info = ServerInfo::new("configured.local", 8000, SamplerHint::AlwaysRecord);
-        let h2_server =
-            ConnCache::default().server_endpoint(Version::HTTP_2, &headers, Some(&uri_auth), &info);
+        let h2_cache = ConnCache::default();
+        let h2_server = h2_cache.server_endpoint(Version::HTTP_2, &headers, Some(&uri_auth), &info);
         assert_eq!(h2_server.addr.as_str(), "authority.example");
         assert_eq!(h2_server.port, 8443);
+        assert_eq!(
+            h2_cache.last_host.borrow().as_ref().map(|c| c.raw.as_ref()),
+            Some(b"authority.example:8443".as_slice())
+        );
+        let h2_cached = h2_cache.server_endpoint(Version::HTTP_2, &headers, Some(&uri_auth), &info);
+        assert_eq!(h2_cached.addr.as_str(), "authority.example");
+        assert_eq!(h2_cached.port, 8443);
         let h2_host_fallback =
             ConnCache::default().server_endpoint(Version::HTTP_2, &headers, None, &info);
         assert_eq!(h2_host_fallback.addr.as_str(), "host.example");

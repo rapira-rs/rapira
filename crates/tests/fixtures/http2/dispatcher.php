@@ -5,30 +5,14 @@ use Rapira\Http\Exchange;
 
 $dispatcher = Rapira\get_dispatcher();
 
-// Track concurrent active exchanges so HTTP/2 multiplexing can finish out of order.
-/** @var list<array{ex: Exchange, readyAt: float, body: string}> $delayed */
-$delayed = [];
+// Hold /delay-slow until /fast arrives so multiplexing tests avoid wall-clock races.
+/** @var list<Exchange> $heldSlow */
+$heldSlow = [];
 $lastCancelled = false;
 
 while (true) {
-    $now = microtime(true);
-    foreach ($delayed as $idx => $item) {
-        if ($now >= $item['readyAt']) {
-            $ex = $item['ex'];
-            unset($delayed[$idx]);
-            if (!$ex->isCancelled()) {
-                $ex->writeHead(200, ['content-type' => ['text/plain']]);
-                $ex->writeBody($item['body'], true);
-            }
-        }
-    }
-    $delayed = array_values($delayed);
-
-    $timeout = $delayed === [] ? -1 : 5_000;
     try {
-        $ex = $dispatcher->receive($timeout);
-    } catch (Rapira\Exception\TimeoutException) {
-        continue;
+        $ex = $dispatcher->receive(-1);
     } catch (Rapira\Exception\ClosedException) {
         break;
     }
@@ -62,13 +46,20 @@ while (true) {
     }
 
     if ($path === '/delay-slow') {
-        $delayed[] = ['ex' => $ex, 'readyAt' => microtime(true) + 0.15, 'body' => 'slow'];
+        $heldSlow[] = $ex;
         continue;
     }
 
     if ($path === '/fast') {
         $ex->writeHead(200, ['content-type' => ['text/plain']]);
         $ex->writeBody('fast', true);
+        foreach ($heldSlow as $slow) {
+            if (!$slow->isCancelled()) {
+                $slow->writeHead(200, ['content-type' => ['text/plain']]);
+                $slow->writeBody('slow', true);
+            }
+        }
+        $heldSlow = [];
         continue;
     }
 
@@ -154,6 +145,7 @@ while (true) {
     if ($path === '/drain-slow') {
         $ex->writeHead(200, ['content-type' => ['text/plain']]);
         $ex->writeBody('start-', false);
+        $ex->flush();
         usleep(200_000);
         $ex->writeBody('done', true);
         continue;

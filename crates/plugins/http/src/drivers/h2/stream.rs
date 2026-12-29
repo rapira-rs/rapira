@@ -1,6 +1,7 @@
 //! Per-stream HTTP/2 lifecycle, flow-controlled request body, `103` Early Hints, and trailers.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,41 +16,87 @@ use http::header::{CONTENT_LENGTH, DATE, EXPECT};
 use http::{HeaderMap, Method, Request as HttpRequest, Response, StatusCode};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt as _;
-use rapira_sapi::CgiExchange;
-use rapira_sapi::work::{Refused, Unit, now_unix_f64};
-use tokio::sync::{Notify, mpsc};
-use tokio::time::Instant;
+use rapira_sapi::work::BudgetLease;
+use tokio::sync::{Notify, watch};
+use tokio::time::{Instant, Sleep};
 
-use crate::drivers::ConnPeer;
-use crate::intake::{self, Admit, Dispatch, IntakeLimits, Prepared};
-use crate::middleware::Peer;
+use crate::drivers::{ConnPeer, build_unit, prepare_request, refused_status, start_request_span};
+use crate::intake::{BodyReadError, Dispatch, Prepared};
 use crate::otel::HttpSpan;
-use crate::php::ExchangeState;
 use crate::responder::{
-    HttpResponder, INTERIM_CHANNEL_CAP, ResponseBody, ResponseSlot, WireProtocol,
-    build_php_response, build_short_response, is_bodiless_status, refusal,
+    HttpResponder, ResponseBody, ResponseSlot, SlotEvent, WireProtocol, build_php_response,
+    build_short_response, is_bodiless_status, refusal,
 };
 use crate::serve::Shard;
+
+const SPARE_SLOT_LIMIT: usize = 16;
 
 /// Shared per-connection state that every active stream task on the shard reads.
 pub(super) struct H2Conn {
     pub(super) shard: Rc<Shard>,
     pub(super) otel: crate::otel::ConnCache,
     pub(super) peer: ConnPeer,
-    pub(super) active_streams: Rc<Cell<usize>>,
-    pub(super) last_idle: Rc<Cell<Instant>>,
-    pub(super) idle_notify: Rc<Notify>,
+    pub(super) active_streams: Cell<usize>,
+    pub(super) last_idle: Cell<Instant>,
+    pub(super) waiting_idle: Cell<bool>,
+    pub(super) idle_notify: Notify,
+    pub(super) buffered_rx_bytes: Cell<usize>,
+    pub(super) body_budget_limit: usize,
+    pub(super) spare_slots: RefCell<Vec<Arc<ResponseSlot>>>,
+    pub(super) _open: watch::Receiver<()>,
 }
 
-/// Adapts `h2::RecvStream` to `http_body::Body` and returns flow-control capacity when it reads each chunk.
-pub(super) struct H2RecvBody(pub(super) RecvStream);
+/// Error from reading an HTTP/2 request body.
+#[derive(Debug)]
+pub(super) enum H2BodyError {
+    H2,
+    OverBudget,
+}
+
+impl BodyReadError for H2BodyError {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::H2 => StatusCode::BAD_REQUEST,
+            Self::OverBudget => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+}
+
+/// Adapts `h2::RecvStream` to `http_body::Body` and releases flow-control capacity only within budget.
+pub(super) struct H2RecvBody {
+    recv: RecvStream,
+    conn: Rc<H2Conn>,
+    conn_reserved: usize,
+    pool_lease: Option<BudgetLease>,
+}
+
+impl H2RecvBody {
+    pub(super) fn new(recv: RecvStream, conn: Rc<H2Conn>) -> Self {
+        Self {
+            recv,
+            conn,
+            conn_reserved: 0,
+            pool_lease: None,
+        }
+    }
+}
+
+impl Drop for H2RecvBody {
+    fn drop(&mut self) {
+        if self.conn_reserved > 0 {
+            self.conn
+                .buffered_rx_bytes
+                .set(self.conn.buffered_rx_bytes.get() - self.conn_reserved);
+        }
+    }
+}
 
 impl Body for H2RecvBody {
     type Data = Bytes;
-    type Error = h2::Error;
+    type Error = H2BodyError;
 
     fn is_end_stream(&self) -> bool {
-        self.0.is_end_stream()
+        self.recv.is_end_stream()
     }
 
     fn poll_frame(
@@ -57,14 +104,28 @@ impl Body for H2RecvBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        match this.0.poll_data(cx) {
+        match this.recv.poll_data(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
                 if !chunk.is_empty() {
-                    let _ = this.0.flow_control().release_capacity(chunk.len());
+                    let len = chunk.len();
+                    let next_conn = this.conn.buffered_rx_bytes.get().saturating_add(len);
+                    if next_conn > this.conn.body_budget_limit
+                        || !this
+                            .conn
+                            .shard
+                            .shared
+                            .intake
+                            .try_grow_budget(&mut this.pool_lease, len)
+                    {
+                        return Poll::Ready(Some(Err(H2BodyError::OverBudget)));
+                    }
+                    this.conn.buffered_rx_bytes.set(next_conn);
+                    this.conn_reserved += len;
+                    let _ = this.recv.flow_control().release_capacity(len);
                 }
                 Poll::Ready(Some(Ok(Frame::data(chunk))))
             }
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(Some(Err(_))) => Poll::Ready(Some(Err(H2BodyError::H2))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
@@ -82,11 +143,7 @@ pub(super) struct H2StreamScope {
 impl H2StreamScope {
     pub(super) fn new(conn: Rc<H2Conn>) -> Self {
         conn.shard.inflight.set(conn.shard.inflight.get() + 1);
-        let prev = conn.active_streams.get();
-        conn.active_streams.set(prev + 1);
-        if prev == 0 {
-            conn.idle_notify.notify_one();
-        }
+        conn.active_streams.set(conn.active_streams.get() + 1);
         Self {
             conn,
             slot: None,
@@ -106,7 +163,13 @@ impl H2StreamScope {
     }
 
     fn response_slot(&mut self) -> Arc<ResponseSlot> {
-        Arc::clone(self.slot.get_or_insert_with(ResponseSlot::new))
+        Arc::clone(self.slot.get_or_insert_with(|| {
+            self.conn
+                .spare_slots
+                .borrow_mut()
+                .pop()
+                .unwrap_or_else(ResponseSlot::new)
+        }))
     }
 
     fn cancel_slot(&mut self) {
@@ -118,6 +181,14 @@ impl H2StreamScope {
 
     fn finish(mut self) {
         self.finished = true;
+        if let Some(mut slot) = self.slot.take()
+            && ResponseSlot::try_reset(&mut slot)
+        {
+            let mut spares = self.conn.spare_slots.borrow_mut();
+            if spares.len() < SPARE_SLOT_LIMIT {
+                spares.push(slot);
+            }
+        }
         if let Some(span) = self.span.take() {
             span.finish();
         }
@@ -140,7 +211,9 @@ impl Drop for H2StreamScope {
         self.conn.active_streams.set(active);
         if active == 0 {
             self.conn.last_idle.set(Instant::now());
-            self.conn.idle_notify.notify_one();
+            if self.conn.waiting_idle.replace(false) {
+                self.conn.idle_notify.notify_one();
+            }
         }
         if !self.finished {
             self.cancel_slot();
@@ -206,31 +279,50 @@ async fn send_data_chunk(
     mut rem: Bytes,
     frame_eos: bool,
     write_timeout: Duration,
+    write_sleep: &mut Option<Pin<Box<Sleep>>>,
 ) -> Result<bool, StreamEnd> {
     enum CapacityEvent {
         Reset,
         Avail(Option<Result<usize, h2::Error>>),
+        Timeout,
     }
 
     let mut sent_eos = false;
     while !rem.is_empty() {
         send_stream.reserve_capacity(rem.len());
-        let avail = match tokio::time::timeout(
-            write_timeout,
-            std::future::poll_fn(|cx| {
-                if send_stream.poll_reset(cx).is_ready() {
-                    return Poll::Ready(CapacityEvent::Reset);
+        let mut armed = false;
+        let event = std::future::poll_fn(|cx| {
+            if send_stream.poll_reset(cx).is_ready() {
+                return Poll::Ready(CapacityEvent::Reset);
+            }
+            if let Poll::Ready(avail) = send_stream.poll_capacity(cx) {
+                return Poll::Ready(CapacityEvent::Avail(avail));
+            }
+            let sleep = match write_sleep {
+                Some(s) => {
+                    if !armed {
+                        s.as_mut().reset(Instant::now() + write_timeout);
+                        armed = true;
+                    }
+                    s
                 }
-                send_stream.poll_capacity(cx).map(CapacityEvent::Avail)
-            }),
-        )
-        .await
-        {
-            Ok(CapacityEvent::Avail(Some(Ok(n)))) => n,
-            Ok(CapacityEvent::Reset)
-            | Ok(CapacityEvent::Avail(Some(Err(_))))
-            | Ok(CapacityEvent::Avail(None)) => return Err(StreamEnd::ClientReset),
-            Err(_) => {
+                None => {
+                    armed = true;
+                    write_sleep.insert(Box::pin(tokio::time::sleep(write_timeout)))
+                }
+            };
+            if sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(CapacityEvent::Timeout);
+            }
+            Poll::Pending
+        })
+        .await;
+        let avail = match event {
+            CapacityEvent::Avail(Some(Ok(n))) => n,
+            CapacityEvent::Reset
+            | CapacityEvent::Avail(Some(Err(_)))
+            | CapacityEvent::Avail(None) => return Err(StreamEnd::ClientReset),
+            CapacityEvent::Timeout => {
                 send_stream.send_reset(Reason::CANCEL);
                 return Err(StreamEnd::WriteTimeout);
             }
@@ -253,6 +345,7 @@ pub(super) async fn pump_response_body(
     mut body: ResponseBody,
     write_timeout: Duration,
 ) -> StreamEnd {
+    let mut write_sleep: Option<Pin<Box<Sleep>>> = None;
     loop {
         let next = tokio::select! {
             biased;
@@ -266,8 +359,14 @@ pub(super) async fn pump_response_body(
                 let frame_eos = body.is_end_stream();
                 match frame.into_data() {
                     Ok(chunk) => {
-                        match send_data_chunk(&mut send_stream, chunk, frame_eos, write_timeout)
-                            .await
+                        match send_data_chunk(
+                            &mut send_stream,
+                            chunk,
+                            frame_eos,
+                            write_timeout,
+                            &mut write_sleep,
+                        )
+                        .await
                         {
                             Ok(true) => return StreamEnd::Done,
                             Ok(false) => {}
@@ -301,62 +400,32 @@ pub(super) async fn pump_response_body(
 /// Processes one accepted HTTP/2 stream through intake, PHP execution, `103` hints, and streaming response.
 pub(super) async fn handle_stream(
     mut scope: H2StreamScope,
-    mut req: HttpRequest<RecvStream>,
+    req: HttpRequest<RecvStream>,
     mut send_resp: SendResponse<Bytes>,
 ) {
     let conn = Rc::clone(&scope.conn);
     let shared = &conn.shard.shared;
-    if let Some(tracer) = &shared.tracer {
-        let (mut parts, body) = req.into_parts();
-        if let Some(span) = crate::otel::start_request(
-            tracer,
-            &mut parts,
-            conn.peer.tls.is_some(),
-            &conn.peer.remote,
-            &conn.otel,
-            &conn.shard.otel,
-        ) {
-            scope.attach_span(span);
-        }
-        req = HttpRequest::from_parts(parts, body);
+    let (req, span) = start_request_span(shared, &conn.peer, &conn.otel, &conn.shard.otel, req);
+    if let Some(span) = span {
+        scope.attach_span(span);
     }
 
     let is_head = req.method() == Method::HEAD;
     let expect_continue = expects_continue(req.headers());
-    let req = req.map(H2RecvBody);
-    let peer = Peer {
-        remote: conn.peer.remote.clone(),
-        server: conn.peer.server.clone(),
-        tls: conn.peer.tls.clone(),
-        received_at: now_unix_f64(),
-    };
-    let limits = IntakeLimits {
-        superglobals: shared.cfg.superglobals,
-        max_body_size: shared.cfg.max_body_size,
-        body_timeout: shared.cfg.keepalive_timeout,
-        uploads: shared.cfg.uploads.as_ref(),
-    };
-
-    let prepared = match intake::admit(req, peer, &shared.cfg.middleware, &limits) {
-        Ok(Admit::Ready(dispatch)) => Ok(Prepared::Dispatch(dispatch)),
-        Ok(Admit::Pending(pending)) => {
-            pending
-                .finish(&shared.cfg.middleware, &limits, || {
-                    if expect_continue {
-                        send_informational_headers(&mut send_resp, StatusCode::CONTINUE, None);
-                    }
-                })
-                .await
-        }
-        Err(status) => Err(status),
-    };
+    let req = req.map(|recv| H2RecvBody::new(recv, Rc::clone(&conn)));
 
     let Dispatch {
         request,
         multipart,
         budget_bytes,
         extensions,
-    } = match prepared {
+    } = match prepare_request(req, &conn.peer, &shared.cfg, || {
+        if expect_continue {
+            send_informational_headers(&mut send_resp, StatusCode::CONTINUE, None);
+        }
+    })
+    .await
+    {
         Ok(Prepared::Dispatch(dispatch)) => dispatch,
         Ok(Prepared::Short(reply)) => {
             let closing = shared.closing.load(Ordering::Acquire);
@@ -390,13 +459,12 @@ pub(super) async fn handle_stream(
     };
 
     let slot = scope.response_slot();
-    let (interim_tx, mut interim_rx) = mpsc::channel(INTERIM_CHANNEL_CAP);
-    let responder = HttpResponder::with_h2(Arc::clone(&slot), is_head, interim_tx);
-    let unit = if shared.cfg.superglobals {
-        Unit::Cgi(Box::new(CgiExchange::new(request, Box::new(responder))))
+    let responder = if shared.cfg.superglobals {
+        HttpResponder::with_slot(Arc::clone(&slot), is_head)
     } else {
-        Unit::Dispatcher(Box::new(ExchangeState::new(request, multipart, responder)))
+        HttpResponder::with_h2(Arc::clone(&slot), is_head)
     };
+    let unit = build_unit(shared.cfg.superglobals, request, multipart, responder);
 
     let submitted = tokio::select! {
         biased;
@@ -407,28 +475,24 @@ pub(super) async fn handle_stream(
         res = shared.intake.submit(unit, budget_bytes) => res,
     };
     if let Err(refused) = submitted {
-        let status = match refused {
-            Refused::OverBudget | Refused::Saturated => StatusCode::SERVICE_UNAVAILABLE,
-        };
         let date = conn.shard.date_cache.now();
-        send_refusal(scope, &mut send_resp, status, date);
+        send_refusal(scope, &mut send_resp, refused_status(refused), date);
         return;
     }
 
     let start = loop {
-        let wait_start = std::future::poll_fn(|cx| slot.poll_recv(cx));
         tokio::select! {
             biased;
             _ = std::future::poll_fn(|cx| send_resp.poll_reset(cx)) => {
                 scope.abort("client_disconnected", "client disconnected");
                 return;
             }
-            Some(early) = interim_rx.recv() => {
-                send_informational_headers(&mut send_resp, StatusCode::EARLY_HINTS, Some(early));
-            }
-            res = wait_start => match res {
-                Ok(start) => break start,
-                Err(()) => {
+            event = std::future::poll_fn(|cx| slot.poll_event(cx)) => match event {
+                SlotEvent::Interim(early) => {
+                    send_informational_headers(&mut send_resp, StatusCode::EARLY_HINTS, Some(early));
+                }
+                SlotEvent::Start(Ok(start)) => break start,
+                SlotEvent::Start(Err(())) => {
                     let date = conn.shard.date_cache.now();
                     send_refusal(scope, &mut send_resp, StatusCode::BAD_GATEWAY, date);
                     return;
@@ -436,10 +500,6 @@ pub(super) async fn handle_stream(
             },
         }
     };
-    // Deliver any 103 queued just before Start before the final HEADERS frame.
-    while let Ok(early) = interim_rx.try_recv() {
-        send_informational_headers(&mut send_resp, StatusCode::EARLY_HINTS, Some(early));
-    }
 
     let closing = shared.closing.load(Ordering::Acquire);
     let resp = match build_php_response(

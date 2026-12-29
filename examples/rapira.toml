@@ -53,7 +53,7 @@ listen = "127.0.0.1:8000"    # IP:port, ":port" for 0.0.0.0:port, or "unix:/path
 # Requires [http.tls] (ALPN "h2", "http/1.1") or h2c = true (plaintext prior knowledge). Rejects h2c = true with [http.tls].
 # [http.http2]
 # h2c = false                     # allow plaintext HTTP/2 prior-knowledge preface on TCP or unix: listeners
-# concurrent_streams_limit = 100  # maximum concurrent streams per connection
+# concurrent_streams_limit = 100  # maximum concurrent streams per connection (max 1024)
 # header_list_limit_bytes = 65536 # maximum HPACK-decoded request header list size (max 16777216)
 # keepalive_interval_secs = 10    # send HTTP/2 PING after this many idle seconds without received bytes (1..=86400)
 # keepalive_timeout_secs = 10     # close the connection when PING has no answer within this time (1..=86400)

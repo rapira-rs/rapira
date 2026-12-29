@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use crate::middleware::MiddlewareChain;
-use bytes::Bytes;
 use http::{Extensions, Method, StatusCode, header};
 use http_body::Body as _;
 use http_body_util::BodyExt;
@@ -12,7 +11,7 @@ use super::headers::*;
 use super::respond::*;
 use super::*;
 use crate::responder::{
-    INTERIM_CHANNEL_CAP, ResponseSlot, Start, WireProtocol, build_php_response, refusal,
+    INTERIM_CHANNEL_CAP, ResponseSlot, SlotEvent, Start, WireProtocol, build_php_response, refusal,
 };
 
 fn base_req() -> Request {
@@ -261,7 +260,16 @@ fn uri_abs_spells_the_uri() {
         let mut req = base_req();
         req.https = c.https;
         req.authority = match c.authority {
-            Some(a) => Authority::Explicit(Bytes::from_static(a)),
+            Some(a) => match http::uri::Authority::try_from(a) {
+                Ok(auth) => Authority::Explicit(auth),
+                Err(_) => {
+                    req.headers.insert(
+                        header::HOST,
+                        HeaderValue::from_bytes(a).expect("non-utf8 Host header value"),
+                    );
+                    Authority::HostHeader
+                }
+            },
             None => Authority::None,
         };
         req.uri = RequestUri::Static(c.uri);
@@ -843,8 +851,7 @@ fn cgi_responder_start_stream_framing_and_abort() {
 #[test]
 fn h2_interim_103_delivers_multiple_and_drops_when_full() {
     let slot = ResponseSlot::new();
-    let (interim_tx, mut interim_rx) = tokio::sync::mpsc::channel(INTERIM_CHANNEL_CAP);
-    let responder = HttpResponder::with_h2(Arc::clone(&slot), false, interim_tx);
+    let responder = HttpResponder::with_h2(Arc::clone(&slot), false);
     let mut st = ExchangeState::new(base_req(), None, responder);
 
     for i in 0..(INTERIM_CHANNEL_CAP + 2) {
@@ -856,12 +863,13 @@ fn h2_interim_103_delivers_multiple_and_drops_when_full() {
         assert_eq!(write_interim_head_core(&mut st, Some(h)), Verb::Ok);
     }
     let mut count = 0;
-    while interim_rx.try_recv().is_ok() {
+    let mut cx = Context::from_waker(Waker::noop());
+    while let Poll::Ready(SlotEvent::Interim(_)) = slot.poll_event(&mut cx) {
         count += 1;
     }
     assert_eq!(count, INTERIM_CHANNEL_CAP);
 
-    drop(interim_rx);
+    slot.close_receiver();
     assert_eq!(
         write_interim_head_core(&mut st, Some(HeaderMap::new())),
         Verb::Discarded

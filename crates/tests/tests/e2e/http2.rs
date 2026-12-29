@@ -424,23 +424,28 @@ async fn http2_h2c_tcp_unix_and_short_http10_coexistence() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http2_multiplexing_hints_trailers_and_validation() -> Result<()> {
     let srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
+        .workers(1)
         .http_extra(
             "middleware = [\"compress\"]\nmax_body_size_mb = 1\n[http.compress]\nmin_size = 64\n[http.http2]\nh2c = true\nheader_list_limit_bytes = 512\n",
         )
         .spawn();
     let (mut client, driver) = connect_h2c_tcp(srv.addr).await?;
 
-    // Multiplexing: /fast finishes before /delay-slow on the same connection.
+    // Multiplexing: /fast finishes before /delay-slow, then /delay-slow completes 200 on the same connection.
     let (slow_fut, _) =
         client.send_request(Request::get("http://localhost/delay-slow").body(())?, true)?;
     let (fast_fut, _) =
         client.send_request(Request::get("http://localhost/fast").body(())?, true)?;
-    let first = tokio::select! {
-        r = read_h2_response(slow_fut) => ("slow", r?),
-        r = read_h2_response(fast_fut) => ("fast", r?),
+    let mut slow_task = std::pin::pin!(read_h2_response(slow_fut));
+    let mut fast_task = std::pin::pin!(read_h2_response(fast_fut));
+    let (fast_resp, slow_resp) = tokio::select! {
+        r = &mut slow_task => anyhow::bail!("slow completed before fast: {:?}", r?.status),
+        r = &mut fast_task => (r?, slow_task.await?),
     };
-    assert_eq!(first.0, "fast");
-    assert_eq!(first.1.body, b"fast");
+    assert_eq!(fast_resp.status, StatusCode::OK);
+    assert_eq!(fast_resp.body, b"fast");
+    assert_eq!(slow_resp.status, StatusCode::OK);
+    assert_eq!(slow_resp.body, b"slow");
 
     // Multiple 103 Early Hints delivered strictly before final 200.
     let hints = h2_get(&mut client, "http://localhost/hints").await?;
@@ -705,11 +710,22 @@ async fn http2_graceful_drain_finishes_in_flight_stream() -> Result<()> {
     let (mut client, driver) = connect_h2c_tcp(srv.addr).await?;
     let (fut, _) =
         client.send_request(Request::get("http://localhost/drain-slow").body(())?, true)?;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let resp = tokio::time::timeout(IO_TIMEOUT, fut).await??;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut recv = resp.into_body();
+    let first = tokio::time::timeout(IO_TIMEOUT, recv.data())
+        .await?
+        .context("expected initial chunk from /drain-slow")??;
+    recv.flow_control().release_capacity(first.len())?;
+    let mut body = first.to_vec();
+    ensure!(body == b"start-", "unexpected initial chunk: {body:?}");
     let stop_task = tokio::spawn(stop(srv));
-    let resp = read_h2_response(fut).await?;
-    assert_eq!(resp.status, StatusCode::OK);
-    assert_eq!(resp.body, b"start-done");
+    while let Some(chunk) = tokio::time::timeout(IO_TIMEOUT, recv.data()).await? {
+        let chunk = chunk?;
+        recv.flow_control().release_capacity(chunk.len())?;
+        body.extend_from_slice(&chunk);
+    }
+    assert_eq!(body, b"start-done");
     drop(client);
     driver.abort();
     let _ = driver.await;
@@ -729,25 +745,59 @@ async fn http2_keepalive_ping_timeout_closes_unresponsive_peer() -> Result<()> {
             "[http.http2]\nh2c = true\nkeepalive_interval_secs = 1\nkeepalive_timeout_secs = 1\n",
         )
         .spawn();
+    let started = tokio::time::Instant::now();
     let mut tcp = TcpStream::connect(srv.addr).await?;
     tcp.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await?;
     tcp.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await?;
     let mut buf = [0u8; 256];
+    let mut received = Vec::new();
     let closed = tokio::time::timeout(Duration::from_secs(6), async {
         loop {
             match tcp.read(&mut buf).await {
                 Ok(0) => return true,
-                Ok(_) => continue,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
                 Err(_) => return true,
             }
         }
     })
     .await
     .unwrap_or(false);
+    let elapsed = started.elapsed();
     ensure!(
         closed,
         "unresponsive HTTP/2 peer must be closed after keepalive timeout"
     );
+    ensure!(
+        elapsed >= Duration::from_millis(1800),
+        "server closed too early after {elapsed:?}"
+    );
+    let mut saw_settings = false;
+    let mut saw_ping = false;
+    let mut saw_goaway = false;
+    let mut pos = 0usize;
+    while pos + 9 <= received.len() {
+        let len = ((received[pos] as usize) << 16)
+            | ((received[pos + 1] as usize) << 8)
+            | (received[pos + 2] as usize);
+        let frame_type = received[pos + 3];
+        let flags = received[pos + 4];
+        if pos + 9 + len > received.len() {
+            break;
+        }
+        match frame_type {
+            0x04 => saw_settings = true,
+            0x06 if flags == 0x00 && len == 8 => saw_ping = true,
+            0x07 => saw_goaway = true,
+            _ => {}
+        }
+        pos += 9 + len;
+    }
+    ensure!(saw_settings, "missing server SETTINGS frame: {received:?}");
+    ensure!(
+        saw_ping,
+        "missing server keepalive PING frame: {received:?}"
+    );
+    ensure!(saw_goaway, "missing server GOAWAY frame: {received:?}");
     let _ = stop(srv).await;
     Ok(())
 }

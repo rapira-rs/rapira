@@ -96,31 +96,67 @@ pub fn drop_unsafe_field_names(headers: &mut HeaderMap) {
     }));
 }
 
-/// Validates an HTTP/2 `:authority` or `Host` value: rejects userinfo, empty hosts, and invalid or empty ports.
-fn validate_h2_authority(auth: &http::uri::Authority) -> Option<(&str, Option<u16>)> {
-    let raw = auth.as_str();
-    if raw.contains('@') {
+/// Maps a transport body-read error to the HTTP status sent to the client.
+pub(crate) trait BodyReadError {
+    fn status(&self) -> StatusCode;
+}
+
+fn is_reg_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+}
+
+fn is_valid_reg_name(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().copied().all(is_reg_name_byte)
+}
+
+/// Validates an HTTP/2 `:authority` or `Host` value without heap allocation.
+/// Rejects empty values, non-UTF-8, userinfo, empty hosts, invalid IPv6 literals, and invalid or empty ports.
+fn validate_h2_authority_bytes(raw: &[u8]) -> Option<(&str, Option<u16>)> {
+    if raw.is_empty() || raw.contains(&b'@') {
         return None;
     }
-    let host = auth.host();
-    if host.is_empty()
-        || host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .is_empty()
-    {
-        return None;
-    }
-    let rest = raw.strip_prefix(host)?;
+    let (host_bytes, rest) = if raw.starts_with(b"[") {
+        let close = raw.iter().position(|&b| b == b']')?;
+        let inner = std::str::from_utf8(&raw[1..close]).ok()?;
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        (&raw[..=close], &raw[close + 1..])
+    } else {
+        let (h, r) = match raw.iter().position(|&b| b == b':') {
+            Some(idx) => (&raw[..idx], &raw[idx..]),
+            None => (raw, &b""[..]),
+        };
+        if !is_valid_reg_name(h) {
+            return None;
+        }
+        (h, r)
+    };
     let port = if rest.is_empty() {
         None
     } else {
-        let port_str = rest.strip_prefix(':')?;
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        let port_bytes = rest.strip_prefix(b":")?;
+        if port_bytes.is_empty() || !port_bytes.iter().all(u8::is_ascii_digit) {
             return None;
         }
-        Some(port_str.parse::<u16>().ok()?)
+        Some(std::str::from_utf8(port_bytes).ok()?.parse::<u16>().ok()?)
     };
+    let host = std::str::from_utf8(host_bytes).ok()?;
     Some((host, port))
 }
 
@@ -153,24 +189,22 @@ pub fn check_request(
             match (uri_authority, host_bytes) {
                 (Some(uri_auth), Some(host_raw)) => {
                     let (u_host, u_port) =
-                        validate_h2_authority(uri_auth).ok_or(StatusCode::BAD_REQUEST)?;
-                    let host_auth = http::uri::Authority::try_from(host_raw)
-                        .map_err(|_| StatusCode::BAD_REQUEST)?;
+                        validate_h2_authority_bytes(uri_auth.as_str().as_bytes())
+                            .ok_or(StatusCode::BAD_REQUEST)?;
                     let (h_host, h_port) =
-                        validate_h2_authority(&host_auth).ok_or(StatusCode::BAD_REQUEST)?;
+                        validate_h2_authority_bytes(host_raw).ok_or(StatusCode::BAD_REQUEST)?;
                     if !u_host.eq_ignore_ascii_case(h_host) || u_port != h_port {
                         return Err(StatusCode::BAD_REQUEST);
                     }
-                    Authority::Explicit(Bytes::copy_from_slice(uri_auth.as_str().as_bytes()))
+                    Authority::Explicit(uri_auth.clone())
                 }
                 (Some(uri_auth), None) => {
-                    validate_h2_authority(uri_auth).ok_or(StatusCode::BAD_REQUEST)?;
-                    Authority::Explicit(Bytes::copy_from_slice(uri_auth.as_str().as_bytes()))
+                    validate_h2_authority_bytes(uri_auth.as_str().as_bytes())
+                        .ok_or(StatusCode::BAD_REQUEST)?;
+                    Authority::Explicit(uri_auth.clone())
                 }
                 (None, Some(host_raw)) => {
-                    let host_auth = http::uri::Authority::try_from(host_raw)
-                        .map_err(|_| StatusCode::BAD_REQUEST)?;
-                    validate_h2_authority(&host_auth).ok_or(StatusCode::BAD_REQUEST)?;
+                    validate_h2_authority_bytes(host_raw).ok_or(StatusCode::BAD_REQUEST)?;
                     Authority::HostHeader
                 }
                 (None, None) => return Err(StatusCode::BAD_REQUEST),
@@ -181,8 +215,8 @@ pub fn check_request(
                 return Err(StatusCode::BAD_REQUEST);
             }
             Some(b) if !b.is_empty() => Authority::HostHeader,
-            _ => match uri_authority.map(|a| a.as_str().as_bytes()) {
-                Some(a) if !a.is_empty() => Authority::Explicit(Bytes::copy_from_slice(a)),
+            _ => match uri_authority {
+                Some(a) if !a.as_str().is_empty() => Authority::Explicit(a.clone()),
                 _ => Authority::None,
             },
         },
@@ -429,14 +463,14 @@ fn finish_multipart(mp: Box<MultipartBody>, total: usize) -> ReadBody {
     }
 }
 
-fn frame_data<E>(
+fn frame_data<E: BodyReadError>(
     frame: Result<Frame<Bytes>, E>,
     total: &mut usize,
     max_body_size: usize,
 ) -> Result<Bytes, StatusCode> {
     // PHP has no request trailer API.
     let data = frame
-        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .map_err(|err| err.status())?
         .into_data()
         .unwrap_or_default();
     *total = total.saturating_add(data.len());
@@ -451,7 +485,10 @@ async fn read_request_body<B: Body<Data = Bytes> + Unpin>(
     mut mode: BodyMode<'_>,
     max_body_size: usize,
     timeout: Duration,
-) -> Result<ReadBody, StatusCode> {
+) -> Result<ReadBody, StatusCode>
+where
+    B::Error: BodyReadError,
+{
     let mut total: usize = 0;
     let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
@@ -559,7 +596,10 @@ pub(crate) fn admit<B: Body<Data = Bytes> + Unpin>(
     }))
 }
 
-impl<B: Body<Data = Bytes> + Unpin> PendingIntake<B> {
+impl<B: Body<Data = Bytes> + Unpin> PendingIntake<B>
+where
+    B::Error: BodyReadError,
+{
     /// Completes Phase-1 middleware, body/multipart reading, and SAPI `Request` construction.
     pub(crate) async fn finish(
         self,

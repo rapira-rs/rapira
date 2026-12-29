@@ -459,6 +459,32 @@ pub struct Intake {
 }
 
 impl Intake {
+    /// Reserves up to `add` more body bytes in `lease`, reusing the existing `Arc<PoolQueue>` handle when present.
+    pub fn try_grow_budget(&self, lease: &mut Option<BudgetLease>, add: usize) -> bool {
+        if add == 0 {
+            return true;
+        }
+        let cur = lease.as_ref().map_or(0, |l| l.bytes as usize);
+        let target = cur.saturating_add(add).min(BODY_BUDGET);
+        let delta = (target - cur) as u32;
+        if delta == 0 {
+            return true;
+        }
+        if !self.close.queue.limits.try_acquire_budget(delta) {
+            return false;
+        }
+        match lease {
+            Some(existing) => existing.bytes += delta,
+            None => {
+                *lease = Some(BudgetLease {
+                    queue: Arc::clone(&self.close.queue),
+                    bytes: delta,
+                });
+            }
+        }
+        true
+    }
+
     /// Reserves body bytes and submits `unit` into the bounded channel. A body larger than `BODY_BUDGET` reserves the full budget.
     pub async fn submit(&self, unit: Unit, bytes: usize) -> Result<(), Refused> {
         let queue = &self.close.queue;

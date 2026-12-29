@@ -246,8 +246,9 @@ fn response_slot_interleavings() {
 
 #[test]
 fn response_slot_cross_thread_stress() {
+    const ITERS: u16 = if cfg!(miri) { 32 } else { 1000 };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    for i in 0..1000u16 {
+    for i in 0..ITERS {
         let slot = ResponseSlot::new();
         let mut tx = HttpResponder::with_slot(Arc::clone(&slot), false);
         let status = 200 + (i % 100);
@@ -1254,4 +1255,50 @@ async fn http2_responder_preserves_trailer_header_omits_connection_and_emits_tra
             .headers()
             .contains_key(CONNECTION)
     );
+}
+
+#[test]
+fn response_slot_interim_and_start_cross_thread_stress() {
+    const ITERS: u16 = if cfg!(miri) { 32 } else { 200 };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    for i in 0..ITERS {
+        let mut slot = ResponseSlot::new();
+        let mut tx = HttpResponder::with_h2(Arc::clone(&slot), false);
+        let status = 200 + (i % 100);
+        let handle = std::thread::spawn(move || {
+            let mut h1 = HeaderMap::new();
+            h1.insert(
+                http::header::LINK,
+                HeaderValue::from_static("</a.css>; rel=preload"),
+            );
+            let mut h2 = HeaderMap::new();
+            h2.insert(
+                http::header::LINK,
+                HeaderValue::from_static("</b.js>; rel=preload"),
+            );
+            let _ = tx.send_interim(h1);
+            let _ = tx.send_interim(h2);
+            tx.send_error(status);
+        });
+        let (_, waker) = count_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut hints = 0usize;
+        let got = loop {
+            match slot.poll_event(&mut cx) {
+                Poll::Ready(SlotEvent::Interim(_)) => hints += 1,
+                Poll::Ready(SlotEvent::Start(res)) => break res,
+                Poll::Pending => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "interim stress timed out on iteration {i}"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        };
+        handle.join().unwrap();
+        assert_eq!(hints, 2, "all 103 hints must arrive strictly before Start");
+        assert!(matches!(got, Ok(Start::Error(code)) if code == status));
+        assert!(ResponseSlot::try_reset(&mut slot));
+    }
 }

@@ -3,7 +3,6 @@ use std::io;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -20,13 +19,13 @@ use tokio::task::LocalSet;
 use tokio::time::Instant;
 
 use super::io::{Detected, H2_PREFACE, H2Io, detect_h2c};
-use super::stream::{H2RecvBody, pump_response_body};
+use super::stream::{H2BodyError, H2RecvBody, pump_response_body};
 use super::*;
 use crate::Config;
-use crate::drivers::{ConnPeer, h1};
+use crate::drivers::ConnPeer;
 use crate::middleware::{MiddlewareChain, ResponseHead};
 use crate::responder::{Chunk, Start, WireProtocol, build_php_response};
-use crate::serve::{Shard, ShardDrain, Shared};
+use crate::serve::{Shard, ShardDrain};
 
 fn test_shard(keepalive_timeout: Duration, write_timeout: Duration) -> (Rc<Shard>, Arc<PoolQueue>) {
     let (queue, intake) = PoolQueue::new();
@@ -50,14 +49,7 @@ fn test_shard(keepalive_timeout: Duration, write_timeout: Duration) -> (Rc<Shard
         uploads: None,
         sendfile_root: None,
     };
-    let shared = Arc::new(Shared {
-        cfg,
-        intake,
-        h1: h1::builder(),
-        tracer: None,
-        sampler_hint: SamplerHint::NeverRecord,
-        closing: AtomicBool::new(false),
-    });
+    let shared = crate::serve::tests::test_shared(cfg, intake);
     let shard = Rc::new(Shard {
         otel: crate::otel::ServerInfo::new("localhost", 8443, SamplerHint::NeverRecord),
         shared,
@@ -297,19 +289,37 @@ async fn h2_recv_body_releases_capacity_for_large_post_and_drain_closes() {
     local
         .run_until(async {
             // 1. Direct H2RecvBody flow-control check for a 96 KiB (> 64 KiB default window) POST.
+            let (shard, _queue) = test_shard(Duration::from_secs(10), Duration::from_secs(5));
+            let (_open_tx, open_rx) = watch::channel(());
+            let test_conn = Rc::new(H2Conn {
+                shard,
+                otel: crate::otel::ConnCache::default(),
+                peer: test_peer(),
+                active_streams: Cell::new(0),
+                last_idle: Cell::new(Instant::now()),
+                waiting_idle: Cell::new(false),
+                idle_notify: Notify::new(),
+                buffered_rx_bytes: Cell::new(0),
+                body_budget_limit: 256 << 10,
+                spare_slots: RefCell::new(Vec::new()),
+                _open: open_rx,
+            });
             let (server_io, client_io) = tokio::io::duplex(256 << 10);
             let (reader_done_tx, mut reader_done_rx) = tokio::sync::oneshot::channel();
             let server_task = tokio::task::spawn_local(async move {
                 let mut conn = h2::server::handshake(server_io).await.unwrap();
                 let (req, mut send_resp) = conn.accept().await.unwrap().unwrap();
+                let reader_conn = Rc::clone(&test_conn);
                 let reader = tokio::task::spawn_local(async move {
-                    let mut body = H2RecvBody(req.into_body());
+                    let mut body = H2RecvBody::new(req.into_body(), reader_conn);
                     let mut got = Vec::new();
                     while let Some(frame) = body.frame().await {
                         let data = frame.unwrap().into_data().unwrap();
                         got.extend_from_slice(&data);
                     }
                     assert_eq!(got.len(), 96 << 10);
+                    drop(body);
+                    assert_eq!(test_conn.buffered_rx_bytes.get(), 0);
                     let _ = send_resp.send_response(http::Response::new(()), true);
                     let _ = reader_done_tx.send(());
                 });
@@ -464,6 +474,167 @@ async fn h2_pump_resets_only_aborted_stream_while_sibling_sends_trailers() {
             let _ = driver.await;
             server_task.abort();
             let _ = server_task.await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn h2_recv_body_rejects_over_budget_without_releasing_capacity_and_frees_on_drop() {
+    use crate::intake::BodyReadError;
+
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let (shard, _queue) = test_shard(Duration::from_secs(10), Duration::from_secs(5));
+            let (_open_tx, open_rx) = watch::channel(());
+            let test_conn = Rc::new(H2Conn {
+                shard,
+                otel: crate::otel::ConnCache::default(),
+                peer: test_peer(),
+                active_streams: Cell::new(0),
+                last_idle: Cell::new(Instant::now()),
+                waiting_idle: Cell::new(false),
+                idle_notify: Notify::new(),
+                buffered_rx_bytes: Cell::new(0),
+                body_budget_limit: 16,
+                spare_slots: RefCell::new(Vec::new()),
+                _open: open_rx,
+            });
+            let (server_io, client_io) = tokio::io::duplex(4096);
+            let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
+            let server_conn = Rc::clone(&test_conn);
+            let server_task = tokio::task::spawn_local(async move {
+                let mut conn = h2::server::handshake(server_io).await.unwrap();
+                let (req, _) = conn.accept().await.unwrap().unwrap();
+                let reader_conn = Rc::clone(&server_conn);
+                let reader = tokio::task::spawn_local(async move {
+                    let mut body = H2RecvBody::new(req.into_body(), reader_conn);
+                    let err = match body.frame().await.unwrap() {
+                        Err(e) => e,
+                        Ok(_) => panic!("expected OverBudget error"),
+                    };
+                    assert!(matches!(err, H2BodyError::OverBudget));
+                    assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    drop(body);
+                    assert_eq!(server_conn.buffered_rx_bytes.get(), 0);
+                    let _ = done_tx.send(());
+                });
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut done_rx => break,
+                        ev = conn.accept() => {
+                            if ev.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                reader.await.unwrap();
+            });
+
+            let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
+            let driver = tokio::task::spawn_local(async move {
+                let _ = conn.await;
+            });
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("https://example.test/big")
+                .body(())
+                .unwrap();
+            let (_resp_fut, mut send) = client.send_request(req, false).unwrap();
+            send.send_data(Bytes::from(vec![b'a'; 32]), true).unwrap();
+            server_task.await.unwrap();
+            assert_eq!(test_conn.buffered_rx_bytes.get(), 0);
+            drop(client);
+            driver.abort();
+            let _ = driver.await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn h2_idle_graceful_shutdown_escalates_when_peer_ignores_shutdown_ping() {
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let (shard, _queue) = test_shard(Duration::from_secs(2), Duration::from_secs(5));
+            let h2_cfg = Http2Settings {
+                h2c: true,
+                concurrent_streams_limit: 16,
+                header_list_limit_bytes: 65_536,
+                keepalive_interval: Duration::from_secs(1),
+                keepalive_timeout: Duration::from_secs(1),
+            };
+            let (_open_tx, open_rx) = watch::channel(());
+            let (server_io, mut client_io) = tokio::io::duplex(4096);
+            let started = Instant::now();
+            let server_task = tokio::task::spawn_local(async move {
+                serve(shard, test_peer(), server_io, open_rx, h2_cfg).await;
+            });
+            let peer_task = tokio::task::spawn_local(async move {
+                client_io.write_all(H2_PREFACE).await.unwrap();
+                client_io
+                    .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+                // Keep sending non-ACK PING frames without acknowledging Ping::SHUTDOWN.
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let ping = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+                    if client_io.write_all(&ping).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(6), server_task)
+                .await
+                .expect("idle graceful shutdown must escalate and close")
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(5),
+                "unexpected idle shutdown escalation elapsed: {elapsed:?}"
+            );
+            peer_task.abort();
+            let _ = peer_task.await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn h2_open_receiver_stays_held_until_active_stream_scope_drops() {
+    let local = LocalSet::new();
+    local
+        .run_until(async {
+            let (shard, _queue) = test_shard(Duration::from_secs(10), Duration::from_secs(5));
+            let (open_tx, open_rx) = watch::channel(());
+            let conn = Rc::new(H2Conn {
+                shard,
+                otel: crate::otel::ConnCache::default(),
+                peer: test_peer(),
+                active_streams: Cell::new(0),
+                last_idle: Cell::new(Instant::now()),
+                waiting_idle: Cell::new(false),
+                idle_notify: Notify::new(),
+                buffered_rx_bytes: Cell::new(0),
+                body_budget_limit: 1024,
+                spare_slots: RefCell::new(Vec::new()),
+                _open: open_rx,
+            });
+            let scope = H2StreamScope::new(Rc::clone(&conn));
+            drop(conn);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), open_tx.closed())
+                    .await
+                    .is_err(),
+                "open must remain held while H2StreamScope is alive"
+            );
+            drop(scope);
+            tokio::time::timeout(Duration::from_millis(100), open_tx.closed())
+                .await
+                .expect("open must close once last H2StreamScope drops");
         })
         .await;
 }

@@ -495,8 +495,22 @@ pub(crate) async fn serve(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{self, Write};
+
+    pub(crate) fn test_shared(
+        cfg: super::Config,
+        intake: super::Intake,
+    ) -> std::sync::Arc<super::Shared> {
+        std::sync::Arc::new(super::Shared {
+            h1: super::h1::builder(),
+            tracer: None,
+            sampler_hint: super::SamplerHint::NeverRecord,
+            closing: std::sync::atomic::AtomicBool::new(false),
+            cfg,
+            intake,
+        })
+    }
     use std::os::unix::net::UnixStream;
     use std::sync::{Mutex, mpsc as std_mpsc};
     use std::time::Instant;

@@ -1,6 +1,7 @@
 use crate::middleware::PeerAddr;
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
+use http::uri::Authority as UriAuthority;
 
 use super::*;
 
@@ -148,7 +149,7 @@ fn check_request_validates_host_and_body_cap() {
                     Authority::HostHeader => {
                         parts.headers.get(HOST).map(|v| v.as_bytes().trim_ascii())
                     }
-                    Authority::Explicit(b) => Some(b.as_ref()),
+                    Authority::Explicit(a) => Some(a.as_str().as_bytes()),
                 };
                 assert_eq!(resolved, case.want_authority, "{}", case.name);
                 assert_eq!(admitted.content_length, case.want_cl, "{}", case.name);
@@ -180,7 +181,7 @@ fn headers_keep_the_per_name_wire_order() {
     *req.headers_mut() = hdrs;
     let built = build_request(
         RequestCtx::new(req.into_parts().0, peer()),
-        Authority::Explicit(Bytes::from_static(b"e2e")),
+        Authority::Explicit(UriAuthority::from_static("e2e")),
         ReadBody::default(),
     )
     .request;
@@ -518,6 +519,16 @@ fn http2_check_and_build_request_mapping() {
             method: "GET",
             uri: "/ok",
             hosts: &[":80"],
+            want_status: Some(400),
+            want_authority: None,
+            want_uri: "",
+            want_target: None,
+        },
+        Case {
+            name: "percent-encoded host rejected with 400",
+            method: "GET",
+            uri: "/ok",
+            hosts: &["example%2ecom"],
             want_status: Some(400),
             want_authority: None,
             want_uri: "",

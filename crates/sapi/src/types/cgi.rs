@@ -94,7 +94,7 @@ pub(crate) struct CgiRequest {
     pub https: bool,
     pub protocol: &'static str,
     /// Synthesized `HTTP_HOST` for HTTP/2 requests that carry `:authority` without a `Host` header.
-    pub http_host: Option<bytes::Bytes>,
+    pub http_host: Option<http::uri::Authority>,
     pub headers: crate::callbacks::CgiHeaders,
     pub body: CgiBody,
 }
@@ -148,7 +148,7 @@ impl From<Request> for CgiRequest {
             .map(|v| cgi_cstring("CONTENT_TYPE", v.as_bytes()));
         let http_host = if r.protocol == "HTTP/2.0" && !r.headers.contains_key(http::header::HOST) {
             match &r.authority {
-                Authority::Explicit(b) => Some(b.clone()),
+                Authority::Explicit(a) => Some(a.clone()),
                 Authority::None | Authority::HostHeader => None,
             }
         } else {
@@ -531,7 +531,6 @@ impl CgiExchange {
 mod tests {
     use super::*;
     use crate::types::{Chunks, RequestUri};
-    use bytes::Bytes;
     use http::header::{HOST, HeaderValue};
 
     #[test]
@@ -547,14 +546,18 @@ mod tests {
             Case {
                 name: "http2 with explicit authority and no Host synthesizes HTTP_HOST",
                 protocol: "HTTP/2.0",
-                authority: Authority::Explicit(Bytes::from_static(b"example.test:8443")),
+                authority: Authority::Explicit(http::uri::Authority::from_static(
+                    "example.test:8443",
+                )),
                 host_header: None,
                 want: Some(b"example.test:8443"),
             },
             Case {
                 name: "http2 with existing Host leaves http_host empty",
                 protocol: "HTTP/2.0",
-                authority: Authority::Explicit(Bytes::from_static(b"example.test:8443")),
+                authority: Authority::Explicit(http::uri::Authority::from_static(
+                    "example.test:8443",
+                )),
                 host_header: Some("example.test:8443"),
                 want: None,
             },
@@ -568,7 +571,7 @@ mod tests {
             Case {
                 name: "http11 with explicit authority does not synthesize HTTP_HOST",
                 protocol: "HTTP/1.1",
-                authority: Authority::Explicit(Bytes::from_static(b"example.test")),
+                authority: Authority::Explicit(http::uri::Authority::from_static("example.test")),
                 host_header: None,
                 want: None,
             },
@@ -594,7 +597,12 @@ mod tests {
                 received_at: 0.0,
             };
             let cgi = CgiRequest::from(req);
-            assert_eq!(cgi.http_host.as_deref(), case.want, "{}", case.name);
+            assert_eq!(
+                cgi.http_host.as_ref().map(|a| a.as_str().as_bytes()),
+                case.want,
+                "{}",
+                case.name
+            );
         }
     }
 }

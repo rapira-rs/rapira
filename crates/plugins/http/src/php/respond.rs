@@ -2,7 +2,7 @@
 
 use rapira_sapi::zend_string;
 
-use super::headers::{SplitHead, forbidden_trailer, visit_head_table, walk_response_head};
+use super::headers::{SplitHead, walk_interim_head, walk_response_head, walk_trailers};
 use super::*;
 
 /// A core returns a Verb and throws nothing. `throw_verb` throws after the core dropped its owned state, because `zend_throw_*` can bail out.
@@ -135,24 +135,13 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_trailers(
     guard(false, || unsafe {
         let st = &mut *(*held).state::<ExchangeState>();
         let collect = st.accepts_trailers() && !st.bodiless;
-        let mut map = collect.then(HeaderMap::new);
-        let mut forbidden = false;
-        if let Err(msg) = visit_head_table(trailers, |name, value| {
-            forbidden |= forbidden_trailer(name.as_str());
-            if let Some(map) = &mut map {
-                map.append(name, value);
+        let map = match walk_trailers(trailers, collect) {
+            Ok(map) => map,
+            Err(msg) => {
+                zend::throw_value_error(msg);
+                return false;
             }
-        }) {
-            zend::throw_value_error(msg);
-            return false;
-        }
-        if forbidden {
-            zend::throw_value_error(
-                c"the field may not travel in a trailer section: framing, routing, authentication, request modifiers, response controls and content format stay in the head",
-            );
-            return false;
-        }
-        let map = map.filter(|m| !m.is_empty());
+        };
         throw_verb(write_trailers_core(st, map))
     })
 }
@@ -220,18 +209,13 @@ pub unsafe extern "C" fn rapira_rs_exchange_write_head(
         }
         let status = status as u16;
         if status != 101 && (100..200).contains(&status) {
-            let mut interim = (status == 103 && st.accepts_interim()).then(HeaderMap::new);
-            if let Err(msg) = visit_head_table(headers, |name, value| {
-                if let Some(map) = &mut interim {
-                    map.append(name, value);
+            let interim = match walk_interim_head(headers, status == 103 && st.accepts_interim()) {
+                Ok(interim) => interim,
+                Err(msg) => {
+                    zend::throw_value_error(msg);
+                    return false;
                 }
-            }) {
-                zend::throw_value_error(msg);
-                return false;
-            }
-            if let Some(map) = &mut interim {
-                crate::responder::strip_hop_by_hop(map, crate::responder::WireProtocol::Http1);
-            }
+            };
             return throw_verb(write_interim_head_core(st, interim));
         }
         let split = match walk_response_head(headers) {

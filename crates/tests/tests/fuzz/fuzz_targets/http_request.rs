@@ -347,9 +347,23 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let superglobals = flags & 2 != 0;
     let https = flags & 4 != 0;
 
+    let wire = &wire[..];
+    let mut is_h2 = false;
+    let mut rewritten = Vec::new();
+    let parse_wire = if let Some(eol) = wire.windows(2).position(|w| w == b"\r\n")
+        && wire[..eol].ends_with(b" HTTP/2.0")
+    {
+        is_h2 = true;
+        rewritten.extend_from_slice(&wire[..eol - 3]);
+        rewritten.extend_from_slice(b"1.1");
+        rewritten.extend_from_slice(&wire[eol..]);
+        rewritten.as_slice()
+    } else {
+        wire
+    };
     let mut raw_headers = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Request::new(&mut raw_headers);
-    let Ok(httparse::Status::Complete(end)) = parsed.parse(wire) else {
+    let Ok(httparse::Status::Complete(end)) = parsed.parse(parse_wire) else {
         return;
     };
     let Some(method_str) = parsed.method else {
@@ -364,16 +378,14 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let Ok(uri) = Uri::try_from(path_str) else {
         return;
     };
-    let version = match parsed.version {
-        Some(0) => Version::HTTP_10,
-        Some(1) => {
-            if flags & 8 != 0 {
-                Version::HTTP_2
-            } else {
-                Version::HTTP_11
-            }
+    let version = if is_h2 {
+        Version::HTTP_2
+    } else {
+        match parsed.version {
+            Some(0) => Version::HTTP_10,
+            Some(1) => Version::HTTP_11,
+            _ => return,
         }
-        _ => return,
     };
     let mut headers = HeaderMap::new();
     for h in parsed.headers.iter() {
@@ -409,7 +421,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 .headers
                 .get(http::header::HOST)
                 .map(|v| v.as_bytes().trim_ascii()),
-            rapira_sapi::types::Authority::Explicit(b) => Some(b.as_ref()),
+            rapira_sapi::types::Authority::Explicit(a) => Some(a.as_str().as_bytes()),
         };
         assert!(
             resolved.is_some_and(|a| !a.is_empty()),
@@ -459,9 +471,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             }
             assert_eq!(
                 authority,
-                rapira_sapi::types::Authority::Explicit(bytes::Bytes::copy_from_slice(
-                    uri_auth.as_str().as_bytes()
-                )),
+                rapira_sapi::types::Authority::Explicit(uri_auth.clone()),
                 "HTTP/2 :authority takes precedence over Host"
             );
         } else if let Some(host_val) = parts.headers.get(http::header::HOST) {
@@ -489,7 +499,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         tls: https.then(|| Arc::clone(fuzz_tls())),
         received_at: 0.0,
     };
-    let bytes = &wire[end..wire.len().min(end + MAX_BODY)];
+    let bytes = &parse_wire[end..parse_wire.len().min(end + MAX_BODY)];
     let expected_headers = parts.headers.clone();
     let built = build_request(
         RequestCtx::new(parts, peer),

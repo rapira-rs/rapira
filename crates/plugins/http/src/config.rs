@@ -18,6 +18,7 @@ use crate::{Config, Server};
 
 /// Caps `http.http2.header_list_limit_bytes` at 16 MiB to match the `h2` default limit.
 const MAX_H2_HEADER_LIST_BYTES: u32 = 16 * 1024 * 1024;
+const MAX_H2_CONCURRENT_STREAMS: u32 = 1024;
 const DEFAULT_H2_CONCURRENT_STREAMS: u32 = 100;
 const DEFAULT_H2_HEADER_LIST_BYTES: u32 = 65_536;
 const DEFAULT_H2_KEEPALIVE_INTERVAL_SECS: u64 = 10;
@@ -255,6 +256,10 @@ fn resolve_http2(section: Http2Section, has_tls: bool) -> Result<Http2Settings> 
     let concurrent_streams_limit = section
         .concurrent_streams_limit
         .map_or(DEFAULT_H2_CONCURRENT_STREAMS, NonZero::get);
+    ensure!(
+        concurrent_streams_limit <= MAX_H2_CONCURRENT_STREAMS,
+        "http.http2.concurrent_streams_limit {concurrent_streams_limit} is too large (max {MAX_H2_CONCURRENT_STREAMS})"
+    );
     let header_list_limit_bytes = section
         .header_list_limit_bytes
         .map_or(DEFAULT_H2_HEADER_LIST_BYTES, NonZero::get);
@@ -860,6 +865,11 @@ mod tests {
                 name: "http2 rejects zero keepalive_timeout_secs",
                 toml: "[http2]\nh2c = true\nkeepalive_timeout_secs = 0\n[pool]\nentrypoint = \"a.php\"\n",
                 error: "http.http2.keepalive_timeout_secs must be at least 1",
+            },
+            Case {
+                name: "http2 rejects concurrent_streams_limit above cap",
+                toml: "[http2]\nh2c = true\nconcurrent_streams_limit = 1025\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.http2.concurrent_streams_limit 1025 is too large (max 1024)",
             },
             Case {
                 name: "http2 rejects zero concurrent_streams_limit",
