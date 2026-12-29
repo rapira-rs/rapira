@@ -113,9 +113,9 @@ fn an_idle_server_stops_on_quit_term_or_int() {
     }
 }
 
-/// The held request keeps the stop open. The pidfile names the server until it exits.
+/// The held multipart upload keeps the spool directory live until release, deadline expiry, or a second TERM.
 #[test]
-fn the_pidfile_names_the_server_until_its_exit() {
+fn a_held_request_drains_until_release_deadline_or_second_term() {
     enum Stop {
         Release,
         Deadline,
@@ -148,25 +148,35 @@ fn the_pidfile_names_the_server_until_its_exit() {
         },
     ];
     for case in cases {
-        let mut srv = Spawn::http(Mode::Worker, tests::fixture("worker/held-worker.php"))
-            .toml(&format!(
-                "[server]\npidfile = \"rapira.pid\"\nstop_timeout_secs = {}",
-                case.timeout_secs
-            ))
-            .json_log()
-            .spawn();
-        let pidfile = srv.dir.join("rapira.pid");
+        let dir = scratch_dir();
+        let uploads = dir.join("uploads");
+        let mut srv = Spawn::http(
+            Mode::Dispatcher,
+            tests::fixture("dispatcher/held-worker.php"),
+        )
+        .toml(&format!(
+            "[server]\nstop_timeout_secs = {}",
+            case.timeout_secs
+        ))
+        .http_extra(&format!("[http.uploads]\ndir = \"{}\"", uploads.display()))
+        .json_log()
+        .spawn();
         let release = srv.dir.join("release");
         wait_serving(&srv, "http", 1);
+        let spool = uploads.join(format!("rapira-spool-{}", srv.pid()));
+        let multipart_body = b"--B\r\ncontent-disposition: form-data; name=\"f\"; filename=\"held.txt\"\r\ncontent-type: text/plain\r\n\r\nheld-upload\r\n--B--\r\n";
         let mut held = Conn::open(srv.addr, Duration::from_secs(10)).expect("connect");
         held.send(
             format!(
-                "GET /?release={} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n",
-                release.display()
+                "POST /?release={} HTTP/1.1\r\nHost: e2e\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                release.display(),
+                multipart_body.len()
             )
             .as_bytes(),
         )
-        .expect("send the held request");
+        .expect("send the held request head");
+        held.send(multipart_body)
+            .expect("send the held request body");
         tests::server_log::wait_app_record(&srv.log_file(), "held");
 
         let start = Instant::now();
@@ -178,12 +188,11 @@ fn the_pidfile_names_the_server_until_its_exit() {
             case.name,
             diagnostics(&srv)
         );
-        let content = std::fs::read_to_string(&pidfile).expect("read the pidfile during the stop");
-        assert_eq!(
-            content.trim(),
-            srv.pid().to_string(),
-            "{}: the pidfile during the stop",
-            case.name
+        assert!(
+            spool.is_dir(),
+            "{}: spool dir missing during drain ({})",
+            case.name,
+            spool.display()
         );
         match case.stop {
             Stop::Release => {
@@ -205,22 +214,21 @@ fn the_pidfile_names_the_server_until_its_exit() {
             );
         }
         assert!(
-            !pidfile.exists(),
-            "{}: the pidfile stays after the exit",
-            case.name
+            !spool.exists(),
+            "{}: spool dir stays after exit ({})",
+            case.name,
+            spool.display()
         );
     }
 }
 
 #[test]
-fn a_fatal_opcache_exit_removes_the_pidfile_and_spool() -> anyhow::Result<()> {
+fn a_fatal_opcache_exit_removes_the_spool() -> anyhow::Result<()> {
     let dir = scratch_dir();
-    let pidfile = dir.join("rapira.pid");
     let uploads = dir.join("uploads");
     let ini = std::fs::read_to_string(tests::fixture("ini/shared/php.ini"))?;
     let Exited { status, log } =
         Spawn::http(Mode::Dispatcher, fixture_path("shared/echo-worker.php"))
-            .toml(&format!("[server]\npidfile = \"{}\"", pidfile.display()))
             .http_extra(&format!("[http.uploads]\ndir = \"{}\"", uploads.display()))
             .php_ini(&format!(
                 "{ini}\nopcache.enable = 1\nopcache.file_cache_only = 1\n"
@@ -228,79 +236,7 @@ fn a_fatal_opcache_exit_removes_the_pidfile_and_spool() -> anyhow::Result<()> {
             .boot_failure();
     assert_eq!(status.code(), Some(254), "{log}");
     assert!(log.contains("opcache.file_cache_only"), "{log}");
-    assert!(!pidfile.try_exists()?);
     assert!(std::fs::read_dir(uploads)?.next().is_none());
-    Ok(())
-}
-
-#[test]
-fn a_replacement_pidfile_survives_the_previous_server() -> anyhow::Result<()> {
-    let dir = scratch_dir();
-    let path = dir.join("rapira.pid");
-    let config = format!("[server]\npidfile = \"{}\"", path.display());
-    let server = || {
-        Spawn::http(
-            Mode::Worker,
-            fixture_path("lifecycle/boot-log-handle-worker.php"),
-        )
-        .toml(&config)
-    };
-    let mut first = server().spawn();
-    wait_serving(&first, "http", 1);
-    let peer = server().boot_failure();
-    assert!(
-        !peer.status.success()
-            && peer.log.contains("claiming pidfile")
-            && peer.log.contains("locked by another process"),
-        "{}",
-        peer.log
-    );
-    assert_eq!(
-        std::fs::read_to_string(&path)?,
-        format!("{}\n", first.pid())
-    );
-    std::fs::rename(&path, dir.join("old.pid"))?;
-    let mut second = Spawn::http(Mode::Worker, tests::fixture("worker/held-worker.php"))
-        .toml(&config)
-        .json_log()
-        .spawn();
-    wait_serving(&second, "http", 1);
-    first.stop();
-    assert_eq!(
-        std::fs::read_to_string(&path)?.trim(),
-        second.pid().to_string()
-    );
-
-    // Forced exit (second SIGTERM during drain) must also keep a replacement pidfile intact.
-    let release = dir.join("release");
-    let _held = submit(
-        second.addr,
-        req(&format!("/?release={}", release.display())),
-    )?;
-    server_log::wait_app_record(&second.log_file(), "held");
-    std::fs::rename(&path, dir.join("old-forced.pid"))?;
-    let mut third = server().spawn();
-    wait_serving(&third, "http", 1);
-    signal(second.pid(), libc::SIGTERM);
-    assert!(
-        wait_log_contains(&second, "stopping server", BOOT),
-        "second server did not enter drain\n{}",
-        diagnostics(&second)
-    );
-    signal(second.pid(), libc::SIGTERM);
-    let forced = second.wait_exit(BOOT);
-    assert_eq!(
-        forced.and_then(|s| s.code()),
-        Some(130),
-        "{}",
-        diagnostics(&second)
-    );
-    assert_eq!(
-        std::fs::read_to_string(&path)?.trim(),
-        third.pid().to_string()
-    );
-    third.stop();
-    assert!(!path.exists());
     Ok(())
 }
 

@@ -14,7 +14,6 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
-use crate::pidfile::PidFile;
 use crate::settings::Settings;
 use crate::signals::{SERVER_SIGNALS, Signals};
 
@@ -192,6 +191,9 @@ struct RuntimePlan {
     worker_threads: usize,
 }
 
+/// Selects the thread count and name for the shared Tokio runtime.
+///
+/// HTTP terminates client connections on its own `current_thread` shard threads (`rapira-io-{i}`), so an HTTP-only server uses a single `rapira-ctrl` thread (or 2 threads when OpenTelemetry export shares it). When `needs_io` is true, gRPC, async KV drivers such as Redis, or Temporal run network IO on a shared `rapira-io` runtime scaled up to `MAX_IO_THREADS`.
 fn io_runtime_plan(needs_io: bool, has_otel: bool, cpus: usize) -> RuntimePlan {
     if needs_io {
         RuntimePlan {
@@ -199,7 +201,6 @@ fn io_runtime_plan(needs_io: bool, has_otel: bool, cpus: usize) -> RuntimePlan {
             worker_threads: cpus.clamp(1, MAX_IO_THREADS),
         }
     } else {
-        // HTTP runs connections on its own shard threads. Use 2 threads when OpenTelemetry exports share this runtime.
         RuntimePlan {
             thread_name: "rapira-ctrl",
             worker_threads: if has_otel { 2 } else { 1 },
@@ -246,7 +247,7 @@ fn prepare_plugins(
 
 fn start_engine(plugins: &[PreparedPlugin], php_ini: rapira_sapi::PhpIni) -> Result<Engine> {
     // OPcache can call exit() before PHP startup returns. A forked child
-    // must leave the server's pidfile and uploads in place.
+    // must leave the server's uploads in place.
     // https://github.com/php/php-src/blob/97c4431b40f02d7822d61ee66727702e2da7b028/ext/opcache/zend_accelerator_debug.c#L91
     static STARTING: AtomicU32 = AtomicU32::new(0);
     extern "C" fn cleanup_startup() {
@@ -334,13 +335,6 @@ pub(crate) fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<
     raise_nofile_limit();
     info!(target: "rapira", "rapira_core v{} starting", env!("CARGO_PKG_VERSION"));
 
-    let pidfile = settings
-        .server
-        .pidfile
-        .as_deref()
-        .map(PidFile::claim)
-        .transpose()
-        .context("claiming pidfile")?;
     let obs = settings
         .observability
         .map(rapira_observability::Server::from_settings)
@@ -358,10 +352,8 @@ pub(crate) fn serve(settings: Settings, php_ini: rapira_sapi::PhpIni) -> Result<
     }
 
     let mut engine = start_engine(&plugins, php_ini)?;
-    if let Some(pidfile) = &pidfile {
-        pidfile.publish().context("writing pidfile")?;
-    }
 
+    // Size the shared Tokio runtime for plugins that perform network IO on it. HTTP shards manage their own connections on separate threads, and each KV driver factory reports whether it needs async IO.
     let needs_io = has_grpc
         || settings
             .kv

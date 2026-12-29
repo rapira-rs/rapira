@@ -339,28 +339,12 @@ fn signals_during_the_boot_reach_the_server() {
         ini.push_str("opcache.preload_user = root\n");
     }
 
-    let dir = scratch_dir();
-    let pidfile = dir.join("rapira.pid");
-    std::fs::write(&pidfile, "123456789\n").expect("write stale PID");
-    let config = format!("[server]\npidfile = \"{}\"", pidfile.display());
     let srv = Spawn::http(Mode::Dispatcher, fixture_path(ECHO))
-        .toml(&config)
         .php_ini(&ini)
         .spawn();
     let marker = srv.dir.join("preloading");
     poll(BOOT, || marker.is_file().then_some(()))
         .unwrap_or_else(|| panic!("PHP did not enter preload\n{}", diagnostics(&srv)));
-    let Exited { status, log } = Spawn::http(Mode::Dispatcher, fixture_path(ECHO))
-        .toml(&config)
-        .boot_failure();
-    assert!(
-        !status.success() && log.contains("claiming pidfile"),
-        "{log}"
-    );
-    assert!(
-        std::fs::read(&pidfile).unwrap().is_empty(),
-        "PHP is still starting"
-    );
     signal(srv.pid(), libc::SIGHUP);
     signal(srv.pid(), libc::SIGUSR1);
     signal(srv.pid(), libc::SIGUSR2);
@@ -379,10 +363,6 @@ fn signals_during_the_boot_reach_the_server() {
     .unwrap_or_else(|| panic!("expected both reload signals\n{}", diagnostics(&srv)));
     let code = http_get(srv.addr, "/", REQ).expect("GET /").status;
     assert_eq!(code, 200, "\n{}", diagnostics(&srv));
-    assert_eq!(
-        std::fs::read_to_string(pidfile).unwrap().trim(),
-        srv.pid().to_string()
-    );
 }
 
 /// The server closes the Unix listener while a request is in flight. The held request still gets its response.

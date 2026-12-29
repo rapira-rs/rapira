@@ -3,7 +3,7 @@
 - Unix only. One server process runs all pools. Every pool uses ZTS PHP with one PHP interpreter per worker thread.
 - Each dispatcher pool has one intake. HTTP runs connections on its own `current_thread` shard threads (`rapira-io-{i}`). Control tasks, the HTTP accept loop, gRPC, client plugins (KV, Temporal), and OpenTelemetry share the `rapira-io` or `rapira-ctrl` Tokio runtime. Observability runs on a dedicated `rapira-obs` thread.
 - Run MINIT once on the main thread. Join every PHP worker before module shutdown. A recycle starts a new app instance on the same worker.
-- Foreground only, no daemonize. Pidfile stays.
+- Foreground only, no daemonize.
 - Allocator is mimalloc v3, without THP.
 - Choose C or Rust for each piece of host logic by data ownership, FFI layout, `longjmp` origin, and boundary call count. Pick the smallest safe implementation.
 - Pre-1.0 internals and docs: no backwards compatibility for internal Rust or C APIs, no migration framing, no old-to-new tables, and no deprecation notes. Public PHP APIs still follow `rapira-rs/contract`.
