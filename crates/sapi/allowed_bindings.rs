@@ -11,7 +11,7 @@
     "PHP_VERSION_ID", "php_version_id", "php_version",
     // MINIT-written class-entry globals the Rust builder reads (static mut)
     "rapira_ce_inet_address",
-    "rapira_ce_unix_address", "rapira_ce_already_finalized_error",
+    "rapira_ce_unix_address", "rapira_ce_tls", "rapira_ce_already_finalized_error",
     "rapira_ce_timeout_exception", "rapira_ce_closed_exception",
     "RAPIRA_FUTURE_AWAIT_RESOLVED", "RAPIRA_FUTURE_AWAIT_REJECTED",
     "RAPIRA_FUTURE_AWAIT_TIMEOUT", "RAPIRA_FUTURE_AWAIT_INTERRUPTED",

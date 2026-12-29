@@ -85,6 +85,11 @@ opentelemetry-otlp = { version = "0.33.1", default-features = false, features = 
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "system-proxy"] }
 tonic = { version = "0.14.1", default-features = false }
 url = "2"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs"] }
+x509-parser = "0.18"
+rcgen = { version = "0.14", features = ["pem"] }
 
 [workspace.lints.clippy]
 all = "warn"

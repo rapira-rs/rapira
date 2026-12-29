@@ -23,6 +23,7 @@ fn base_req() -> Request {
         protocol: "HTTP/1.1",
         remote: Addr::Inet(([127, 0, 0, 1], 8080).into()),
         server: Addr::Inet(([127, 0, 0, 1], 8080).into()),
+        tls: None,
         headers: HeaderMap::new(),
         body: Chunks::default(),
         received_at: 0.0,
