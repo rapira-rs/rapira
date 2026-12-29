@@ -29,7 +29,6 @@ members = [
     "crates/php_build",
     "crates/middleware/compress",
     "crates/middleware/static_files",
-    "crates/interceptors/auth",
     "crates/sapi",
     "crates/net",
     "crates/otel",
@@ -52,7 +51,6 @@ rapira_config = { path = "crates/config" }
 rapira_http_middleware = { path = "crates/http_middleware" }
 rapira_compress = { path = "crates/middleware/compress" }
 rapira_static_files = { path = "crates/middleware/static_files" }
-rapira_grpc_auth = { path = "crates/interceptors/auth" }
 rapira_http = { path = "crates/plugins/http" }
 rapira_grpc = { path = "crates/plugins/grpc" }
 rapira_kv = { path = "crates/plugins/kv" }

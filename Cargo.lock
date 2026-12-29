@@ -2490,7 +2490,6 @@ dependencies = [
  "futures-util",
  "rapira_bundle",
  "rapira_config",
- "rapira_grpc_auth",
  "rapira_net",
  "rapira_otel",
  "rapira_php_build",
@@ -2498,23 +2497,12 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
  "tokio",
  "toml",
  "tower",
  "tracing",
-]
-
-[[package]]
-name = "rapira_grpc_auth"
-version = "0.12.0"
-dependencies = [
- "anyhow",
- "connectrpc",
- "rapira_bundle",
- "rapira_config",
- "serde",
- "sha2",
- "subtle",
 ]
 
 [[package]]

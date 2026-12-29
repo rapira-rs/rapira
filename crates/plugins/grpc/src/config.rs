@@ -14,6 +14,7 @@ use rapira_config::{
 };
 use serde::Deserialize;
 
+use crate::interceptors::auth;
 use crate::schema::Source;
 use crate::{Schema, Server};
 
@@ -31,7 +32,7 @@ pub struct Section {
     pub keepalive_timeout_secs: Option<u64>,
     #[serde(default)]
     pub interceptors: Vec<String>,
-    pub auth: Option<rapira_grpc_auth::Section>,
+    pub auth: Option<auth::Section>,
     #[serde(default)]
     pub pool: PoolSection,
 }
@@ -39,7 +40,7 @@ pub struct Section {
 /// One resolved interceptor in configured chain order.
 #[derive(Debug)]
 pub enum InterceptorSettings {
-    Auth(rapira_grpc_auth::Settings),
+    Auth(auth::Settings),
 }
 
 #[derive(Debug)]
@@ -113,10 +114,7 @@ pub(crate) fn settings(section: Section, dir: &Path) -> Result<Settings> {
         section.keepalive_timeout_secs.unwrap_or(10),
     )?;
 
-    let mut auth = section
-        .auth
-        .map(|s| rapira_grpc_auth::resolve(s, dir))
-        .transpose()?;
+    let mut auth = section.auth.map(|s| auth::resolve(s, dir)).transpose()?;
     check_stages(
         "grpc",
         "interceptors",
@@ -174,8 +172,9 @@ impl Server {
             .interceptors
             .iter()
             .map(|cfg| match cfg {
-                InterceptorSettings::Auth(auth) => rapira_grpc_auth::Auth::load(auth)
-                    .map(|a| Arc::new(a) as Arc<dyn connectrpc::Interceptor>),
+                InterceptorSettings::Auth(auth) => {
+                    auth::Auth::load(auth).map(|a| Arc::new(a) as Arc<dyn connectrpc::Interceptor>)
+                }
             })
             .collect::<Result<_>>()?;
         let schema = Arc::new(Schema::load(

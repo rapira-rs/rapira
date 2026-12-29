@@ -26,7 +26,7 @@ The grpc plugin of the `rapira` binary. It serves unary and server-streaming RPC
 
 ## Crate layout
 
-- `Cargo.toml`: depends on `rapira_bundle`, `rapira_sapi`, `rapira_net`, `rapira_config`, `rapira_otel`, `rapira_grpc_auth` and the connect-rust crates. `rapira_php_build` is a build dependency.
+- `Cargo.toml`: depends on `rapira_bundle`, `rapira_sapi`, `rapira_net`, `rapira_config`, `rapira_otel`, and the connect-rust crates. `rapira_php_build` is a build dependency.
 - `build.rs`: compiles the C files with `rapira_php_build::compile` against the PHP headers. `rapira_grpc.h` includes `rapira_sapi.h` by its path in `crates/sapi`.
 - `rapira_grpc.stub.php`: the PHP stub of the `Rapira\Grpc` and `Rapira\Internal\Grpc` classes.
 - `rapira_grpc_arginfo.h`: generated from the stub by `make stubs`. Do not edit it.
@@ -43,6 +43,7 @@ The grpc plugin of the `rapira` binary. It serves unary and server-streaming RPC
 - `src/json_budget.rs`: single-pass memory and recursion budget wrapper (`decode_json_bounded`) for Connect JSON decoding.
 - `src/call/`: call state, response writes, metadata validation and unit tests (`mod.rs`, `tests.rs`).
 - `src/php/`: the Rust behind the PHP methods: the class entries and the declarations of `rapira_grpc_plugin` and `rapira_grpc_register_classes` (`mod.rs`), and the PHP method bindings over `CallState` (`call.rs`).
+- `src/interceptors/`: built-in interceptors (`auth/` implements the `auth` bearer-token interceptor).
 
 ## Protocols
 
@@ -71,13 +72,12 @@ The remote address is in the request extensions as `rapira_sapi::Addr`. PHP gets
 
 The interceptor chain covers PHP methods, health, reflection and unknown RPC paths. ConnectRPC checks the HTTP method and protocol first. It can reject a POST with an unsupported content type before any interceptor runs. For an RPC, ConnectRPC calls `intercept_head` before it reads the request body. If the interceptor rejects the call, the client gets an error in its protocol and PHP does not see the call. To change the metadata that PHP sees, use `intercept_unary`. The headers in `intercept_head` are read-only.
 
-`rapira_grpc_auth::Auth` is the `auth` interceptor. It reads the bearer tokens from `[grpc.auth].tokens_file` at server boot. Each call needs exactly one `authorization: Bearer <token>` value with a configured token. https://www.rfc-editor.org/rfc/rfc6750#section-2.1 `grpc.health.v1.Health` `Check` and `Watch` need no token, because Kubernetes gRPC probes cannot send metadata. A call without a valid token gets UNAUTHENTICATED with `www-authenticate: Bearer`: the gRPC status 16, or the HTTP status 401 for a Connect unary request. PHP still sees the `authorization` metadata of a call that passes. A token crosses the network in clear text, so put a TLS proxy in front of the listener when clients connect over a network that you do not trust. https://www.rfc-editor.org/rfc/rfc6750#section-5.3 A changed tokens file needs a stop and a start of rapira.
+`interceptors::auth::Auth` is the `auth` interceptor. It reads the bearer tokens from `[grpc.auth].tokens_file` at server boot. Each call needs exactly one `authorization: Bearer <token>` value with a configured token. https://www.rfc-editor.org/rfc/rfc6750#section-2.1 `grpc.health.v1.Health` `Check` and `Watch` need no token, because Kubernetes gRPC probes cannot send metadata. A call without a valid token gets UNAUTHENTICATED with `www-authenticate: Bearer`: the gRPC status 16, or the HTTP status 401 for a Connect unary request. PHP still sees the `authorization` metadata of a call that passes. A token crosses the network in clear text, so put a TLS proxy in front of the listener when clients connect over a network that you do not trust. https://www.rfc-editor.org/rfc/rfc6750#section-5.3 A changed tokens file needs a stop and a start of rapira.
 
 To add a built-in interceptor:
 
-- Put it in a new crate under `crates/interceptors`, with its `Section`, `Settings`, `resolve` and a type that implements `connectrpc::Interceptor`.
-- In the root `Cargo.toml`, add the crate to the workspace `members` and to `[workspace.dependencies]`.
-- Add the crate to the dependencies in `crates/plugins/grpc/Cargo.toml`.
+- Put it in a new submodule under `src/interceptors/`, with its `Section`, `Settings`, `resolve` and a type that implements `connectrpc::Interceptor`.
+- Export the submodule from `src/interceptors/mod.rs`.
 - In `src/config.rs`, add its table to `Section`, as `auth` is for `[grpc.auth]`, and store its resolved settings on `Settings`.
 - In `settings` in `src/config.rs`, register its name in `rapira_config::check_stages` and enforce whether its table is required or optional. Reject a configured table that the list does not name.
 - Build its `Arc<dyn connectrpc::Interceptor>` in `Server::from_settings`, keeping list order.
