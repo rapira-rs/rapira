@@ -15,6 +15,7 @@ pub mod call;
 pub mod config;
 pub mod dispatch;
 mod health;
+mod interceptors;
 mod json_budget;
 mod otel;
 mod php;

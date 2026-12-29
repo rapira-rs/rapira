@@ -100,11 +100,10 @@ C sources (`*.c`, `*.h` under `crates/`) follow `.clang-format`.
 | `rapira_observability`   | `crates/observability`           | Prometheus metrics and the `/livez` and `/readyz` probes on a separate thread |
 | `rapira_otel`            | `crates/otel`                    | OpenTelemetry tracing runtime, configuration, and PHP span normalization |
 | `rapira_http`            | `crates/plugins/http`            | the http plugin: HTTP/1.1, the `Rapira\Http` classes, the `[http]` table ([README](crates/plugins/http/README.md))                                    |
-| `rapira_grpc`            | `crates/plugins/grpc`            | the grpc plugin: gRPC, gRPC-Web and Connect, the `Rapira\Grpc` classes, the `[grpc]` table ([README](crates/plugins/grpc/README.md))                  |
+| `rapira_grpc`            | `crates/plugins/grpc`            | the grpc plugin: gRPC, gRPC-Web and Connect, built-in interceptors (`src/interceptors/`), the `Rapira\Grpc` classes, the `[grpc]` table ([README](crates/plugins/grpc/README.md))                  |
 | `rapira_kv`              | `crates/plugins/kv`              | the kv client plugin: process-wide storage registry, driver contract (`src/driver.rs`), built-in `memory` and `redis` drivers (`src/drivers/`), the `Rapira\Kv` API and the `[kv.<name>]` tables |
 | `rapira_static_files`    | `crates/middleware/static_files` | the `static` http middleware implementing `rapira_http_middleware::Middleware`; each built-in http middleware is one crate under `crates/middleware` |
 | `rapira_compress`        | `crates/middleware/compress`     | the `compress` http middleware implementing `rapira_http_middleware::Middleware` for gzip and zstd responses |
-| `rapira_grpc_auth`       | `crates/interceptors/auth`       | the `auth` grpc interceptor; each built-in grpc interceptor is one crate under `crates/interceptors`                                                  |
 | `tests`                  | `crates/tests`                   | the e2e suite, its harness and its fixtures                                                                                                           |
 
 ## Plugins
