@@ -10,8 +10,8 @@ use redis::cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo, SingleNodeRou
 use redis::{Cmd, ErrorKind, RedisError, RedisResult, Value};
 use tokio::sync::Semaphore;
 
-use crate::MAX_CLUSTER_BATCH_CONCURRENCY;
-use crate::cluster::PrimaryEndpoint;
+use super::MAX_CLUSTER_BATCH_CONCURRENCY;
+use super::cluster::PrimaryEndpoint;
 
 const SCAN_COUNT: usize = 500;
 const CLUSTER_SLOTS: usize = 16_384;
@@ -70,7 +70,7 @@ pub(crate) fn build_slot_unlink_cmds<'a>(
 ) -> Vec<Cmd> {
     let mut by_slot: HashMap<Slot, Cmd> = HashMap::new();
     for key in keys {
-        crate::with_prefixed_key(prefix, key, |pk| {
+        super::with_prefixed_key(prefix, key, |pk| {
             by_slot
                 .entry(Slot::for_key(pk))
                 .or_insert_with(|| redis::cmd("UNLINK"))

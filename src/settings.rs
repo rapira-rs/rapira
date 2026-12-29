@@ -3,12 +3,6 @@ use rapira_config::{LogSettings, ServerSection, ServerSettings, resolve_log, res
 use serde::Deserialize;
 use std::path::Path;
 
-/// Bundled KV drivers registered with `[kv]`.
-const KV_DRIVERS: &[&dyn rapira_kv_driver::KvDriverFactory] = &[
-    &rapira_kv_memory::MemoryDriverFactory,
-    &rapira_kv_redis::RedisDriverFactory,
-];
-
 /// The shape of `rapira.toml`: one table per plugin and the shared tables.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,7 +64,7 @@ pub(crate) fn settings(file: FileConfig, dir: &Path) -> anyhow::Result<Settings>
         .transpose()?;
     let kv = file
         .kv
-        .map(|section| rapira_kv::config::resolve(section, dir, KV_DRIVERS))
+        .map(|section| rapira_kv::config::resolve(section, dir))
         .transpose()?;
     let observability = file
         .observability

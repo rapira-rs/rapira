@@ -11,14 +11,19 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-rapira_kv_driver = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true, features = ["alloc"] }
+quick_cache = { workspace = true }
+rapira_config = { workspace = true }
 rapira_sapi = { workspace = true }
+redis = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 toml = { workspace = true }
+tracing = { workspace = true }
 
 [build-dependencies]
 rapira_php_build = { workspace = true }
 
 [dev-dependencies]
-rapira_kv_memory = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

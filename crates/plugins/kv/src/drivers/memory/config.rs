@@ -3,12 +3,12 @@
 use std::num::NonZero;
 use std::time::Duration;
 
+use crate::driver::StorageLimits;
 use anyhow::{Result, anyhow, bail, ensure};
 use rapira_config::capped_timeout;
-use rapira_kv_driver::StorageLimits;
 use serde::Deserialize;
 
-use crate::ENTRY_OVERHEAD;
+use super::ENTRY_OVERHEAD;
 
 const DEFAULT_MEMORY_LIMIT_MB: usize = 64;
 const DEFAULT_KEY_LIMIT_BYTES: usize = 4096;

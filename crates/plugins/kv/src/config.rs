@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
+use crate::driver::PreparedStorage;
 use anyhow::{Result, bail, ensure};
-use rapira_kv_driver::{KvDriverFactory, PreparedStorage};
 use serde::Deserialize;
 
 /// The `[kv]` table: each entry maps a storage name to its driver subtable, preserving TOML order.
@@ -44,12 +44,8 @@ impl Settings {
     }
 }
 
-/// Validates `[kv]` against `drivers` in TOML configuration order.
-pub fn resolve(
-    section: Section,
-    config_dir: &Path,
-    drivers: &[&dyn KvDriverFactory],
-) -> Result<Settings> {
+/// Validates `[kv]` against built-in drivers in TOML configuration order.
+pub fn resolve(section: Section, config_dir: &Path) -> Result<Settings> {
     ensure!(
         !section.storages.is_empty(),
         "kv configures no storages: add at least one [kv.<name>] table or remove [kv]"
@@ -73,12 +69,12 @@ pub fn resolve(
             }
         };
 
-        let Some(factory) = drivers
+        let Some(factory) = crate::drivers::DRIVERS
             .iter()
             .copied()
             .find(|f| f.driver_name() == driver_name)
         else {
-            let known: Vec<String> = drivers
+            let known: Vec<String> = crate::drivers::DRIVERS
                 .iter()
                 .map(|f| format!("\"{}\"", f.driver_name()))
                 .collect();
@@ -102,71 +98,104 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rapira_kv_memory::MemoryDriverFactory;
 
     #[test]
     fn kv_config_preserves_order_and_validates_drivers() {
-        let factories: [&dyn KvDriverFactory; 1] = [&MemoryDriverFactory];
-
         struct Case {
             name: &'static str,
             toml: &'static str,
             want_names: Option<&'static [&'static str]>,
+            want_needs_io_runtime: bool,
             want_err: Option<&'static str>,
         }
         let cases = [
             Case {
-                name: "preserves non-alphabetical TOML order",
+                name: "preserves non-alphabetical TOML order for memory storages",
                 toml: "[zebra]\ndriver = \"memory\"\n[alpha]\ndriver = \"memory\"\nmemory_limit_mb = 8\n[middle]\ndriver = \"memory\"\n",
                 want_names: Some(&["zebra", "alpha", "middle"]),
+                want_needs_io_runtime: false,
+                want_err: None,
+            },
+            Case {
+                name: "redis storage sets needs_io_runtime",
+                toml: "[sessions]\ndriver = \"redis\"\nurl = \"redis://127.0.0.1:6379\"\n",
+                want_names: Some(&["sessions"]),
+                want_needs_io_runtime: true,
+                want_err: None,
+            },
+            Case {
+                name: "mixed memory and redis storages preserve order and set needs_io_runtime",
+                toml: "[cache]\ndriver = \"memory\"\n[sessions]\ndriver = \"redis\"\nurl = \"redis://127.0.0.1:6379\"\n",
+                want_names: Some(&["cache", "sessions"]),
+                want_needs_io_runtime: true,
                 want_err: None,
             },
             Case {
                 name: "empty kv table rejected",
                 toml: "",
                 want_names: None,
+                want_needs_io_runtime: false,
                 want_err: Some("kv configures no storages"),
             },
             Case {
                 name: "non-table top-level key rejected",
                 toml: "default_timeout_ms = 1000\n",
                 want_names: None,
+                want_needs_io_runtime: false,
                 want_err: Some("kv.default_timeout_ms must be a table"),
             },
             Case {
                 name: "missing driver rejected",
                 toml: "[cache]\nmemory_limit_mb = 16\n",
                 want_names: None,
+                want_needs_io_runtime: false,
                 want_err: Some("kv.cache.driver is required"),
             },
             Case {
                 name: "empty driver rejected",
                 toml: "[cache]\ndriver = \"\"\n",
                 want_names: None,
+                want_needs_io_runtime: false,
                 want_err: Some("kv.cache.driver is required"),
             },
             Case {
                 name: "unknown driver lists known drivers",
                 toml: "[cache]\ndriver = \"bogus\"\n",
                 want_names: None,
-                want_err: Some("kv.cache.driver \"bogus\" is unknown; known drivers: \"memory\""),
+                want_needs_io_runtime: false,
+                want_err: Some(
+                    "kv.cache.driver \"bogus\" is unknown; known drivers: \"memory\", \"redis\"",
+                ),
             },
             Case {
-                name: "unknown driver-specific key forwarded and rejected",
+                name: "unknown memory driver-specific key forwarded and rejected",
                 toml: "[cache]\ndriver = \"memory\"\nnope = 1\n",
                 want_names: None,
+                want_needs_io_runtime: false,
                 want_err: Some("kv.cache: unknown field `nope`"),
+            },
+            Case {
+                name: "unknown redis driver-specific key forwarded and rejected",
+                toml: "[sessions]\ndriver = \"redis\"\nurl = \"redis://127.0.0.1:6379\"\nnope = 1\n",
+                want_names: None,
+                want_needs_io_runtime: false,
+                want_err: Some("kv.sessions: unknown field `nope`"),
             },
         ];
 
         for case in cases {
             let section: Section = toml::from_str(case.toml).expect(case.name);
-            let res = resolve(section, Path::new("/w"), &factories);
+            let res = resolve(section, Path::new("/w"));
             match (res, case.want_names, case.want_err) {
                 (Ok(got), Some(want), None) => {
                     let names: Vec<&str> = got.storages.iter().map(|s| s.name.as_str()).collect();
                     assert_eq!(names, want, "{}", case.name);
-                    assert!(!got.needs_io_runtime(), "{}", case.name);
+                    assert_eq!(
+                        got.needs_io_runtime(),
+                        case.want_needs_io_runtime,
+                        "{}",
+                        case.name
+                    );
                 }
                 (Err(err), None, Some(want)) => {
                     let text = err.to_string();
@@ -179,8 +208,6 @@ mod tests {
 
     #[test]
     fn settings_debug_formats_storage_names_in_order() {
-        let factories: [&dyn KvDriverFactory; 1] = [&MemoryDriverFactory];
-
         struct Case {
             name: &'static str,
             toml: Option<&'static str>,
@@ -207,7 +234,7 @@ mod tests {
                 },
                 Some(raw) => {
                     let section: Section = toml::from_str(raw).expect(case.name);
-                    resolve(section, Path::new("/w"), &factories).expect(case.name)
+                    resolve(section, Path::new("/w")).expect(case.name)
                 }
             };
             assert_eq!(format!("{settings:?}"), case.want, "{}", case.name);

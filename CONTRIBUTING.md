@@ -97,14 +97,11 @@ C sources (`*.c`, `*.h` under `crates/`) follow `.clang-format`.
 | `rapira_sapi`            | `crates/sapi`                    | the embed SAPI, PHP engine, worker pools and their counters, intake, watchdog, dispatcher interfaces, client plugin hooks and `Rapira\Future` |
 | `rapira_config`          | `crates/config`                  | `[server]`, `[log]`, pool settings, listener addresses and config paths |
 | `rapira_http_middleware` | `crates/http_middleware`         | push-based `Middleware` and `BodyEncoder` traits; `MiddlewareChain`, `RequestCtx` and `ResponseHead` structs |
-| `rapira_kv_driver`       | `crates/kv_driver`               | KV storage driver contract (`KvDriver`, `KvStep`, `PreparedStorage`, `KvDriverFactory`) |
 | `rapira_observability`   | `crates/observability`           | Prometheus metrics and the `/livez` and `/readyz` probes on a separate thread |
 | `rapira_otel`            | `crates/otel`                    | OpenTelemetry tracing runtime, configuration, and PHP span normalization |
 | `rapira_http`            | `crates/plugins/http`            | the http plugin: HTTP/1.1, the `Rapira\Http` classes, the `[http]` table ([README](crates/plugins/http/README.md))                                    |
 | `rapira_grpc`            | `crates/plugins/grpc`            | the grpc plugin: gRPC, gRPC-Web and Connect, the `Rapira\Grpc` classes, the `[grpc]` table ([README](crates/plugins/grpc/README.md))                  |
-| `rapira_kv`              | `crates/plugins/kv`              | the kv client plugin: process-wide storage registry, the `Rapira\Kv` API and the `[kv.<name>]` tables |
-| `rapira_kv_memory`       | `crates/kv/memory`               | the `memory` KV driver implementing `rapira_kv_driver::KvDriver`; each built-in KV driver is one crate under `crates/kv` |
-| `rapira_kv_redis`        | `crates/kv/redis`                | the `redis` KV driver implementing `rapira_kv_driver::KvDriver` for Redis and Valkey (standalone, cluster, sentinel) |
+| `rapira_kv`              | `crates/plugins/kv`              | the kv client plugin: process-wide storage registry, driver contract (`src/driver.rs`), built-in `memory` and `redis` drivers (`src/drivers/`), the `Rapira\Kv` API and the `[kv.<name>]` tables |
 | `rapira_static_files`    | `crates/middleware/static_files` | the `static` http middleware implementing `rapira_http_middleware::Middleware`; each built-in http middleware is one crate under `crates/middleware` |
 | `rapira_compress`        | `crates/middleware/compress`     | the `compress` http middleware implementing `rapira_http_middleware::Middleware` for gzip and zstd responses |
 | `rapira_grpc_auth`       | `crates/interceptors/auth`       | the `auth` grpc interceptor; each built-in grpc interceptor is one crate under `crates/interceptors`                                                  |
@@ -116,7 +113,7 @@ C sources (`*.c`, `*.h` under `crates/`) follow `.clang-format`.
 - A client plugin has no pool and exposes host-managed resources to PHP workers through a namespaced `get_client()` function (for example `\Rapira\Kv\get_client()`). Async operations return `Rapira\Future` handles backed by `rapira_sapi::future` on the shared Tokio IO runtime.
 - A middleware implements `rapira_http_middleware::Middleware`. The http plugin runs its request hooks outer to inner and its response-head hooks inner to outer in config order. It never touches PHP.
 - An interceptor is a connect-rust `Interceptor` that the grpc plugin registers on its service in config order. It never touches PHP.
-- A KV driver implements `rapira_kv_driver::KvDriver` and `KvDriverFactory` under `crates/kv`. It never touches PHP. Register built-in drivers in `KV_DRIVERS` in `src/settings.rs`.
+- A KV driver implements `driver::KvDriver` and `driver::KvDriverFactory` under `crates/plugins/kv/src/drivers/`. It never touches PHP. Register built-in drivers in `DRIVERS` in `crates/plugins/kv/src/drivers/mod.rs`.
 
 Each plugin is one crate under `crates/plugins`. A dispatcher plugin implements `rapira_sapi::plugin::Plugin` and owns its config table, its PHP stub, its C method shells, the Rust behind those methods, its work unit and its transport. A client plugin owns its config table, its PHP stub, its C method shells, the Rust host registry, optional `rshutdown` and `forget` request-cleanup hooks, and its startup and shutdown methods. The HTTP and gRPC plugin READMEs describe the dispatcher crate layout.
 

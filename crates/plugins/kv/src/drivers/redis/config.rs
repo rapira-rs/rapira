@@ -4,9 +4,9 @@ use std::fmt;
 use std::num::NonZero;
 use std::time::Duration;
 
+use crate::driver::StorageLimits;
 use anyhow::{Context, Result, bail, ensure};
 use rapira_config::capped_timeout_ms;
-use rapira_kv_driver::StorageLimits;
 use redis::{ConnectionAddr, ConnectionInfo, IntoConnectionInfo, ProtocolVersion, TlsMode};
 use serde::Deserialize;
 

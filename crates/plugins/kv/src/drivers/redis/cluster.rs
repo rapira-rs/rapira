@@ -3,9 +3,9 @@
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::driver::KvError;
 use anyhow::{Context, Result};
 use futures_util::future::select_ok;
-use rapira_kv_driver::KvError;
 use redis::cluster::ClusterClientBuilder;
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{MultipleNodeRoutingInfo, ResponsePolicy, RoutingInfo};
@@ -13,7 +13,7 @@ use redis::{ConnectionAddr, ConnectionInfo, ErrorKind, ProtocolVersion, RedisErr
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use crate::{format_timeout_duration, redis_tcp_settings, should_skip_refresh};
+use super::{format_timeout_duration, redis_tcp_settings, should_skip_refresh};
 
 pub(crate) const CLUSTER_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
 
