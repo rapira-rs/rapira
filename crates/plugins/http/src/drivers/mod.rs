@@ -43,13 +43,8 @@ pub(crate) fn conn_body_budget_limit(max_body: usize) -> usize {
 
 /// Parses an inbound `Content-Length` header value when present and valid.
 pub(crate) fn parsed_content_length(headers: &HeaderMap) -> Option<usize> {
-    headers
-        .get(CONTENT_LENGTH)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<usize>()
-        .ok()
+    let raw = headers.get(CONTENT_LENGTH)?.as_bytes().trim_ascii();
+    usize::try_from(rapira_sapi::types::parse_content_length(raw)?).ok()
 }
 
 /// Shared per-connection inbound byte and pool-lease counters for multiplexed streams.
@@ -146,9 +141,17 @@ impl StreamBodyBudget {
         }
         self.pool_used = self.pool_used.saturating_sub(bytes);
         if let Some(lease) = &mut self.pool_lease {
+            let mut slack = self.total_received.min(POOL_BUDGET_QUANTUM);
+            if let Some(cl) = self.content_length {
+                slack = slack.min(cl.saturating_sub(self.total_received));
+            }
+            let other_leased = conn.leased_pool_bytes.get().saturating_sub(lease.len());
+            let conn_cap = conn.limit.saturating_sub(other_leased);
             let keep = self
                 .pool_used
-                .saturating_add(self.total_received.min(POOL_BUDGET_QUANTUM));
+                .saturating_add(slack)
+                .min(conn_cap)
+                .max(self.pool_used);
             if lease.len() > keep {
                 let release = lease.len() - keep;
                 lease.release(release);
@@ -184,7 +187,6 @@ impl StreamBodyBudget {
 pub(crate) struct StreamLifecycle {
     slot: Option<Arc<ResponseSlot>>,
     span: Option<Box<HttpSpan>>,
-    finished: bool,
 }
 
 impl StreamLifecycle {
@@ -192,7 +194,6 @@ impl StreamLifecycle {
         Self {
             slot: None,
             span: None,
-            finished: false,
         }
     }
 
@@ -233,7 +234,6 @@ impl StreamLifecycle {
     }
 
     pub(crate) fn finish(&mut self, spare_slots: &RefCell<Vec<Arc<ResponseSlot>>>) {
-        self.finished = true;
         if let Some(mut slot) = self.slot.take()
             && ResponseSlot::try_reset(&mut slot)
         {
@@ -248,19 +248,18 @@ impl StreamLifecycle {
     }
 
     pub(crate) fn abort(&mut self, error_type: &'static str, message: &'static str) {
-        self.finished = true;
         self.cancel_slot();
         if let Some(span) = self.span.take() {
             span.abort(error_type, message);
         }
     }
+}
 
-    pub(crate) fn finish_on_drop(&mut self) {
-        if !self.finished {
-            self.cancel_slot();
-            if let Some(span) = self.span.take() {
-                span.abort("client_disconnected", "client disconnected");
-            }
+impl Drop for StreamLifecycle {
+    fn drop(&mut self) {
+        self.cancel_slot();
+        if let Some(span) = self.span.take() {
+            span.abort("client_disconnected", "client disconnected");
         }
     }
 }

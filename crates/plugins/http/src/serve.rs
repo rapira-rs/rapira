@@ -298,6 +298,7 @@ fn run_shard(
     });
     let run = async move {
         let tasks = LocalSet::new();
+        let has_http3 = shard.shared.cfg.http3.is_some();
         tasks
             .run_until(async {
                 let shard_drain = Rc::clone(&shard.drain);
@@ -312,7 +313,13 @@ fn run_shard(
             })
             .await;
         // Count unfinished requests before the local tasks drop their request scopes.
-        shard.inflight.get()
+        let stranded = shard.inflight.get();
+        drop(tasks);
+        if stranded > 0 && has_http3 {
+            // Let shard-owned quinn::ConnectionDriver tasks flush queued RESET_STREAM / CONNECTION_CLOSE frames.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stranded
     };
     // Dropping the runtime during unwinding waits for blocking file operations.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(run)));

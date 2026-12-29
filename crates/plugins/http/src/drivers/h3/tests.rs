@@ -777,7 +777,7 @@ async fn stream_body_budget_prevents_tiny_streams_exhausting_global_budget_and_c
     assert_eq!(conn.budget.buffered_rx_bytes.get(), 0);
     assert_eq!(conn.budget.leased_pool_bytes.get(), 0);
 
-    // 2. Content-Length caps speculative reservation even after large received history.
+    // 2. Content-Length caps speculative reservation in release_spooled as well as charge.
     let (conn_cl, _queue_cl, _open_tx_cl) = test_conn(16 << 20);
     let mut cl_budget = StreamBodyBudget::new(Some((300 << 10) + 10));
     assert!(cl_budget.charge(
@@ -787,17 +787,17 @@ async fn stream_body_budget_prevents_tiny_streams_exhausting_global_budget_and_c
         false
     ));
     cl_budget.release_spooled(&conn_cl.budget, 300 << 10);
-    // Drop lease and re-charge the final 10 bytes to confirm remaining Content-Length caps speculative slack.
-    let _ = cl_budget.take_budget_lease(&conn_cl.budget);
+    assert_eq!(conn_cl.budget.leased_pool_bytes.get(), 10);
     assert!(cl_budget.charge(&conn_cl.budget, &conn_cl.shard.shared.intake, 1, false));
     assert_eq!(conn_cl.budget.leased_pool_bytes.get(), 10);
     cl_budget.release_on_drop(&conn_cl.budget);
     assert_eq!(conn_cl.budget.leased_pool_bytes.get(), 0);
 
-    // 3. Connection leased_pool_bytes caps speculative slack at conn.budget.limit.
+    // 3. Connection leased_pool_bytes caps speculative slack at conn.limit across spooled streams.
     let (conn_cap, _queue_cap, _open_tx_cap) = test_conn(128 << 10);
     let mut s1 = StreamBodyBudget::new(None);
     let mut s2 = StreamBodyBudget::new(None);
+    let mut s3 = StreamBodyBudget::new(None);
     assert!(s1.charge(
         &conn_cap.budget,
         &conn_cap.shard.shared.intake,
@@ -810,20 +810,34 @@ async fn stream_body_budget_prevents_tiny_streams_exhausting_global_budget_and_c
         48 << 10,
         false
     ));
-    assert!(conn_cap.budget.leased_pool_bytes.get() <= conn_cap.budget.limit);
     s1.release_spooled(&conn_cap.budget, 96 << 10);
     assert!(s2.charge(
         &conn_cap.budget,
         &conn_cap.shard.shared.intake,
-        16 << 10,
+        48 << 10,
         false
     ));
     assert!(s2.charge(
         &conn_cap.budget,
         &conn_cap.shard.shared.intake,
-        16 << 10,
+        48 << 10,
         false
     ));
+    s2.release_spooled(&conn_cap.budget, 96 << 10);
+    assert!(s3.charge(
+        &conn_cap.budget,
+        &conn_cap.shard.shared.intake,
+        48 << 10,
+        false
+    ));
+    assert!(s3.charge(
+        &conn_cap.budget,
+        &conn_cap.shard.shared.intake,
+        48 << 10,
+        false
+    ));
+    s3.release_spooled(&conn_cap.budget, 96 << 10);
+    assert_eq!(conn_cap.budget.buffered_rx_bytes.get(), 0);
     assert!(
         conn_cap.budget.leased_pool_bytes.get() <= conn_cap.budget.limit,
         "leased={} > limit={}",
@@ -832,5 +846,6 @@ async fn stream_body_budget_prevents_tiny_streams_exhausting_global_budget_and_c
     );
     s1.release_on_drop(&conn_cap.budget);
     s2.release_on_drop(&conn_cap.budget);
+    s3.release_on_drop(&conn_cap.budget);
     assert_eq!(conn_cap.budget.leased_pool_bytes.get(), 0);
 }

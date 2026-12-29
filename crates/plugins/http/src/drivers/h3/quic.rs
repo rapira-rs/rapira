@@ -64,7 +64,6 @@ impl<T: 'static> PendingOp<T> {
 }
 
 pub(super) struct QuicConnection {
-    conn: quinn::Connection,
     accept_bi: PendingOp<BidiStreamResult>,
     accept_uni: PendingOp<RecvStreamResult>,
     opener: QuicOpenStreams,
@@ -79,12 +78,11 @@ impl QuicConnection {
         draining: Rc<Cell<bool>>,
     ) -> Self {
         let opener = QuicOpenStreams {
-            conn: conn.clone(),
+            conn,
             open_bi: PendingOp::new(),
             open_uni: PendingOp::new(),
         };
         Self {
-            conn,
             accept_bi: PendingOp::new(),
             accept_uni: PendingOp::new(),
             opener,
@@ -141,7 +139,7 @@ impl quic::Connection<Bytes> for QuicConnection {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
-        let conn = self.conn.clone();
+        let conn = self.opener.conn.clone();
         let res = ready!(
             self.accept_uni
                 .poll(cx, move || async move { conn.accept_uni().await })
@@ -156,7 +154,7 @@ impl quic::Connection<Bytes> for QuicConnection {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::BidiStream, ConnectionErrorIncoming>> {
-        let conn = self.conn.clone();
+        let conn = self.opener.conn.clone();
         let res = ready!(
             self.accept_bi
                 .poll(cx, move || async move { conn.accept_bi().await })

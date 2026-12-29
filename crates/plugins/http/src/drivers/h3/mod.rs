@@ -300,6 +300,36 @@ pub(crate) async fn serve(
         _open: open,
     });
 
+    // Declared after h3_conn and conn so LocalSet drop closes with H3_INTERNAL_ERROR before h3_conn sends H3_NO_ERROR.
+    struct ForcedDropGuard<'a> {
+        conn: &'a H3Conn,
+        quic_conn: &'a quinn::Connection,
+        armed: bool,
+    }
+    impl Drop for ForcedDropGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed && self.conn.active_streams.get() > 0 {
+                self.quic_conn.close(
+                    VarInt::from_u64(h3::error::Code::H3_INTERNAL_ERROR.value())
+                        .expect("H3 error code fits in QUIC VarInt"),
+                    b"drain timed out",
+                );
+            }
+        }
+    }
+    let mut forced_drop = ForcedDropGuard {
+        conn: &conn,
+        quic_conn: &quic_conn,
+        armed: true,
+    };
+
+    let idle_timeout = shard
+        .shared
+        .cfg
+        .http3
+        .as_ref()
+        .expect("HTTP/3 requires [http.http3]")
+        .idle_timeout;
     let mut drain_fut = std::pin::pin!(shard.drain.wait());
     let mut draining = false;
     let mut accept_done = false;
@@ -312,14 +342,25 @@ pub(crate) async fn serve(
     }
 
     loop {
-        if (draining || accept_done) && conn.active_streams.get() == 0 {
-            if draining {
-                tokio::select! {
-                    _ = quic_conn.closed() => {}
-                    _ = tokio::time::sleep(H3_DRAIN_FLUSH_WAIT) => {}
-                }
+        if draining && conn.active_streams.get() == 0 {
+            tokio::select! {
+                _ = quic_conn.closed() => {}
+                _ = tokio::time::sleep(H3_DRAIN_FLUSH_WAIT) => {}
             }
             break;
+        }
+        if accept_done && !draining && conn.active_streams.get() == 0 {
+            // Keep the control stream and QUIC connection alive so queued or in-flight responses deliver and retransmit.
+            tokio::select! {
+                biased;
+                () = &mut drain_fut => {
+                    draining = true;
+                    conn.draining.set(true);
+                    continue;
+                }
+                _ = quic_conn.closed() => break,
+                () = tokio::time::sleep(idle_timeout) => break,
+            }
         }
 
         let step = tokio::select! {
@@ -361,5 +402,6 @@ pub(crate) async fn serve(
             }
         }
     }
+    forced_drop.armed = false;
     drop(h3_conn);
 }

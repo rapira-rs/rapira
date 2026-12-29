@@ -178,6 +178,14 @@ while (true) {
         continue;
     }
 
+    if ($path === '/partial-hang') {
+        $ex->writeHead(200, ['content-type' => ['text/plain']]);
+        $ex->writeBody('start-', false);
+        $ex->flush();
+        sleep(3);
+        continue;
+    }
+
     $ex->writeHead(404);
     $ex->writeBody('not found', true);
 }

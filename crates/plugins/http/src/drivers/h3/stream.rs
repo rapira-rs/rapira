@@ -25,7 +25,6 @@ use crate::drivers::{
     refused_status, start_request_span,
 };
 use crate::intake::{BodyBudget, BodyReadError, Dispatch, Prepared};
-use crate::otel::HttpSpan;
 use crate::responder::{
     HttpResponder, ResponseBody, ResponseSlot, SlotEvent, WireProtocol, build_php_response,
     build_short_response, refusal,
@@ -185,8 +184,8 @@ where
 
 /// Tracks one HTTP/3 stream from accept until FIN, reset, or task drop.
 pub(super) struct H3StreamScope {
-    conn: Rc<H3Conn>,
     lifecycle: StreamLifecycle,
+    conn: Rc<H3Conn>,
 }
 
 impl H3StreamScope {
@@ -194,25 +193,13 @@ impl H3StreamScope {
         conn.shard.inflight.set(conn.shard.inflight.get() + 1);
         conn.active_streams.set(conn.active_streams.get() + 1);
         Self {
-            conn,
             lifecycle: StreamLifecycle::new(),
+            conn,
         }
-    }
-
-    fn attach_span(&mut self, span: HttpSpan) {
-        self.lifecycle.attach_span(span);
-    }
-
-    fn record_status(&mut self, status: StatusCode) {
-        self.lifecycle.record_status(status);
     }
 
     fn response_slot(&mut self) -> Arc<ResponseSlot> {
         self.lifecycle.response_slot(&self.conn.spare_slots)
-    }
-
-    fn poll_event(&self, cx: &mut Context<'_>) -> Poll<SlotEvent> {
-        self.lifecycle.poll_event(cx)
     }
 
     fn finish(mut self) {
@@ -233,7 +220,6 @@ impl Drop for H3StreamScope {
         if active == 0 && self.conn.waiting_drain.replace(false) {
             self.conn.drain_notify.notify_one();
         }
-        self.lifecycle.finish_on_drop();
     }
 }
 
@@ -265,7 +251,7 @@ async fn send_refusal<S>(
 {
     let mut resp = refusal(status, WireProtocol::Http3);
     resp.headers_mut().entry(DATE).or_insert(date);
-    scope.record_status(resp.status());
+    scope.lifecycle.record_status(resp.status());
     let (parts, _) = resp.into_parts();
     let head = Response::from_parts(parts, ());
     let ok = match tokio::time::timeout(write_timeout, send_stream.send_response(head)).await {
@@ -412,7 +398,7 @@ pub(super) async fn handle_stream(
     let mut stopped = conn.take_stopped(send_stream.send_id().into_inner());
     let (req, span) = start_request_span(shared, &conn.peer, &conn.otel, &conn.shard.otel, req);
     if let Some(span) = span {
-        scope.attach_span(span);
+        scope.lifecycle.attach_span(span);
     }
 
     let is_head = req.method() == Method::HEAD;
@@ -499,7 +485,7 @@ pub(super) async fn handle_stream(
         let event = tokio::select! {
             biased;
             () = wait_stopped(&mut stopped) => None,
-            event = std::future::poll_fn(|cx| scope.poll_event(cx)) => Some(event),
+            event = std::future::poll_fn(|cx| scope.lifecycle.poll_event(cx)) => Some(event),
         };
         match event {
             None => {
@@ -566,7 +552,7 @@ async fn finish_response<S>(
     S: h3_quic::SendStream<Bytes>,
 {
     let date = scope.conn.shard.date_cache.now();
-    scope.record_status(resp.status());
+    scope.lifecycle.record_status(resp.status());
     let (mut parts, body) = resp.into_parts();
     finalize_response_head(&mut parts, &body, is_head, date);
 

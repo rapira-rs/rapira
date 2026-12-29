@@ -693,7 +693,26 @@ async fn http3_abort_isolation_and_stop_sending_cancellation() -> Result<()> {
         .await?;
     abort_stream.finish().await?;
     let abort_res = read_h3_response(&mut abort_stream).await;
-    ensure!(abort_res.is_err(), "expected aborted stream error");
+    let abort_err = match abort_res {
+        Ok(_) => anyhow::bail!("expected aborted stream error"),
+        Err(err) => err,
+    };
+    let is_internal_err = matches!(
+        abort_err.downcast_ref::<h3::error::StreamError>(),
+        Some(
+            h3::error::StreamError::RemoteTerminate {
+                code: Code::H3_INTERNAL_ERROR,
+                ..
+            } | h3::error::StreamError::StreamError {
+                code: Code::H3_INTERNAL_ERROR,
+                ..
+            }
+        )
+    );
+    ensure!(
+        is_internal_err,
+        "expected H3_INTERNAL_ERROR on aborted stream, got: {abort_err:?}"
+    );
     let after_abort = h3_get(&mut client, "https://localhost/fast").await?;
     assert_eq!(after_abort.status, StatusCode::OK);
     assert_eq!(after_abort.body, b"fast");
@@ -808,6 +827,153 @@ async fn http3_graceful_drain_rejects_unresolved_stream_without_stalling() -> Re
         !has_error,
         "unexpected ERROR log during unresolved stream drain: {log}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http3_client_goaway_keeps_active_stream_alive() -> Result<()> {
+    let certs = CertDir::create();
+    let srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
+        .json_log()
+        .http_extra(&certs.tls_extra("[http.http3]\n"))
+        .spawn();
+    let udp_addr = logged_h3_udp_addr(&srv);
+
+    let tls_cfg = certs.rustls_client_config(&[b"h3"], false);
+    let crypto = QuicClientConfig::try_from(tls_cfg)?;
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let conn = tokio::time::timeout(IO_TIMEOUT, endpoint.connect(udp_addr, "localhost")?).await??;
+    let (mut driver, mut send_request) = tokio::time::timeout(
+        IO_TIMEOUT,
+        h3::client::new(h3_quinn::Connection::new(conn.clone())),
+    )
+    .await??;
+    let (goaway_tx, goaway_rx) = tokio::sync::oneshot::channel::<()>();
+    let driver_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = std::future::poll_fn(|cx| driver.poll_close(cx)) => return,
+            _ = goaway_rx => {}
+        }
+        let _ = driver.shutdown(0).await;
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let mut stream = send_request
+        .send_request(Request::get("https://localhost/drain-slow").body(())?)
+        .await?;
+    stream.finish().await?;
+    let resp = tokio::time::timeout(IO_TIMEOUT, stream.recv_response()).await??;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut first = tokio::time::timeout(IO_TIMEOUT, stream.recv_data())
+        .await??
+        .context("expected initial chunk from /drain-slow")?;
+    let mut body = first.copy_to_bytes(first.remaining()).to_vec();
+    ensure!(body == b"start-", "unexpected initial chunk: {body:?}");
+
+    // Send client GOAWAY while /drain-slow is still active so h3_conn.accept() returns Ok(None).
+    let _ = goaway_tx.send(());
+    while let Some(mut chunk) = tokio::time::timeout(IO_TIMEOUT, stream.recv_data()).await?? {
+        body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+    }
+    assert_eq!(body, b"start-done");
+
+    conn.close(quinn::VarInt::from_u32(0), b"done");
+    driver_task.abort();
+    let _ = driver_task.await;
+    endpoint.wait_idle().await;
+    let _ = stop(srv).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http3_read_timeout_sends_stop_sending_h3_no_error() -> Result<()> {
+    let certs = CertDir::create();
+    let srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
+        .http_extra(&format!(
+            "keepalive_timeout_secs = 1\n{}",
+            certs.tls_extra("[http.http3]\n")
+        ))
+        .spawn();
+    let udp_addr = logged_h3_udp_addr(&srv);
+    let client = H3Client::connect(udp_addr, &certs, false).await?;
+
+    // Send a minimal stateless QPACK HEADERS frame for POST https://localhost/inspect with no FIN.
+    let mut qpack = vec![0x00, 0x00, 0xd4, 0xd7, 0x50, 9];
+    qpack.extend_from_slice(b"localhost");
+    qpack.extend_from_slice(&[0x51, 8]);
+    qpack.extend_from_slice(b"/inspect");
+    let mut frame = vec![0x01, u8::try_from(qpack.len())?];
+    frame.extend_from_slice(&qpack);
+
+    let (mut raw_send, _raw_recv) = client.conn.open_bi().await?;
+    raw_send.write_all(&frame).await?;
+
+    let stopped = tokio::time::timeout(Duration::from_secs(5), raw_send.stopped()).await??;
+    assert_eq!(
+        stopped.map(quinn::VarInt::into_inner),
+        Some(Code::H3_NO_ERROR.value()),
+        "expected STOP_SENDING(H3_NO_ERROR) on read timeout"
+    );
+
+    client.close().await;
+    let _ = stop(srv).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http3_forced_drain_resets_partial_stream_with_internal_error() -> Result<()> {
+    let certs = CertDir::create();
+    let srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
+        .toml("[server]\nstop_timeout_secs = 2\n")
+        .http_extra(&certs.tls_extra("[http.http3]\n"))
+        .spawn();
+    let udp_addr = logged_h3_udp_addr(&srv);
+    let mut client = H3Client::connect(udp_addr, &certs, false).await?;
+
+    let mut stream = client
+        .send_request
+        .send_request(Request::get("https://localhost/partial-hang").body(())?)
+        .await?;
+    stream.finish().await?;
+    let resp = tokio::time::timeout(IO_TIMEOUT, stream.recv_response()).await??;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut first = tokio::time::timeout(IO_TIMEOUT, stream.recv_data())
+        .await??
+        .context("expected initial chunk from /partial-hang")?;
+    assert_eq!(first.copy_to_bytes(first.remaining()).as_ref(), b"start-");
+
+    // stop_timeout_secs = 2 yields drain_grace = 1 s, dropping QuicSendStream mid-response before sleep(3) ends.
+    let stop_task = tokio::spawn(stop(srv));
+    let err = loop {
+        match tokio::time::timeout(Duration::from_secs(5), stream.recv_data()).await? {
+            Ok(Some(_)) => continue,
+            Ok(None) => anyhow::bail!("truncated stream unexpectedly ended with clean FIN"),
+            Err(err) => break err,
+        }
+    };
+    let stream_internal_err = matches!(
+        err,
+        h3::error::StreamError::RemoteTerminate {
+            code: Code::H3_INTERNAL_ERROR,
+            ..
+        } | h3::error::StreamError::StreamError {
+            code: Code::H3_INTERNAL_ERROR,
+            ..
+        }
+    );
+    let conn_internal_err = matches!(
+        client.conn.close_reason(),
+        Some(quinn::ConnectionError::ApplicationClosed(close))
+            if close.error_code.into_inner() == Code::H3_INTERNAL_ERROR.value()
+    );
+    ensure!(
+        stream_internal_err || conn_internal_err,
+        "expected H3_INTERNAL_ERROR on forced-drain truncated stream, got err={err:?} close={:?}",
+        client.conn.close_reason()
+    );
+    client.close().await;
+    let _ = stop_task.await?;
     Ok(())
 }
 
