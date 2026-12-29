@@ -9,7 +9,9 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::watch;
 
 mod listen;
+pub mod tls;
 pub use listen::{ListenAddr, PreparedListener, bind};
+pub use tls::TlsInfo;
 
 /// Address of either end of a connection. A Unix peer can be unnamed.
 #[derive(Debug, Clone, PartialEq, Eq)]

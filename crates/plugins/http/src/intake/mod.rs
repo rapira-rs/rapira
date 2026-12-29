@@ -170,6 +170,7 @@ pub fn build_request(ctx: RequestCtx, authority: Authority, body: ReadBody) -> D
         protocol,
         remote: ctx.peer.remote,
         server: ctx.peer.server,
+        tls: None,
         received_at: ctx.peer.received_at,
         body: body.chunks,
         headers: ctx.headers,

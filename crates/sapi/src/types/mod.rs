@@ -3,6 +3,8 @@ mod cgi;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use http::Method;
 use http::header::HOST;
@@ -14,6 +16,7 @@ pub use cgi::{
     parse_declared_content_length,
 };
 pub use rapira_net::PeerAddr as Addr;
+pub use rapira_net::TlsInfo;
 
 pub type RequestHeaders = http::HeaderMap;
 pub type ResponseHeaders = http::HeaderMap;
@@ -56,6 +59,7 @@ pub struct Request {
     pub protocol: &'static str,
     pub remote: Addr,
     pub server: Addr,
+    pub tls: Option<Arc<TlsInfo>>,
     pub headers: RequestHeaders,
     pub body: Chunks,
     /// Unix seconds.

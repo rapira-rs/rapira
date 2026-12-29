@@ -4,8 +4,8 @@ use std::{
 
 pub use crate::context::Permanent;
 use crate::{
-    add_assoc_zval_ex, object_init_ex, rapira_array_init, rapira_ce_inet_address,
-    rapira_ce_unix_address, types::Addr, zend, zend_hash_update, zval,
+    add_assoc_zval_ex, object_init_ex, rapira_array_init, rapira_ce_inet_address, rapira_ce_tls,
+    rapira_ce_unix_address, types::Addr, types::TlsInfo, zend, zend_hash_update, zval,
 };
 
 /// The number of the current cycle of this PHP thread. A plugin that closes something at the cycle end reopens it when the number changes.
@@ -83,9 +83,10 @@ fn header_key(name: &str) -> *const c_char {
     }
 }
 
-/// Slot offsets of `InetAddress` (ip, port) and `UnixAddress` (path); the classes are fixed after MINIT.
+/// Slot offsets of `InetAddress` (ip, port), `UnixAddress` (path), and `Tls`; the classes are fixed after MINIT.
 static INET_SLOTS: OnceLock<[u32; 2]> = OnceLock::new();
 static UNIX_SLOT: OnceLock<u32> = OnceLock::new();
+static TLS_SLOTS: OnceLock<[u32; 7]> = OnceLock::new();
 
 /// # Safety
 /// `dst` is writable, and the engine is active on this thread.
@@ -111,6 +112,65 @@ pub unsafe fn build_address(dst: *mut zval, addr: &Addr) {
                 zend::slot_str_or_null((*dst).value.obj, path_slot, path);
             }
         }
+    }
+}
+
+/// Builds a `Rapira\Tls` object into `dst`.
+/// Callers must keep `tls` owned outside this frame because Zend OOM can longjmp past `Drop`.
+/// # Safety
+/// `dst` is writable, and the engine is active on this thread.
+pub unsafe fn build_tls(dst: *mut zval, tls: &TlsInfo) {
+    unsafe {
+        let ce = rapira_ce_tls;
+        let [
+            version_slot,
+            cipher_slot,
+            negotiated_protocol_slot,
+            requested_server_name_slot,
+            cert_serial_slot,
+            cert_organization_slot,
+            cert_fingerprint_slot,
+        ] = *TLS_SLOTS.get_or_init(|| {
+            [
+                c"version",
+                c"cipher",
+                c"negotiatedProtocol",
+                c"requestedServerName",
+                c"certSerial",
+                c"certOrganization",
+                c"certFingerprint",
+            ]
+            .map(|n| zend::prop_offset(ce, n))
+        });
+        let _ = object_init_ex(dst, ce);
+        let o = (*dst).value.obj;
+        zend::slot_stringl(o, version_slot, tls.version.as_bytes());
+        zend::slot_stringl(o, cipher_slot, tls.cipher.as_bytes());
+        zend::slot_str_or_null(
+            o,
+            negotiated_protocol_slot,
+            tls.negotiated_protocol.as_deref().map(str::as_bytes),
+        );
+        zend::slot_str_or_null(
+            o,
+            requested_server_name_slot,
+            tls.requested_server_name.as_deref().map(str::as_bytes),
+        );
+        zend::slot_str_or_null(
+            o,
+            cert_serial_slot,
+            tls.cert_serial.as_deref().map(str::as_bytes),
+        );
+        zend::slot_str_or_null(
+            o,
+            cert_organization_slot,
+            tls.cert_organization.as_deref().map(str::as_bytes),
+        );
+        zend::slot_str_or_null(
+            o,
+            cert_fingerprint_slot,
+            tls.cert_fingerprint.as_deref().map(str::as_bytes),
+        );
     }
 }
 
