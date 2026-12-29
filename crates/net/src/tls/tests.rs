@@ -294,14 +294,13 @@ fn test_pki() -> TestPki {
 fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + value.len());
     out.push(tag);
-    if value.len() < 128 {
-        out.push(value.len() as u8);
-    } else if value.len() < 256 {
-        out.push(0x81);
-        out.push(value.len() as u8);
-    } else {
-        out.push(0x82);
-        out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    match value.len() {
+        len @ 0..=127 => out.push(len as u8),
+        len @ 128..=255 => out.extend_from_slice(&[0x81, len as u8]),
+        len => {
+            out.push(0x82);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        }
     }
     out.extend_from_slice(value);
     out
