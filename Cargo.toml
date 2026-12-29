@@ -24,7 +24,6 @@ members = [
     "crates/bundle",
     "crates/config",
     "crates/tests",
-    "crates/observability",
     "crates/php_build",
     "crates/sapi",
     "crates/net",
@@ -33,6 +32,7 @@ members = [
     "crates/plugins/grpc",
     "crates/plugins/kv",
     "crates/plugins/temporal",
+    "crates/plugins/observability",
 ]
 
 [workspace.dependencies]
@@ -51,7 +51,7 @@ rapira_kv = { path = "crates/plugins/kv" }
 rapira_temporal = { path = "crates/plugins/temporal" }
 rapira_net = { path = "crates/net" }
 rapira_otel = { path = "crates/otel" }
-rapira_observability = { path = "crates/observability" }
+rapira_observability = { path = "crates/plugins/observability" }
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1.1", features = ["preserve_order"] }
 quick_cache = "0.8"
