@@ -391,14 +391,13 @@ async fn http3_tls13_mtls_nullable_cipher_and_alt_svc() -> Result<()> {
     let _ = stop(srv).await;
 
     // 2. Separate UDP listen override + alt_svc_port + alt_svc_max_age_secs.
-    let (udp_probe, udp_port, tcp_guard) = loop {
+    let (udp_port, tcp_guard) = loop {
         let udp = std::net::UdpSocket::bind(("127.0.0.1", 0))?;
         let port = udp.local_addr()?.port();
         if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
-            break (udp, port, tcp);
+            break (port, tcp);
         }
     };
-    drop(udp_probe);
     let srv_override = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
         .http_extra(&certs.tls_extra(&format!(
             "[http.http2]\n[http.http3]\nlisten = \"127.0.0.1:{udp_port}\"\nalt_svc_port = 443\nalt_svc_max_age_secs = 3600\n"
