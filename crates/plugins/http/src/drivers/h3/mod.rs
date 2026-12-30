@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use bytes::Bytes;
 use http::HeaderValue;
 use quinn::crypto::rustls::{HandshakeData, QuicServerConfig};
 use quinn::{
@@ -179,17 +180,39 @@ fn extract_quic_tls(conn: &quinn::Connection) -> Arc<rapira_net::TlsInfo> {
     ))
 }
 
-/// Drives one QUIC/HTTP/3 connection on an IO shard `LocalSet` until close or graceful drain.
-pub(crate) async fn serve(
-    shard: Rc<Shard>,
+/// Closes an active QUIC connection with `H3_INTERNAL_ERROR` if dropped while streams remain active.
+struct ForcedDropGuard<'a> {
+    conn: &'a H3Conn,
+    quic_conn: &'a quinn::Connection,
+    armed: bool,
+}
+
+impl Drop for ForcedDropGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.conn.active_streams.get() > 0 {
+            self.quic_conn.close(
+                VarInt::from_u64(h3::error::Code::H3_INTERNAL_ERROR.value())
+                    .expect("H3 error code fits in QUIC VarInt"),
+                b"drain timed out",
+            );
+        }
+    }
+}
+
+struct AcceptedH3 {
+    quic_conn: quinn::Connection,
+    h3_conn: h3::server::Connection<QuicConnection, Bytes>,
+    tls: Arc<rapira_net::TlsInfo>,
+    stopped_map: StoppedMap,
+    draining_flag: Rc<Cell<bool>>,
+}
+
+async fn accept_h3_connection(
+    shard: &Shard,
     incoming: Incoming,
     remote: PeerAddr,
-    server: PeerAddr,
-    open: watch::Receiver<()>,
-) {
-    if shard.shared.closing.load(Ordering::Acquire) {
-        return;
-    }
+    header_list_limit_bytes: u32,
+) -> Option<AcceptedH3> {
     // Accept on the shard runtime so TLS 1.3 handshake crypto and ConnectionDriver run on `rapira-io-{i}`.
     let connecting = match incoming.accept() {
         Ok(connecting) => connecting,
@@ -198,7 +221,7 @@ pub(crate) async fn serve(
                 target: "http",
                 "HTTP/3 incoming handshake from {remote:?} rejected: {err}"
             );
-            return;
+            return None;
         }
     };
     let handshake_timeout = shard
@@ -208,16 +231,9 @@ pub(crate) async fn serve(
         .as_ref()
         .expect("HTTP/3 requires [http.tls]")
         .handshake_timeout();
-    let header_list_limit_bytes = shard
-        .shared
-        .cfg
-        .http3
-        .as_ref()
-        .expect("HTTP/3 requires [http.http3]")
-        .header_list_limit_bytes;
     let handshake = tokio::select! {
         biased;
-        () = shard.drain.wait() => return,
+        () = shard.drain.wait() => return None,
         res = tokio::time::timeout(handshake_timeout, connecting) => res,
     };
     let quic_conn = match handshake {
@@ -227,14 +243,14 @@ pub(crate) async fn serve(
                 target: "http",
                 "HTTP/3 handshake from {remote:?} failed: {err}"
             );
-            return;
+            return None;
         }
         Err(_) => {
             tracing::debug!(
                 target: "http",
                 "HTTP/3 handshake from {remote:?} timed out"
             );
-            return;
+            return None;
         }
     };
 
@@ -256,11 +272,11 @@ pub(crate) async fn serve(
         .enable_datagram(false)
         .max_webtransport_sessions(0);
 
-    let mut h3_conn = match tokio::select! {
+    let h3_conn = match tokio::select! {
         biased;
         () = shard.drain.wait() => {
             quic_conn.close(VarInt::from_u64(h3::error::Code::H3_NO_ERROR.value()).expect("VarInt"), b"");
-            return;
+            return None;
         }
         res = tokio::time::timeout(handshake_timeout, builder.build(quic_adapter)) => res,
     } {
@@ -270,15 +286,54 @@ pub(crate) async fn serve(
                 target: "http",
                 "HTTP/3 connection setup from {remote:?} failed: {err}"
             );
-            return;
+            return None;
         }
         Err(_) => {
             tracing::debug!(
                 target: "http",
                 "HTTP/3 connection setup from {remote:?} timed out"
             );
-            return;
+            return None;
         }
+    };
+
+    Some(AcceptedH3 {
+        quic_conn,
+        h3_conn,
+        tls,
+        stopped_map,
+        draining_flag,
+    })
+}
+
+/// Drives one QUIC/HTTP/3 connection on an IO shard `LocalSet` until close or graceful drain.
+pub(crate) async fn serve(
+    shard: Rc<Shard>,
+    incoming: Incoming,
+    remote: PeerAddr,
+    server: PeerAddr,
+    open: watch::Receiver<()>,
+) {
+    if shard.shared.closing.load(Ordering::Acquire) {
+        return;
+    }
+    let h3_cfg = shard
+        .shared
+        .cfg
+        .http3
+        .as_ref()
+        .expect("HTTP/3 requires [http.http3]");
+    let header_list_limit_bytes = h3_cfg.header_list_limit_bytes;
+    let idle_timeout = h3_cfg.idle_timeout;
+    let Some(AcceptedH3 {
+        quic_conn,
+        mut h3_conn,
+        tls,
+        stopped_map,
+        draining_flag,
+    }) = accept_h3_connection(&shard, incoming, remote.clone(), header_list_limit_bytes).await
+    else {
+        return;
     };
 
     let body_budget_limit = conn_body_budget_limit(shard.shared.cfg.max_body_size);
@@ -301,35 +356,12 @@ pub(crate) async fn serve(
     });
 
     // Declared after h3_conn and conn so LocalSet drop closes with H3_INTERNAL_ERROR before h3_conn sends H3_NO_ERROR.
-    struct ForcedDropGuard<'a> {
-        conn: &'a H3Conn,
-        quic_conn: &'a quinn::Connection,
-        armed: bool,
-    }
-    impl Drop for ForcedDropGuard<'_> {
-        fn drop(&mut self) {
-            if self.armed && self.conn.active_streams.get() > 0 {
-                self.quic_conn.close(
-                    VarInt::from_u64(h3::error::Code::H3_INTERNAL_ERROR.value())
-                        .expect("H3 error code fits in QUIC VarInt"),
-                    b"drain timed out",
-                );
-            }
-        }
-    }
     let mut forced_drop = ForcedDropGuard {
         conn: &conn,
         quic_conn: &quic_conn,
         armed: true,
     };
 
-    let idle_timeout = shard
-        .shared
-        .cfg
-        .http3
-        .as_ref()
-        .expect("HTTP/3 requires [http.http3]")
-        .idle_timeout;
     let mut drain_fut = std::pin::pin!(shard.drain.wait());
     let mut draining = false;
     let mut accept_done = false;
@@ -374,8 +406,13 @@ pub(crate) async fn serve(
             LoopStep::Drain => {
                 draining = true;
                 conn.draining.set(true);
-                if !accept_done {
-                    let _ = h3_conn.shutdown(0).await;
+                if !accept_done
+                    && tokio::time::timeout(H3_DRAIN_FLUSH_WAIT, h3_conn.shutdown(0))
+                        .await
+                        .is_err()
+                    && conn.active_streams.get() == 0
+                {
+                    break;
                 }
             }
             LoopStep::DrainIdle => continue,

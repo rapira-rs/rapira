@@ -240,6 +240,23 @@ async fn send_informational_headers<S>(
     let _ = tokio::time::timeout(write_timeout, send_stream.send_response(resp)).await;
 }
 
+async fn finish_send_stream<S>(
+    send_stream: &mut RequestStream<S, Bytes>,
+    write_timeout: Duration,
+) -> StreamEnd
+where
+    S: h3_quic::SendStream<Bytes>,
+{
+    match tokio::time::timeout(write_timeout, send_stream.finish()).await {
+        Ok(Ok(())) => StreamEnd::Done,
+        Ok(Err(_)) => StreamEnd::ClientReset,
+        Err(_) => {
+            send_stream.stop_stream(Code::H3_REQUEST_CANCELLED);
+            StreamEnd::WriteTimeout
+        }
+    }
+}
+
 async fn send_refusal<S>(
     mut scope: H3StreamScope,
     send_stream: &mut RequestStream<S, Bytes>,
@@ -255,14 +272,10 @@ async fn send_refusal<S>(
     let (parts, _) = resp.into_parts();
     let head = Response::from_parts(parts, ());
     let ok = match tokio::time::timeout(write_timeout, send_stream.send_response(head)).await {
-        Ok(Ok(())) => match tokio::time::timeout(write_timeout, send_stream.finish()).await {
-            Ok(Ok(())) => true,
-            Ok(Err(_)) => false,
-            Err(_) => {
-                send_stream.stop_stream(Code::H3_REQUEST_CANCELLED);
-                false
-            }
-        },
+        Ok(Ok(())) => matches!(
+            finish_send_stream(send_stream, write_timeout).await,
+            StreamEnd::Done
+        ),
         Ok(Err(_)) => false,
         Err(_) => {
             send_stream.stop_stream(Code::H3_REQUEST_CANCELLED);
@@ -331,15 +344,7 @@ where
                             }
                         }
                         // h3::server::RequestStream::send_trailers does not send FIN.
-                        return match tokio::time::timeout(write_timeout, send_stream.finish()).await
-                        {
-                            Ok(Ok(())) => StreamEnd::Done,
-                            Ok(Err(_)) => StreamEnd::ClientReset,
-                            Err(_) => {
-                                send_stream.stop_stream(Code::H3_REQUEST_CANCELLED);
-                                StreamEnd::WriteTimeout
-                            }
-                        };
+                        return finish_send_stream(send_stream, write_timeout).await;
                     }
                 }
             },
@@ -347,16 +352,7 @@ where
                 send_stream.stop_stream(Code::H3_INTERNAL_ERROR);
                 return StreamEnd::Aborted;
             }
-            None => {
-                return match tokio::time::timeout(write_timeout, send_stream.finish()).await {
-                    Ok(Ok(())) => StreamEnd::Done,
-                    Ok(Err(_)) => StreamEnd::ClientReset,
-                    Err(_) => {
-                        send_stream.stop_stream(Code::H3_REQUEST_CANCELLED);
-                        StreamEnd::WriteTimeout
-                    }
-                };
-            }
+            None => return finish_send_stream(send_stream, write_timeout).await,
         }
     }
 }
@@ -572,14 +568,7 @@ async fn finish_response<S>(
     }
 
     let end = if end_of_stream {
-        match tokio::time::timeout(write_timeout, send_stream.finish()).await {
-            Ok(Ok(())) => StreamEnd::Done,
-            Ok(Err(_)) => StreamEnd::ClientReset,
-            Err(_) => {
-                send_stream.stop_stream(Code::H3_REQUEST_CANCELLED);
-                StreamEnd::WriteTimeout
-            }
-        }
+        finish_send_stream(send_stream, write_timeout).await
     } else {
         pump_response_body(send_stream, body, write_timeout, stopped).await
     };

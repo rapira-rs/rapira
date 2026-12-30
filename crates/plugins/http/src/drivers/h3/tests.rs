@@ -98,7 +98,6 @@ fn test_conn(body_budget_limit: usize) -> (Rc<H3Conn>, Arc<PoolQueue>, watch::Se
 
 #[derive(Default)]
 struct StreamState {
-    finished: bool,
     reset: Option<u64>,
     stopped: Option<u64>,
     stall_send: bool,
@@ -139,7 +138,6 @@ impl h3_quic::SendStream<Bytes> for MemSend {
             return Poll::Pending;
         }
         self.tx = None;
-        self.state.lock().unwrap().finished = true;
         Poll::Ready(Ok(()))
     }
 
@@ -764,6 +762,12 @@ async fn stream_body_budget_prevents_tiny_streams_exhausting_global_budget_and_c
 
     // 1. 256 concurrent streams sending 1 byte each lease 256 bytes total, not 64 MiB.
     let (conn, _queue, _open_tx) = test_conn(16 << 20);
+    conn.shard
+        .shared
+        .intake
+        .submit(dummy_unit(), (64 << 20) - 256)
+        .await
+        .unwrap();
     let mut budgets: Vec<StreamBodyBudget> =
         (0..256).map(|_| StreamBodyBudget::new(None)).collect();
     for b in &mut budgets {
@@ -771,30 +775,97 @@ async fn stream_body_budget_prevents_tiny_streams_exhausting_global_budget_and_c
     }
     assert_eq!(conn.budget.buffered_rx_bytes.get(), 256);
     assert_eq!(conn.budget.leased_pool_bytes.get(), 256);
+    assert_eq!(
+        conn.shard.shared.intake.submit(dummy_unit(), 1).await,
+        Err(rapira_sapi::work::Refused::OverBudget)
+    );
     for b in &mut budgets {
         b.release_on_drop(&conn.budget);
     }
     assert_eq!(conn.budget.buffered_rx_bytes.get(), 0);
     assert_eq!(conn.budget.leased_pool_bytes.get(), 0);
+    assert!(
+        conn.shard
+            .shared
+            .intake
+            .submit(dummy_unit(), 256)
+            .await
+            .is_ok()
+    );
 
-    // 2. Content-Length caps speculative reservation in release_spooled as well as charge.
+    // 2. Content-Length caps speculative reservation in charge (when ramp > remaining) and release_spooled.
     let (conn_cl, _queue_cl, _open_tx_cl) = test_conn(16 << 20);
-    let mut cl_budget = StreamBodyBudget::new(Some((300 << 10) + 10));
+    let cl = (100 << 10) + 10;
+    conn_cl
+        .shard
+        .shared
+        .intake
+        .submit(dummy_unit(), (64 << 20) - (200 << 10))
+        .await
+        .unwrap();
+    let mut cl_budget = StreamBodyBudget::new(Some(cl));
     assert!(cl_budget.charge(
         &conn_cl.budget,
         &conn_cl.shard.shared.intake,
-        300 << 10,
+        64 << 10,
         false
     ));
-    cl_budget.release_spooled(&conn_cl.budget, 300 << 10);
+    assert_eq!(conn_cl.budget.leased_pool_bytes.get(), 64 << 10);
+    // ramp (64 KiB) exceeds remaining (10 bytes), so charge must cap leased pool budget at Content-Length.
+    assert!(cl_budget.charge(
+        &conn_cl.budget,
+        &conn_cl.shard.shared.intake,
+        36 << 10,
+        false
+    ));
+    assert_eq!(conn_cl.budget.leased_pool_bytes.get(), cl);
+    assert_eq!(
+        conn_cl
+            .shard
+            .shared
+            .intake
+            .submit(dummy_unit(), (200 << 10) - cl + 1)
+            .await,
+        Err(rapira_sapi::work::Refused::OverBudget)
+    );
+    cl_budget.release_spooled(&conn_cl.budget, 100 << 10);
     assert_eq!(conn_cl.budget.leased_pool_bytes.get(), 10);
+    assert!(
+        conn_cl
+            .shard
+            .shared
+            .intake
+            .submit(dummy_unit(), (200 << 10) - 10)
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        conn_cl.shard.shared.intake.submit(dummy_unit(), 1).await,
+        Err(rapira_sapi::work::Refused::OverBudget)
+    );
     assert!(cl_budget.charge(&conn_cl.budget, &conn_cl.shard.shared.intake, 1, false));
     assert_eq!(conn_cl.budget.leased_pool_bytes.get(), 10);
     cl_budget.release_on_drop(&conn_cl.budget);
     assert_eq!(conn_cl.budget.leased_pool_bytes.get(), 0);
+    assert!(
+        conn_cl
+            .shard
+            .shared
+            .intake
+            .submit(dummy_unit(), 10)
+            .await
+            .is_ok()
+    );
 
     // 3. Connection leased_pool_bytes caps speculative slack at conn.limit across spooled streams.
     let (conn_cap, _queue_cap, _open_tx_cap) = test_conn(128 << 10);
+    conn_cap
+        .shard
+        .shared
+        .intake
+        .submit(dummy_unit(), (64 << 20) - (256 << 10))
+        .await
+        .unwrap();
     let mut s1 = StreamBodyBudget::new(None);
     let mut s2 = StreamBodyBudget::new(None);
     let mut s3 = StreamBodyBudget::new(None);
@@ -838,14 +909,32 @@ async fn stream_body_budget_prevents_tiny_streams_exhausting_global_budget_and_c
     ));
     s3.release_spooled(&conn_cap.budget, 96 << 10);
     assert_eq!(conn_cap.budget.buffered_rx_bytes.get(), 0);
+    let leased = conn_cap.budget.leased_pool_bytes.get();
     assert!(
-        conn_cap.budget.leased_pool_bytes.get() <= conn_cap.budget.limit,
-        "leased={} > limit={}",
-        conn_cap.budget.leased_pool_bytes.get(),
+        leased <= conn_cap.budget.limit,
+        "leased={leased} > limit={}",
         conn_cap.budget.limit
+    );
+    assert_eq!(
+        conn_cap
+            .shard
+            .shared
+            .intake
+            .submit(dummy_unit(), (256 << 10) - leased + 1)
+            .await,
+        Err(rapira_sapi::work::Refused::OverBudget)
     );
     s1.release_on_drop(&conn_cap.budget);
     s2.release_on_drop(&conn_cap.budget);
     s3.release_on_drop(&conn_cap.budget);
     assert_eq!(conn_cap.budget.leased_pool_bytes.get(), 0);
+    assert!(
+        conn_cap
+            .shard
+            .shared
+            .intake
+            .submit(dummy_unit(), 256 << 10)
+            .await
+            .is_ok()
+    );
 }
