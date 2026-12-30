@@ -146,7 +146,7 @@ fn check_otel_and_server_addr(parts: &http::request::Parts, flags: u8) {
     );
 
     let host_values: Vec<_> = parts.headers.get_all(http::header::HOST).iter().collect();
-    let h2_authority = if parts.version == Version::HTTP_2 {
+    let h2_authority = if matches!(parts.version, Version::HTTP_2 | Version::HTTP_3) {
         parts.uri.authority().and_then(|auth| {
             let host = auth.host().trim_start_matches('[').trim_end_matches(']');
             (!host.is_empty()).then_some((host, auth.port_u16().unwrap_or(cfg_port)))
@@ -348,12 +348,16 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let https = flags & 4 != 0;
 
     let wire = &wire[..];
-    let mut is_h2 = false;
+    let mut alt_version = None;
     let mut rewritten = Vec::new();
     let parse_wire = if let Some(eol) = wire.windows(2).position(|w| w == b"\r\n")
-        && wire[..eol].ends_with(b" HTTP/2.0")
+        && (wire[..eol].ends_with(b" HTTP/2.0") || wire[..eol].ends_with(b" HTTP/3.0"))
     {
-        is_h2 = true;
+        alt_version = Some(if wire[..eol].ends_with(b" HTTP/3.0") {
+            Version::HTTP_3
+        } else {
+            Version::HTTP_2
+        });
         rewritten.extend_from_slice(&wire[..eol - 3]);
         rewritten.extend_from_slice(b"1.1");
         rewritten.extend_from_slice(&wire[eol..]);
@@ -378,8 +382,8 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let Ok(uri) = Uri::try_from(path_str) else {
         return;
     };
-    let version = if is_h2 {
-        Version::HTTP_2
+    let version = if let Some(v) = alt_version {
+        v
     } else {
         match parsed.version {
             Some(0) => Version::HTTP_10,
@@ -451,7 +455,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             );
         }
     };
-    if parts.version == Version::HTTP_2 {
+    if matches!(parts.version, Version::HTTP_2 | Version::HTTP_3) {
         assert_ne!(
             authority,
             rapira_sapi::types::Authority::None,
@@ -466,7 +470,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 assert!(
                     uri_auth.host().eq_ignore_ascii_case(host_auth.host())
                         && uri_auth.port_u16() == host_auth.port_u16(),
-                    "HTTP/2 admitted mismatched :authority and Host"
+                    "HTTP/2 or HTTP/3 admitted mismatched :authority and Host"
                 );
             }
             assert_eq!(
@@ -514,8 +518,13 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         method_str.as_bytes(),
         "CGI method"
     );
-    if version == Version::HTTP_2 {
-        assert_eq!(built.protocol, "HTTP/2.0", "HTTP/2 CGI protocol");
+    if matches!(version, Version::HTTP_2 | Version::HTTP_3) {
+        let want_proto = if version == Version::HTTP_3 {
+            "HTTP/3.0"
+        } else {
+            "HTTP/2.0"
+        };
+        assert_eq!(built.protocol, want_proto, "HTTP/2+ CGI protocol");
         if built.method == Method::CONNECT {
             assert_eq!(
                 built.target.as_deref(),

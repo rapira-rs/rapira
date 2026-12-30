@@ -561,6 +561,7 @@ pub(crate) unsafe extern "C" fn register_server_variables(track_vars_array: *mut
             "HTTP/1.1" => put_interned(s.server_protocol, s.http_1_1),
             "HTTP/1.0" => put_interned(s.server_protocol, s.http_1_0),
             "HTTP/2.0" => put_interned(s.server_protocol, s.http_2_0),
+            "HTTP/3.0" => put_interned(s.server_protocol, s.http_3_0),
             other => put(s.server_protocol, other.as_bytes()),
         }
         put_interned(s.server_software, s.rapira);

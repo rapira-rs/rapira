@@ -1,0 +1,2 @@
+GET https://example.test:8443/items?a=1 HTTP/3.0
+

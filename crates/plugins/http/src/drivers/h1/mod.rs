@@ -11,7 +11,9 @@ use hyper::service::service_fn;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
-use crate::drivers::{ConnPeer, build_unit, prepare_request, refused_status, start_request_span};
+use crate::drivers::{
+    ConnPeer, apply_alt_svc, build_unit, prepare_request, refused_status, start_request_span,
+};
 use crate::intake::{BodyBudget, BodyReadError, Dispatch, Prepared};
 use crate::responder::{
     HttpResponder, ResponseBody, WireProtocol, build_php_response, build_short_response,
@@ -71,7 +73,7 @@ async fn handle_request(
         budget_bytes,
         budget_lease,
         extensions,
-    } = match prepare_request(req, &conn.peer, &shared.cfg, || ()).await {
+    } = match prepare_request(req, &conn.peer, &shared.cfg, async || ()).await {
         Ok(Prepared::Dispatch(dispatch)) => dispatch,
         Ok(Prepared::Short(reply)) => {
             let closing = shared.closing.load(std::sync::atomic::Ordering::Acquire);
@@ -85,7 +87,14 @@ async fn handle_request(
                 )
                 .await
                 {
-                    Ok(resp) => scope.track(resp),
+                    Ok(mut resp) => {
+                        apply_alt_svc(
+                            resp.headers_mut(),
+                            shared.cfg.alt_svc.as_ref(),
+                            conn.peer.tls.is_some(),
+                        );
+                        scope.track(resp)
+                    }
                     Err(status) => scope.refuse(status),
                 },
             );
@@ -119,7 +128,14 @@ async fn handle_request(
         )
         .await
         {
-            Ok(resp) => scope.track(resp),
+            Ok(mut resp) => {
+                apply_alt_svc(
+                    resp.headers_mut(),
+                    shared.cfg.alt_svc.as_ref(),
+                    conn.peer.tls.is_some(),
+                );
+                scope.track(resp)
+            }
             Err(status) => scope.refuse(status),
         },
     )

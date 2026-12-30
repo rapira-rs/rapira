@@ -8,18 +8,17 @@ mod tests;
 use std::cell::{Cell, RefCell};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use bytes::Bytes;
 use h2::server::Builder;
 use h2::{Ping, PingPong, Reason};
-use http::HeaderValue;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, Sleep};
 
 use crate::config::Http2Settings;
-use crate::drivers::ConnPeer;
+use crate::drivers::{ConnBodyBudget, ConnPeer, conn_body_budget_limit};
 use crate::serve::Shard;
 
 use io::H2Io;
@@ -27,47 +26,6 @@ use stream::{H2Conn, H2StreamScope};
 
 /// Per-stream outbound buffer cap on `h2::server::Builder`.
 const H2_SEND_BUFFER_BYTES: usize = 64 << 10;
-/// Upper cap for unread inbound request body bytes buffered across streams on one HTTP/2 connection.
-const H2_CONN_BODY_BUDGET_CAP: usize = 16 << 20;
-
-struct CachedDate {
-    secs: u64,
-    value: HeaderValue,
-}
-
-fn format_date_header(now: SystemTime) -> HeaderValue {
-    HeaderValue::from_str(&httpdate::fmt_http_date(now))
-        .expect("httpdate produces a valid HTTP header value")
-}
-
-/// Per-shard HTTP `Date` header cache formatted at most once per second.
-pub(crate) struct DateCache {
-    cached: RefCell<CachedDate>,
-}
-
-impl DateCache {
-    pub(crate) fn new() -> Self {
-        let now = SystemTime::now();
-        let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        Self {
-            cached: RefCell::new(CachedDate {
-                secs,
-                value: format_date_header(now),
-            }),
-        }
-    }
-
-    pub(crate) fn now(&self) -> HeaderValue {
-        let now = SystemTime::now();
-        let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let mut cached = self.cached.borrow_mut();
-        if cached.secs != secs {
-            cached.secs = secs;
-            cached.value = format_date_header(now);
-        }
-        cached.value.clone()
-    }
-}
 
 /// Sends HTTP/2 `PING` probes after `interval` without inbound bytes. Returns `true` on timeout.
 async fn drive_keepalive(
@@ -163,11 +121,7 @@ pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         }
     });
 
-    let max_body = shard.shared.cfg.max_body_size;
-    let body_budget_limit = max_body
-        .saturating_mul(2)
-        .min(H2_CONN_BODY_BUDGET_CAP)
-        .max(max_body);
+    let body_budget_limit = conn_body_budget_limit(shard.shared.cfg.max_body_size);
     let conn = Rc::new(H2Conn {
         shard: Rc::clone(&shard),
         otel: crate::otel::ConnCache::default(),
@@ -176,8 +130,7 @@ pub(crate) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         last_idle: Cell::new(Instant::now()),
         waiting_idle: Cell::new(false),
         idle_notify: Notify::new(),
-        buffered_rx_bytes: Cell::new(0),
-        body_budget_limit,
+        budget: ConnBodyBudget::new(body_budget_limit),
         spare_slots: RefCell::new(Vec::new()),
         _open: open,
     });

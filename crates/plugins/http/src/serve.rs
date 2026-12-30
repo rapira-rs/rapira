@@ -10,7 +10,7 @@ use std::task::{self, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
-use crate::drivers::{ConnPeer, h1, h2};
+use crate::drivers::{ConnPeer, DateCache, h1, h2, h3};
 use crate::middleware::PeerAddr;
 use anyhow::{Context, Result, ensure};
 use rapira_net::{ListenAddr, Serve};
@@ -127,12 +127,13 @@ pub(crate) struct Shard {
     pub(crate) otel: crate::otel::ServerInfo,
     pub(crate) inflight: Rc<Cell<usize>>,
     pub(crate) drain: Rc<ShardDrain>,
-    pub(crate) date_cache: h2::DateCache,
+    pub(crate) date_cache: DateCache,
 }
 
 enum Socket {
     Tcp(std::net::TcpStream),
     Unix(std::os::unix::net::UnixStream),
+    Quic(Box<quinn::Incoming>),
 }
 
 struct Accepted {
@@ -241,6 +242,15 @@ fn spawn_connection(shard: &Rc<Shard>, accepted: Accepted) {
             };
             spawn_plaintext(Rc::clone(shard), peer, stream, accepted.open);
         }
+        Socket::Quic(incoming) => {
+            tokio::task::spawn_local(h3::serve(
+                Rc::clone(shard),
+                *incoming,
+                accepted.remote,
+                accepted.server,
+                accepted.open,
+            ));
+        }
     }
 }
 
@@ -284,10 +294,11 @@ fn run_shard(
         shared,
         inflight: Rc::default(),
         drain: Rc::new(ShardDrain::new()),
-        date_cache: h2::DateCache::new(),
+        date_cache: DateCache::new(),
     });
     let run = async move {
         let tasks = LocalSet::new();
+        let has_http3 = shard.shared.cfg.http3.is_some();
         tasks
             .run_until(async {
                 let shard_drain = Rc::clone(&shard.drain);
@@ -302,7 +313,13 @@ fn run_shard(
             })
             .await;
         // Count unfinished requests before the local tasks drop their request scopes.
-        shard.inflight.get()
+        let stranded = shard.inflight.get();
+        drop(tasks);
+        if stranded > 0 && has_http3 {
+            // Let shard-owned quinn::ConnectionDriver tasks flush queued RESET_STREAM / CONNECTION_CLOSE frames.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stranded
     };
     // Dropping the runtime during unwinding waits for blocking file operations.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(run)));
@@ -471,7 +488,11 @@ pub(crate) async fn serve(
     stop: watch::Receiver<bool>,
     drain_grace: Duration,
 ) -> Result<()> {
-    let Server { config, prepared } = server;
+    let Server {
+        config,
+        prepared,
+        prepared_h3,
+    } = server;
     let shared = Arc::new(Shared {
         h1: h1::builder(),
         tracer: otel.as_deref().map(Otel::tracer),
@@ -482,16 +503,47 @@ pub(crate) async fn serve(
         cfg: config,
         intake,
     });
+    let h3_started = prepared_h3.map(h3::start_endpoint).transpose()?;
     let StartedServing {
         serving,
         mut exit_rx,
     } = Serving::start(shared).await?;
+    let h3_endpoint = h3_started.as_ref().map(|h| h.endpoint.clone());
+    let h3_stop = stop.clone();
+    let h3_accept = async {
+        match h3_started {
+            Some(started) => {
+                h3::run_accept(
+                    &started.endpoint,
+                    h3_stop,
+                    started.addr,
+                    |incoming, remote, local| {
+                        serving.dispatch(
+                            Socket::Quic(Box::new(incoming)),
+                            PeerAddr::Inet(remote),
+                            PeerAddr::Inet(local),
+                        );
+                    },
+                )
+                .await
+            }
+            None => std::future::pending::<Result<()>>().await,
+        }
+    };
     let result = tokio::select! {
         biased;
         result = prepared.run(stop, &serving) => result,
+        result = h3_accept => result,
         result = wait_shard_exit(&mut exit_rx) => result,
     };
-    serving.stop(result, drain_grace).await
+    if let Some(ep) = &h3_endpoint {
+        ep.set_server_config(None);
+    }
+    let stop_res = serving.stop(result, drain_grace).await;
+    if let Some(ep) = h3_endpoint {
+        ep.close(quinn::VarInt::from_u32(0), b"");
+    }
+    stop_res
 }
 
 #[cfg(test)]
@@ -641,6 +693,8 @@ pub(crate) mod tests {
                 keepalive_timeout: Duration::from_secs(5),
                 tls: None,
                 http2: None,
+                http3: None,
+                alt_svc: None,
                 middleware: MiddlewareChain::new(middleware),
                 uploads: None,
                 sendfile_root: Some(PathBuf::from(".")),
@@ -728,6 +782,8 @@ pub(crate) mod tests {
             keepalive_timeout: Duration::from_secs(5),
             tls: None,
             http2: None,
+            http3: None,
+            alt_svc: None,
             middleware: MiddlewareChain::new(middleware),
             uploads: None,
             sendfile_root: Some(PathBuf::from(".")),

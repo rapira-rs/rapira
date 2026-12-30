@@ -23,6 +23,13 @@ const DEFAULT_H2_CONCURRENT_STREAMS: u32 = 100;
 const DEFAULT_H2_HEADER_LIST_BYTES: u32 = 65_536;
 const DEFAULT_H2_KEEPALIVE_INTERVAL_SECS: u64 = 10;
 const DEFAULT_H2_KEEPALIVE_TIMEOUT_SECS: u64 = 10;
+const MAX_H3_CONCURRENT_STREAMS: u32 = 1024;
+const MAX_H3_HEADER_LIST_BYTES: u32 = 16 * 1024 * 1024;
+const DEFAULT_H3_CONCURRENT_STREAMS: u32 = 100;
+const DEFAULT_H3_HEADER_LIST_BYTES: u32 = 65_536;
+const DEFAULT_H3_IDLE_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_H3_ALT_SVC_MAX_AGE_SECS: u64 = 86_400;
+const MAX_H3_ALT_SVC_MAX_AGE_SECS: u64 = 31_536_000;
 
 /// The `[http]` table.
 #[derive(Debug, Deserialize)]
@@ -36,6 +43,7 @@ pub struct Section {
     pub keepalive_timeout_secs: Option<u64>,
     pub tls: Option<rapira_net::tls::Section>,
     pub http2: Option<Http2Section>,
+    pub http3: Option<Http3Section>,
     pub uploads: Option<UploadsSection>,
     pub sendfile: Option<SendfileSection>,
     #[serde(default)]
@@ -65,6 +73,30 @@ pub struct Http2Settings {
     pub header_list_limit_bytes: u32,
     pub keepalive_interval: Duration,
     pub keepalive_timeout: Duration,
+}
+
+/// The `[http.http3]` table (experimental while `h3` is `0.0.x`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Http3Section {
+    pub listen: Option<String>,
+    pub alt_svc_port: Option<NonZero<u16>>,
+    pub alt_svc_max_age_secs: Option<u64>,
+    pub concurrent_streams_limit: Option<NonZero<u32>>,
+    pub header_list_limit_bytes: Option<NonZero<u32>>,
+    pub idle_timeout_secs: Option<u64>,
+}
+
+/// Validated HTTP/3 settings for `[http.http3]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Http3Settings {
+    /// Optional UDP listen override. None binds the same socket address as the bound TCP listener.
+    pub listen: Option<SocketAddr>,
+    pub alt_svc_port: Option<NonZero<u16>>,
+    pub alt_svc_max_age_secs: u64,
+    pub concurrent_streams_limit: u32,
+    pub header_list_limit_bytes: u32,
+    pub idle_timeout: Duration,
 }
 
 /// The `[http.sendfile]` table.
@@ -97,6 +129,7 @@ pub struct Settings {
     pub keepalive_timeout: Duration,
     pub tls: Option<rapira_net::tls::Settings>,
     pub http2: Option<Http2Settings>,
+    pub http3: Option<Http3Settings>,
     /// The multipart limits of a dispatcher pool. It is None in the other modes.
     pub uploads: Option<Limits>,
     /// The containment root of sendFile() in dispatcher mode. It is None in the other modes.
@@ -157,6 +190,10 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
     let http2 = section
         .http2
         .map(|h2| resolve_http2(h2, tls.is_some()))
+        .transpose()?;
+    let http3 = section
+        .http3
+        .map(|h3| resolve_http3(h3, dir, tls.is_some()))
         .transpose()?;
 
     let pool = resolve_pool(section.pool, "http.pool", dir)?;
@@ -238,6 +275,7 @@ fn settings(section: Section, dir: &Path) -> Result<Settings> {
         keepalive_timeout,
         tls,
         http2,
+        http3,
         uploads,
         sendfile_root,
         middleware,
@@ -287,6 +325,55 @@ fn resolve_http2(section: Http2Section, has_tls: bool) -> Result<Http2Settings> 
         header_list_limit_bytes,
         keepalive_interval,
         keepalive_timeout,
+    })
+}
+
+fn resolve_http3(section: Http3Section, dir: &Path, has_tls: bool) -> Result<Http3Settings> {
+    if !has_tls {
+        bail!("[http.http3] requires [http.tls]");
+    }
+    let listen = match section.listen.as_deref() {
+        Some(raw) => match rapira_config::parse_required_listen(dir, "http.http3", raw)? {
+            ListenAddr::Tcp(addr) => Some(addr),
+            ListenAddr::Unix(_) => bail!("http.http3.listen does not support unix sockets"),
+        },
+        None => None,
+    };
+    let alt_svc_max_age_secs = section
+        .alt_svc_max_age_secs
+        .unwrap_or(DEFAULT_H3_ALT_SVC_MAX_AGE_SECS);
+    ensure!(
+        alt_svc_max_age_secs <= MAX_H3_ALT_SVC_MAX_AGE_SECS,
+        "http.http3.alt_svc_max_age_secs {alt_svc_max_age_secs} is too large (max {MAX_H3_ALT_SVC_MAX_AGE_SECS})"
+    );
+    let concurrent_streams_limit = section
+        .concurrent_streams_limit
+        .map_or(DEFAULT_H3_CONCURRENT_STREAMS, NonZero::get);
+    ensure!(
+        concurrent_streams_limit <= MAX_H3_CONCURRENT_STREAMS,
+        "http.http3.concurrent_streams_limit {concurrent_streams_limit} is too large (max {MAX_H3_CONCURRENT_STREAMS})"
+    );
+    let header_list_limit_bytes = section
+        .header_list_limit_bytes
+        .map_or(DEFAULT_H3_HEADER_LIST_BYTES, NonZero::get);
+    ensure!(
+        header_list_limit_bytes <= MAX_H3_HEADER_LIST_BYTES,
+        "http.http3.header_list_limit_bytes {header_list_limit_bytes} is too large (max {MAX_H3_HEADER_LIST_BYTES})"
+    );
+    let idle_timeout = nonzero_timeout(
+        "http.http3",
+        "idle_timeout_secs",
+        section
+            .idle_timeout_secs
+            .unwrap_or(DEFAULT_H3_IDLE_TIMEOUT_SECS),
+    )?;
+    Ok(Http3Settings {
+        listen,
+        alt_svc_port: section.alt_svc_port,
+        alt_svc_max_age_secs,
+        concurrent_streams_limit,
+        header_list_limit_bytes,
+        idle_timeout,
     })
 }
 
@@ -382,6 +469,33 @@ impl Server {
             .transpose()
             .context("plugin http: prepare failed")?;
         let prepared = rapira_net::bind(&settings.listen).context("plugin http: prepare failed")?;
+        let (prepared_h3, alt_svc) = match &settings.http3 {
+            Some(h3_settings) => {
+                let tls_settings = settings
+                    .tls
+                    .as_ref()
+                    .expect("resolve_http3 requires [http.tls]");
+                let tcp_addr = match prepared.addr() {
+                    ListenAddr::Tcp(addr) => *addr,
+                    ListenAddr::Unix(_) => unreachable!("http.tls rejects unix listeners"),
+                };
+                let udp_target = h3_settings.listen.unwrap_or(tcp_addr);
+                let (prepared_h3, alt_svc) = crate::drivers::h3::prepare(
+                    tls_settings,
+                    h3_settings,
+                    udp_target,
+                    settings.max_body_size,
+                )
+                .context("plugin http: prepare failed")?;
+                tracing::info!(
+                    target: "http",
+                    "listening on {} (HTTP/3 UDP)",
+                    prepared_h3.addr()
+                );
+                (Some(prepared_h3), alt_svc)
+            }
+            None => (None, None),
+        };
         let config = Config {
             // The bound address, because the kernel picks the port for a listen port 0.
             listen: prepared.addr().clone(),
@@ -396,12 +510,18 @@ impl Server {
             keepalive_timeout: settings.keepalive_timeout,
             tls,
             http2: settings.http2,
+            http3: settings.http3,
+            alt_svc,
             middleware: MiddlewareChain::new(middleware),
             uploads,
             sendfile_root: settings.sendfile_root,
         };
         tracing::info!(target: "http", "listening on {}", prepared.addr());
-        Ok(Self { config, prepared })
+        Ok(Self {
+            config,
+            prepared,
+            prepared_h3,
+        })
     }
 }
 
@@ -922,6 +1042,94 @@ mod tests {
         )
         .expect("tls without http2");
         assert!(tls_only.http2.is_none());
+        assert!(tls_only.http3.is_none());
+    }
+
+    #[test]
+    fn http3_section_validates_and_resolves_defaults() {
+        let cases = [
+            Case {
+                name: "http3 requires tls",
+                toml: "[http3]\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "[http.http3] requires [http.tls]",
+            },
+            Case {
+                name: "http3 rejects unix listen override",
+                toml: "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http3]\nlisten = \"unix:/tmp/h3.sock\"\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.http3.listen does not support unix sockets",
+            },
+            Case {
+                name: "http3 rejects zero alt_svc_port",
+                toml: "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http3]\nalt_svc_port = 0\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "expected a nonzero u16",
+            },
+            Case {
+                name: "http3 rejects alt_svc_max_age_secs above cap",
+                toml: "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http3]\nalt_svc_max_age_secs = 31536001\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.http3.alt_svc_max_age_secs 31536001 is too large (max 31536000)",
+            },
+            Case {
+                name: "http3 rejects concurrent_streams_limit above cap",
+                toml: "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http3]\nconcurrent_streams_limit = 1025\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.http3.concurrent_streams_limit 1025 is too large (max 1024)",
+            },
+            Case {
+                name: "http3 rejects zero concurrent_streams_limit",
+                toml: "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http3]\nconcurrent_streams_limit = 0\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "expected a nonzero u32",
+            },
+            Case {
+                name: "http3 rejects header_list_limit_bytes above cap",
+                toml: "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http3]\nheader_list_limit_bytes = 16777217\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.http3.header_list_limit_bytes 16777217 is too large (max 16777216)",
+            },
+            Case {
+                name: "http3 rejects zero idle_timeout_secs",
+                toml: "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http3]\nidle_timeout_secs = 0\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "http.http3.idle_timeout_secs must be at least 1",
+            },
+            Case {
+                name: "http3 rejects unknown key",
+                toml: "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http3]\nbogus = 1\n[pool]\nentrypoint = \"a.php\"\n",
+                error: "unknown field `bogus`",
+            },
+        ];
+        for case in cases {
+            let err = settings_of(case.toml).expect_err(case.name).to_string();
+            assert!(err.contains(case.error), "{}: {err}", case.name);
+        }
+
+        let defaults = settings_of(
+            "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http3]\n[pool]\nentrypoint = \"a.php\"\n",
+        )
+        .expect("http3 defaults");
+        assert_eq!(
+            defaults.http3,
+            Some(Http3Settings {
+                listen: None,
+                alt_svc_port: None,
+                alt_svc_max_age_secs: 86_400,
+                concurrent_streams_limit: 100,
+                header_list_limit_bytes: 65_536,
+                idle_timeout: Duration::from_secs(60),
+            })
+        );
+
+        let custom = settings_of(
+            "[tls]\ncert = \"s.pem\"\nkey = \"s.key\"\n[http3]\nlisten = \":8443\"\nalt_svc_port = 443\nalt_svc_max_age_secs = 0\nconcurrent_streams_limit = 64\nheader_list_limit_bytes = 32768\nidle_timeout_secs = 15\n[pool]\nentrypoint = \"a.php\"\n",
+        )
+        .expect("http3 custom");
+        assert_eq!(
+            custom.http3,
+            Some(Http3Settings {
+                listen: Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8443))),
+                alt_svc_port: NonZero::new(443),
+                alt_svc_max_age_secs: 0,
+                concurrent_streams_limit: 64,
+                header_list_limit_bytes: 32_768,
+                idle_timeout: Duration::from_secs(15),
+            })
+        );
     }
 
     /// The shipped example is the file users copy, so its `[http]` table must resolve and keep its documented values.

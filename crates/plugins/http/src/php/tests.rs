@@ -851,7 +851,7 @@ fn cgi_responder_start_stream_framing_and_abort() {
 #[test]
 fn h2_interim_103_delivers_multiple_and_drops_when_full() {
     let slot = ResponseSlot::new();
-    let responder = HttpResponder::with_h2(Arc::clone(&slot), false);
+    let responder = HttpResponder::with_multiplexed(Arc::clone(&slot), false);
     let mut st = ExchangeState::new(base_req(), None, responder);
 
     for i in 0..(INTERIM_CHANNEL_CAP + 2) {

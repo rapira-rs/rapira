@@ -56,6 +56,15 @@ while (true) {
         continue;
     }
 
+    if ($path === '/custom-alt-svc') {
+        $ex->writeHead(200, [
+            'content-type' => ['text/plain'],
+            'alt-svc' => ['h3=":9443"; ma=60'],
+        ]);
+        $ex->writeBody('custom', true);
+        continue;
+    }
+
     if ($path === '/release-slow') {
         foreach ($heldSlow as $slow) {
             if (!$slow->isCancelled()) {
@@ -166,6 +175,14 @@ while (true) {
         $ex->flush();
         usleep(200_000);
         $ex->writeBody('done', true);
+        continue;
+    }
+
+    if ($path === '/partial-hang') {
+        $ex->writeHead(200, ['content-type' => ['text/plain']]);
+        $ex->writeBody('start-', false);
+        $ex->flush();
+        sleep(3);
         continue;
     }
 

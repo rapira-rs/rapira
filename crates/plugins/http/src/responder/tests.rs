@@ -1094,167 +1094,173 @@ async fn http2_responder_preserves_trailer_header_omits_connection_and_emits_tra
     let mut trailers = HeaderMap::new();
     trailers.insert("x-checksum", HeaderValue::from_static("deadbeef"));
 
-    // 1. Trailers-only complete response.
-    let mut head = ResponseHead::new(200);
-    head.headers
-        .insert(TRAILER, HeaderValue::from_static("x-checksum"));
-    head.headers
-        .insert(CONNECTION, HeaderValue::from_static("keep-alive"));
-    let resp = build_php_response(
-        &MiddlewareChain::new(Vec::new()),
-        WireProtocol::Http2,
-        false,
-        true,
-        &Extensions::new(),
-        Start::Complete {
-            head,
-            body: Bytes::new(),
-            truncated: false,
-            needs_hop_strip: true,
-            trailers: Some(trailers.clone()),
-        },
-    )
-    .await
-    .unwrap();
-    assert!(!resp.headers().contains_key(CONNECTION));
-    assert_eq!(
-        resp.headers().get(TRAILER).and_then(|v| v.to_str().ok()),
-        Some("x-checksum")
-    );
-    let drained = drain_body(resp.into_body());
-    assert!(drained.bytes.is_empty());
-    assert_eq!(drained.trailers, Some(trailers.clone()));
-    assert!(!drained.aborted);
-
-    // 2. Streamed body with Content-Length and trailers waits for Chunk::End(Some(trailers)).
-    let (tx, rx) = mpsc::channel(4);
-    tx.try_send(Chunk::Data(Bytes::from_static(b"hello")))
-        .unwrap();
-    tx.try_send(Chunk::End(Some(trailers.clone()))).unwrap();
-    let mut cl_head = ResponseHead::new(200);
-    cl_head.known_len = Some(5);
-    let resp = build_php_response(
-        &MiddlewareChain::new(Vec::new()),
-        WireProtocol::Http2,
-        false,
-        false,
-        &Extensions::new(),
-        Start::Stream {
-            head: cl_head,
-            rx,
-            needs_hop_strip: false,
-        },
-    )
-    .await
-    .unwrap();
-    let drained = drain_body(resp.into_body());
-    assert_eq!(drained.bytes, b"hello");
-    assert_eq!(drained.trailers, Some(trailers.clone()));
-    assert!(!drained.aborted);
-
-    // 3. Compressed streamed body with trailers emits gzip data then trailers.
-    let compress = Arc::new(crate::middleware::compress::Compress::new(
-        crate::middleware::compress::resolve(crate::middleware::compress::Section {
-            min_size: Some(8),
-            ..Default::default()
-        })
-        .unwrap(),
-    ));
-    let chain = MiddlewareChain::new(vec![compress.clone() as Arc<dyn Middleware>]);
-    let mut req_headers = HeaderMap::new();
-    req_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
-    let mut ctx = RequestCtx {
-        method: Method::GET,
-        uri: Uri::from_static("/"),
-        version: Version::HTTP_2,
-        headers: req_headers,
-        peer: Peer {
-            remote: PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
-            server: PeerAddr::Inet(([127, 0, 0, 1], 8443).into()),
-            tls: None,
-            received_at: 0.0,
-        },
-        extensions: Extensions::new(),
-    };
-    let _ = compress.on_request(&mut ctx);
-    let (tx, rx) = mpsc::channel(4);
-    tx.try_send(Chunk::Data(Bytes::from(vec![b'a'; 64])))
-        .unwrap();
-    tx.try_send(Chunk::End(Some(trailers.clone()))).unwrap();
-    let mut c_head = ResponseHead::new(200);
-    c_head
-        .headers
-        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-    let resp = build_php_response(
-        &chain,
-        WireProtocol::Http2,
-        false,
-        false,
-        &ctx.extensions,
-        Start::Stream {
-            head: c_head,
-            rx,
-            needs_hop_strip: false,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        resp.headers()
-            .get(http::header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok()),
-        Some("gzip")
-    );
-    let drained = drain_body(resp.into_body());
-    assert!(!drained.bytes.is_empty());
-    assert_eq!(drained.trailers, Some(trailers.clone()));
-    assert!(!drained.aborted);
-
-    // 4. Bodiless 204 and HEAD drop trailers; 101 returns 502 without Connection: close.
-    for status in [204, 304] {
+    for wire in [WireProtocol::Http2, WireProtocol::Http3] {
+        // 1. Trailers-only complete response.
+        let mut head = ResponseHead::new(200);
+        head.headers
+            .insert(TRAILER, HeaderValue::from_static("x-checksum"));
+        head.headers
+            .insert(CONNECTION, HeaderValue::from_static("keep-alive"));
         let resp = build_php_response(
             &MiddlewareChain::new(Vec::new()),
-            WireProtocol::Http2,
+            wire,
             false,
             true,
             &Extensions::new(),
             Start::Complete {
-                head: ResponseHead::new(status),
+                head,
                 body: Bytes::new(),
                 truncated: false,
-                needs_hop_strip: false,
+                needs_hop_strip: true,
                 trailers: Some(trailers.clone()),
             },
         )
         .await
         .unwrap();
-        assert!(resp.body().is_end_stream());
         assert!(!resp.headers().contains_key(CONNECTION));
-        assert!(drain_body(resp.into_body()).trailers.is_none());
+        assert_eq!(
+            resp.headers().get(TRAILER).and_then(|v| v.to_str().ok()),
+            Some("x-checksum")
+        );
+        let drained = drain_body(resp.into_body());
+        assert!(drained.bytes.is_empty());
+        assert_eq!(drained.trailers, Some(trailers.clone()));
+        assert!(!drained.aborted);
+
+        // 2. Streamed body with Content-Length and trailers waits for Chunk::End(Some(trailers)).
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send(Chunk::Data(Bytes::from_static(b"hello")))
+            .unwrap();
+        tx.try_send(Chunk::End(Some(trailers.clone()))).unwrap();
+        let mut cl_head = ResponseHead::new(200);
+        cl_head.known_len = Some(5);
+        let resp = build_php_response(
+            &MiddlewareChain::new(Vec::new()),
+            wire,
+            false,
+            false,
+            &Extensions::new(),
+            Start::Stream {
+                head: cl_head,
+                rx,
+                needs_hop_strip: false,
+            },
+        )
+        .await
+        .unwrap();
+        let drained = drain_body(resp.into_body());
+        assert_eq!(drained.bytes, b"hello");
+        assert_eq!(drained.trailers, Some(trailers.clone()));
+        assert!(!drained.aborted);
+
+        // 3. Compressed streamed body with trailers emits gzip data then trailers.
+        let compress = Arc::new(crate::middleware::compress::Compress::new(
+            crate::middleware::compress::resolve(crate::middleware::compress::Section {
+                min_size: Some(8),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+        let chain = MiddlewareChain::new(vec![compress.clone() as Arc<dyn Middleware>]);
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+        let mut ctx = RequestCtx {
+            method: Method::GET,
+            uri: Uri::from_static("/"),
+            version: if wire == WireProtocol::Http3 {
+                Version::HTTP_3
+            } else {
+                Version::HTTP_2
+            },
+            headers: req_headers,
+            peer: Peer {
+                remote: PeerAddr::Inet(([127, 0, 0, 1], 40000).into()),
+                server: PeerAddr::Inet(([127, 0, 0, 1], 8443).into()),
+                tls: None,
+                received_at: 0.0,
+            },
+            extensions: Extensions::new(),
+        };
+        let _ = compress.on_request(&mut ctx);
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send(Chunk::Data(Bytes::from(vec![b'a'; 64])))
+            .unwrap();
+        tx.try_send(Chunk::End(Some(trailers.clone()))).unwrap();
+        let mut c_head = ResponseHead::new(200);
+        c_head
+            .headers
+            .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        let resp = build_php_response(
+            &chain,
+            wire,
+            false,
+            false,
+            &ctx.extensions,
+            Start::Stream {
+                head: c_head,
+                rx,
+                needs_hop_strip: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resp.headers()
+                .get(http::header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let drained = drain_body(resp.into_body());
+        assert!(!drained.bytes.is_empty());
+        assert_eq!(drained.trailers, Some(trailers.clone()));
+        assert!(!drained.aborted);
+
+        // 4. Bodiless 204 and 304 drop trailers; 101 returns 502 without Connection: close.
+        for status in [204, 304] {
+            let resp = build_php_response(
+                &MiddlewareChain::new(Vec::new()),
+                wire,
+                false,
+                true,
+                &Extensions::new(),
+                Start::Complete {
+                    head: ResponseHead::new(status),
+                    body: Bytes::new(),
+                    truncated: false,
+                    needs_hop_strip: false,
+                    trailers: Some(trailers.clone()),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(resp.body().is_end_stream());
+            assert!(!resp.headers().contains_key(CONNECTION));
+            assert!(drain_body(resp.into_body()).trailers.is_none());
+        }
+        let resp_101 = build_php_response(
+            &MiddlewareChain::new(Vec::new()),
+            wire,
+            false,
+            true,
+            &Extensions::new(),
+            Start::Complete {
+                head: ResponseHead::new(101),
+                body: Bytes::new(),
+                truncated: false,
+                needs_hop_strip: false,
+                trailers: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_101.status(), StatusCode::BAD_GATEWAY);
+        assert!(!resp_101.headers().contains_key(CONNECTION));
+        assert!(
+            !refusal(StatusCode::BAD_REQUEST, wire)
+                .headers()
+                .contains_key(CONNECTION)
+        );
     }
-    let resp_101 = build_php_response(
-        &MiddlewareChain::new(Vec::new()),
-        WireProtocol::Http2,
-        false,
-        true,
-        &Extensions::new(),
-        Start::Complete {
-            head: ResponseHead::new(101),
-            body: Bytes::new(),
-            truncated: false,
-            needs_hop_strip: false,
-            trailers: None,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(resp_101.status(), StatusCode::BAD_GATEWAY);
-    assert!(!resp_101.headers().contains_key(CONNECTION));
-    assert!(
-        !refusal(StatusCode::BAD_REQUEST, WireProtocol::Http2)
-            .headers()
-            .contains_key(CONNECTION)
-    );
 }
 
 #[test]
@@ -1263,7 +1269,7 @@ fn response_slot_interim_and_start_cross_thread_stress() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut slot = ResponseSlot::new();
     for i in 0..ITERS {
-        let mut tx = HttpResponder::with_h2(Arc::clone(&slot), false);
+        let mut tx = HttpResponder::with_multiplexed(Arc::clone(&slot), false);
         let status = 200 + (i % 100);
         let handle = std::thread::spawn(move || {
             let mut h1 = HeaderMap::new();
@@ -1308,7 +1314,7 @@ fn response_slot_try_reset_clears_cancelled_interim_and_waker_for_reuse() {
     let mut slot = ResponseSlot::new();
 
     // Phase A: unread interim head + registered waker + cancelled + pending Start payload.
-    let mut tx = HttpResponder::with_h2(Arc::clone(&slot), false);
+    let mut tx = HttpResponder::with_multiplexed(Arc::clone(&slot), false);
     let mut stale_hint = HeaderMap::new();
     stale_hint.insert(
         http::header::LINK,
@@ -1332,7 +1338,7 @@ fn response_slot_try_reset_clears_cancelled_interim_and_waker_for_reuse() {
 
     // Phase C: reused slot behaves cleanly with fresh interim hints, waker, and Start.
     assert!(!slot.is_cancelled());
-    let mut tx = HttpResponder::with_h2(Arc::clone(&slot), false);
+    let mut tx = HttpResponder::with_multiplexed(Arc::clone(&slot), false);
     let (new_count, new_waker) = count_waker();
     let mut new_cx = Context::from_waker(&new_waker);
     assert!(slot.poll_event(&mut new_cx).is_pending());

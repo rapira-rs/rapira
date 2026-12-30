@@ -566,40 +566,47 @@ fn http2_check_and_build_request_mapping() {
         },
     ];
 
-    for case in cases {
-        let mut req = HttpRequest::builder()
-            .method(case.method)
-            .version(Version::HTTP_2)
-            .uri(case.uri)
-            .body(())
-            .unwrap();
-        for &h in case.hosts {
-            req.headers_mut()
-                .append(HOST, HeaderValue::from_str(h).unwrap());
-        }
-        let (mut parts, ()) = req.into_parts();
-        let res = check_request(&mut parts, false, 1024);
-        match case.want_status {
-            Some(code) => {
-                assert_eq!(res.expect_err(case.name).as_u16(), code, "{}", case.name);
+    for version in [Version::HTTP_2, Version::HTTP_3] {
+        let want_protocol = if version == Version::HTTP_2 {
+            "HTTP/2.0"
+        } else {
+            "HTTP/3.0"
+        };
+        for case in &cases {
+            let mut req = HttpRequest::builder()
+                .method(case.method)
+                .version(version)
+                .uri(case.uri)
+                .body(())
+                .unwrap();
+            for &h in case.hosts {
+                req.headers_mut()
+                    .append(HOST, HeaderValue::from_str(h).unwrap());
             }
-            None => {
-                let admitted = res.expect(case.name);
-                let built = build_request(
-                    RequestCtx::new(parts, peer()),
-                    admitted.authority,
-                    ReadBody::default(),
-                )
-                .request;
-                assert_eq!(built.protocol, "HTTP/2.0", "{}", case.name);
-                assert_eq!(
-                    built.authority_bytes(),
-                    case.want_authority,
-                    "{}",
-                    case.name
-                );
-                assert_eq!(built.uri.as_str(), case.want_uri, "{}", case.name);
-                assert_eq!(built.target.as_deref(), case.want_target, "{}", case.name);
+            let (mut parts, ()) = req.into_parts();
+            let res = check_request(&mut parts, false, 1024);
+            match case.want_status {
+                Some(code) => {
+                    assert_eq!(res.expect_err(case.name).as_u16(), code, "{}", case.name);
+                }
+                None => {
+                    let admitted = res.expect(case.name);
+                    let built = build_request(
+                        RequestCtx::new(parts, peer()),
+                        admitted.authority,
+                        ReadBody::default(),
+                    )
+                    .request;
+                    assert_eq!(built.protocol, want_protocol, "{}", case.name);
+                    assert_eq!(
+                        built.authority_bytes(),
+                        case.want_authority,
+                        "{}",
+                        case.name
+                    );
+                    assert_eq!(built.uri.as_str(), case.want_uri, "{}", case.name);
+                    assert_eq!(built.target.as_deref(), case.want_target, "{}", case.name);
+                }
             }
         }
     }

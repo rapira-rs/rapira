@@ -77,6 +77,8 @@ fn test_shard_with_middleware(
             keepalive_interval: Duration::from_secs(2),
             keepalive_timeout: Duration::from_secs(2),
         }),
+        http3: None,
+        alt_svc: None,
         middleware,
         uploads: None,
         sendfile_root: None,
@@ -87,7 +89,7 @@ fn test_shard_with_middleware(
         shared,
         inflight: Rc::default(),
         drain: Rc::new(ShardDrain::new()),
-        date_cache: DateCache::new(),
+        date_cache: crate::drivers::DateCache::new(),
     });
     (shard, queue)
 }
@@ -121,8 +123,7 @@ fn test_h2_conn(
         last_idle: Cell::new(Instant::now()),
         waiting_idle: Cell::new(false),
         idle_notify: Notify::new(),
-        buffered_rx_bytes: Cell::new(0),
-        body_budget_limit,
+        budget: ConnBodyBudget::new(body_budget_limit),
         spare_slots: RefCell::new(Vec::new()),
         _open: open_rx,
     })
@@ -181,7 +182,7 @@ where
                 let (req, _) = conn.accept().await.unwrap().unwrap();
                 let c = Rc::clone(&server_conn);
                 let reader = tokio::task::spawn_local(async move {
-                    let body = H2RecvBody::new(req.into_body(), Rc::clone(&c));
+                    let body = H2RecvBody::new(req.into_body(), Rc::clone(&c), None);
                     read_body(body, c, send_eos_tx).await;
                     let _ = done_tx.send(());
                 });
@@ -458,7 +459,7 @@ async fn h2_recv_body_releases_capacity_for_large_post_and_drain_closes() {
                 let (req, mut send_resp) = conn.accept().await.unwrap().unwrap();
                 let reader_conn = Rc::clone(&test_conn);
                 let reader = tokio::task::spawn_local(async move {
-                    let mut body = H2RecvBody::new(req.into_body(), reader_conn);
+                    let mut body = H2RecvBody::new(req.into_body(), reader_conn, None);
                     let mut got = Vec::new();
                     while let Some(frame) = body.frame().await {
                         let data = frame.unwrap().into_data().unwrap();
@@ -466,7 +467,7 @@ async fn h2_recv_body_releases_capacity_for_large_post_and_drain_closes() {
                     }
                     assert_eq!(got.len(), 96 << 10);
                     drop(body);
-                    assert_eq!(test_conn.buffered_rx_bytes.get(), 0);
+                    assert_eq!(test_conn.budget.buffered_rx_bytes.get(), 0);
                     let _ = send_resp.send_response(http::Response::new(()), true);
                     let _ = reader_done_tx.send(());
                 });
@@ -644,10 +645,10 @@ async fn h2_recv_body_rejects_over_budget_without_releasing_capacity_and_frees_o
                     let (req, _) = conn.accept().await.unwrap().unwrap();
                     let reader_conn = Rc::clone(&server_conn);
                     let reader = tokio::task::spawn_local(async move {
-                        let mut body = H2RecvBody::new(req.into_body(), reader_conn);
+                        let mut body = H2RecvBody::new(req.into_body(), reader_conn, None);
                         let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
                         assert_eq!(first.len(), 12);
-                        assert_eq!(server_conn.buffered_rx_bytes.get(), 12);
+                        assert_eq!(server_conn.budget.buffered_rx_bytes.get(), 12);
                         assert_eq!(body.recv.flow_control().used_capacity(), 0);
                         let _ = frame1_ok_tx.send(());
 
@@ -657,10 +658,10 @@ async fn h2_recv_body_rejects_over_budget_without_releasing_capacity_and_frees_o
                         };
                         assert!(matches!(err, H2BodyError::OverBudget));
                         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
-                        assert_eq!(server_conn.buffered_rx_bytes.get(), 12);
+                        assert_eq!(server_conn.budget.buffered_rx_bytes.get(), 12);
                         assert_eq!(body.recv.flow_control().used_capacity(), 8);
                         drop(body);
-                        assert_eq!(server_conn.buffered_rx_bytes.get(), 0);
+                        assert_eq!(server_conn.budget.buffered_rx_bytes.get(), 0);
                         let _ = done_tx.send(());
                     });
                     loop {
@@ -691,7 +692,8 @@ async fn h2_recv_body_rejects_over_budget_without_releasing_capacity_and_frees_o
                 frame1_ok_rx.await.unwrap();
                 send.send_data(Bytes::from(vec![b'b'; 8]), true).unwrap();
                 server_task.await.unwrap();
-                assert_eq!(test_conn.buffered_rx_bytes.get(), 0);
+                assert_eq!(test_conn.budget.buffered_rx_bytes.get(), 0);
+                assert_eq!(test_conn.budget.leased_pool_bytes.get(), 0);
                 if pre_reserve_pool > 0 {
                     assert!(
                         test_conn
@@ -735,30 +737,35 @@ async fn h2_recv_body_releases_spooled_bytes_and_transfers_lease() {
                 let data = frame.unwrap().into_data().unwrap();
                 read += data.len();
                 body.release_spooled(data.len());
-                assert_eq!(c.buffered_rx_bytes.get(), 0);
+                assert_eq!(c.budget.buffered_rx_bytes.get(), 0);
             }
             assert_eq!(read, 192 << 10);
             let lease = body.take_budget_lease().expect("expected held lease");
-            assert_eq!(lease.len(), 64 << 10);
+            assert_eq!(lease.len(), 16 << 10);
+            assert_eq!(c.budget.leased_pool_bytes.get(), 0);
             drop(body);
-            // Pool has 0 free bytes, so submit_with_lease must reuse the held lease and release 32 KiB.
+            // Pool has 48 KiB free alongside the 16 KiB lease; submit_with_lease reuses the lease.
             c.shard
                 .shared
                 .intake
-                .submit_with_lease(dummy_unit(), 32 << 10, Some(lease))
+                .submit_with_lease(dummy_unit(), 16 << 10, Some(lease))
                 .await
                 .unwrap();
             c.shard
                 .shared
                 .intake
-                .submit(dummy_unit(), 32 << 10)
+                .submit(dummy_unit(), 48 << 10)
                 .await
                 .unwrap();
+            assert_eq!(
+                c.shard.shared.intake.submit(dummy_unit(), 1).await,
+                Err(rapira_sapi::work::Refused::OverBudget)
+            );
         },
     )
     .await;
 
-    // Subcase 2: release_spooled shrinks pool_lease above H2_POOL_BUDGET_QUANTUM (256 KiB).
+    // Subcase 2: ramp-up leases 496 KiB for 320 KiB received, then release_spooled shrinks to 256 KiB.
     run_h2_upload_case(
         UploadCase {
             free_pool_bytes: 512 << 10,
@@ -776,14 +783,24 @@ async fn h2_recv_body_releases_spooled_bytes_and_transfers_lease() {
                 read += data.len();
             }
             assert_eq!(read, 320 << 10);
-            assert_eq!(c.buffered_rx_bytes.get(), 320 << 10);
+            assert_eq!(c.budget.buffered_rx_bytes.get(), 320 << 10);
+            let leased = c.budget.leased_pool_bytes.get();
+            assert!(
+                ((320 << 10)..=(512 << 10)).contains(&leased),
+                "leased={leased}"
+            );
             assert_eq!(
-                c.shard.shared.intake.submit(dummy_unit(), 1).await,
+                c.shard
+                    .shared
+                    .intake
+                    .submit(dummy_unit(), (512 << 10) - leased + 1)
+                    .await,
                 Err(rapira_sapi::work::Refused::OverBudget)
             );
 
             body.release_spooled(320 << 10);
-            assert_eq!(c.buffered_rx_bytes.get(), 0);
+            assert_eq!(c.budget.buffered_rx_bytes.get(), 0);
+            assert_eq!(c.budget.leased_pool_bytes.get(), 256 << 10);
             assert!(
                 c.shard
                     .shared
@@ -803,6 +820,7 @@ async fn h2_recv_body_releases_spooled_bytes_and_transfers_lease() {
             }
             let lease = body.take_budget_lease().expect("expected held lease");
             assert_eq!(lease.len(), 256 << 10);
+            assert_eq!(c.budget.leased_pool_bytes.get(), 0);
         },
     )
     .await;

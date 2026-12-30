@@ -93,7 +93,7 @@ pub(crate) struct CgiRequest {
     pub remote: Addr,
     pub https: bool,
     pub protocol: &'static str,
-    /// Synthesized `HTTP_HOST` for HTTP/2 requests that carry `:authority` without a `Host` header.
+    /// Synthesized `HTTP_HOST` for HTTP/2 and HTTP/3 requests that carry `:authority` without a `Host` header.
     pub http_host: Option<http::uri::Authority>,
     pub headers: crate::callbacks::CgiHeaders,
     pub body: CgiBody,
@@ -146,7 +146,9 @@ impl From<Request> for CgiRequest {
             .headers
             .get(CONTENT_TYPE)
             .map(|v| cgi_cstring("CONTENT_TYPE", v.as_bytes()));
-        let http_host = if r.protocol == "HTTP/2.0" && !r.headers.contains_key(http::header::HOST) {
+        let http_host = if matches!(r.protocol, "HTTP/2.0" | "HTTP/3.0")
+            && !r.headers.contains_key(http::header::HOST)
+        {
             match &r.authority {
                 Authority::Explicit(a) => Some(a.clone()),
                 Authority::None | Authority::HostHeader => None,
@@ -534,7 +536,7 @@ mod tests {
     use http::header::{HOST, HeaderValue};
 
     #[test]
-    fn cgi_request_sets_http_host_from_authority_on_http2_only_without_host() {
+    fn cgi_request_sets_http_host_from_authority_on_h2_and_h3_only_without_host() {
         struct Case {
             name: &'static str,
             protocol: &'static str,
@@ -551,6 +553,24 @@ mod tests {
                 )),
                 host_header: None,
                 want: Some(b"example.test:8443"),
+            },
+            Case {
+                name: "http3 with explicit authority and no Host synthesizes HTTP_HOST",
+                protocol: "HTTP/3.0",
+                authority: Authority::Explicit(http::uri::Authority::from_static(
+                    "example.test:8443",
+                )),
+                host_header: None,
+                want: Some(b"example.test:8443"),
+            },
+            Case {
+                name: "http3 with existing Host leaves http_host empty",
+                protocol: "HTTP/3.0",
+                authority: Authority::Explicit(http::uri::Authority::from_static(
+                    "example.test:8443",
+                )),
+                host_header: Some("example.test:8443"),
+                want: None,
             },
             Case {
                 name: "http2 with existing Host leaves http_host empty",

@@ -310,6 +310,7 @@ unsafe fn build_request_impl(held: *const HeldPtr, memo: *mut zval) -> bool {
         zend::slot_str_or_null(o, authority_slot, authority);
         let protocol = match req.protocol {
             "HTTP/2.0" => "HTTP/2",
+            "HTTP/3.0" => "HTTP/3",
             other => other,
         };
         zend::slot_stringl(o, protocol_slot, protocol.as_bytes());

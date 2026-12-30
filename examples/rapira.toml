@@ -58,6 +58,16 @@ listen = "127.0.0.1:8000"    # IP:port, ":port" for 0.0.0.0:port, or "unix:/path
 # keepalive_interval_secs = 10    # send HTTP/2 PING after this many idle seconds without received bytes (1..=86400)
 # keepalive_timeout_secs = 10     # close the connection when PING has no answer within this time (1..=86400)
 
+# Optional experimental HTTP/3 support over QUIC (uses h3 0.0.x). Off by default even when you set [http.tls].
+# Requires [http.tls]. Always enforces TLS 1.3 and ALPN "h3" on QUIC, with 0-RTT disabled.
+# [http.http3]
+# listen = "127.0.0.1:8443"       # optional UDP listen override; defaults to the bound [http].listen address
+# alt_svc_port = 443              # optional Alt-Svc port override; defaults to the bound UDP port
+# alt_svc_max_age_secs = 86400    # Alt-Svc ma= lifetime on HTTPS HTTP/1.1 and HTTP/2 responses (0 disables, max 31536000)
+# concurrent_streams_limit = 100  # maximum concurrent bidirectional streams per connection (max 1024)
+# header_list_limit_bytes = 65536 # maximum QPACK-decoded request header list size (max 16777216)
+# idle_timeout_secs = 60          # QUIC idle timeout in seconds (1..=86400)
+
 # The worker pool behind the http listener. Each plugin owns its pool under [<plugin>.pool].
 [http.pool]
 entrypoint = "dispatcher-sync.php" # relative paths resolve against this file's directory
