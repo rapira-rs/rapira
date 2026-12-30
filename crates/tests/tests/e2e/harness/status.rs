@@ -8,7 +8,7 @@ use rapira_net::ListenAddr;
 use serde_json::Value;
 use tests::{poll, server_log};
 
-use super::spawn::{BOOT, Server, diagnostics, signal};
+use super::spawn::{BOOT, Server, diagnostics, logged_listener_addr, signal};
 
 /// Polls `server.log` for `needle` until `deadline`.
 pub fn wait_log_contains(srv: &Server, needle: &str, deadline: Duration) -> bool {
@@ -151,4 +151,17 @@ pub fn spooled_files(srv: &Server) -> Vec<PathBuf> {
         Some(read()).filter(Vec::is_empty)
     })
     .unwrap_or_else(read)
+}
+
+/// Returns the bound HTTP/3 UDP socket address logged by `srv`.
+pub fn logged_h3_udp_addr(srv: &Server) -> SocketAddr {
+    poll(BOOT, || {
+        logged_listener_addr(&srv.dir, "http", " (HTTP/3 UDP)")
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "HTTP/3 UDP listener address not logged within {BOOT:?}\n{}",
+            diagnostics(srv)
+        )
+    })
 }

@@ -1,6 +1,7 @@
 mod http;
 mod spawn;
 mod status;
+pub mod tls;
 
 pub use http::{
     Conn, Head, fan_out, get, http_get, http_get_raw, http_get_with_headers, http_post, http_raw,
@@ -12,6 +13,6 @@ pub use spawn::{
     rapira_version, scratch_dir, signal, stop,
 };
 pub use status::{
-    calls, listen, logged_remote, plugin_error, pool_line, slot_line, spooled_files,
-    wait_log_contains, wait_recycled, wait_serving,
+    calls, listen, logged_h3_udp_addr, logged_remote, plugin_error, pool_line, slot_line,
+    spooled_files, wait_log_contains, wait_recycled, wait_serving,
 };

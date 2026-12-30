@@ -4,7 +4,6 @@ use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use http::Method;
@@ -12,28 +11,26 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rapira_config::Mode;
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SerialNumber};
+use rcgen::KeyPair;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{AlertDescription, RootCertStore};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tests::fixture;
 use tests::grpc::{ECHO_PATH, echo, envelope};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::harness::{Spawn, diagnostics};
+use crate::harness::tls::{make_ca, make_leaf, sha256_hex};
+use crate::harness::{ScratchDir, Spawn, diagnostics, scratch_dir};
 use crate::otel_collector::{CollectorProto, MockCollector, attrs_map, find_span, wait_spans};
 use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
 struct CertDir {
-    path: PathBuf,
+    dir: ScratchDir,
     ca_pem: Vec<u8>,
     server_cert: PathBuf,
     server_key: PathBuf,
@@ -46,86 +43,38 @@ struct CertDir {
     wrong_client_key_pem: Vec<u8>,
 }
 
-impl Drop for CertDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-struct Ca {
-    cert: rcgen::Certificate,
-    params: CertificateParams,
-    key: KeyPair,
-}
-
 struct ClientIdentity<'a> {
     cert_pem: &'a [u8],
     key_pem: &'a [u8],
 }
 
-fn make_ca(name: &str) -> Ca {
-    let mut params = CertificateParams::new(Vec::new()).expect("CA params");
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.distinguished_name.push(DnType::CommonName, name);
-    let key = KeyPair::generate().expect("CA key");
-    let cert = params.self_signed(&key).expect("CA cert");
-    Ca { cert, params, key }
-}
-
-fn make_leaf(
-    issuer: &Issuer<'_, KeyPair>,
-    sans: Vec<String>,
-    serial: Vec<u8>,
-    org: Option<&str>,
-) -> (rcgen::Certificate, KeyPair) {
-    let mut params = CertificateParams::new(sans).expect("leaf params");
-    params.serial_number = Some(SerialNumber::from_slice(&serial));
-    if let Some(org) = org {
-        params
-            .distinguished_name
-            .push(DnType::OrganizationName, org);
-    }
-    let key = KeyPair::generate().expect("leaf key");
-    let cert = params.signed_by(&key, issuer).expect("leaf cert");
-    (cert, key)
-}
-
 impl CertDir {
     fn create() -> Self {
-        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rapira-tls-e2e-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create cert temp dir");
+        let dir = scratch_dir();
+        let path = dir.path();
 
         let ca = make_ca("Rapira E2E CA");
-        let ca_issuer = Issuer::new(ca.params, ca.key);
         let (server, server_key) = make_leaf(
-            &ca_issuer,
+            &ca.issuer,
             vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
-            vec![0x01, 0x02],
+            &[0x01, 0x02],
             Some("Server Org"),
+            None,
         );
         let (client, client_key) = make_leaf(
-            &ca_issuer,
+            &ca.issuer,
             vec!["client.local".to_owned()],
-            vec![0x00, 0x8a, 0x12],
+            &[0x00, 0x8a, 0x12],
             Some("Rapira Test Org"),
+            None,
         );
         let wrong_ca = make_ca("Untrusted CA");
-        let wrong_issuer = Issuer::new(wrong_ca.params, wrong_ca.key);
         let (wrong_client, wrong_client_key) = make_leaf(
-            &wrong_issuer,
+            &wrong_ca.issuer,
             vec!["evil.local".to_owned()],
-            vec![0x09],
+            &[0x09],
             Some("Evil Org"),
+            None,
         );
         let wrong_key = KeyPair::generate().expect("wrong key");
 
@@ -141,7 +90,7 @@ impl CertDir {
         std::fs::write(&client_ca, &ca_pem).expect("write client CA");
 
         Self {
-            path,
+            dir,
             ca_pem,
             server_cert,
             server_key: server_key_path,
@@ -149,7 +98,7 @@ impl CertDir {
             client_ca,
             client_cert_pem: client.pem().into_bytes(),
             client_key_pem: client_key.serialize_pem().into_bytes(),
-            client_fingerprint: hex_lower(&Sha256::digest(client.der().as_ref())),
+            client_fingerprint: sha256_hex(client.der().as_ref()),
             wrong_client_cert_pem: wrong_client.pem().into_bytes(),
             wrong_client_key_pem: wrong_client_key.serialize_pem().into_bytes(),
         }
@@ -177,7 +126,7 @@ impl CertDir {
     }
 
     fn missing_cert(&self) -> PathBuf {
-        self.path.join("does-not-exist.pem")
+        self.dir.path().join("does-not-exist.pem")
     }
 }
 

@@ -1,0 +1,75 @@
+name: Install curl with HTTP/3 for interop tests
+description: Build and cache official curl 8.24.0 with OpenSSL 3.5, nghttp2, ngtcp2, and nghttp3 on Linux
+runs:
+    using: composite
+    steps:
+        - shell: bash
+          run: |
+              set -euo pipefail
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends build-essential pkg-config xz-utils libssl-dev zlib1g-dev libnghttp2-dev libnghttp3-dev libngtcp2-dev libngtcp2-crypto-ossl-dev
+
+        - id: cache
+          uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          with:
+              path: ~/.local/share/curl-http3
+              key: curl-http3-${{ runner.os }}-${{ runner.arch }}-8.24.0-${{ hashFiles('.github/actions/curl-http3/action.yml') }}
+
+        - if: steps.cache.outputs.cache-hit != 'true'
+          shell: bash
+          env:
+              CURL_VERSION: "8.24.0"
+              CURL_SHA256: "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174"
+          run: |
+              set -euo pipefail
+              prefix="$HOME/.local/share/curl-http3"
+              dir=$(mktemp -d)
+              trap 'rm -rf "$dir"' EXIT
+              cd "$dir"
+              curl -fsSL --retry 3 "https://curl.se/download/curl-$CURL_VERSION.tar.xz" -o curl.tar.xz
+              echo "$CURL_SHA256  curl.tar.xz" | sha256sum -c -
+              tar -xJf curl.tar.xz --strip-components=1
+              rm -f curl.tar.xz
+              ./configure \
+                  --prefix="$prefix" \
+                  --disable-shared \
+                  --enable-static \
+                  --with-openssl \
+                  --with-nghttp2 \
+                  --with-ngtcp2 \
+                  --with-nghttp3 \
+                  --without-libpsl \
+                  --without-brotli \
+                  --without-zstd \
+                  --without-libidn2 \
+                  --without-libssh2 \
+                  --disable-ldap \
+                  --disable-ldaps \
+                  --disable-docs \
+                  --disable-manual
+              make -j"$(nproc)"
+              make install
+
+        - shell: bash
+          run: |
+              set -euo pipefail
+              curl_bin="$HOME/.local/share/curl-http3/bin/curl"
+              version_out=$("$curl_bin" -V)
+              echo "$version_out"
+              features=$(printf '%s\n' "$version_out" | awk '/^Features:/ { sub(/^Features:[[:space:]]*/, ""); print }')
+              for feat in HTTP2 HTTP3; do
+                  case " $features " in
+                      *" $feat "*) ;;
+                      *) echo "::error::curl-http3 missing feature $feat"; exit 1 ;;
+                  esac
+              done
+              {
+                  echo "CURL_BIN=$curl_bin"
+                  echo "RAPIRA_REQUIRE_CURL_HTTP3=1"
+              } >> "$GITHUB_ENV"
+
+        - if: steps.cache.outputs.cache-hit != 'true'
+          uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          with:
+              path: ~/.local/share/curl-http3
+              key: ${{ steps.cache.outputs.cache-primary-key }}

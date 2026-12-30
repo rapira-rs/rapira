@@ -22,6 +22,7 @@ jobs:
               with: { persist-credentials: false }
             - uses: ./.github/actions/php-embed
               with: { version: master }
+            - uses: ./.github/actions/curl-http3
             - name: Verify built extension set
               run: |
                   mods=$(php -m)

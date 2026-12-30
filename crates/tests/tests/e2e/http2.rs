@@ -1,10 +1,8 @@
 //! End-to-end HTTP/2 tests for ALPN, h2c, multiplexing, 103 Early Hints, trailers, flow control, cancellation, keepalive, and drain.
 
-use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -17,26 +15,23 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use rapira_config::Mode;
-use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SerialNumber};
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tests::fixture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
-use crate::harness::{Spawn, stop};
+use crate::harness::tls::{http_tls_extra, make_ca, make_leaf, sha256_hex};
+use crate::harness::{ScratchDir, Spawn, scratch_dir, stop};
 use rapira_config::ListenAddr;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
-
 struct CertDir {
-    path: PathBuf,
+    _dir: ScratchDir,
     ca_pem: Vec<u8>,
     server_cert: PathBuf,
     server_key: PathBuf,
@@ -46,56 +41,28 @@ struct CertDir {
     client_fingerprint: String,
 }
 
-impl Drop for CertDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
 impl CertDir {
     fn create() -> Self {
-        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("rapira-h2-e2e-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create cert temp dir");
+        let dir = scratch_dir();
+        let path = dir.path();
 
-        let mut ca_params = CertificateParams::new(Vec::new()).expect("CA params");
-        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        ca_params
-            .distinguished_name
-            .push(DnType::CommonName, "Rapira H2 E2E CA");
-        let ca_key = KeyPair::generate().expect("CA key");
-        let ca_cert = ca_params.self_signed(&ca_key).expect("CA cert");
-        let ca_issuer = Issuer::new(ca_params, ca_key);
+        let ca = make_ca("Rapira H2 E2E CA");
+        let (server, server_key) = make_leaf(
+            &ca.issuer,
+            vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
+            &[0x01, 0x02],
+            None,
+            None,
+        );
+        let (client, client_key) = make_leaf(
+            &ca.issuer,
+            vec!["client.local".to_owned()],
+            &[0x00, 0x7b, 0x10],
+            Some("Rapira H2 Org"),
+            None,
+        );
 
-        let mut server_params =
-            CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-                .expect("server params");
-        server_params.serial_number = Some(SerialNumber::from_slice(&[0x01, 0x02]));
-        let server_key = KeyPair::generate().expect("server key");
-        let server = server_params
-            .signed_by(&server_key, &ca_issuer)
-            .expect("server cert");
-
-        let mut client_params =
-            CertificateParams::new(vec!["client.local".to_owned()]).expect("client params");
-        client_params.serial_number = Some(SerialNumber::from_slice(&[0x00, 0x7b, 0x10]));
-        client_params
-            .distinguished_name
-            .push(DnType::OrganizationName, "Rapira H2 Org");
-        let client_key = KeyPair::generate().expect("client key");
-        let client = client_params
-            .signed_by(&client_key, &ca_issuer)
-            .expect("client cert");
-
-        let ca_pem = ca_cert.pem().into_bytes();
+        let ca_pem = ca.cert.pem().into_bytes();
         let server_cert = path.join("server.pem");
         let server_key_path = path.join("server.key");
         let client_ca = path.join("client-ca.pem");
@@ -104,22 +71,19 @@ impl CertDir {
         std::fs::write(&client_ca, &ca_pem).expect("write client CA");
 
         Self {
-            path,
+            _dir: dir,
             ca_pem,
             server_cert,
             server_key: server_key_path,
             client_ca,
             client_cert_pem: client.pem().into_bytes(),
             client_key_pem: client_key.serialize_pem().into_bytes(),
-            client_fingerprint: hex_lower(&Sha256::digest(client.der().as_ref())),
+            client_fingerprint: sha256_hex(client.der().as_ref()),
         }
     }
 
     fn tls_extra(&self, extra_http2: &str) -> String {
-        format!(
-            "[http.tls]\ncert = {:?}\nkey = {:?}\n{extra_http2}",
-            self.server_cert, self.server_key
-        )
+        http_tls_extra(&self.server_cert, &self.server_key, extra_http2)
     }
 
     fn mtls_extra(&self, extra_http2: &str) -> String {

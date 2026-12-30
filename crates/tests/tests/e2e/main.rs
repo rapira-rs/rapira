@@ -53,5 +53,6 @@ mod streaming;
 mod temporal;
 mod timeout_tests;
 mod tls;
+mod tls_interop;
 mod watchdog;
 mod worker_mode;

@@ -36,6 +36,8 @@ jobs:
               with:
                   version: ${{ matrix.php }}
 
+            - uses: ./.github/actions/curl-http3
+
             - name: Install the Datadog ZTS tracer
               run: |
                   set -euo pipefail
