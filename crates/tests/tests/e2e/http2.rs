@@ -15,7 +15,6 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use rapira_config::Mode;
-use rcgen::{BasicConstraints, Issuer};
 use rustls::RootCertStore;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -47,17 +46,16 @@ impl CertDir {
         let dir = scratch_dir();
         let path = dir.path();
 
-        let ca = make_ca("Rapira H2 E2E CA", BasicConstraints::Unconstrained);
-        let ca_issuer = Issuer::new(ca.params, ca.key);
+        let ca = make_ca("Rapira H2 E2E CA");
         let (server, server_key) = make_leaf(
-            &ca_issuer,
+            &ca.issuer,
             vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
             &[0x01, 0x02],
             None,
             None,
         );
         let (client, client_key) = make_leaf(
-            &ca_issuer,
+            &ca.issuer,
             vec!["client.local".to_owned()],
             &[0x00, 0x7b, 0x10],
             Some("Rapira H2 Org"),

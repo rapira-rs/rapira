@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use rapira_config::Mode;
-use rcgen::{BasicConstraints, ExtendedKeyUsagePurpose, Issuer};
+use rcgen::{BasicConstraints, ExtendedKeyUsagePurpose};
 use serde_json::Value;
 use tests::{fixture, poll};
 
 use crate::harness::tls::{http_tls_extra, make_ca, make_leaf, make_signed_ca, sha256_hex};
-use crate::harness::{ScratchDir, Server, Spawn, logged_h3_udp_addr, scratch_dir};
+use crate::harness::{ScratchDir, Server, Spawn, diagnostics, logged_h3_udp_addr, scratch_dir};
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -33,34 +33,31 @@ impl InteropCerts {
         let dir = scratch_dir();
         let path = dir.path();
 
-        let root = make_ca("Rapira Interop Root CA", BasicConstraints::Unconstrained);
-        let root_issuer = Issuer::new(root.params, root.key);
+        let root = make_ca("Rapira Interop Root CA");
         let inter = make_signed_ca(
             "Rapira Interop Intermediate CA",
             BasicConstraints::Constrained(0),
-            &root_issuer,
+            &root.issuer,
         );
-        let inter_issuer = Issuer::new(inter.params, inter.key);
 
         let (server_cert, server_key) = make_leaf(
-            &inter_issuer,
+            &inter.issuer,
             vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
             &[0x01, 0x02],
             None,
             Some(ExtendedKeyUsagePurpose::ServerAuth),
         );
         let (client_cert, client_key) = make_leaf(
-            &root_issuer,
+            &root.issuer,
             vec!["client.local".to_owned()],
             &[0x00, 0x9b, 0x24],
             Some("Rapira Interop Org"),
             Some(ExtendedKeyUsagePurpose::ClientAuth),
         );
 
-        let untrusted_ca = make_ca("Untrusted Client CA", BasicConstraints::Unconstrained);
-        let untrusted_issuer = Issuer::new(untrusted_ca.params, untrusted_ca.key);
+        let untrusted_ca = make_ca("Untrusted Client CA");
         let (untrusted_client, untrusted_client_key) = make_leaf(
-            &untrusted_issuer,
+            &untrusted_ca.issuer,
             vec!["evil.local".to_owned()],
             &[0x09],
             Some("Evil Org"),
@@ -420,21 +417,33 @@ fn parse_inspect_json(resp: &CurlResponse, label: &str) -> Result<Value> {
     serde_json::from_slice(&resp.body).with_context(|| format!("{label}: decode /inspect JSON"))
 }
 
-fn count_handshake_failures(srv: &Server, prefix: &str) -> usize {
-    std::fs::read_to_string(srv.log_file())
-        .unwrap_or_default()
+fn count_handshake_failures(srv: &Server, prefix: &str, reason: &str) -> usize {
+    let Ok(log) = std::fs::read_to_string(srv.log_file()) else {
+        return 0;
+    };
+    let Some((complete, _)) = log.rsplit_once('\n') else {
+        return 0;
+    };
+    complete
         .lines()
-        .filter(|line| line.contains(prefix) && line.contains(" failed: "))
+        .filter(|line| line.contains(prefix) && line.contains(" failed: ") && line.contains(reason))
         .count()
 }
 
-fn wait_handshake_failure(srv: &Server, prefix: &str, before: usize, label: &str) -> Result<()> {
+fn wait_handshake_failure(
+    srv: &Server,
+    prefix: &str,
+    reason: &str,
+    before: usize,
+    label: &str,
+) -> Result<()> {
     let found = poll(Duration::from_secs(2), || {
-        (count_handshake_failures(srv, prefix) > before).then_some(())
+        (count_handshake_failures(srv, prefix, reason) > before).then_some(())
     });
     ensure!(
         found.is_some(),
-        "{label}: expected new `{prefix}... failed: ` log entry in server.log"
+        "{label}: expected new `{prefix}... failed: ...{reason}` log entry in server.log\n{}",
+        diagnostics(srv)
     );
     Ok(())
 }
@@ -696,7 +705,7 @@ fn curl_interop_tls_min_version_13_rejects_tls12() -> Result<()> {
         .spawn();
     let port = srv.addr.port();
 
-    let before = count_handshake_failures(&srv, "TLS handshake from ");
+    let before = count_handshake_failures(&srv, "TLS handshake from ", "peer is incompatible:");
     let rejected = run_curl(
         &curl,
         &certs,
@@ -709,6 +718,7 @@ fn curl_interop_tls_min_version_13_rejects_tls12() -> Result<()> {
     wait_handshake_failure(
         &srv,
         "TLS handshake from ",
+        "peer is incompatible:",
         before,
         "min_version=1.3 rejects tls1.2",
     )?;
@@ -752,41 +762,63 @@ fn curl_interop_mtls_required_across_http1_http2_and_http3() -> Result<()> {
     let untrusted_cert_arg = certs.untrusted_client_cert.to_string_lossy().into_owned();
     let untrusted_key_arg = certs.untrusted_client_key.to_string_lossy().into_owned();
 
-    let mut cases: Vec<(&str, &str, &str, &[i32])> = vec![
-        (
-            "--http1.1",
-            "HTTP/1.1",
-            "TLS handshake from ",
-            &[35, 55, 56],
-        ),
-        ("--http2", "HTTP/2", "TLS handshake from ", &[35, 55, 56]),
+    struct MtlsCase<'a> {
+        flag: &'a str,
+        expected_protocol: &'a str,
+        log_prefix: &'a str,
+        allowed_exits: &'a [i32],
+    }
+
+    let mut cases = vec![
+        MtlsCase {
+            flag: "--http1.1",
+            expected_protocol: "HTTP/1.1",
+            log_prefix: "TLS handshake from ",
+            allowed_exits: &[35, 55, 56],
+        },
+        MtlsCase {
+            flag: "--http2",
+            expected_protocol: "HTTP/2",
+            log_prefix: "TLS handshake from ",
+            allowed_exits: &[35, 55, 56],
+        },
     ];
     if curl.features.has_http3 {
-        cases.push((
-            "--http3-only",
-            "HTTP/3",
-            "HTTP/3 handshake from ",
-            &[35, 56, 95],
-        ));
+        cases.push(MtlsCase {
+            flag: "--http3-only",
+            expected_protocol: "HTTP/3",
+            log_prefix: "HTTP/3 handshake from ",
+            allowed_exits: &[35, 56, 95],
+        });
     } else {
         eprintln!("skipping HTTP/3 curl mTLS checks: {} lacks HTTP3", curl.bin);
     }
 
-    for (flag, expected_protocol, log_prefix, allowed_exits) in cases {
-        let missing_label = format!("{expected_protocol} mTLS missing client cert");
-        let before = count_handshake_failures(&srv, log_prefix);
-        let missing = run_curl(&curl, &certs, port, &[flag], "/inspect", None)?;
-        assert_tls_rejected(&missing, allowed_exits, false, &missing_label)?;
-        wait_handshake_failure(&srv, log_prefix, before, &missing_label)?;
+    for case in cases {
+        let missing_label = format!("{} mTLS missing client cert", case.expected_protocol);
+        let before = count_handshake_failures(&srv, case.log_prefix, "peer sent no certificates");
+        let missing = run_curl(&curl, &certs, port, &[case.flag], "/inspect", None)?;
+        assert_tls_rejected(&missing, case.allowed_exits, false, &missing_label)?;
+        wait_handshake_failure(
+            &srv,
+            case.log_prefix,
+            "peer sent no certificates",
+            before,
+            &missing_label,
+        )?;
 
-        let untrusted_label = format!("{expected_protocol} mTLS untrusted client cert");
-        let before = count_handshake_failures(&srv, log_prefix);
+        let untrusted_label = format!("{} mTLS untrusted client cert", case.expected_protocol);
+        let before = count_handshake_failures(
+            &srv,
+            case.log_prefix,
+            "invalid peer certificate: UnknownIssuer",
+        );
         let untrusted = run_curl(
             &curl,
             &certs,
             port,
             &[
-                flag,
+                case.flag,
                 "--cert",
                 &untrusted_cert_arg,
                 "--key",
@@ -795,19 +827,25 @@ fn curl_interop_mtls_required_across_http1_http2_and_http3() -> Result<()> {
             "/inspect",
             None,
         )?;
-        assert_tls_rejected(&untrusted, allowed_exits, false, &untrusted_label)?;
-        wait_handshake_failure(&srv, log_prefix, before, &untrusted_label)?;
+        assert_tls_rejected(&untrusted, case.allowed_exits, false, &untrusted_label)?;
+        wait_handshake_failure(
+            &srv,
+            case.log_prefix,
+            "invalid peer certificate: UnknownIssuer",
+            before,
+            &untrusted_label,
+        )?;
 
         let with_cert = run_curl(
             &curl,
             &certs,
             port,
-            &[flag, "--cert", &cert_arg, "--key", &key_arg],
+            &[case.flag, "--cert", &cert_arg, "--key", &key_arg],
             "/inspect",
             None,
         )?;
-        let j = parse_inspect_json(&with_cert, &format!("{expected_protocol} mTLS"))?;
-        assert_eq!(j["protocol"], expected_protocol);
+        let j = parse_inspect_json(&with_cert, &format!("{} mTLS", case.expected_protocol))?;
+        assert_eq!(j["protocol"], case.expected_protocol);
         assert_eq!(j["tls"]["certSerial"], "9b24");
         assert_eq!(j["tls"]["certOrganization"], "Rapira Interop Org");
         assert_eq!(j["tls"]["certFingerprint"], certs.client_fingerprint);

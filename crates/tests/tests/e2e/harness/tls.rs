@@ -20,8 +20,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 pub struct TestCa {
     pub cert: Certificate,
-    pub params: CertificateParams,
-    pub key: KeyPair,
+    pub issuer: Issuer<'static, KeyPair>,
 }
 
 fn ca_params(cn: &str, constraints: BasicConstraints) -> CertificateParams {
@@ -32,24 +31,26 @@ fn ca_params(cn: &str, constraints: BasicConstraints) -> CertificateParams {
     params
 }
 
-pub fn make_ca(cn: &str, constraints: BasicConstraints) -> TestCa {
-    let params = ca_params(cn, constraints);
+pub fn make_ca(cn: &str) -> TestCa {
+    let params = ca_params(cn, BasicConstraints::Unconstrained);
     let key = KeyPair::generate().expect("CA key");
     let cert = params.self_signed(&key).expect("CA cert");
-    TestCa { cert, params, key }
+    let issuer = Issuer::new(params, key);
+    TestCa { cert, issuer }
 }
 
 pub fn make_signed_ca(
     cn: &str,
     constraints: BasicConstraints,
-    issuer: &Issuer<'_, KeyPair>,
+    parent: &Issuer<'_, KeyPair>,
 ) -> TestCa {
     let params = ca_params(cn, constraints);
     let key = KeyPair::generate().expect("intermediate CA key");
     let cert = params
-        .signed_by(&key, issuer)
+        .signed_by(&key, parent)
         .expect("intermediate CA cert");
-    TestCa { cert, params, key }
+    let issuer = Issuer::new(params, key);
+    TestCa { cert, issuer }
 }
 
 pub fn make_leaf(
