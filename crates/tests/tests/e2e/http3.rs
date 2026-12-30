@@ -23,12 +23,12 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tests::{fixture, poll};
+use tests::fixture;
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
-use crate::harness::{BOOT, Server, Spawn, stop};
+use crate::harness::{Spawn, logged_h3_udp_addr, stop};
 use crate::otel_collector::{CollectorProto, MockCollector, attrs_map, find_span, wait_spans};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -152,28 +152,6 @@ impl CertDir {
         cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         cfg
     }
-}
-
-fn logged_h3_udp_addr(srv: &Server) -> SocketAddr {
-    poll(BOOT, || {
-        let log = std::fs::read_to_string(srv.log_file()).ok()?;
-        log.lines().find_map(|line| {
-            if let Some((_, rest)) = line.split_once("http: listening on ") {
-                return rest.strip_suffix(" (HTTP/3 UDP)")?.parse().ok();
-            }
-            let record: Value = serde_json::from_str(line).ok()?;
-            if record["target"] != "http" {
-                return None;
-            }
-            record["fields"]["message"]
-                .as_str()?
-                .strip_prefix("listening on ")?
-                .strip_suffix(" (HTTP/3 UDP)")?
-                .parse()
-                .ok()
-        })
-    })
-    .unwrap_or_else(|| panic!("HTTP/3 UDP listener address not logged"))
 }
 
 struct H3Client {

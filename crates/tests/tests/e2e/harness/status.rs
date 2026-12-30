@@ -152,3 +152,26 @@ pub fn spooled_files(srv: &Server) -> Vec<PathBuf> {
     })
     .unwrap_or_else(read)
 }
+
+/// Returns the bound HTTP/3 UDP socket address logged by `srv`.
+pub fn logged_h3_udp_addr(srv: &Server) -> SocketAddr {
+    poll(BOOT, || {
+        let log = std::fs::read_to_string(srv.log_file()).ok()?;
+        log.lines().find_map(|line| {
+            if let Some((_, rest)) = line.split_once("http: listening on ") {
+                return rest.strip_suffix(" (HTTP/3 UDP)")?.parse().ok();
+            }
+            let record: Value = serde_json::from_str(line).ok()?;
+            if record["target"] != "http" {
+                return None;
+            }
+            record["fields"]["message"]
+                .as_str()?
+                .strip_prefix("listening on ")?
+                .strip_suffix(" (HTTP/3 UDP)")?
+                .parse()
+                .ok()
+        })
+    })
+    .unwrap_or_else(|| panic!("HTTP/3 UDP listener address not logged"))
+}

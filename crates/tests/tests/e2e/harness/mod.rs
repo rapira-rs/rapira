@@ -12,6 +12,6 @@ pub use spawn::{
     rapira_version, scratch_dir, signal, stop,
 };
 pub use status::{
-    calls, listen, logged_remote, plugin_error, pool_line, slot_line, spooled_files,
-    wait_log_contains, wait_recycled, wait_serving,
+    calls, listen, logged_h3_udp_addr, logged_remote, plugin_error, pool_line, slot_line,
+    spooled_files, wait_log_contains, wait_recycled, wait_serving,
 };
