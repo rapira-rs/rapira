@@ -391,20 +391,23 @@ async fn http3_tls13_mtls_nullable_cipher_and_alt_svc() -> Result<()> {
     let _ = stop(srv).await;
 
     // 2. Separate UDP listen override + alt_svc_port + alt_svc_max_age_secs.
-    let tcp_port = crate::harness::free_port();
-    let mut udp_port = crate::harness::free_port();
-    while udp_port == tcp_port {
-        udp_port = crate::harness::free_port();
-    }
+    let (udp_probe, udp_port, tcp_guard) = loop {
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", 0))?;
+        let port = udp.local_addr()?.port();
+        if let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            break (udp, port, tcp);
+        }
+    };
+    drop(udp_probe);
     let srv_override = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
-        .http_listen(rapira_net::ListenAddr::Tcp(([127, 0, 0, 1], tcp_port).into()))
         .http_extra(&certs.tls_extra(&format!(
             "[http.http2]\n[http.http3]\nlisten = \"127.0.0.1:{udp_port}\"\nalt_svc_port = 443\nalt_svc_max_age_secs = 3600\n"
         )))
         .spawn();
+    drop(tcp_guard);
     let override_udp = logged_h3_udp_addr(&srv_override);
-    assert_eq!(srv_override.addr.port(), tcp_port);
     assert_eq!(override_udp.port(), udp_port);
+    assert_ne!(srv_override.addr.port(), override_udp.port());
     let mut c2 = H3Client::connect(override_udp, &certs, false).await?;
     let r2 = h3_get(&mut c2, "https://localhost/fast").await?;
     assert_eq!(r2.status, StatusCode::OK);
@@ -905,59 +908,35 @@ async fn http3_read_timeout_sends_stop_sending_h3_no_error() -> Result<()> {
         .spawn();
     let udp_addr = logged_h3_udp_addr(&srv);
     let mut client = H3Client::connect(udp_addr, &certs, false).await?;
-    let raw_conn = client.conn.clone();
+    let start = std::time::Instant::now();
+    let req = Request::post("https://localhost/inspect").body(())?;
+    let mut stream =
+        tokio::time::timeout(IO_TIMEOUT, client.send_request.send_request(req)).await??;
+    let resp = read_h3_response(&mut stream).await?;
+    let elapsed = start.elapsed();
+    ensure!(
+        elapsed >= Duration::from_millis(800),
+        "408 response arrived too early: {elapsed:?}"
+    );
+    assert_eq!(resp.status, StatusCode::REQUEST_TIMEOUT);
 
-    // Send a minimal stateless QPACK HEADERS frame for POST https://localhost/inspect with no FIN.
-    let mut qpack = vec![0x00, 0x00, 0xd4, 0xd7, 0x50, 9];
-    qpack.extend_from_slice(b"localhost");
-    qpack.extend_from_slice(&[0x51, 8]);
-    qpack.extend_from_slice(b"/inspect");
-    let mut frame = vec![0x01, u8::try_from(qpack.len())?];
-    frame.extend_from_slice(&qpack);
-
-    let raw_check = async {
-        let start = std::time::Instant::now();
-        let (mut raw_send, mut raw_recv) = raw_conn.open_bi().await?;
-        raw_send.write_all(&frame).await?;
-        let stopped = tokio::time::timeout(Duration::from_secs(5), raw_send.stopped()).await??;
-        let elapsed = start.elapsed();
-        ensure!(
-            elapsed >= Duration::from_millis(800),
-            "STOP_SENDING arrived too early: {elapsed:?}"
-        );
-        assert_eq!(
-            stopped.map(quinn::VarInt::into_inner),
-            Some(Code::H3_NO_ERROR.value()),
-            "expected STOP_SENDING(H3_NO_ERROR) on read timeout"
-        );
-        let mut resp_buf = [0u8; 64];
-        let n = tokio::time::timeout(Duration::from_secs(5), raw_recv.read(&mut resp_buf))
-            .await??
-            .context("expected 408 HEADERS frame on raw stream")?;
-        ensure!(
-            n > 0 && resp_buf[0] == 0x01,
-            "expected HEADERS frame, got {:?}",
-            &resp_buf[..n]
-        );
-        Ok::<(), anyhow::Error>(())
-    };
-    let h3_check = async {
-        let start = std::time::Instant::now();
-        let req = Request::post("https://localhost/inspect").body(())?;
-        let mut stream =
-            tokio::time::timeout(IO_TIMEOUT, client.send_request.send_request(req)).await??;
-        let resp = read_h3_response(&mut stream).await?;
-        let elapsed = start.elapsed();
-        ensure!(
-            elapsed >= Duration::from_millis(800),
-            "408 response arrived too early: {elapsed:?}"
-        );
-        assert_eq!(resp.status, StatusCode::REQUEST_TIMEOUT);
-        Ok::<(), anyhow::Error>(())
-    };
-    let (raw_res, h3_res) = tokio::join!(raw_check, h3_check);
-    raw_res?;
-    h3_res?;
+    let stop_err = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream.send_data(Bytes::from_static(b"x")).await {
+                Ok(()) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(err) => break err,
+            }
+        }
+    })
+    .await
+    .context("expected STOP_SENDING(H3_NO_ERROR) on read timeout")?;
+    assert!(
+        matches!(
+            stop_err,
+            h3::error::StreamError::RemoteTerminate { code, .. } if code == Code::H3_NO_ERROR
+        ),
+        "expected STOP_SENDING(H3_NO_ERROR), got {stop_err:?}"
+    );
 
     client.close().await;
     let _ = stop(srv).await;

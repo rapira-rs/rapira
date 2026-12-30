@@ -210,7 +210,7 @@ struct AcceptedH3 {
 async fn accept_h3_connection(
     shard: &Shard,
     incoming: Incoming,
-    remote: PeerAddr,
+    remote: &PeerAddr,
     header_list_limit_bytes: u32,
 ) -> Option<AcceptedH3> {
     // Accept on the shard runtime so TLS 1.3 handshake crypto and ConnectionDriver run on `rapira-io-{i}`.
@@ -331,7 +331,7 @@ pub(crate) async fn serve(
         tls,
         stopped_map,
         draining_flag,
-    }) = accept_h3_connection(&shard, incoming, remote.clone(), header_list_limit_bytes).await
+    }) = accept_h3_connection(&shard, incoming, &remote, header_list_limit_bytes).await
     else {
         return;
     };
