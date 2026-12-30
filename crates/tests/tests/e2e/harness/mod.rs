@@ -1,6 +1,7 @@
 mod http;
 mod spawn;
 mod status;
+pub mod tls;
 
 pub use http::{
     Conn, Head, fan_out, get, http_get, http_get_raw, http_get_with_headers, http_post, http_raw,

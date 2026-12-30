@@ -1,164 +1,146 @@
 //! External `curl` interoperability tests across HTTP/1.1, HTTP/2, and HTTP/3 with TLS and mTLS.
 
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rapira_config::Mode;
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, SerialNumber,
-};
+use rcgen::{BasicConstraints, ExtendedKeyUsagePurpose, Issuer};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tests::fixture;
 
-use crate::harness::{Spawn, logged_h3_udp_addr, stop};
+use crate::harness::tls::{http_tls_extra, make_ca, make_leaf, make_signed_ca, sha256_hex};
+use crate::harness::{ScratchDir, Spawn, logged_h3_udp_addr, scratch_dir};
 
-static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 static REQ_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct InteropCerts {
-    path: PathBuf,
+    dir: ScratchDir,
     root_ca: PathBuf,
     server_chain: PathBuf,
     server_key: PathBuf,
     client_cert: PathBuf,
     client_key: PathBuf,
     client_fingerprint: String,
-}
-
-impl Drop for InteropCerts {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    untrusted_client_cert: PathBuf,
+    untrusted_client_key: PathBuf,
 }
 
 impl InteropCerts {
     fn create() -> Self {
-        let seq = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("rapira-curl-interop-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("create interop cert temp dir");
+        let dir = scratch_dir();
+        let path = dir.path();
 
-        let mut root_params = CertificateParams::new(Vec::new()).expect("root CA params");
-        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        root_params
-            .distinguished_name
-            .push(DnType::CommonName, "Rapira Interop Root CA");
-        root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let root_key = KeyPair::generate().expect("root CA key");
-        let root_cert = root_params.self_signed(&root_key).expect("root CA cert");
-        let root_issuer = Issuer::new(root_params, root_key);
+        let root = make_ca("Rapira Interop Root CA", BasicConstraints::Unconstrained);
+        let root_issuer = Issuer::new(root.params, root.key);
+        let inter = make_signed_ca(
+            "Rapira Interop Intermediate CA",
+            BasicConstraints::Constrained(0),
+            &root_issuer,
+        );
+        let inter_issuer = Issuer::new(inter.params, inter.key);
 
-        let mut inter_params = CertificateParams::new(Vec::new()).expect("intermediate CA params");
-        inter_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        inter_params
-            .distinguished_name
-            .push(DnType::CommonName, "Rapira Interop Intermediate CA");
-        inter_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let inter_key = KeyPair::generate().expect("intermediate CA key");
-        let inter_cert = inter_params
-            .signed_by(&inter_key, &root_issuer)
-            .expect("intermediate CA cert");
-        let inter_issuer = Issuer::new(inter_params, inter_key);
+        let (server_cert, server_key) = make_leaf(
+            &inter_issuer,
+            vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
+            &[0x01, 0x02],
+            None,
+            Some(ExtendedKeyUsagePurpose::ServerAuth),
+        );
+        let (client_cert, client_key) = make_leaf(
+            &root_issuer,
+            vec!["client.local".to_owned()],
+            &[0x00, 0x9b, 0x24],
+            Some("Rapira Interop Org"),
+            Some(ExtendedKeyUsagePurpose::ClientAuth),
+        );
 
-        let mut server_params =
-            CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-                .expect("server leaf params");
-        server_params.is_ca = IsCa::NoCa;
-        server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        server_params.serial_number = Some(SerialNumber::from_slice(&[0x01, 0x02]));
-        let server_key = KeyPair::generate().expect("server leaf key");
-        let server_cert = server_params
-            .signed_by(&server_key, &inter_issuer)
-            .expect("server leaf cert");
-
-        let mut client_params =
-            CertificateParams::new(vec!["client.local".to_owned()]).expect("client leaf params");
-        client_params.is_ca = IsCa::NoCa;
-        client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        client_params
-            .distinguished_name
-            .push(DnType::OrganizationName, "Rapira Interop Org");
-        client_params.serial_number = Some(SerialNumber::from_slice(&[0x00, 0x9b, 0x24]));
-        let client_key = KeyPair::generate().expect("client leaf key");
-        let client_cert = client_params
-            .signed_by(&client_key, &root_issuer)
-            .expect("client leaf cert");
+        let untrusted_ca = make_ca("Untrusted Client CA", BasicConstraints::Unconstrained);
+        let untrusted_issuer = Issuer::new(untrusted_ca.params, untrusted_ca.key);
+        let (untrusted_client, untrusted_client_key) = make_leaf(
+            &untrusted_issuer,
+            vec!["evil.local".to_owned()],
+            &[0x09],
+            Some("Evil Org"),
+            Some(ExtendedKeyUsagePurpose::ClientAuth),
+        );
 
         let root_ca = path.join("root-ca.pem");
         let server_chain = path.join("server-chain.pem");
         let server_key_path = path.join("server.key");
         let client_cert_path = path.join("client.pem");
         let client_key_path = path.join("client.key");
+        let untrusted_client_cert = path.join("untrusted-client.pem");
+        let untrusted_client_key_path = path.join("untrusted-client.key");
 
         let mut chain_pem = server_cert.pem();
-        chain_pem.push_str(&inter_cert.pem());
+        chain_pem.push_str(&inter.cert.pem());
 
-        std::fs::write(&root_ca, root_cert.pem()).expect("write root CA");
+        std::fs::write(&root_ca, root.cert.pem()).expect("write root CA");
         std::fs::write(&server_chain, chain_pem).expect("write server chain");
         std::fs::write(&server_key_path, server_key.serialize_pem()).expect("write server key");
         std::fs::write(&client_cert_path, client_cert.pem()).expect("write client cert");
         std::fs::write(&client_key_path, client_key.serialize_pem()).expect("write client key");
+        std::fs::write(&untrusted_client_cert, untrusted_client.pem())
+            .expect("write untrusted client cert");
+        std::fs::write(
+            &untrusted_client_key_path,
+            untrusted_client_key.serialize_pem(),
+        )
+        .expect("write untrusted client key");
 
         Self {
-            path,
+            dir,
             root_ca,
             server_chain,
             server_key: server_key_path,
             client_cert: client_cert_path,
             client_key: client_key_path,
-            client_fingerprint: hex_lower(&Sha256::digest(client_cert.der().as_ref())),
+            client_fingerprint: sha256_hex(client_cert.der().as_ref()),
+            untrusted_client_cert,
+            untrusted_client_key: untrusted_client_key_path,
         }
     }
 
     fn tls_extra(&self, extra: &str) -> String {
-        format!(
-            "[http.tls]\ncert = {:?}\nkey = {:?}\n{extra}",
-            self.server_chain, self.server_key
-        )
+        http_tls_extra(&self.server_chain, &self.server_key, extra)
     }
+}
+
+struct CurlFeatures {
+    has_http2: bool,
+    has_http3: bool,
 }
 
 struct CurlTool {
     bin: String,
     version_output: String,
-    has_http2: bool,
-    has_http3: bool,
+    features: CurlFeatures,
 }
 
 fn require_http3_env() -> bool {
     std::env::var_os("RAPIRA_REQUIRE_CURL_HTTP3").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-fn parse_curl_features(version_output: &str) -> (bool, bool) {
+fn parse_curl_features(version_output: &str) -> CurlFeatures {
     let mut has_http2 = false;
     let mut has_http3 = false;
     for line in version_output.lines() {
         if let Some(rest) = line.strip_prefix("Features:") {
             for token in rest.split_whitespace() {
-                if token == "HTTP2" {
-                    has_http2 = true;
-                } else if token == "HTTP3" {
-                    has_http3 = true;
+                match token {
+                    "HTTP2" => has_http2 = true,
+                    "HTTP3" => has_http3 = true,
+                    _ => {}
                 }
             }
         }
     }
-    (has_http2, has_http3)
+    CurlFeatures {
+        has_http2,
+        has_http3,
+    }
 }
 
 fn probe_curl(bin: &str) -> Result<CurlTool> {
@@ -173,12 +155,11 @@ fn probe_curl(bin: &str) -> Result<CurlTool> {
         String::from_utf8_lossy(&out.stderr)
     );
     let version_output = String::from_utf8_lossy(&out.stdout).into_owned();
-    let (has_http2, has_http3) = parse_curl_features(&version_output);
+    let features = parse_curl_features(&version_output);
     Ok(CurlTool {
         bin: bin.to_owned(),
         version_output,
-        has_http2,
-        has_http3,
+        features,
     })
 }
 
@@ -190,7 +171,7 @@ impl CurlTool {
             let tool = probe_curl(&bin).unwrap_or_else(|err| {
                 panic!("CURL_BIN={bin} failed to run: {err}");
             });
-            if require_http3 && !(tool.has_http2 && tool.has_http3) {
+            if require_http3 && !(tool.features.has_http2 && tool.features.has_http3) {
                 panic!(
                     "RAPIRA_REQUIRE_CURL_HTTP3 is set, but {} lacks HTTP2/HTTP3:\n{}",
                     tool.bin, tool.version_output
@@ -204,15 +185,18 @@ impl CurlTool {
             "/opt/homebrew/opt/curl/bin/curl",
             "/home/linuxbrew/.linuxbrew/opt/curl/bin/curl",
         ];
-        let mut fallback = None;
+        let mut fallback: Option<Self> = None;
         for candidate in candidates {
             let Ok(tool) = probe_curl(candidate) else {
                 continue;
             };
-            if tool.has_http2 && tool.has_http3 {
+            if tool.features.has_http2 && tool.features.has_http3 {
                 return Some(tool);
             }
-            if fallback.is_none() {
+            let prefer = fallback
+                .as_ref()
+                .is_none_or(|prev| tool.features.has_http2 && !prev.features.has_http2);
+            if prefer {
                 fallback = Some(tool);
             }
         }
@@ -227,6 +211,18 @@ impl CurlTool {
         }
         fallback
     }
+
+    fn detect_http2(test_name: &str) -> Option<Self> {
+        let Some(tool) = Self::detect() else {
+            eprintln!("skipping {test_name}: no curl binary found");
+            return None;
+        };
+        if !tool.features.has_http2 {
+            eprintln!("skipping {test_name}: {} lacks HTTP2", tool.bin);
+            return None;
+        }
+        Some(tool)
+    }
 }
 
 struct CurlResponse {
@@ -240,6 +236,90 @@ struct CurlResponse {
     stderr: String,
 }
 
+struct ResponseBlock {
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+impl ResponseBlock {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+struct ParsedHeaders {
+    responses: Vec<ResponseBlock>,
+    trailers: Vec<(String, String)>,
+}
+
+impl ParsedHeaders {
+    fn trailer(&self, name: &str) -> Option<&str> {
+        self.trailers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn parse_header_dump(raw: &str) -> Result<ParsedHeaders> {
+    let mut responses = Vec::new();
+    let mut trailers = Vec::new();
+    let mut block_lines = Vec::new();
+
+    let flush = |lines: &mut Vec<&str>,
+                 responses: &mut Vec<ResponseBlock>,
+                 trailers: &mut Vec<(String, String)>|
+     -> Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        if lines[0].starts_with("HTTP/") {
+            let status_str = lines[0]
+                .split_whitespace()
+                .nth(1)
+                .with_context(|| format!("missing status code in `{}`", lines[0]))?;
+            let status: u16 = status_str
+                .parse()
+                .with_context(|| format!("invalid status code `{status_str}` in `{}`", lines[0]))?;
+            let mut headers = Vec::new();
+            for line in &lines[1..] {
+                let (k, v) = line
+                    .split_once(':')
+                    .with_context(|| format!("invalid header line `{line}`"))?;
+                headers.push((k.to_owned(), v.trim().to_owned()));
+            }
+            responses.push(ResponseBlock { status, headers });
+        } else {
+            for line in lines.iter() {
+                let (k, v) = line
+                    .split_once(':')
+                    .with_context(|| format!("invalid trailer line `{line}`"))?;
+                trailers.push((k.to_owned(), v.trim().to_owned()));
+            }
+        }
+        lines.clear();
+        Ok(())
+    };
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            flush(&mut block_lines, &mut responses, &mut trailers)?;
+        } else {
+            block_lines.push(line);
+        }
+    }
+    flush(&mut block_lines, &mut responses, &mut trailers)?;
+
+    Ok(ParsedHeaders {
+        responses,
+        trailers,
+    })
+}
+
 fn run_curl(
     curl: &CurlTool,
     certs: &InteropCerts,
@@ -249,9 +329,9 @@ fn run_curl(
     body_bytes: Option<&[u8]>,
 ) -> Result<CurlResponse> {
     let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    let body_path = certs.path.join(format!("body-{seq}.bin"));
-    let headers_path = certs.path.join(format!("headers-{seq}.txt"));
-    let req_path = certs.path.join(format!("req-{seq}.bin"));
+    let body_path = certs.dir.path().join(format!("body-{seq}.bin"));
+    let headers_path = certs.dir.path().join(format!("headers-{seq}.txt"));
+    let req_path = certs.dir.path().join(format!("req-{seq}.bin"));
 
     let mut cmd = Command::new(&curl.bin);
     cmd.args(["--silent", "--show-error", "--max-time", "10", "--cacert"])
@@ -276,8 +356,19 @@ fn run_curl(
 
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let meta: Value = serde_json::from_str(stdout.trim())
-        .with_context(|| format!("parse curl write-out JSON `{stdout}` (stderr: {stderr})"))?;
+    let trimmed = stdout.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        "`{}` exited with {} before writing JSON for {path} (stderr: {stderr})",
+        curl.bin,
+        out.status
+    );
+    let meta: Value = serde_json::from_str(trimmed).with_context(|| {
+        format!(
+            "parse curl write-out JSON for {path} (status: {}, stderr: {stderr}): `{trimmed}`",
+            out.status
+        )
+    })?;
     let body = std::fs::read(&body_path).unwrap_or_default();
     let headers = std::fs::read_to_string(&headers_path).unwrap_or_default();
     let _ = std::fs::remove_file(&body_path);
@@ -295,13 +386,6 @@ fn run_curl(
         headers,
         body,
         stderr,
-    })
-}
-
-fn find_header_value<'a>(raw_headers: &'a str, name: &str) -> Option<&'a str> {
-    raw_headers.lines().find_map(|line| {
-        let (k, v) = line.trim_end_matches('\r').split_once(':')?;
-        k.eq_ignore_ascii_case(name).then(|| v.trim())
     })
 }
 
@@ -326,33 +410,173 @@ fn parse_inspect_json(resp: &CurlResponse, label: &str) -> Result<Value> {
     serde_json::from_slice(&resp.body).with_context(|| format!("{label}: decode /inspect JSON"))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn curl_interop_http1_http2_http3_tls_chain_and_features() -> Result<()> {
-    let Some(curl) = CurlTool::detect() else {
-        eprintln!("skipping curl interop test: no curl binary found");
-        return Ok(());
-    };
-    if !curl.has_http2 {
-        if require_http3_env() {
-            bail!(
-                "RAPIRA_REQUIRE_CURL_HTTP3 is set, but {} lacks HTTP2:\n{}",
-                curl.bin,
-                curl.version_output
-            );
-        }
-        eprintln!("skipping curl interop test: {} lacks HTTP2", curl.bin);
-        return Ok(());
+fn assert_tls_rejected(resp: &CurlResponse, allowed_exit_codes: &[i32], label: &str) -> Result<()> {
+    ensure!(!resp.ok, "{label}: expected TLS rejection, got exit 0");
+    ensure!(
+        resp.http_code == Some(0),
+        "{label}: expected http_code=0 on rejected handshake, got {:?}",
+        resp.http_code
+    );
+    ensure!(
+        resp.exit_code
+            .is_some_and(|code| allowed_exit_codes.contains(&code)),
+        "{label}: expected exit code in {allowed_exit_codes:?}, got {:?} (stderr: {})",
+        resp.exit_code,
+        resp.stderr
+    );
+    let lower = resp.stderr.to_ascii_lowercase();
+    let tls_error = [
+        "ssl",
+        "tls",
+        "alert",
+        "certificate",
+        "handshake",
+        "protocol version",
+        "crypto",
+        "quic",
+        "ngtcp2",
+        "peer",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    ensure!(
+        tls_error,
+        "{label}: expected TLS error text in stderr, got: {}",
+        resp.stderr
+    );
+    Ok(())
+}
+
+struct MultiplexCase<'a> {
+    label: &'a str,
+    flag: &'a str,
+    http_version: &'a str,
+    protocol: &'a str,
+    alpn: &'a str,
+    post_body: &'a [u8],
+    expect_cipher: bool,
+    expected_alt_svc: Option<&'a str>,
+}
+
+fn verify_multiplex_protocol(
+    curl: &CurlTool,
+    certs: &InteropCerts,
+    port: u16,
+    case: &MultiplexCase<'_>,
+) -> Result<()> {
+    let r = run_curl(
+        curl,
+        certs,
+        port,
+        &[case.flag],
+        "/inspect",
+        Some(case.post_body),
+    )?;
+    let j = parse_inspect_json(&r, case.label)?;
+    assert_eq!(r.http_version.as_deref(), Some(case.http_version));
+    assert_eq!(j["protocol"], case.protocol);
+    assert_eq!(j["tls"]["version"], "TLSv1.3");
+    assert_eq!(j["tls"]["negotiatedProtocol"], case.alpn);
+    if case.expect_cipher {
+        assert!(j["tls"]["cipher"].as_str().is_some_and(|c| !c.is_empty()));
+    } else {
+        assert!(j["tls"]["cipher"].is_null());
+    }
+    assert_eq!(j["tls"]["requestedServerName"], "localhost");
+    assert_eq!(j["body_len"], case.post_body.len());
+    if let Some(expected_alt_svc) = case.expected_alt_svc {
+        let parsed = parse_header_dump(&r.headers)?;
+        let final_resp = parsed
+            .responses
+            .last()
+            .context("expected response header block")?;
+        assert_eq!(final_resp.status, 200);
+        assert_eq!(final_resp.header("alt-svc"), Some(expected_alt_svc));
     }
 
+    let hints = run_curl(curl, certs, port, &[case.flag], "/hints", None)?;
+    ensure!(
+        hints.ok && hints.http_code == Some(200),
+        "{} /hints failed (exit {:?}): {}",
+        case.label,
+        hints.exit_code,
+        hints.stderr
+    );
+    assert_eq!(hints.http_version.as_deref(), Some(case.http_version));
+    assert_eq!(hints.ssl_verify_result, Some(0));
+    assert_eq!(hints.body, b"hints-ok");
+    let parsed_hints = parse_header_dump(&hints.headers)?;
+    assert_eq!(
+        parsed_hints.responses.len(),
+        3,
+        "{} /hints expected two 103 blocks and one 200 block:\n{}",
+        case.label,
+        hints.headers
+    );
+    assert_eq!(parsed_hints.responses[0].status, 103);
+    assert_eq!(
+        parsed_hints.responses[0].header("link"),
+        Some("</a.css>; rel=preload; as=style")
+    );
+    assert_eq!(parsed_hints.responses[1].status, 103);
+    assert_eq!(
+        parsed_hints.responses[1].header("link"),
+        Some("</b.js>; rel=preload; as=script")
+    );
+    assert_eq!(parsed_hints.responses[2].status, 200);
+
+    let trailers = run_curl(curl, certs, port, &[case.flag], "/trailers-stream", None)?;
+    ensure!(
+        trailers.ok && trailers.http_code == Some(200),
+        "{} /trailers-stream failed (exit {:?}): {}",
+        case.label,
+        trailers.exit_code,
+        trailers.stderr
+    );
+    assert_eq!(trailers.http_version.as_deref(), Some(case.http_version));
+    assert_eq!(trailers.ssl_verify_result, Some(0));
+    assert_eq!(trailers.body, b"part1-part2");
+    let parsed_trailers = parse_header_dump(&trailers.headers)?;
+    assert_eq!(
+        parsed_trailers.responses.len(),
+        1,
+        "{} /trailers-stream expected one response block:\n{}",
+        case.label,
+        trailers.headers
+    );
+    assert_eq!(parsed_trailers.responses[0].status, 200);
+    assert_eq!(
+        parsed_trailers.responses[0].header("trailer"),
+        Some("x-digest")
+    );
+    assert_eq!(
+        parsed_trailers.trailer("x-digest"),
+        Some("sha256-ok"),
+        "{} /trailers-stream missing x-digest trailer in dump:\n{}",
+        case.label,
+        trailers.headers
+    );
+
+    Ok(())
+}
+
+#[test]
+fn curl_interop_http1_http2_http3_tls_chain_and_features() -> Result<()> {
+    let Some(curl) =
+        CurlTool::detect_http2("curl_interop_http1_http2_http3_tls_chain_and_features")
+    else {
+        return Ok(());
+    };
+
     let certs = InteropCerts::create();
-    let srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
+    let mut srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
         .http_extra(&certs.tls_extra("min_version = \"1.2\"\n[http.http2]\n[http.http3]\n"))
         .spawn();
     let port = srv.addr.port();
     assert_eq!(logged_h3_udp_addr(&srv), srv.addr);
     let expected_alt_svc = format!("h3=\":{port}\"; ma=86400");
 
-    // 1. HTTP/1.1 with TLS 1.2 (leaf + intermediate chain validated by curl TLS backend).
+    // HTTP/1.1 with TLS 1.2 (leaf + intermediate chain validated by curl TLS backend).
     let r = run_curl(
         &curl,
         &certs,
@@ -368,12 +592,14 @@ async fn curl_interop_http1_http2_http3_tls_chain_and_features() -> Result<()> {
     assert!(j["tls"]["cipher"].as_str().is_some_and(|c| !c.is_empty()));
     assert_eq!(j["tls"]["negotiatedProtocol"], "http/1.1");
     assert_eq!(j["tls"]["requestedServerName"], "localhost");
-    assert_eq!(
-        find_header_value(&r.headers, "alt-svc"),
-        Some(expected_alt_svc.as_str())
-    );
+    let parsed_h1 = parse_header_dump(&r.headers)?;
+    let final_h1 = parsed_h1
+        .responses
+        .last()
+        .context("expected HTTP/1.1 response header block")?;
+    assert_eq!(final_h1.header("alt-svc"), Some(expected_alt_svc.as_str()));
 
-    // 2. HTTP/1.1 with TLS 1.3 POST body.
+    // HTTP/1.1 with TLS 1.3 POST body.
     let h1_body = b"hello-h1-tls13";
     let r = run_curl(
         &curl,
@@ -387,164 +613,89 @@ async fn curl_interop_http1_http2_http3_tls_chain_and_features() -> Result<()> {
     assert_eq!(j["tls"]["version"], "TLSv1.3");
     assert_eq!(j["body_len"], h1_body.len());
 
-    // 3. HTTP/2 over TLS (ALPN h2) POST body + Alt-Svc.
-    let h2_body = b"hello-h2-alpn";
-    let r = run_curl(&curl, &certs, port, &["--http2"], "/inspect", Some(h2_body))?;
-    let j = parse_inspect_json(&r, "http2 post")?;
-    assert_eq!(r.http_version.as_deref(), Some("2"));
-    assert_eq!(j["protocol"], "HTTP/2");
-    assert_eq!(j["tls"]["negotiatedProtocol"], "h2");
-    assert!(j["tls"]["cipher"].as_str().is_some_and(|c| !c.is_empty()));
-    assert_eq!(j["body_len"], h2_body.len());
-    assert_eq!(
-        find_header_value(&r.headers, "alt-svc"),
-        Some(expected_alt_svc.as_str())
-    );
-
-    // 4. HTTP/2 103 Early Hints and trailers.
-    let r = run_curl(&curl, &certs, port, &["--http2"], "/hints", None)?;
-    ensure!(
-        r.ok && r.http_code == Some(200),
-        "http2 /hints failed: {}",
-        r.stderr
-    );
-    assert_eq!(r.body, b"hints-ok");
-    assert!(
-        r.headers.contains(" 103"),
-        "expected 103 status in HTTP/2 headers:\n{}",
-        r.headers
-    );
-    assert!(
-        r.headers.contains("</a.css>; rel=preload; as=style"),
-        "expected 103 Link header in HTTP/2 headers:\n{}",
-        r.headers
-    );
-
-    let r = run_curl(&curl, &certs, port, &["--http2"], "/trailers-stream", None)?;
-    ensure!(
-        r.ok && r.http_code == Some(200),
-        "http2 /trailers-stream failed: {}",
-        r.stderr
-    );
-    assert_eq!(r.body, b"part1-part2");
-
-    // 5. HTTP/3 over QUIC (--http3-only) when curl supports HTTP3.
-    if curl.has_http3 {
-        let h3_body = b"hello-h3-quic";
-        let r = run_curl(
-            &curl,
-            &certs,
-            port,
-            &["--http3-only"],
-            "/inspect",
-            Some(h3_body),
-        )?;
-        let j = parse_inspect_json(&r, "http3 post")?;
-        assert_eq!(r.http_version.as_deref(), Some("3"));
-        assert_eq!(j["protocol"], "HTTP/3");
-        assert_eq!(j["tls"]["version"], "TLSv1.3");
-        assert_eq!(j["tls"]["negotiatedProtocol"], "h3");
-        assert!(j["tls"]["cipher"].is_null());
-        assert_eq!(j["tls"]["requestedServerName"], "localhost");
-        assert_eq!(j["body_len"], h3_body.len());
-
-        let r = run_curl(&curl, &certs, port, &["--http3-only"], "/hints", None)?;
-        ensure!(
-            r.ok && r.http_code == Some(200),
-            "http3 /hints failed: {}",
-            r.stderr
-        );
-        assert_eq!(r.body, b"hints-ok");
-        assert!(
-            r.headers.contains(" 103"),
-            "expected 103 status in HTTP/3 headers:\n{}",
-            r.headers
-        );
-        assert!(
-            r.headers.contains("</a.css>; rel=preload; as=style"),
-            "expected 103 Link header in HTTP/3 headers:\n{}",
-            r.headers
-        );
-
-        let r = run_curl(
-            &curl,
-            &certs,
-            port,
-            &["--http3-only"],
-            "/trailers-stream",
-            None,
-        )?;
-        ensure!(
-            r.ok && r.http_code == Some(200),
-            "http3 /trailers-stream failed: {}",
-            r.stderr
-        );
-        assert_eq!(r.body, b"part1-part2");
-    } else if require_http3_env() {
-        bail!(
-            "RAPIRA_REQUIRE_CURL_HTTP3 is set, but {} lacks HTTP3:\n{}",
-            curl.bin,
-            curl.version_output
-        );
+    // HTTP/2 over TLS (and HTTP/3 over QUIC when supported by curl).
+    let mut cases = vec![MultiplexCase {
+        label: "http2",
+        flag: "--http2",
+        http_version: "2",
+        protocol: "HTTP/2",
+        alpn: "h2",
+        post_body: b"hello-h2-alpn",
+        expect_cipher: true,
+        expected_alt_svc: Some(expected_alt_svc.as_str()),
+    }];
+    if curl.features.has_http3 {
+        cases.push(MultiplexCase {
+            label: "http3",
+            flag: "--http3-only",
+            http_version: "3",
+            protocol: "HTTP/3",
+            alpn: "h3",
+            post_body: b"hello-h3-quic",
+            expect_cipher: false,
+            expected_alt_svc: None,
+        });
     } else {
         eprintln!(
             "skipping HTTP/3 curl interop checks: {} lacks HTTP3",
             curl.bin
         );
     }
-    let _ = stop(srv).await;
+    for case in &cases {
+        verify_multiplex_protocol(&curl, &certs, port, case)?;
+    }
 
-    // 6. min_version = "1.3" rejects TLS 1.2 and accepts TLS 1.3.
-    let srv_13 = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
+    srv.stop();
+    Ok(())
+}
+
+#[test]
+fn curl_interop_tls_min_version_13_rejects_tls12() -> Result<()> {
+    let Some(curl) = CurlTool::detect_http2("curl_interop_tls_min_version_13_rejects_tls12") else {
+        return Ok(());
+    };
+
+    let certs = InteropCerts::create();
+    let mut srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
         .http_extra(&certs.tls_extra("min_version = \"1.3\"\n"))
         .spawn();
-    let port_13 = srv_13.addr.port();
+    let port = srv.addr.port();
+
     let rejected = run_curl(
         &curl,
         &certs,
-        port_13,
+        port,
         &["--http1.1", "--tlsv1.2", "--tls-max", "1.2"],
         "/fast",
         None,
     )?;
-    ensure!(
-        !rejected.ok,
-        "expected TLS 1.2 to be rejected when min_version = 1.3"
-    );
+    assert_tls_rejected(&rejected, &[35], "min_version=1.3 rejects tls1.2")?;
+
     let accepted = run_curl(
         &curl,
         &certs,
-        port_13,
+        port,
         &["--http1.1", "--tlsv1.3"],
         "/inspect",
         None,
     )?;
     let j = parse_inspect_json(&accepted, "min_version=1.3 tls1.3")?;
     assert_eq!(j["tls"]["version"], "TLSv1.3");
-    let _ = stop(srv_13).await;
+
+    srv.stop();
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn curl_interop_mtls_required_across_http1_http2_and_http3() -> Result<()> {
-    let Some(curl) = CurlTool::detect() else {
-        eprintln!("skipping curl mTLS interop test: no curl binary found");
+#[test]
+fn curl_interop_mtls_required_across_http1_http2_and_http3() -> Result<()> {
+    let Some(curl) =
+        CurlTool::detect_http2("curl_interop_mtls_required_across_http1_http2_and_http3")
+    else {
         return Ok(());
     };
-    if !curl.has_http2 {
-        if require_http3_env() {
-            bail!(
-                "RAPIRA_REQUIRE_CURL_HTTP3 is set, but {} lacks HTTP2:\n{}",
-                curl.bin,
-                curl.version_output
-            );
-        }
-        eprintln!("skipping curl mTLS interop test: {} lacks HTTP2", curl.bin);
-        return Ok(());
-    }
 
     let certs = InteropCerts::create();
-    let srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
+    let mut srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
         .http_extra(&certs.tls_extra(&format!(
             "min_version = \"1.2\"\nclient_auth = \"required\"\nclient_ca = {:?}\n[http.http2]\n[http.http3]\n",
             certs.root_ca
@@ -555,26 +706,43 @@ async fn curl_interop_mtls_required_across_http1_http2_and_http3() -> Result<()>
 
     let cert_arg = certs.client_cert.to_string_lossy().into_owned();
     let key_arg = certs.client_key.to_string_lossy().into_owned();
+    let untrusted_cert_arg = certs.untrusted_client_cert.to_string_lossy().into_owned();
+    let untrusted_key_arg = certs.untrusted_client_key.to_string_lossy().into_owned();
 
     let mut cases = vec![("--http1.1", "HTTP/1.1"), ("--http2", "HTTP/2")];
-    if curl.has_http3 {
+    if curl.features.has_http3 {
         cases.push(("--http3-only", "HTTP/3"));
-    } else if require_http3_env() {
-        bail!(
-            "RAPIRA_REQUIRE_CURL_HTTP3 is set, but {} lacks HTTP3:\n{}",
-            curl.bin,
-            curl.version_output
-        );
     } else {
         eprintln!("skipping HTTP/3 curl mTLS checks: {} lacks HTTP3", curl.bin);
     }
 
     for (flag, expected_protocol) in cases {
         let missing = run_curl(&curl, &certs, port, &[flag], "/inspect", None)?;
-        ensure!(
-            !missing.ok,
-            "{expected_protocol}: expected mTLS rejection without client certificate"
-        );
+        assert_tls_rejected(
+            &missing,
+            &[35, 55, 56, 95],
+            &format!("{expected_protocol} mTLS missing client cert"),
+        )?;
+
+        let untrusted = run_curl(
+            &curl,
+            &certs,
+            port,
+            &[
+                flag,
+                "--cert",
+                &untrusted_cert_arg,
+                "--key",
+                &untrusted_key_arg,
+            ],
+            "/inspect",
+            None,
+        )?;
+        assert_tls_rejected(
+            &untrusted,
+            &[35, 55, 56, 95],
+            &format!("{expected_protocol} mTLS untrusted client cert"),
+        )?;
 
         let with_cert = run_curl(
             &curl,
@@ -591,6 +759,6 @@ async fn curl_interop_mtls_required_across_http1_http2_and_http3() -> Result<()>
         assert_eq!(j["tls"]["certFingerprint"], certs.client_fingerprint);
     }
 
-    let _ = stop(srv).await;
+    srv.stop();
     Ok(())
 }

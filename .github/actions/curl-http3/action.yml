@@ -50,12 +50,6 @@ runs:
               make -j"$(nproc)"
               make install
 
-        - if: steps.cache.outputs.cache-hit != 'true'
-          uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-          with:
-              path: ~/.local/share/curl-http3
-              key: ${{ steps.cache.outputs.cache-primary-key }}
-
         - shell: bash
           run: |
               set -euo pipefail
@@ -73,3 +67,9 @@ runs:
                   echo "CURL_BIN=$curl_bin"
                   echo "RAPIRA_REQUIRE_CURL_HTTP3=1"
               } >> "$GITHUB_ENV"
+
+        - if: steps.cache.outputs.cache-hit != 'true'
+          uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+          with:
+              path: ~/.local/share/curl-http3
+              key: ${{ steps.cache.outputs.cache-primary-key }}

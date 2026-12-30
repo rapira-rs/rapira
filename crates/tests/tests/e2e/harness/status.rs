@@ -8,7 +8,7 @@ use rapira_net::ListenAddr;
 use serde_json::Value;
 use tests::{poll, server_log};
 
-use super::spawn::{BOOT, Server, diagnostics, signal};
+use super::spawn::{BOOT, Server, diagnostics, logged_listener_addr, signal};
 
 /// Polls `server.log` for `needle` until `deadline`.
 pub fn wait_log_contains(srv: &Server, needle: &str, deadline: Duration) -> bool {
@@ -156,22 +156,12 @@ pub fn spooled_files(srv: &Server) -> Vec<PathBuf> {
 /// Returns the bound HTTP/3 UDP socket address logged by `srv`.
 pub fn logged_h3_udp_addr(srv: &Server) -> SocketAddr {
     poll(BOOT, || {
-        let log = std::fs::read_to_string(srv.log_file()).ok()?;
-        log.lines().find_map(|line| {
-            if let Some((_, rest)) = line.split_once("http: listening on ") {
-                return rest.strip_suffix(" (HTTP/3 UDP)")?.parse().ok();
-            }
-            let record: Value = serde_json::from_str(line).ok()?;
-            if record["target"] != "http" {
-                return None;
-            }
-            record["fields"]["message"]
-                .as_str()?
-                .strip_prefix("listening on ")?
-                .strip_suffix(" (HTTP/3 UDP)")?
-                .parse()
-                .ok()
-        })
+        logged_listener_addr(&srv.dir, "http", " (HTTP/3 UDP)")
     })
-    .unwrap_or_else(|| panic!("HTTP/3 UDP listener address not logged"))
+    .unwrap_or_else(|| {
+        panic!(
+            "HTTP/3 UDP listener address not logged within {BOOT:?}\n{}",
+            diagnostics(srv)
+        )
+    })
 }

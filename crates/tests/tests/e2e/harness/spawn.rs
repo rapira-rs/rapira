@@ -613,24 +613,30 @@ fn stage_dir(dir: &Path, sub: &str, fixture: &Path) -> String {
     format!("{sub}/{name}")
 }
 
-/// Port zero takes its bound address from the listener log.
-fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
+/// Parses a logged listener socket address, ignoring an incomplete trailing line.
+pub(super) fn logged_listener_addr(dir: &Path, target: &str, suffix: &str) -> Option<SocketAddr> {
     let log = std::fs::read_to_string(dir.join("server.log")).ok()?;
-    let prefix = format!("{pool}: listening on ");
+    let prefix = format!("{target}: listening on ");
     log.rsplit_once('\n')?.0.lines().find_map(|line| {
-        if let Some((_, addr)) = line.split_once(&prefix) {
-            return addr.parse().ok();
+        if let Some((_, rest)) = line.split_once(&prefix) {
+            return rest.strip_suffix(suffix)?.parse().ok();
         }
         let record: Value = serde_json::from_str(line).ok()?;
-        if record["target"] != pool {
+        if record["target"] != target {
             return None;
         }
         record["fields"]["message"]
             .as_str()?
             .strip_prefix("listening on ")?
+            .strip_suffix(suffix)?
             .parse()
             .ok()
     })
+}
+
+/// Port zero takes its bound address from the listener log.
+fn logged_tcp_addr(dir: &Path, pool: &str) -> Option<SocketAddr> {
+    logged_listener_addr(dir, pool, "")
 }
 
 pub fn signal(pid: u32, sig: i32) {
