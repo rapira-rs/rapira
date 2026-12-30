@@ -9,16 +9,13 @@ use rcgen::{
 };
 use sha2::{Digest, Sha256};
 
-pub fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
         let _ = write!(out, "{b:02x}");
     }
     out
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex_lower(&Sha256::digest(bytes))
 }
 
 pub struct TestCa {

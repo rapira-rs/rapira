@@ -3,15 +3,16 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use rapira_config::Mode;
 use rcgen::{BasicConstraints, ExtendedKeyUsagePurpose, Issuer};
 use serde_json::Value;
-use tests::fixture;
+use tests::{fixture, poll};
 
 use crate::harness::tls::{http_tls_extra, make_ca, make_leaf, make_signed_ca, sha256_hex};
-use crate::harness::{ScratchDir, Spawn, logged_h3_udp_addr, scratch_dir};
+use crate::harness::{ScratchDir, Server, Spawn, logged_h3_udp_addr, scratch_dir};
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -145,9 +146,9 @@ fn parse_curl_features(version_output: &str) -> CurlFeatures {
 
 fn probe_curl(bin: &str) -> Result<CurlTool> {
     let out = Command::new(bin)
-        .arg("-V")
+        .args(["-q", "-V"])
         .output()
-        .with_context(|| format!("execute `{bin} -V`"))?;
+        .with_context(|| format!("execute `{bin} -q -V`"))?;
     ensure!(
         out.status.success(),
         "`{bin} -V` exited with {}: {}",
@@ -334,14 +335,23 @@ fn run_curl(
     let req_path = certs.dir.path().join(format!("req-{seq}.bin"));
 
     let mut cmd = Command::new(&curl.bin);
-    cmd.args(["--silent", "--show-error", "--max-time", "10", "--cacert"])
-        .arg(&certs.root_ca)
-        .args(["--resolve", &format!("localhost:{port}:127.0.0.1"), "-o"])
-        .arg(&body_path)
-        .arg("-D")
-        .arg(&headers_path)
-        .args(["-w", "%{json}"])
-        .args(extra_args);
+    cmd.args([
+        "-q",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        "10",
+        "--noproxy",
+        "*",
+        "--cacert",
+    ])
+    .arg(&certs.root_ca)
+    .args(["--resolve", &format!("localhost:{port}:127.0.0.1"), "-o"])
+    .arg(&body_path)
+    .arg("-D")
+    .arg(&headers_path)
+    .args(["-w", "%{json}"])
+    .args(extra_args);
 
     if let Some(payload) = body_bytes {
         std::fs::write(&req_path, payload).context("write curl request body")?;
@@ -410,7 +420,31 @@ fn parse_inspect_json(resp: &CurlResponse, label: &str) -> Result<Value> {
     serde_json::from_slice(&resp.body).with_context(|| format!("{label}: decode /inspect JSON"))
 }
 
-fn assert_tls_rejected(resp: &CurlResponse, allowed_exit_codes: &[i32], label: &str) -> Result<()> {
+fn count_handshake_failures(srv: &Server, prefix: &str) -> usize {
+    std::fs::read_to_string(srv.log_file())
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains(prefix) && line.contains(" failed: "))
+        .count()
+}
+
+fn wait_handshake_failure(srv: &Server, prefix: &str, before: usize, label: &str) -> Result<()> {
+    let found = poll(Duration::from_secs(2), || {
+        (count_handshake_failures(srv, prefix) > before).then_some(())
+    });
+    ensure!(
+        found.is_some(),
+        "{label}: expected new `{prefix}... failed: ` log entry in server.log"
+    );
+    Ok(())
+}
+
+fn assert_tls_rejected(
+    resp: &CurlResponse,
+    allowed_exit_codes: &[i32],
+    require_stderr: bool,
+    label: &str,
+) -> Result<()> {
     ensure!(!resp.ok, "{label}: expected TLS rejection, got exit 0");
     ensure!(
         resp.http_code == Some(0),
@@ -424,26 +458,25 @@ fn assert_tls_rejected(resp: &CurlResponse, allowed_exit_codes: &[i32], label: &
         resp.exit_code,
         resp.stderr
     );
-    let lower = resp.stderr.to_ascii_lowercase();
-    let tls_error = [
-        "ssl",
-        "tls",
-        "alert",
-        "certificate",
-        "handshake",
-        "protocol version",
-        "crypto",
-        "quic",
-        "ngtcp2",
-        "peer",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    ensure!(
-        tls_error,
-        "{label}: expected TLS error text in stderr, got: {}",
-        resp.stderr
-    );
+    if require_stderr {
+        let lower = resp.stderr.to_ascii_lowercase();
+        let tls_error = [
+            "ssl",
+            "tls",
+            "alert",
+            "certificate",
+            "handshake",
+            "protocol version",
+            "crypto",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        ensure!(
+            tls_error,
+            "{label}: expected TLS error text in stderr, got: {}",
+            resp.stderr
+        );
+    }
     Ok(())
 }
 
@@ -651,16 +684,19 @@ fn curl_interop_http1_http2_http3_tls_chain_and_features() -> Result<()> {
 
 #[test]
 fn curl_interop_tls_min_version_13_rejects_tls12() -> Result<()> {
-    let Some(curl) = CurlTool::detect_http2("curl_interop_tls_min_version_13_rejects_tls12") else {
+    let Some(curl) = CurlTool::detect() else {
+        eprintln!("skipping curl_interop_tls_min_version_13_rejects_tls12: no curl binary found");
         return Ok(());
     };
 
     let certs = InteropCerts::create();
     let mut srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
+        .rust_log("info,http=debug")
         .http_extra(&certs.tls_extra("min_version = \"1.3\"\n"))
         .spawn();
     let port = srv.addr.port();
 
+    let before = count_handshake_failures(&srv, "TLS handshake from ");
     let rejected = run_curl(
         &curl,
         &certs,
@@ -669,7 +705,13 @@ fn curl_interop_tls_min_version_13_rejects_tls12() -> Result<()> {
         "/fast",
         None,
     )?;
-    assert_tls_rejected(&rejected, &[35], "min_version=1.3 rejects tls1.2")?;
+    assert_tls_rejected(&rejected, &[35], true, "min_version=1.3 rejects tls1.2")?;
+    wait_handshake_failure(
+        &srv,
+        "TLS handshake from ",
+        before,
+        "min_version=1.3 rejects tls1.2",
+    )?;
 
     let accepted = run_curl(
         &curl,
@@ -696,6 +738,7 @@ fn curl_interop_mtls_required_across_http1_http2_and_http3() -> Result<()> {
 
     let certs = InteropCerts::create();
     let mut srv = Spawn::http(Mode::Dispatcher, fixture("http2/dispatcher.php"))
+        .rust_log("info,http=debug")
         .http_extra(&certs.tls_extra(&format!(
             "min_version = \"1.2\"\nclient_auth = \"required\"\nclient_ca = {:?}\n[http.http2]\n[http.http3]\n",
             certs.root_ca
@@ -709,21 +752,35 @@ fn curl_interop_mtls_required_across_http1_http2_and_http3() -> Result<()> {
     let untrusted_cert_arg = certs.untrusted_client_cert.to_string_lossy().into_owned();
     let untrusted_key_arg = certs.untrusted_client_key.to_string_lossy().into_owned();
 
-    let mut cases = vec![("--http1.1", "HTTP/1.1"), ("--http2", "HTTP/2")];
+    let mut cases: Vec<(&str, &str, &str, &[i32])> = vec![
+        (
+            "--http1.1",
+            "HTTP/1.1",
+            "TLS handshake from ",
+            &[35, 55, 56],
+        ),
+        ("--http2", "HTTP/2", "TLS handshake from ", &[35, 55, 56]),
+    ];
     if curl.features.has_http3 {
-        cases.push(("--http3-only", "HTTP/3"));
+        cases.push((
+            "--http3-only",
+            "HTTP/3",
+            "HTTP/3 handshake from ",
+            &[35, 56, 95],
+        ));
     } else {
         eprintln!("skipping HTTP/3 curl mTLS checks: {} lacks HTTP3", curl.bin);
     }
 
-    for (flag, expected_protocol) in cases {
+    for (flag, expected_protocol, log_prefix, allowed_exits) in cases {
+        let missing_label = format!("{expected_protocol} mTLS missing client cert");
+        let before = count_handshake_failures(&srv, log_prefix);
         let missing = run_curl(&curl, &certs, port, &[flag], "/inspect", None)?;
-        assert_tls_rejected(
-            &missing,
-            &[35, 55, 56, 95],
-            &format!("{expected_protocol} mTLS missing client cert"),
-        )?;
+        assert_tls_rejected(&missing, allowed_exits, false, &missing_label)?;
+        wait_handshake_failure(&srv, log_prefix, before, &missing_label)?;
 
+        let untrusted_label = format!("{expected_protocol} mTLS untrusted client cert");
+        let before = count_handshake_failures(&srv, log_prefix);
         let untrusted = run_curl(
             &curl,
             &certs,
@@ -738,11 +795,8 @@ fn curl_interop_mtls_required_across_http1_http2_and_http3() -> Result<()> {
             "/inspect",
             None,
         )?;
-        assert_tls_rejected(
-            &untrusted,
-            &[35, 55, 56, 95],
-            &format!("{expected_protocol} mTLS untrusted client cert"),
-        )?;
+        assert_tls_rejected(&untrusted, allowed_exits, false, &untrusted_label)?;
+        wait_handshake_failure(&srv, log_prefix, before, &untrusted_label)?;
 
         let with_cert = run_curl(
             &curl,
