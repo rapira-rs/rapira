@@ -1,5 +1,92 @@
 # Changelog
 
+## [0.13.0](https://github.com/rapira-rs/rapira/compare/v0.12.0...v0.13.0) (2026-12-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* **server:** remove server.pidfile
+
+### Features
+
+* **core:** size Tokio runtime for Temporal and OTel and refactor server startup ([d53df2e](https://github.com/rapira-rs/rapira/commit/d53df2e588bee8e2aa9f0be0ee99d94e2d1aad21))
+* **http:** add experimental HTTP/3 over QUIC support ([d900a42](https://github.com/rapira-rs/rapira/commit/d900a4274eaffe867f4b11f5e740905f90ce65c0))
+* **http:** add experimental HTTP/3 over QUIC support ([11ddbec](https://github.com/rapira-rs/rapira/commit/11ddbece92611198ad495a660c7de9b378565f79))
+* **http:** add HTTP/2 support with direct h2 driver ([8b938bb](https://github.com/rapira-rs/rapira/commit/8b938bb1828c15954565412366dd9f6c23cf8d01))
+* **http:** add HTTP/2 support with direct h2 driver ([fd73a1f](https://github.com/rapira-rs/rapira/commit/fd73a1f65d5f18122fecb3fc64bcda1228966cb0))
+* **server:** remove server.pidfile ([d4740d4](https://github.com/rapira-rs/rapira/commit/d4740d478df27153bd4d011b10cac7477b238110))
+* **tls:** add shared TLS core and Rapira\Tls SAPI builder ([2eb2bd4](https://github.com/rapira-rs/rapira/commit/2eb2bd4af061adee59045243fcc61129b28c3bd7))
+* **tls:** add shared TLS core and Rapira\Tls SAPI builder ([bc67c66](https://github.com/rapira-rs/rapira/commit/bc67c66eb697945370ce15b878897d267a254902))
+* **tls:** add TLS and mTLS support to HTTP and gRPC listeners ([24e7bce](https://github.com/rapira-rs/rapira/commit/24e7bce2914b302e17741f53a63cbfdae8133ed7))
+* **tls:** add TLS and mTLS support to HTTP and gRPC listeners ([023da98](https://github.com/rapira-rs/rapira/commit/023da9881d98ef2b3464e433dfb230f59d03bef5))
+* **tls:** widen TlsInfo and Rapira\Tls cipher to nullable ([145c1cc](https://github.com/rapira-rs/rapira/commit/145c1ccf90bbd386338639dd14936a78bbc78f6b))
+* **tls:** widen TlsInfo and Rapira\Tls cipher to nullable ([9ddfc51](https://github.com/rapira-rs/rapira/commit/9ddfc517c5bfe6aeb13cb51a33332f86ba2bec1c))
+
+
+### Bug Fixes
+
+* avoid split CLI stderr writes and complete SAFETY comments ([19f6869](https://github.com/rapira-rs/rapira/commit/19f68693eacdfe301c6df05d5f2525fd83de68fb))
+* **bundle:** clean read-only staging directories on drop and deduplicate resolve_inner ([f071cbd](https://github.com/rapira-rs/rapira/commit/f071cbdf8b4af9da313ccca5db51f187d07c258a))
+* **bundle:** require an absolute cwd to join relative open_basedir paths ([bcab18b](https://github.com/rapira-rs/rapira/commit/bcab18b5996a7b6b2bf617e7bc6f8813af109f9c))
+* **ci:** fail bench-dispatch on non-404/422 tag lookup errors ([a8b6979](https://github.com/rapira-rs/rapira/commit/a8b69790de9b0ceb6a6726c5d7ac4550e15a9dc2))
+* **ci:** handle Nightly workflow_run, draft 404, and reuse fetch-pgo.py ([b2d279e](https://github.com/rapira-rs/rapira/commit/b2d279e9cecc6eff6ffcc8673787f7d4b8a429fa))
+* **ci:** pipe gh api slurp to jq and wrap PGO index fetch errors ([b681fb7](https://github.com/rapira-rs/rapira/commit/b681fb7a5f0f79919b3aa860485a13fce2e8dcaf))
+* **ci:** reject non-object JSON in fetch_index ([6aaf9e1](https://github.com/rapira-rs/rapira/commit/6aaf9e134ad0255c887ccd36434abbc4272a5f17))
+* **compress:** bound zstd pool memory and simplify flush loop ([ca9e5db](https://github.com/rapira-rs/rapira/commit/ca9e5db7405375222f6ebbc7bd7cc0021a3dfe35))
+* **core,sapi,vfs:** resolve soundness, memory safety, security, and CLI defects ([259250b](https://github.com/rapira-rs/rapira/commit/259250b2cf59221c78d7bb399c226f6e5ed9011b))
+* **core:** enable mimalloc no_thp, declare tokio features, and reject FIFO entrypoints ([0da3169](https://github.com/rapira-rs/rapira/commit/0da31694dd3c8193437482a309c6f2ec106bfdcd))
+* **docker:** address review findings for rustup install and workflow ([e689e35](https://github.com/rapira-rs/rapira/commit/e689e3511ce078684786ed77763ec4755d8c093c))
+* **grpc-auth:** match exact health methods and reject empty bearer tokens ([3212261](https://github.com/rapira-rs/rapira/commit/32122612cd26b28eb9cc83494f7639cc607e2259))
+* **grpc,otel:** bound descriptor download timeouts, tighten redirect check, and name pick_env result ([c24c5af](https://github.com/rapira-rs/rapira/commit/c24c5af41a9e227871c1e203d6a999d91742d9af))
+* **grpc:** charge Any BTreeMap leaf and Vec initial capacity in JSON budget ([123e99a](https://github.com/rapira-rs/rapira/commit/123e99aca4a3aac557aec3def4ab092579791f2a))
+* **grpc:** finish streaming spans on terminal frames and simplify CallSlot ([32a4842](https://github.com/rapira-rs/rapira/commit/32a48428f1997722a0a032d2b48e029d5dfe41d8))
+* **http:** address HTTP/2 rev 2 review findings ([c325e29](https://github.com/rapira-rs/rapira/commit/c325e292338e611df3d0f79ed64cb4adc7cc3cf6))
+* **http:** address HTTP/2 rev 3 review findings ([5d99eaf](https://github.com/rapira-rs/rapira/commit/5d99eaf2442146192370ebe9bf4acbdba37a122f))
+* **http:** address HTTP/2 review findings ([3777e34](https://github.com/rapira-rs/rapira/commit/3777e34b063d9068722c5c4658a62e32c1753abb))
+* **http:** address HTTP/3 review findings ([adf9580](https://github.com/rapira-rs/rapira/commit/adf9580ffe82d6d7c787c0a5584e5b4a21f042d7))
+* **http:** address HTTP/3 revision 2 review findings ([ba5ed07](https://github.com/rapira-rs/rapira/commit/ba5ed07aea18fdf67f72e62a67dbefdde60bf7e0))
+* **http:** address HTTP/3 revision 3 review findings ([321c2fc](https://github.com/rapira-rs/rapira/commit/321c2fcd8db6571fdf33a6a85a2a41a693364be1))
+* **http:** address HTTP/3 revision 4 review findings ([1af8390](https://github.com/rapira-rs/rapira/commit/1af839012e848470ddfaec4d2e3390d7b37f1674))
+* **http:** discard aborted spool buffers, offload post-file flush, and restore RawBodyBuf push ([c798faf](https://github.com/rapira-rs/rapira/commit/c798fafb540154c5d868afbea54758113e616f99))
+* **http:** signal drain before logging and read passive EOF in idle drain test ([06e57b1](https://github.com/rapira-rs/rapira/commit/06e57b10b8a15ca2849fee72aca82aaba670fa5e))
+* **kv:** bound cluster clear concurrency and rotate sentinel waves ([d769bdb](https://github.com/rapira-rs/rapira/commit/d769bdbc582d0b3662e15efb458600447d00cd0b))
+* **kv:** box ConnectionInfo in SentinelLookupResult for clippy ([c2640bc](https://github.com/rapira-rs/rapira/commit/c2640bc70f8bd70c599e781defcd34ab559730e7))
+* **kv:** coordinate memory sweeps with a three-state atomic flag ([b6e7761](https://github.com/rapira-rs/rapira/commit/b6e7761e152372c959facc2b590d1827f3f67399))
+* **kv:** parallelize Sentinel ROLE checks and bound Redis batch concurrency ([0897dc1](https://github.com/rapira-rs/rapira/commit/0897dc166b8eaa75e58fa6d1332688597b1796ae))
+* **kv:** poll Redis Sentinel lookups unordered during primary resolution ([09717af](https://github.com/rapira-rs/rapira/commit/09717af3b35a7405819bd1f07f7ce04449f7dcb6))
+* **sapi,grpc:** wrap all streaming and response-seal FFI calls in deferred timer scopes ([d2f9d51](https://github.com/rapira-rs/rapira/commit/d2f9d51d739b39170f431cc78ce54b933437e2d7))
+* **sapi,vfs:** preserve bailout timers and remove check_open_basedir wrapper ([4e28db5](https://github.com/rapira-rs/rapira/commit/4e28db5ef6e1f9a1ce864d15eaaed0ec6c219c94))
+* **sapi:** bound bracket scans and allow dot-slash host globs ([8d1445d](https://github.com/rapira-rs/rapira/commit/8d1445d393eaa776b7a9e6a66c21c560b5869f0b))
+* **sapi:** defer timer resume to C, align CLI signals and env, and fix teardown safety ([311c24e](https://github.com/rapira-rs/rapira/commit/311c24e6e52d09b958b4252e30df3f4eb5a53ee4))
+* **sapi:** exclude cancelled units from active count and defer compaction ([0033c11](https://github.com/rapira-rs/rapira/commit/0033c11b0c5b60fe7212084863328229185e4f2e))
+* **sapi:** fix log normalization, env and HTTP FFI guards, and watchdog drain ([cc0f756](https://github.com/rapira-rs/rapira/commit/cc0f756352e581d97310d7f9ef0fcbea40a1b4af))
+* **sapi:** pin logged throwable chains, restore timer scopes, and simplify FFI shells ([2187d1e](https://github.com/rapira-rs/rapira/commit/2187d1ecfbda0eb94e9a55c146620f7daeba5117))
+* simplify CLI stderr logging and complete cli SAFETY comment ([7b30bf8](https://github.com/rapira-rs/rapira/commit/7b30bf8a464a9bef1e007b05afed38d247977f12))
+* **static:** compact evicted cache slots, avoid hot hit writes, and simplify path API ([4f2de69](https://github.com/rapira-rs/rapira/commit/4f2de6915f0c7520c39972ad0431eac7916aae13))
+* **tls:** address review findings in HTTP and gRPC TLS listeners ([339a706](https://github.com/rapira-rs/rapira/commit/339a7061f889298fc173e6b66661ba74fbb81176))
+* **tls:** address review findings in shared TLS core ([e0044bc](https://github.com/rapira-rs/rapira/commit/e0044bcf82891ce4e1611ad064b8384557b45fef))
+* **tls:** disable stateful session cache and tighten TLS tests ([4526a75](https://github.com/rapira-rs/rapira/commit/4526a75bfed0f40a8a97b222008924ccb493324a))
+* **vfs:** bound bracket-hidden GLOB_BRACE bombs with AM-GM upper limit ([58248ce](https://github.com/rapira-rs/rapira/commit/58248ced9ffbd97fd977a7601f4b2127ac43463b))
+* **vfs:** bound glob brace expansion, normalize root checks, and fast-path host wildcards ([9cb65cb](https://github.com/rapira-rs/rapira/commit/9cb65cbc78b0e4317f49b299a0f6215877afef4e))
+* **vfs:** close glob bracket brace bypasses and fast-path host paths ([2780162](https://github.com/rapira-rs/rapira/commit/278016269d9099b1e5124fe23b7a5e3a70c6282d))
+* **vfs:** confine literal symlink paths and optimize byte-slice lookups ([8ef1e95](https://github.com/rapira-rs/rapira/commit/8ef1e95fbfd004a915ac0868bb26d01b5f5a18e6))
+* **vfs:** confine missing-parent /app writes and fix OPcache opened_path and exception handling ([2416765](https://github.com/rapira-rs/rapira/commit/24167654df4f896d7febe4d9f83147b655de7931))
+* **vfs:** confine non-UTF-8 paths to mount, reuse persistent streams, and keep symlink URLs literal ([12185a0](https://github.com/rapira-rs/rapira/commit/12185a08e3c744177bd9cdba1706ec890d1ef055))
+* **vfs:** isolate OPcache misses, check open_basedir exits, and fast-path host lookups ([317ef01](https://github.com/rapira-rs/rapira/commit/317ef01c4dc8341435da336198c611c1a5817164))
+
+
+### Performance Improvements
+
+* **http-mw:** offload stream compression, pool zstd contexts, and improve static cache ([d7be789](https://github.com/rapira-rs/rapira/commit/d7be7899c4e90198b45cf4f57a8f8ecb2dc121e2))
+* **http:** replace per-connection drain watch with shard-local signal ([649b303](https://github.com/rapira-rs/rapira/commit/649b303e96ac20bac3648dbf46a08ad0b5d9cb38))
+* **kv:** remove primary_hint from ClusterLease ([74550e0](https://github.com/rapira-rs/rapira/commit/74550e08da612ac01753983aa1e7d854f8119181))
+* limit bundle optimize(size) to offline packing ([1dc79c3](https://github.com/rapira-rs/rapira/commit/1dc79c377caaa206c0e8f9dd4449df98a061ca4c))
+* optimize cold bundle functions for size ([e4e649a](https://github.com/rapira-rs/rapira/commit/e4e649a79069bb685d527d54c28ec9a0fee0e7aa))
+* **sapi:** remove slots_avail, use atomic watchdog deadline, and unify activeCount ([27ed293](https://github.com/rapira-rs/rapira/commit/27ed2933c70d0e32caf68478a693db94ff829967))
+* **static:** avoid duplicate cache lookup and atomic swap during eviction ([7559caa](https://github.com/rapira-rs/rapira/commit/7559caa95f1e0a5fb9aaa819b14781469afd2141))
+* **vfs:** cache root identity and widen plain host glob fast path ([314320d](https://github.com/rapira-rs/rapira/commit/314320d5d0af323737b342159c31edbaa7d09204))
+* **vfs:** fast-path plain relative and brace host globs ([cce5a0c](https://github.com/rapira-rs/rapira/commit/cce5a0cafdefb0bfd8eec299d8373fc53b84770a))
+
 ## [0.12.0](https://github.com/rapira-rs/rapira/compare/v0.11.0...v0.12.0) (2026-12-21)
 
 ### 🎯 Core
